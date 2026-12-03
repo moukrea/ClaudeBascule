@@ -75,6 +75,9 @@ pub struct Settings {
     /// The browser Claude Bascule works with (`platform::Browser::id`, such as `chrome` or
     /// `chrome-flatpak`); empty: the first one found (Chrome first).
     pub browser: String,
+    /// After a switch, publish the open sessions' artifacts again under the new account, from
+    /// their files on disk (`artifacts.rs`). Off by default.
+    pub republish_artifacts: bool,
 }
 
 /// The languages Bascule ships, the same as jaunt and daffin.
@@ -113,6 +116,7 @@ impl Default for Settings {
             web_follow: false,
             cic_follow: true,
             browser: String::new(),
+            republish_artifacts: false,
         }
     }
 }

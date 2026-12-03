@@ -221,6 +221,8 @@ main { flex: 1; overflow: auto; }
 .ev time { font-size: 13px; color: var(--ink-3); }
 .ev .k { width: 8px; height: 8px; border-radius: 50%; background: var(--soft-2); }
 .ev .k.sw { background: var(--accent); } .ev .k.lim { background: var(--stop); } .ev .k.ok { background: var(--go); } .ev .k.warn { background: var(--caution); }
+.ev .ev-links { grid-column: 3; display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 13px; margin-top: -6px; }
+.ev .ev-links a { color: var(--accent); text-decoration: none; } .ev .ev-links a:hover { text-decoration: underline; }
 
 /* Popover, select, tooltip */
 .popover { position: fixed; z-index: 50; min-width: 220px; background: var(--card); border-radius: 16px; box-shadow: var(--pop); padding: 6px; animation: pop .14s ease-out; }

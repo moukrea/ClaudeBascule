@@ -98,6 +98,13 @@ switch. If claude.ai turns out to be signed out in that browser, Claude Bascule 
 in on the page it opened, then finishes on its own. Elsewhere, sign it out and in again from its
 panel (no code needed).
 
+## Artifacts follow the switch (optional)
+
+An artifact belongs to the account that published it. Turn on **Republish the artifacts with each
+switch** (the page icon next to the accounts' title, or Settings → Switching): after each switch,
+the pages the open sessions published under the previous account are published again under the new
+one, from their files on your computer, by Claude Code itself. The journal lists the new links.
+
 ## Back up your accounts
 
 **Settings → Accounts → Export all accounts** (or **Export this account** in an account's menu)

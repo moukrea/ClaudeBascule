@@ -32,6 +32,7 @@ const ICON = {
   folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
   trash: "M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6", download: "M12 3v12M7 10l5 5 5-5M5 21h14", upload: "M12 15V3M7 8l5-5 5 5M5 21h14",
   link: "M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7",
+  file: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M9 13h6M9 17h6",
   user: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM19 8v6M22 11h-6",
 };
 // An account's icon (Lucide shapes), or null when it has none.
@@ -447,6 +448,7 @@ function renderAccounts(root) {
     el("div", { class: "head-actions" },
       webOn() && S.accounts.length ? followToggle("web_follow", brandIcon("claude"), tr("follow_web_tip")) : null,
       webOn() && S.accounts.length ? followToggle("cic_follow", icon("puzzle"), tr("follow_cic_tip")) : null,
+      S.accounts.length > 1 ? followToggle("republish_artifacts", icon("file"), tr("follow_art_tip")) : null,
       el("button", { class: "icon-btn", type: "button", "aria-label": tr("add_account"), "data-tip": tr("add_account"), onclick: openAddAccount }, icon("plus")),
       S.accounts.length ? el("button", { class: "icon-btn", type: "button", "aria-label": tr("reread"), "data-tip": tr("reread"), onclick: () => act(() => call("reread"), tr("reread_ok")) }, icon("refresh")) : null)));
   if (!S.accounts.length) {
@@ -1010,8 +1012,16 @@ function renderSessions(root) {
 // ---------- journal ----------
 let filter = "all";
 const KIND = { switch: "sw", "session.limit": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.needs_you": "lim", all_exhausted: "lim",
-  "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "cic.switched": "sw", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn" };
+  "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "cic.switched": "sw", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn",
+  "artifacts.republished": "sw", "artifacts.failed": "lim" };
 const group = (k) => (k.startsWith("switch") ? "switch" : k.includes("limit") || k === "all_exhausted" || k.startsWith("anticipate.") ? "limit" : k.startsWith("resume") ? "resume" : "system");
+// The pages an event names (artifacts published again), as links opened in the browser.
+function evLinks(e) {
+  const items = e.kind === "artifacts.republished" ? (e.data && e.data.items) || [] : [];
+  if (!items.length) return null;
+  return el("span", { class: "ev-links" }, items.map((i) => el("a", { href: "#", "data-tip": i.url,
+    onclick: (ev) => { ev.preventDefault(); invoke("open_url", { url: i.url }).catch((x) => toast(String(x), "bad")); } }, i.title || i.url)));
+}
 function evText(e) {
   const d = e.data || {};
   switch (e.kind) {
@@ -1037,6 +1047,8 @@ function evText(e) {
     case "cic.switched": return tr("ev_cic_switched", { a: lab(d.account) });
     case "cic.failed": return tr("ev_cic_failed", { a: lab(d.account) }) + (d.error ? ` · ${d.error}` : "");
     case "web.no_session": return tr("ev_web_no_session", { a: lab(d.account) });
+    case "artifacts.republished": return trn("ev_art_republished", (d.items || []).length, { a: lab(d.to) });
+    case "artifacts.failed": return tr("ev_art_failed", { a: lab(d.to), e: d.error || "" });
     case "web.session_expired": return tr("ev_web_session_expired", { a: lab(d.account) });
     case "cic.sign_in": return tr("ev_cic_sign_in", { a: lab(d.account) });
     case "usage.rate_limited": return tr("ev_rate_limited", { a: lab(d.account), m: Math.max(1, Math.round((d.retry_after_s || 600) / 60)) });
@@ -1055,7 +1067,7 @@ function renderJournal(root) {
       const d = new Date(e.at);
       const dl = d.toDateString() === new Date().toDateString() ? tr("today") : d.toLocaleDateString(lang, { weekday: "long", day: "numeric", month: "long" });
       if (dl !== day) { day = dl; panel.append(el("div", { class: "day", text: dl })); }
-      panel.append(el("div", { class: "ev" }, el("time", { text: fmtTime(e.at) }), el("span", { class: "k " + (KIND[e.kind] || "") }), el("span", { text: evText(e) })));
+      panel.append(el("div", { class: "ev" }, el("time", { text: fmtTime(e.at) }), el("span", { class: "k " + (KIND[e.kind] || "") }), el("span", { text: evText(e) }), evLinks(e)));
     }
     fill(listBox, panel);
   };
@@ -1112,7 +1124,7 @@ function openSettings(startTab = "switch", focusKeys = []) {
     return el("div", { class: "slider" }, r, out);
   };
   const panes = {
-    switch: () => [tg("auto_switch"), tg("anticipate", { disabled: !d.auto_switch }), tg("switch_on_limit", { disabled: !d.auto_switch }), tg("anticipate_model_windows", { disabled: !d.auto_switch || !d.anticipate })],
+    switch: () => [tg("auto_switch"), tg("anticipate", { disabled: !d.auto_switch }), tg("switch_on_limit", { disabled: !d.auto_switch }), tg("anticipate_model_windows", { disabled: !d.auto_switch || !d.anticipate }), tg("republish_artifacts")],
     thresholds: () => [row("threshold_percent", slider(() => d.threshold_percent, (v) => { d.threshold_percent = v; })),
       row("per_window", toggle({ checked: perWindow, onChange: (v) => {
         perWindow = v;

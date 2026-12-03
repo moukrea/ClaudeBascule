@@ -47,6 +47,12 @@ enum Cmd {
     Refresh { name: String },
     /// Claude sessions seen through jaunt.
     Sessions,
+    /// The open sessions' artifacts the active account lacks (published under another account);
+    /// --publish publishes them again under it now (Claude Code does it).
+    Artifacts {
+        #[arg(long)]
+        publish: bool,
+    },
     /// Watch sessions and quotas and record events without acting. --once prints one snapshot.
     Observe {
         #[arg(long)]
@@ -384,6 +390,54 @@ fn run() -> Result<()> {
             let before = vault::describe(&slot);
             vault::refresh(&slot, is_main, 10 * 60 * 1000)?;
             println!("{name}: {before} → {}", vault::describe(&slot));
+        }
+        Cmd::Artifacts { publish } => {
+            use bascule_core::artifacts;
+            let (paths, list, _) = load()?;
+            let active = vault::active_account(&paths, &list)
+                .map(|a| a.name.clone())
+                .context("no active account")?;
+            let mut j = Jaunt::connect(&paths)?;
+            let convs: Vec<String> = j
+                .summary(None)?
+                .into_iter()
+                .filter(|s| s.is_claude())
+                .filter_map(|s| s.conversation)
+                .collect();
+            let found: Vec<_> = artifacts::transcripts(&paths.main.dir, &convs)
+                .iter()
+                .flat_map(|t| artifacts::scan(t))
+                .collect();
+            let reg_path = paths.state.join("artifacts.json");
+            let mut reg = artifacts::Registry::load(&reg_path);
+            let jobs =
+                artifacts::plan(&found, &reg, &artifacts::timeline(&paths), &active, &active);
+            println!(
+                "{} pages in {} open sessions; {active} lacks {}:",
+                found.len(),
+                convs.len(),
+                jobs.len()
+            );
+            for j in &jobs {
+                println!("  {}", j.from_url);
+            }
+            if publish && !jobs.is_empty() {
+                let done = artifacts::republish(
+                    &jobs,
+                    &paths.state.join("republish"),
+                    Duration::from_secs(900),
+                )?;
+                for d in &done {
+                    println!("  {} → {}", d.from_url, d.url);
+                    reg.copies.push(artifacts::Copy {
+                        origin: d.origin.clone(),
+                        url: d.url.clone(),
+                        account: active.clone(),
+                        at_ms: chrono::Utc::now().timestamp_millis(),
+                    });
+                }
+                reg.save(&reg_path)?;
+            }
         }
         Cmd::Sessions => {
             let paths = Paths::from_env();
