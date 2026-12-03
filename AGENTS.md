@@ -19,6 +19,12 @@
   change a Flatpak app's permissions.
 - **The accessibility helper (`a11y_linux.py`) makes plain D-Bus calls** and walks only the pages
   it needs. libatspi loads a whole application's tree first and hangs on a browser with many tabs.
+- **Artifacts are published by Claude Code, never by Claude Bascule** (`artifacts.rs`): a headless
+  `claude -p` with `CLAUDE_CODE_ARTIFACT=1` and only Read and Artifact allowed. Never call an
+  artifact API or the claude.ai connectors with an account's token.
+- **Never read quotas with an expired token**: Anthropic answers 429 to every later try for an
+  hour. `vault::refresh` checks that Claude Code moved the expiry. The status line is not a source
+  of quotas (it lags behind the account).
 - **Never touch the real `~/.claude` (or the macOS keychain) during tests.** Use isolated folders
   through `BASCULE_CLAUDE_DIR`, `BASCULE_STATE`, `BASCULE_VAULT`, `BASCULE_CONFIG`. Record the
   fingerprint of the real credentials before and after any manual test and report a change.

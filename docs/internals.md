@@ -133,6 +133,31 @@ one (a move that failed, a service restarted midway), the move is made again: at
 claude.ai sign-in, else at most every 30 minutes. A Claude in Chrome the user moved by hand to
 another account stays there until the next switch.
 
+## Artifacts after a switch
+
+An artifact belongs to the account that published it: once Claude Code works for another account,
+the open sessions can no longer update their pages, and claude.ai in the browser (which follows
+the switch) cannot open them. With `republish_artifacts` on, after each switch Claude Bascule
+publishes those pages again under the new account (`crates/bascule-core/src/artifacts.rs`):
+
+1. It reads the transcripts of the sessions open in jaunt (`<claude dir>/projects/*/<conversation>.jsonl`)
+   for successful publishes: the `Artifact` tool (`file_path`, `files`, `icon`, the link in its
+   result) and the claude-artifacts connector's `publish_files` / `publish_version`. The last
+   publish of each link counts; closed sessions are left out.
+2. A page belongs to the account that was active when it was published (the `switch` events of
+   `events.jsonl`), or to the account of Claude Bascule's copy (`artifacts.json` in the state
+   folder: each copy, its account and the page's first link). Pages the new account owns or
+   already has a copy of, at least as recent, are skipped; so are pages whose files are gone.
+3. The files are copied into `republish/` in the state folder, and one headless Claude Code run
+   publishes them: `claude -p` with `CLAUDE_CODE_ARTIFACT=1` (the Artifact tool is off in `-p`
+   otherwise), `--setting-sources project`, `--allowedTools Read,Artifact`, `--no-session-persistence`.
+   The new links are read from its `stream-json` output. Claude Bascule calls no artifact API
+   itself and passes no token: Claude Code publishes as the account it is signed in with.
+4. The journal lists the new links; a notification says how many pages moved. The sessions are
+   not told: a session that later updates its page under the new account publishes it anew.
+
+`bascule artifacts` shows what the active account lacks; `--publish` publishes it now.
+
 ## Backups
 
 `bascule export` (and the app's export) writes `claude-bascule-<account|accounts>-<date>.json`

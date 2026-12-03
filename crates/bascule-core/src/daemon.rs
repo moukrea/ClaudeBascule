@@ -135,6 +135,8 @@ pub struct Daemon {
     pub updates: Arc<Mutex<crate::update::UpdateState>>,
     /// claude.ai in the browser (the Connector extension), shared with the control endpoint.
     pub web: Arc<Mutex<crate::web::WebHub>>,
+    /// Artifacts to publish again after a switch, one run at a time.
+    art: Arc<Mutex<ArtQueue>>,
     update_busy: Arc<std::sync::atomic::AtomicBool>,
     update_tried_ms: i64,
     a11y_checked_ms: i64,
@@ -189,6 +191,30 @@ fn tr(lang: &str, key: &str) -> String {
             "claude.ai no tiene sesión en Chrome: inicia sesión con {a} en la pestaña abierta. Claude Bascule cambia después Claude in Chrome solo.",
             "claude.ai è disconnesso in Chrome: accedi con {a} nella scheda aperta. Poi Claude Bascule sposta da solo Claude in Chrome.",
             "O claude.ai está sem sessão no Chrome: inicie sessão com {a} no separador aberto. Depois o Claude Bascule muda o Claude in Chrome sozinho.",
+        ],
+        "art_title" => [
+            "Artifacts republished",
+            "Artifacts republiés",
+            "Artefakte neu veröffentlicht",
+            "Artefactos republicados",
+            "Artefatti ripubblicati",
+            "Artefactos republicados",
+        ],
+        "art_body" => [
+            "{n} of the open sessions' pages are now on {a} too.",
+            "{n} pages des sessions ouvertes sont aussi sur {a}.",
+            "{n} Seiten der offenen Sitzungen sind jetzt auch auf {a}.",
+            "{n} páginas de las sesiones abiertas están ahora también en {a}.",
+            "{n} pagine delle sessioni aperte sono ora anche su {a}.",
+            "{n} páginas das sessões abertas estão agora também em {a}.",
+        ],
+        "art_failed" => [
+            "Artifacts not republished",
+            "Artifacts non republiés",
+            "Artefakte nicht neu veröffentlicht",
+            "Artefactos no republicados",
+            "Artefatti non ripubblicati",
+            "Artefactos não republicados",
         ],
         "resume_one" => [
             "1 session to resume",
@@ -303,6 +329,7 @@ impl Daemon {
             update_tried_ms: 0,
             a11y_checked_ms: 0,
             follow_override: None,
+            art: Arc::new(Mutex::new(ArtQueue::default())),
             cic_tried: None,
             web_tried: None,
             updates: Arc::new(Mutex::new(crate::update::UpdateState {
@@ -781,6 +808,9 @@ impl Daemon {
                     json!({"from": from, "to": to, "reason": reason, "manual": manual}),
                 );
                 self.web_follow(to);
+                if self.settings.republish_artifacts && from.as_deref() != Some(to) {
+                    self.queue_artifacts(from.clone(), to);
+                }
                 let lang = self.lang();
                 let body = format!(
                     "{} → {} ({reason})",
@@ -1217,6 +1247,39 @@ impl Daemon {
         }
     }
 
+    /// After a switch: the open sessions' artifacts are published again under the new account
+    /// (setting `republish_artifacts`), in the background, one run at a time; a switch during a
+    /// run waits its turn, and only the last one waiting counts.
+    fn queue_artifacts(&mut self, from: Option<String>, to: &str) {
+        let convs: Vec<String> = self
+            .sessions
+            .values()
+            .filter_map(|s| s.conversation.clone())
+            .collect();
+        let transcripts = crate::artifacts::transcripts(&self.paths.main.dir, &convs);
+        if transcripts.is_empty() {
+            return;
+        }
+        let mut q = self.art.lock().unwrap();
+        q.next = Some(ArtRequest {
+            from,
+            to: to.to_string(),
+            transcripts,
+        });
+        if q.busy {
+            return;
+        }
+        q.busy = true;
+        drop(q);
+        let (art, web, paths, list) = (
+            self.art.clone(),
+            self.web.clone(),
+            self.paths.clone(),
+            self.list.clone(),
+        );
+        std::thread::spawn(move || artifacts_worker(art, web, paths, list));
+    }
+
     /// After Claude Code switched: claude.ai in the browser follows, when the Connector is there.
     fn web_follow(&mut self, to: &str) {
         let (web, cic) = self
@@ -1579,6 +1642,25 @@ impl Daemon {
                     self.cic_tried = None;
                     self.web_tried = None;
                 }
+                if kind == "artifacts.republished" || kind == "artifacts.failed" {
+                    let lang = self.lang();
+                    let to = data["to"].as_str().unwrap_or_default().to_string();
+                    let (title, body) = if kind == "artifacts.failed" {
+                        (
+                            tr(&lang, "art_failed"),
+                            data["error"].as_str().unwrap_or_default().to_string(),
+                        )
+                    } else {
+                        let n = data["items"].as_array().map(Vec::len).unwrap_or(0);
+                        (
+                            tr(&lang, "art_title"),
+                            tr(&lang, "art_body")
+                                .replace("{n}", &n.to_string())
+                                .replace("{a}", &self.label(&to)),
+                        )
+                    };
+                    self.notify(&title, &body, false);
+                }
                 if kind == "cic.sign_in" {
                     let to = data["account"].as_str().unwrap_or_default().to_string();
                     let lang = self.lang();
@@ -1682,5 +1764,88 @@ fn cdp_state(hub: &crate::web::WebHub) -> String {
         _ if crate::cdp::endpoint().is_none() => "off".into(),
         "" | "off" => "available".into(),
         other => other.into(),
+    }
+}
+
+/// A switch whose artifacts are to be published again.
+struct ArtRequest {
+    from: Option<String>,
+    to: String,
+    transcripts: Vec<std::path::PathBuf>,
+}
+
+#[derive(Default)]
+struct ArtQueue {
+    busy: bool,
+    next: Option<ArtRequest>,
+}
+
+/// Publishes the open sessions' artifacts under the account switched to (`artifacts.rs`), then
+/// the next switch waiting, if any; reports through the browser hub's notes (journal and
+/// notification).
+fn artifacts_worker(
+    art: Arc<Mutex<ArtQueue>>,
+    web: Arc<Mutex<crate::web::WebHub>>,
+    paths: Paths,
+    list: AccountList,
+) {
+    use crate::artifacts::{plan, republish, scan, timeline, Copy, Registry};
+    let note = |kind: &str, data: Value| {
+        web.lock()
+            .unwrap()
+            .notes
+            .push_back((kind.to_string(), data))
+    };
+    let active = || vault::active_account(&paths, &list).map(|a| a.name.clone());
+    loop {
+        // Let the switch settle first (it is checked again 3 and 10 s after).
+        std::thread::sleep(Duration::from_secs(20));
+        let req = {
+            let mut q = art.lock().unwrap();
+            let r = q.next.take();
+            if r.is_none() {
+                q.busy = false;
+            }
+            r
+        };
+        let Some(req) = req else { return };
+        if active().as_deref() != Some(req.to.as_str()) {
+            continue;
+        }
+        let found: Vec<_> = req.transcripts.iter().flat_map(|t| scan(t)).collect();
+        let reg_path = paths.state.join("artifacts.json");
+        let mut reg = Registry::load(&reg_path);
+        let jobs = plan(&found, &reg, &timeline(&paths), &req.to, &req.to);
+        if jobs.is_empty() {
+            continue;
+        }
+        match republish(
+            &jobs,
+            &paths.state.join("republish"),
+            Duration::from_secs(900),
+        ) {
+            Ok(done) => {
+                // A switch during the run leaves the copies' owner unknown: not recorded then.
+                if active().as_deref() == Some(req.to.as_str()) {
+                    for d in &done {
+                        reg.copies.push(Copy {
+                            origin: d.origin.clone(),
+                            url: d.url.clone(),
+                            account: req.to.clone(),
+                            at_ms: now_ms(),
+                        });
+                    }
+                    let _ = reg.save(&reg_path);
+                }
+                note(
+                    "artifacts.republished",
+                    json!({"from": req.from, "to": req.to, "items": done, "missed": jobs.len() - done.len()}),
+                );
+            }
+            Err(e) => note(
+                "artifacts.failed",
+                json!({"to": req.to, "count": jobs.len(), "error": format!("{e:#}")}),
+            ),
+        }
     }
 }
