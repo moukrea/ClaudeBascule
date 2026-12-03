@@ -29,6 +29,17 @@ pub enum Cmd {
     Reread {
         reply: Reply,
     },
+    /// Another program (a proxy in front of Claude Code) saw the active account refused for a
+    /// usage limit: `claim` is Anthropic's `anthropic-ratelimit-unified-representative-claim`,
+    /// `resets_at_ms` its `anthropic-ratelimit-unified-reset`, `request_at_ms` when the refused
+    /// request left (a request sent before the last switch was for the previous account).
+    LimitReport {
+        source: String,
+        claim: Option<String>,
+        resets_at_ms: Option<i64>,
+        request_at_ms: Option<i64>,
+        reply: Reply,
+    },
     Send {
         sessions: Vec<String>,
         texts: BTreeMap<String, String>,
@@ -889,6 +900,76 @@ impl Daemon {
         entry.updated_ms = now;
     }
 
+    /// A limit reported by another program (`Cmd::LimitReport`, docs/internals.md): the active
+    /// account is marked exhausted on that window until its reset, and Claude Bascule switches as
+    /// for a session's limit (setting `switch_on_limit`). A report about a request sent before the
+    /// last switch changes nothing: it was the previous account's.
+    fn limit_report(
+        &mut self,
+        source: &str,
+        claim: Option<String>,
+        resets_at_ms: Option<i64>,
+        request_at_ms: Option<i64>,
+    ) -> anyhow::Result<Value> {
+        let now = now_ms();
+        let active = self
+            .active()
+            .ok_or_else(|| anyhow::anyhow!("no active account"))?;
+        let source: String = source
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(40)
+            .collect();
+        let claim = claim.map(|c| {
+            c.chars()
+                .filter(|c| !c.is_control())
+                .take(40)
+                .collect::<String>()
+        });
+        if let (Some(ls), Some(at)) = (&self.last_switch, request_at_ms) {
+            if at < ls.at_ms {
+                return Ok(
+                    json!({"switched": false, "reason": "already_switched", "active": active}),
+                );
+            }
+        }
+        self.event(
+            "limit.reported",
+            json!({"source": source, "account": active, "claim": claim, "resets_at": resets_at_ms}),
+        );
+        let windows: Vec<String> = match claim.as_deref() {
+            Some(w @ ("five_hour" | "seven_day" | "seven_day_opus" | "seven_day_sonnet")) => {
+                vec![w.to_string()]
+            }
+            _ => vec!["seven_day".to_string()],
+        };
+        let until = resets_at_ms
+            .filter(|t| *t > now)
+            .unwrap_or(now + 5 * 3600 * 1000);
+        self.mark_exhausted(&active, windows.clone(), until);
+        if !(self.can_auto() && self.settings.switch_on_limit) {
+            self.publish();
+            return Ok(json!({"switched": false, "reason": "auto_off", "active": active}));
+        }
+        let reason = format!(
+            "limit ({source}): {}",
+            claim.as_deref().unwrap_or("unknown")
+        );
+        let switched = self.switch_away(&active, &windows, &|_| 100.0, &reason);
+        self.publish();
+        let now_active = self.active();
+        if switched {
+            return Ok(
+                json!({"switched": true, "from": active, "to": now_active, "active": now_active}),
+            );
+        }
+        let back = self
+            .waiting_return
+            .as_ref()
+            .map(|(n, at)| json!({"account": n, "at_ms": at}));
+        Ok(json!({"switched": false, "reason": "none_available", "active": active, "back": back}))
+    }
+
     fn on_limit(&mut self, s: &SessionSummary) {
         let now = now_ms();
         let kind = s
@@ -1183,6 +1264,16 @@ impl Daemon {
                 let names: Vec<&String> = self.list.accounts.iter().map(|a| &a.name).collect();
                 self.accounts.retain(|k, _| names.contains(&k));
                 self.publish();
+            }
+            Cmd::LimitReport {
+                source,
+                claim,
+                resets_at_ms,
+                request_at_ms,
+                reply,
+            } => {
+                let r = self.limit_report(&source, claim, resets_at_ms, request_at_ms);
+                let _ = reply.send(r.map_err(|e| format!("{e:#}")));
             }
             Cmd::Reread { reply } => {
                 self.read_due(true);

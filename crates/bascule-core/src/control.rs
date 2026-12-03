@@ -240,6 +240,29 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             ask(ctx, |reply| Cmd::Switch { to, follow, reply }, long)
         }
         "reread" => ask(ctx, |reply| Cmd::Reread { reply }, long),
+        "limit.report" => {
+            let source = p
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let claim = p.get("claim").and_then(Value::as_str).map(str::to_string);
+            let ms = |k: &str| p.get(k).and_then(Value::as_i64);
+            // Anthropic's reset header counts seconds: both are taken.
+            let resets_at_ms = ms("resets_at_ms").or_else(|| ms("resets_at").map(|s| s * 1000));
+            let request_at_ms = ms("request_at_ms");
+            ask(
+                ctx,
+                |reply| Cmd::LimitReport {
+                    source,
+                    claim,
+                    resets_at_ms,
+                    request_at_ms,
+                    reply,
+                },
+                long,
+            )
+        }
         "resume.send" => {
             let sessions = strings(p, "sessions");
             let texts: BTreeMap<String, String> = p

@@ -196,6 +196,41 @@ what an existing account lacks (sign-in, session, display name, icon).
 address, token or fingerprint, and no network request (it asks the local service). When the
 service does not run, it exits with a non-zero code and prints nothing on stdout.
 
+### Reporting a usage limit
+
+A program in front of Claude Code (a proxy such as Claude Passerelle) sees a refused request
+before any session does. It reports it, and Claude Bascule switches as for a session's limit
+(setting `switch_on_limit`; the switch rules above):
+
+```sh
+bascule limit --source passerelle --claim five_hour --resets-at 1796320554 --request-at-ms 1796302554000
+```
+
+or, on the local endpoint, `{"id": 1, "method": "limit.report", "params": {"source": "passerelle",
+"claim": "five_hour", "resets_at": 1796320554, "request_at_ms": 1796302554000}}`. Every field is
+optional:
+
+- `claim`: the response's `anthropic-ratelimit-unified-representative-claim` (`five_hour`,
+  `seven_day`, `seven_day_opus`, `seven_day_sonnet`); anything else counts as the week.
+- `resets_at`: its `anthropic-ratelimit-unified-reset` (Unix seconds; `resets_at_ms` in
+  milliseconds); without it, five hours.
+- `request_at_ms`: when the refused request left. A request sent before the last switch was the
+  previous account's: the report then changes nothing (`already_switched`).
+
+No token, address or account name is sent: Claude Bascule knows which account is active. The
+answer (one JSON line):
+
+```json
+{"switched": true, "from": "pro", "to": "max", "active": "max"}
+{"switched": false, "reason": "none_available", "active": "pro", "back": {"account": "pro", "at_ms": 1796320554000}}
+```
+
+`reason` is `already_switched`, `auto_off` (automatic switching or `switch_on_limit` is off: the
+account is still marked exhausted until its reset) or `none_available` (`back`: the first account
+to come back, and when). After a switch, every Claude Code session uses the new account from its
+next request: the proxy replays nothing and reads no credentials. A session that stopped on the
+limit is offered for resume as usual (jaunt).
+
 ## Local endpoint
 
 The service answers the app and the CLI on `<state>/bascule.sock` (Unix) or, on Windows, on a
