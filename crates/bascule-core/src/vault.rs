@@ -180,47 +180,82 @@ pub fn recheck_account(paths: &Paths, list: &AccountList, to: &str) -> Result<bo
     Ok(true)
 }
 
-/// `claude auth status` in the slot's directory: Claude Code refreshes an expired token itself
-/// (docs/internals.md). For the main slot no `CLAUDE_CONFIG_DIR` is set unless it is a test dir.
-pub fn refresh(slot: &Slot, is_main: bool) -> Result<()> {
+/// When the slot's access token expires (Unix ms; 0 without tokens).
+fn expires_at(slot: &Slot) -> Result<i64> {
+    Ok(slot
+        .oauth()?
+        .and_then(|o| o.get("expiresAt").and_then(Value::as_i64))
+        .unwrap_or(0))
+}
+
+/// Run `claude <args>` on the slot (its directory as `CLAUDE_CONFIG_DIR` and working directory;
+/// for the main slot no `CLAUDE_CONFIG_DIR` is set unless it is a test dir), output discarded.
+fn run_claude(slot: &Slot, is_main: bool, args: &[&str], secs: u64) -> Result<()> {
     let mut cmd = crate::platform::claude();
-    cmd.args(["auth", "status"])
+    cmd.args(args)
         .env("DISABLE_AUTOUPDATER", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if !is_main || std::env::var_os("BASCULE_CLAUDE_DIR").is_some() {
-        cmd.env("CLAUDE_CONFIG_DIR", &slot.dir);
+        cmd.env("CLAUDE_CONFIG_DIR", &slot.dir)
+            .current_dir(&slot.dir);
     } else {
         cmd.env_remove("CLAUDE_CONFIG_DIR");
     }
-    let mut child = cmd.spawn().context("run claude auth status")?;
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("run claude {}", args.join(" ")))?;
+    let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
         if child.try_wait()?.is_some() {
             return Ok(());
         }
         if Instant::now() > deadline {
             let _ = child.kill();
-            bail!("claude auth status did not finish in 60 s");
+            bail!("claude {} did not finish in {secs} s", args.join(" "));
         }
         std::thread::sleep(Duration::from_millis(200));
     }
 }
 
+/// Have Claude Code refresh the slot's access token when it expires within `margin_ms`, and check
+/// that it did (docs/internals.md). `claude auth status` refreshed an expired token until Claude
+/// Code 2.1.33x; `claude mcp list` still does, as it lists the account's claude.ai connectors
+/// first. That one runs in vault entries only: in the main slot it would start the user's own MCP
+/// servers, and Claude Code refreshes the active account's token itself while its sessions run.
+/// An error starts with `refresh:` when the token stayed expired.
+pub fn refresh(slot: &Slot, is_main: bool, margin_ms: i64) -> Result<()> {
+    let left =
+        |s: &Slot| -> Result<i64> { Ok(expires_at(s)? - chrono::Utc::now().timestamp_millis()) };
+    if slot.oauth()?.is_none() || left(slot)? >= margin_ms {
+        return Ok(());
+    }
+    let mut tries: Vec<(&[&str], u64)> = vec![(&["auth", "status"], 60)];
+    if !is_main || std::env::var_os("BASCULE_CLAUDE_DIR").is_some() {
+        tries.push((&["mcp", "list"], 120));
+    }
+    for (args, secs) in tries {
+        run_claude(slot, is_main, args, secs)?;
+        if left(slot)? >= margin_ms {
+            return Ok(());
+        }
+    }
+    // Claude Code refreshes only shortly before expiry: a token still valid for a minute is used.
+    if left(slot)? > 60_000 {
+        return Ok(());
+    }
+    bail!("refresh: Claude Code did not refresh the token")
+}
+
 /// The slot's access token, refreshed first when it expires within `margin_ms`.
 pub fn fresh_access(slot: &Slot, is_main: bool, margin_ms: i64) -> Result<Option<String>> {
-    let Some(o) = slot.oauth()? else {
-        return Ok(None);
-    };
-    let exp = o.get("expiresAt").and_then(Value::as_i64).unwrap_or(0);
-    let o = if exp - chrono::Utc::now().timestamp_millis() < margin_ms {
-        refresh(slot, is_main)?;
-        slot.oauth()?.context("tokens vanished during refresh")?
-    } else {
-        o
-    };
-    Ok(crate::store::access_token(&o).map(str::to_string))
+    refresh(slot, is_main, margin_ms)?;
+    Ok(slot
+        .oauth()?
+        .as_ref()
+        .and_then(crate::store::access_token)
+        .map(str::to_string))
 }
 
 /// Debug helper: a fingerprint line for a slot.
@@ -348,5 +383,22 @@ mod tests {
         assert_eq!(p.main.email().as_deref(), Some("b@x.io"));
         assert!(!recheck_account(&p, &list, "b").unwrap());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_valid_token_is_not_refreshed() {
+        // Claude Code is not run (CI has none): a token valid past the margin, or no token at
+        // all, needs nothing.
+        let (p, _, root) = setup("fresh");
+        let b = p.account_slot("b");
+        let later = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        atomic_write(&b.creds, &json!({"claudeAiOauth": {"accessToken": "B2", "refreshToken": "BR", "expiresAt": later}})).unwrap();
+        assert_eq!(
+            fresh_access(&b, false, 600_000).unwrap().as_deref(),
+            Some("B2")
+        );
+        let none = p.account_slot("nobody");
+        assert!(refresh(&none, false, 600_000).is_ok());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -382,7 +382,7 @@ fn run() -> Result<()> {
                 paths.account_slot(&name)
             };
             let before = vault::describe(&slot);
-            vault::refresh(&slot, is_main)?;
+            vault::refresh(&slot, is_main, 10 * 60 * 1000)?;
             println!("{name}: {before} → {}", vault::describe(&slot));
         }
         Cmd::Sessions => {
@@ -412,7 +412,7 @@ fn run() -> Result<()> {
             if once {
                 let views = observe::read_accounts(&paths, &list, settings.read_resets)?;
                 let mut j = Jaunt::connect(&paths)?;
-                let sessions: Vec<_> = j.summary(None)?.into_iter().filter(|s| s.is_claude()).map(|s| json!({"session": s.session, "status": s.status, "lastTurn": s.last_turn, "limits": s.limits})).collect();
+                let sessions: Vec<_> = j.summary(None)?.into_iter().filter(|s| s.is_claude()).map(|s| json!({"session": s.session, "status": s.status, "lastTurn": s.last_turn})).collect();
                 println!(
                     "{}",
                     serde_json::to_string_pretty(

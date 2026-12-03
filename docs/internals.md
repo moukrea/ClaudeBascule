@@ -31,8 +31,13 @@ directory. A switch:
 4. verifies the result.
 
 Writes are atomic (temporary file, then rename), mode 0600 on Unix, and never through a symlink.
-Resting tokens are refreshed by running `claude auth status` with that account's
-`CLAUDE_CONFIG_DIR`, before they expire. Signing in runs `claude auth login --email <email>` in the
+Resting tokens are refreshed by Claude Code itself, run with that account's `CLAUDE_CONFIG_DIR`
+before they expire: `claude auth status` did it until Claude Code 2.1.33x, `claude mcp list` still
+does (it lists the account's claude.ai connectors first). Claude Bascule checks that the expiry moved
+and never reads quotas with an expired token: Anthropic answers those with 429s (`Retry-After:
+3600`) on every later try, which is how quota reads stalled for days in December 2026. In the main
+slot only `claude auth status` runs (`claude mcp list` would start the user's own MCP servers);
+Claude Code refreshes the active account's token while its sessions run. Signing in runs `claude auth login --email <email>` in the
 account's vault directory.
 
 ## Quotas
@@ -42,8 +47,10 @@ account's vault directory.
 and weekly windows, model-scoped weekly windows (`limits[]`), and, with `cedar_ember=1`, the
 offered resets (read only). A 429 is answered by backing off.
 
-Between two reads, the numbers Claude Code's status line shows (through jaunt) refresh only after a
-real request, so only sessions that worked since the last switch count.
+Only these numbers are shown. A session's status line (through jaunt) is not used: it shows what
+that session's last request returned, so it lags behind the account whenever another session works.
+Between two reads, a window whose reset time has passed shows 0; when a read fails, the card says
+when the numbers shown were read.
 
 ## Switching rules
 
