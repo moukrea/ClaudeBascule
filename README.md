@@ -134,9 +134,12 @@ until you delete it.
 
 - **Is it allowed?** Claude Bascule switches between accounts that are yours; check that your use
   of several accounts follows [Anthropic's terms](https://www.anthropic.com/legal).
-- **Can another program trigger a switch?** A proxy in front of Claude Code (such as Claude
-  Passerelle) can report a refused request with `bascule limit`, and `bascule usage --json` gives
-  the quotas: see [For other programs](docs/internals.md#for-other-programs).
+- **Can another program trigger a switch?** A proxy in front of Claude Code can report a refused
+  request with `bascule limit`, and `bascule usage --json` gives the quotas: see
+  [For other programs](docs/internals.md#for-other-programs).
+  [Claude Passerelle](https://github.com/moukrea/ClaudePasserelle) does it when you turn on
+  **Settings → Integration → Claude Bascule** there: when Anthropic refuses a request for a usage
+  limit, Claude Bascule switches to the next account.
 - **Something is wrong?** [Open an issue](https://github.com/moukrea/ClaudeBascule/issues).
 - **Want to help?** See [CONTRIBUTING.md](CONTRIBUTING.md).
 
