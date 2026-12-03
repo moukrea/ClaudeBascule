@@ -517,7 +517,7 @@ function renderAccounts(root) {
     const action = active ? el("span", { class: "muted", text: trn("active", sessions) })
       : a.place === "resting" ? el("button", { class: "btn ink", type: "button", onclick: () => confirmSwitch(a) }, icon("swap"), tr("switch_here"))
       : el("button", { class: "btn ink", type: "button", onclick: () => startLogin(a) }, icon("key"), tr("sign_in"));
-    const err = a.usage_error && a.place !== "signed_out" ? el("div", { class: "err", text: usageError(a.usage_error), "data-tip": a.usage_error }) : null;
+    const err = a.usage_error && a.place !== "signed_out" ? el("div", { class: "err", text: usageError(a.usage_error, a.usage && a.usage.fetched_at), "data-tip": a.usage_error }) : null;
     const card = el("article", { class: "card" + (active ? " active" : ""), style: `--hue:${hueOf(a.name)}` }, head, body, err, el("div", { class: "c-foot" }, resetsBtn, action));
     // The card hovered last is on top; the one left behind finishes shrinking underneath it.
     card.addEventListener("mouseenter", () => { card.style.zIndex = String(++cardZ); });
@@ -529,9 +529,19 @@ function renderAccounts(root) {
       el("button", { class: "btn flat", type: "button", onclick: () => { showDisabled = !showDisabled; store.set("showdisabled", showDisabled); render(true); } }, showDisabled ? tr("hide_hidden") : tr("show_hidden"))));
   }
 }
-// A quota read failure in plain words; the raw error stays in the tooltip.
-function usageError(e) {
-  if (/429/.test(e)) return tr("err429");
+// When numbers were read: the hour today, the weekday and hour within a week, else the date.
+const fmtSeen = (ms) => {
+  const d = new Date(ms);
+  if (d.toDateString() === new Date().toDateString()) return fmtTime(d);
+  if (Date.now() - d < 6 * 86400000) return d.toLocaleString(lang, { weekday: "short", hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleString(lang, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+};
+// A quota read failure in plain words, with when the numbers shown were read (only the usage
+// API's numbers are shown); the raw error stays in the tooltip.
+function usageError(e, readAt) {
+  const t = readAt ? fmtSeen(readAt) : tr("read_never");
+  if (/^refresh:/.test(e)) return tr("err_refresh", { t });
+  if (/429/.test(e)) return tr("err429", { t });
   if (/HTTP 40[13]|no token/.test(e)) return tr("err_auth");
   return tr("err_network");
 }

@@ -42,8 +42,8 @@ pub struct Settings {
     pub resume_message: String,
     /// Observer: how often to poll jaunt when no event arrives.
     pub observe_poll_seconds: u64,
-    /// Read the active account's quotas from the usage API this often. Between reads, anticipation
-    /// uses the windows Claude Code's status line reports through jaunt (no extra request).
+    /// Read the active account's quotas from the usage API this often (the only numbers used:
+    /// a session's status line lags behind the account, docs/internals.md).
     pub active_poll_seconds: u64,
     /// After Anthropic refuses a quota read (HTTP 429), wait at least this long before reading
     /// that account again.

@@ -106,16 +106,12 @@ pub struct Daemon {
     /// Network failures in a row per account, and when to try again.
     failures: HashMap<String, u32>,
     retry_at: HashMap<String, Instant>,
-    /// Status-line windows already applied (`fetchedAt` of the last one).
-    live_applied: i64,
     exhausted: ExhaustedMap,
     last_switch: Option<SwitchInfo>,
     rechecks: Vec<(Instant, String)>,
     sessions: BTreeMap<String, SessionSummary>,
     seen: HashMap<String, String>,
     handled_limits: HashMap<String, i64>,
-    /// When each session was last seen busy (making requests).
-    last_busy: HashMap<String, i64>,
     /// Last known plan tier per account.
     tiers: HashMap<String, String>,
     /// Model each conversation last answered with (from its transcript): (file mtime, model id).
@@ -279,14 +275,12 @@ impl Daemon {
             backoff: HashMap::new(),
             failures: HashMap::new(),
             retry_at: HashMap::new(),
-            live_applied: 0,
             exhausted: ExhaustedMap::new(),
             last_switch: None,
             rechecks: vec![],
             sessions: BTreeMap::new(),
             seen: HashMap::new(),
             handled_limits: HashMap::new(),
-            last_busy: HashMap::new(),
             tiers: HashMap::new(),
             models: HashMap::new(),
             anticipation_idle_logged: None,
@@ -398,6 +392,12 @@ impl Daemon {
         // A network failure (no connection yet, a proxy, a certificate) is retried soon, with a
         // growing delay, rather than at the next regular read.
         match usage_error.as_deref() {
+            // Claude Code did not refresh the token: try again at the next regular read (each try
+            // runs Claude Code), never with the expired token, which Anthropic answers with 429s.
+            Some(e) if e.starts_with("refresh:") => {
+                self.failures.remove(name);
+                self.retry_at.remove(name);
+            }
             Some(e) if usage::retry_after(e).is_none() && e != "signed out" => {
                 let n = self.failures.entry(name.to_string()).or_insert(0);
                 *n += 1;
@@ -936,9 +936,6 @@ impl Daemon {
                 );
                 self.seen.insert(s.session.clone(), d);
             }
-            if s.status.as_deref() == Some("busy") {
-                self.last_busy.insert(s.session.clone(), now_ms());
-            }
             let ended = s.last_turn.ended_at.map(|x| x as i64).unwrap_or(0);
             let new_limit = s.hit_limit() && self.handled_limits.get(&s.session) != Some(&ended);
             self.sessions.insert(s.session.clone(), s.clone());
@@ -949,7 +946,6 @@ impl Daemon {
         }
         self.sessions.retain(|k, _| alive.contains(k));
         self.seen.retain(|k, _| alive.contains(k));
-        self.last_busy.retain(|k, _| alive.contains(k));
         self.resume
             .retain(|k, e| alive.contains(k) || matches!(e.state, EntryState::Sending));
         let convs: Vec<String> = self
@@ -961,92 +957,6 @@ impl Daemon {
             self.session_model(c);
         }
         self.models.retain(|k, _| convs.contains(k));
-        self.apply_live_windows();
-    }
-
-    /// Every session runs on the active account: the status-line windows a session reports
-    /// (through jaunt) update the active account's 5 h and week between usage reads.
-    /// The status line only changes with a real request, and jaunt's `fetchedAt` is when the
-    /// line was drawn (every second), not when the numbers came: so only sessions that really
-    /// worked since the last switch count (a turn ended after it, or busy 15 s after it), and
-    /// the freshest of those is taken.
-    fn apply_live_windows(&mut self) {
-        let since = self.last_switch.as_ref().map(|l| l.at_ms).unwrap_or(0);
-        let freshest = self
-            .sessions
-            .values()
-            .filter(|s| {
-                let ended = s.last_turn.ended_at.map(|x| x as i64).unwrap_or(0);
-                let busy = self.last_busy.get(&s.session).copied().unwrap_or(0);
-                ended > since || busy > since + 15_000
-            })
-            .filter_map(|s| {
-                let at = s.limits.get("fetchedAt").and_then(Value::as_f64)? as i64;
-                let worked = s
-                    .last_turn
-                    .ended_at
-                    .map(|x| x as i64)
-                    .unwrap_or(0)
-                    .max(self.last_busy.get(&s.session).copied().unwrap_or(0));
-                (at > self.live_applied).then_some((worked, at, s.limits.clone()))
-            })
-            .max_by_key(|(worked, _, _)| *worked)
-            .map(|(_, at, l)| (at, l));
-        let Some((at, limits)) = freshest else { return };
-        let Some(active) = self.active() else { return };
-        let Some(view) = self.accounts.get_mut(&active) else {
-            return;
-        };
-        // No usage read yet (or it failed): start from the status line alone.
-        let u = view.usage.get_or_insert_with(Usage::default);
-        if at <= u.fetched_at {
-            return;
-        }
-        let mut changed = false;
-        for w in limits
-            .get("windows")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let name = match w.get("windowMinutes").and_then(Value::as_u64) {
-                Some(300) => "five_hour",
-                Some(10080) => "seven_day",
-                _ => continue,
-            };
-            let Some(p) = w.get("usedPercent").and_then(Value::as_f64) else {
-                continue;
-            };
-            let resets = w
-                .get("resetsAt")
-                .and_then(Value::as_f64)
-                .and_then(|x| chrono::DateTime::from_timestamp(x as i64, 0))
-                .map(|d| d.to_rfc3339());
-            match u.windows.iter_mut().find(|x| x.name == name) {
-                Some(x) => {
-                    changed |= (x.percent - p).abs() >= 0.5;
-                    x.percent = p;
-                    if resets.is_some() {
-                        x.resets_at = resets;
-                    }
-                }
-                None => {
-                    u.windows.push(usage::Window {
-                        name: name.into(),
-                        percent: p,
-                        resets_at: resets,
-                        active: false,
-                        severity: None,
-                    });
-                    changed = true;
-                }
-            }
-        }
-        u.fetched_at = at;
-        self.live_applied = at;
-        if changed {
-            self.after_active_read(&active);
-        }
     }
 
     // ---- resume -----------------------------------------------------------------------------

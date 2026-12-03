@@ -175,8 +175,6 @@ pub struct SessionSummary {
     pub screen_title: Option<String>,
     pub screen_hints: Vec<String>,
     pub last_turn: LastTurn,
-    /// `limits.windows` as jaunt reports them (status line: weekly only, docs/internals.md).
-    pub limits: Value,
     pub raw: Value,
 }
 
@@ -221,7 +219,6 @@ impl SessionSummary {
                 auto_resume_at: lt.get("autoResumeAt").and_then(Value::as_f64),
                 ended_at: lt.get("endedAt").and_then(Value::as_f64),
             },
-            limits: v.get("limits").cloned().unwrap_or(Value::Null),
             raw: v.clone(),
         }
     }
