@@ -43,6 +43,23 @@ enum Cmd {
     },
     /// Sign an account in (or again), in its own vault directory.
     Login { name: String },
+    /// For a program in front of Claude Code (a proxy): report that the active account was
+    /// refused for a usage limit; Claude Bascule switches as for a session's limit and prints
+    /// its answer as JSON (docs/internals.md, « For other programs »).
+    Limit {
+        /// Who reports it, for the journal.
+        #[arg(long, default_value = "cli")]
+        source: String,
+        /// anthropic-ratelimit-unified-representative-claim (five_hour, seven_day, ...).
+        #[arg(long)]
+        claim: Option<String>,
+        /// anthropic-ratelimit-unified-reset (Unix seconds).
+        #[arg(long)]
+        resets_at: Option<i64>,
+        /// When the refused request left (Unix milliseconds).
+        #[arg(long)]
+        request_at_ms: Option<i64>,
+    },
     /// Have Claude Code refresh a resting account's token now.
     Refresh { name: String },
     /// Claude sessions seen through jaunt.
@@ -304,6 +321,20 @@ fn run() -> Result<()> {
                 };
                 println!("{:<10} {:<12} {cli}; {web}", i.status, i.name);
             }
+        }
+        Cmd::Limit {
+            source,
+            claim,
+            resets_at,
+            request_at_ms,
+        } => {
+            let paths = Paths::from_env();
+            let r = control::call(
+                &paths,
+                "limit.report",
+                json!({"source": source, "claim": claim, "resets_at": resets_at, "request_at_ms": request_at_ms}),
+            )?;
+            println!("{r}");
         }
         Cmd::Switch { name, yes } => {
             let (paths, list, _) = load()?;

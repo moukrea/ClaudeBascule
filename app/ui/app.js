@@ -124,7 +124,7 @@ function why(reason, manual) {
   if (manual || reason === "manual") return tr("why_manual");
   const r = String(reason || "");
   if (r.startsWith("anticipate:")) return tr("why_anticipate", { w: prettyWindows(r.slice(11).trim()) });
-  if (r.startsWith("limit")) return tr("why_limit", { w: prettyWindows(r.replace(/^limit( \(hook\))?:/, "").trim()) });
+  if (r.startsWith("limit")) return tr("why_limit", { w: prettyWindows(r.replace(/^limit( \([^)]*\))?:/, "").trim()) });
   if (r.startsWith("wall:")) return tr("why_wall", { w: prettyWindows(r.slice(5).trim()) });
   if (r.startsWith("return")) return tr("why_return");
   return r;
@@ -1011,7 +1011,7 @@ function renderSessions(root) {
 
 // ---------- journal ----------
 let filter = "all";
-const KIND = { switch: "sw", "session.limit": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.needs_you": "lim", all_exhausted: "lim",
+const KIND = { switch: "sw", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.needs_you": "lim", all_exhausted: "lim",
   "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "cic.switched": "sw", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn",
   "artifacts.republished": "sw", "artifacts.failed": "lim" };
 const group = (k) => (k.startsWith("switch") ? "switch" : k.includes("limit") || k === "all_exhausted" || k.startsWith("anticipate.") ? "limit" : k.startsWith("resume") ? "resume" : "system");
@@ -1026,6 +1026,7 @@ function evText(e) {
   const d = e.data || {};
   switch (e.kind) {
     case "switch": return tr("ev_switch", { from: lab(d.from) || "?", to: lab(d.to), why: why(d.reason, d.manual) });
+    case "limit.reported": return tr("ev_limit_reported", { src: d.source || "?", a: lab(d.account), w: prettyWindows(d.claim || "") });
     case "session.limit": return tr("ev_limit", { s: (d.title || d.session) + (d.lastTurn && d.lastTurn.limit_kind ? ` (${d.lastTurn.limit_kind})` : "") });
     case "resume.sent": return tr("ev_resume_sent", { s: sess(d.session) });
     case "resume.resumed": return tr("ev_resume_resumed", { s: sess(d.session) });
