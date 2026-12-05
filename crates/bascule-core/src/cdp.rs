@@ -529,8 +529,35 @@ impl Cdp {
         Ok(())
     }
 
-    /// The Escape key (closes an open menu).
+    /// A scripted press: the events a mouse press gives the element (pointerdown, mousedown,
+    /// pointerup, mouseup, click), which also reach a page Chrome does not show (a window
+    /// covered by others), where real mouse events do not. Whether the element was there.
+    fn js_press(&mut self, session: &str, pick: Pick, labels: &[&str]) -> bool {
+        let expr = format!(
+            "(() => {{ const L = {}; const b = {}; if (!b) return false; b.focus(); \
+             const r = b.getBoundingClientRect(); \
+             const o = {{ bubbles: true, cancelable: true, composed: true, view: window, button: 0, \
+             clientX: r.x + r.width / 2, clientY: r.y + r.height / 2, pointerId: 1, pointerType: 'mouse', isPrimary: true }}; \
+             b.dispatchEvent(new PointerEvent('pointerdown', {{ ...o, buttons: 1 }})); \
+             b.dispatchEvent(new MouseEvent('mousedown', {{ ...o, buttons: 1, detail: 1 }})); \
+             b.dispatchEvent(new PointerEvent('pointerup', o)); \
+             b.dispatchEvent(new MouseEvent('mouseup', {{ ...o, detail: 1 }})); \
+             b.dispatchEvent(new MouseEvent('click', {{ ...o, detail: 1 }})); return true; }})()",
+            serde_json::to_string(labels).unwrap_or_default(),
+            pick.js()
+        );
+        self.eval(session, &expr)
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    /// The Escape key (closes an open menu): scripted, then a real one.
     fn escape(&mut self, session: &str) {
+        let _ = self.eval(
+            session,
+            "(document.activeElement || document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }))",
+        );
         for t in ["keyDown", "keyUp"] {
             let _ = self.call(
                 "Input.dispatchKeyEvent",
@@ -560,17 +587,23 @@ impl Cdp {
     /// menu ends its sidebar) until one holds a Log out item. Whether one did; it stays open.
     fn open_account_menu(&mut self, session: &str) -> Result<bool> {
         let _ = self.call("Page.bringToFront", json!({}), Some(session));
+        let open = |c: &mut Self| c.locate(session, Pick::MenuItem, LOGOUT).is_some();
         for n in 0..3 {
-            let Some(at) = self.locate(session, Pick::MenuButton(n), &[]) else {
+            // A scripted press, then a real one (the page may ignore scripted events).
+            if !self.js_press(session, Pick::MenuButton(n), &[]) {
                 break;
-            };
-            self.press_at(session, at)?;
-            if self.until(Duration::from_secs(3), |c| {
-                c.locate(session, Pick::MenuItem, LOGOUT).is_some()
-            }) {
+            }
+            if self.until(Duration::from_secs(3), open) {
                 return Ok(true);
             }
             self.escape(session);
+            if let Some(at) = self.locate(session, Pick::MenuButton(n), &[]) {
+                self.press_at(session, at)?;
+                if self.until(Duration::from_secs(3), open) {
+                    return Ok(true);
+                }
+                self.escape(session);
+            }
         }
         Ok(false)
     }
@@ -739,16 +772,21 @@ impl Cdp {
                     self.until(Duration::from_secs(8), |c| c.find(&osid, SIGNIN).is_some());
                 }
             } else if self.find(&osid, SIGNIN).is_none() {
-                // From 1.0.110 on, Log out is an item of the account menu. Its menus open on a
-                // press, as a mouse gives it (a scripted click is not one).
+                // From 1.0.110 on, Log out is an item of the account menu, pressed like its
+                // button: scripted, then for real.
+                let out = |c: &mut Self| c.find(&osid, SIGNIN).is_some();
                 for _ in 0..2 {
                     if self.open_account_menu(&osid)? {
                         std::thread::sleep(Duration::from_millis(300));
+                        self.js_press(&osid, Pick::MenuItem, LOGOUT);
+                        if self.until(Duration::from_secs(5), out) {
+                            break;
+                        }
                         if let Some(at) = self.locate(&osid, Pick::MenuItem, LOGOUT) {
                             self.press_at(&osid, at)?;
                         }
                     }
-                    if self.until(Duration::from_secs(8), |c| c.find(&osid, SIGNIN).is_some()) {
+                    if self.until(Duration::from_secs(8), out) {
                         break;
                     }
                 }

@@ -235,8 +235,7 @@ reader. No Chrome security prompt is involved:
    from 1.0.110 on, the **Log out** item of the account menu that ends the options page's sidebar
    (a `button` with `aria-haspopup="menu"`; its menu, and the account's email in it, exist only
    while it is open). The menu opens on a press (mousedown); Chrome turns an assistive press into
-   a whole mouse click (pointerdown, mousedown, mouseup, click), which opens it as a mouse does,
-   while a scripted `click()` alone does not.
+   a whole mouse click (pointerdown, mousedown, mouseup, click), which opens it as a mouse does.
 3. It presses **Log in**, which opens claude.ai's consent page in a tab
    (`claude.ai/oauth/authorize?client_id=dae2cad8-…`).
 4. It presses **Authorize** only when that page names the target's email. When claude.ai turns out
@@ -244,9 +243,11 @@ reader. No Chrome security prompt is involved:
    minutes to sign in there; **Log in** is pressed again if needed, then the consent is approved.
 
 When Chrome's remote debugging is allowed instead (`cdp.rs`), the same steps run through its
-DevTools protocol: the account menu is opened with real mouse events (`Input.dispatchMouseEvent`)
-and its **Log out** item pressed the same way, and once signed in again the options page is
-checked to name the account, in that menu, which is closed again.
+DevTools protocol: the account menu and its **Log out** item get the events a mouse press gives,
+scripted in the page first (they also reach a page Chrome does not show, in a window covered by
+others, where Chrome drops real mouse events), then real ones (`Input.dispatchMouseEvent`). Once
+signed in again, the options page is checked to name the account, in that menu, which is closed
+again.
 
 The pages are found by their address (the document's `URI` attribute on Linux, the document's
 value in UI Automation, `AXURL` on macOS); only the browser's windows are walked, down to the
