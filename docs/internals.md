@@ -127,7 +127,8 @@ manifest's `key`) reads and sets them with `chrome.cookies`, and talks to the se
 browser's native messaging: the installer registers the host `io.github.moukrea.claudebascule`,
 which is `bascule` itself (started with the extension's origin as argument; see
 `crates/bascule/src/native_host.rs`). The host relays `web.hello`, `web.capture` and `web.result`
-to the service, and long-polls `web.next` for commands (`switch`, `login`).
+to the service, and long-polls `web.next` for commands (`switch`, `login`). It also relays the
+popup's requests (below); it allows nothing else (`control::browser_may`).
 
 - A capture (sent when the session cookies change) asks claude.ai who is signed in
   (`/api/account`, then `/api/bootstrap` when the first answers with a challenge page), is matched
@@ -147,6 +148,55 @@ to the service, and long-polls `web.next` for commands (`switch`, `login`).
   next sign-in only. Claude Code's browser tools only reach a Claude in Chrome signed in with the
   same account, so Claude in Chrome follows each switch.
 
+### The popup
+
+The Connector's toolbar button opens `popup.html`, a small Claude Bascule that works with the
+window closed (the service runs on its own). Its requests go to the extension's service worker
+(`chrome.runtime.sendMessage`), then through the native messaging host (on its own thread, so a
+switch does not hold the Connector's reports) to the service. The service allows a browser
+`control::POPUP_METHODS`, defined in `crates/bascule-core/src/popup.rs`:
+
+| Method | Does | Why a browser may |
+| --- | --- | --- |
+| `popup.state` | the view the popup shows (`popup::view`) | no token, fingerprint, email behind a display name, path, raw error or resume text |
+| `popup.switch` `{to}` | `switch`, following the settings for claude.ai and Claude in Chrome | moves tokens inside the machine; the report (fingerprints) is not returned |
+| `popup.reread` | `reread` | reads quotas as the service would |
+| `popup.resume` `{sessions}` | `resume.send` without texts | only sessions already offered, with the user's own message: the popup cannot write to a session |
+| `popup.dismiss` `{sessions}` | `resume.dismiss` | forgets an offer |
+| `popup.settings` `{settings}` | `settings.set` for `popup::SETTINGS` (`auto_switch`), booleans only | the automatic switch, as the window's toggle |
+| `popup.open` | starts the app's window when it is closed | nothing leaves the service |
+
+Its strings, account icons, logo and fonts are the app's: `tools/sync-extension.sh` copies them
+into `extension/chrome/shared` (the extension has no build step) and CI fails when the copies
+differ (`--check`).
+
+### Updating the Connector
+
+The extension is loaded unpacked from a folder that each update of Claude Bascule rewrites in
+place: `install.sh` on Linux (`~/.local/share/claude-bascule/chrome-extension`) and macOS
+(`~/Library/Application Support/ClaudeBascule/chrome-extension`), `install.ps1` on Windows (the
+release's zip over `%LOCALAPPDATA%\Programs\ClaudeBascule`, `chrome-extension` included), and, for
+Flatpak browsers, the service itself at each start (from the first folder). The browser keeps
+running the code it loaded, so:
+
+- The manifest's version is the app's: `0.0.0` in the repository, set by the release with
+  `Cargo.toml` (`release.yml`, "Set the version"). Every release thus changes it.
+- `web.hello` answers with the folder's version (`folder_version`). When it differs from the
+  running one, the extension calls `chrome.runtime.reload()`, at most once per change of version
+  and three times in ten minutes (`chrome.storage.local`), and only when it was loaded unpacked
+  (`management.getSelf().installType` is `development`, no `update_url`): a store copy updates
+  through its store.
+- After an update the service restarts while the browser may keep its host running: polls
+  without a hello make the service send `reload` once, which the extension answers with a new
+  hello. On Windows the installer stops the host; the extension connects again within a minute
+  and says hello.
+- A Connector from before this mechanism (no `self_update` in its hello) is sent `reload` by the
+  service when the versions differ, once per version.
+- Observed with Chromium 156 (December 2026): `chrome.runtime.reload()` of an unpacked extension
+  while the browser's Developer mode is off leaves it disabled (`DISABLE_UNSUPPORTED_DEVELOPER_EXTENSION`
+  in `chrome://extensions-internals`); with Developer mode on, which Load unpacked needs, it comes
+  back with the folder's new code.
+
 ### Flatpak browsers (Linux)
 
 A browser installed with Flatpak (`com.google.Chrome`, `org.chromium.Chromium`,
@@ -156,8 +206,8 @@ At start, the service puts in `~/.var/app/<id>/data/claude-bascule/` a copy of `
 native messaging host), a copy of the extension (the folder to load in that browser) and a
 socket, and writes the host's manifest in `~/.var/app/<id>/config/<browser>/NativeMessagingHosts`.
 The host uses the socket next to itself when there is one; that socket answers the browser's
-methods only (`web.hello`, `web.next`, `web.capture`, `web.result`, `web.cic_done`). No Flatpak
-permission is changed. The browser Claude Bascule works with is the setting `browser`
+methods only (`web.hello`, `web.next`, `web.capture`, `web.result`, `web.cic_done`, and the
+popup's `popup.*`: `control::browser_may`). No Flatpak permission is changed. The browser Claude Bascule works with is the setting `browser`
 (`chrome`, `chrome-flatpak`...; Chrome first when empty).
 
 ### Moving Claude in Chrome without the user (Linux)

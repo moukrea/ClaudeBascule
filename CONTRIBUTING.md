@@ -8,7 +8,7 @@
 | `crates/bascule` | The `bascule` command line (status, switch, login, daemon…). |
 | `app` | The window (Tauri 2, static HTML/CSS/JS in `app/ui`, no build step). `bascule-app --service` runs the service without a window. |
 | `mod` | Claude Bascule's mod for Claude Code (a local marketplace with the `bascule` plugin), embedded in the binary. Its tests: `claude plugin test` in `mod/bascule`. |
-| `extension/chrome` | Claude Bascule Connector, the browser extension for claude.ai (loaded unpacked; no build step). |
+| `extension/chrome` | Claude Bascule Connector, the browser extension for claude.ai, and its toolbar popup (loaded unpacked; no build step: `tools/sync-extension.sh` copies the app's strings, icons and fonts into `shared/`, CI checks the copies). |
 | `dist` | Installers and packaging used by the release. |
 | `tools` | Icons, README images, version calculation, local install. |
 | `docs/internals.md` | How it works: where Claude Code keeps tokens, the switch, quotas, rules. |

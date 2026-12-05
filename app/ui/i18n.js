@@ -4,6 +4,7 @@
 const I18N = {
   en: {
     tab_accounts: "Accounts", tab_sessions: "Sessions", tab_journal: "Log",
+    popup_open: "Open Claude Bascule", popup_in_app: "Opens Claude Bascule", popup_resume: "Resume", popup_no_host: "This browser cannot reach Claude Bascule. Installing Claude Bascule again on this computer sets the link up.",
     auto_on: "Automatic switching on", auto_off: "Automatic switching off",
     settings: "Settings", win_close: "Close", win_min: "Minimise", win_max: "Maximise",
     accounts_sub_on_other: "{n} accounts · anticipation at {p} %", accounts_sub_off_other: "{n} accounts · anticipation off",
@@ -110,6 +111,7 @@ const I18N = {
   },
   fr: {
     tab_accounts: "Comptes", tab_sessions: "Sessions", tab_journal: "Journal",
+    popup_open: "Ouvrir Claude Bascule", popup_in_app: "Ouvre Claude Bascule", popup_resume: "Relancer", popup_no_host: "Ce navigateur ne joint pas Claude Bascule. Réinstaller Claude Bascule sur cet ordinateur rétablit le lien.",
     auto_on: "Bascule automatique activée", auto_off: "Bascule automatique coupée",
     settings: "Réglages", win_close: "Fermer", win_min: "Réduire", win_max: "Agrandir",
     accounts_sub_on_other: "{n} comptes · anticipation à {p} %", accounts_sub_off_other: "{n} comptes · anticipation coupée",
@@ -216,6 +218,7 @@ const I18N = {
   },
   de: {
     tab_accounts: "Konten", tab_sessions: "Sitzungen", tab_journal: "Protokoll",
+    popup_open: "Claude Bascule öffnen", popup_in_app: "Öffnet Claude Bascule", popup_resume: "Fortsetzen", popup_no_host: "Dieser Browser erreicht Claude Bascule nicht. Claude Bascule auf diesem Computer erneut installieren stellt die Verbindung her.",
     auto_on: "Automatischer Wechsel an", auto_off: "Automatischer Wechsel aus",
     settings: "Einstellungen", win_close: "Schließen", win_min: "Minimieren", win_max: "Maximieren",
     accounts_sub_on_other: "{n} Konten · Vorgriff bei {p} %", accounts_sub_off_other: "{n} Konten · Vorgriff aus",
@@ -323,6 +326,7 @@ const I18N = {
   },
   es: {
     tab_accounts: "Cuentas", tab_sessions: "Sesiones", tab_journal: "Registro",
+    popup_open: "Abrir Claude Bascule", popup_in_app: "Abre Claude Bascule", popup_resume: "Reanudar", popup_no_host: "Este navegador no llega a Claude Bascule. Volver a instalar Claude Bascule en este ordenador restablece el enlace.",
     auto_on: "Cambio automático activado", auto_off: "Cambio automático desactivado",
     settings: "Ajustes", win_close: "Cerrar", win_min: "Minimizar", win_max: "Maximizar",
     accounts_sub_on_other: "{n} cuentas · anticipación al {p} %", accounts_sub_off_other: "{n} cuentas · anticipación desactivada",
@@ -429,6 +433,7 @@ const I18N = {
   },
   it: {
     tab_accounts: "Account", tab_sessions: "Sessioni", tab_journal: "Registro",
+    popup_open: "Apri Claude Bascule", popup_in_app: "Apre Claude Bascule", popup_resume: "Riprendi", popup_no_host: "Questo browser non raggiunge Claude Bascule. Reinstallare Claude Bascule su questo computer ripristina il collegamento.",
     auto_on: "Cambio automatico attivo", auto_off: "Cambio automatico disattivato",
     settings: "Impostazioni", win_close: "Chiudi", win_min: "Riduci", win_max: "Ingrandisci",
     accounts_sub_on_other: "{n} account · anticipo al {p} %", accounts_sub_off_other: "{n} account · anticipo disattivato",
@@ -534,6 +539,7 @@ const I18N = {
   },
   pt: {
     tab_accounts: "Contas", tab_sessions: "Sessões", tab_journal: "Registo",
+    popup_open: "Abrir o Claude Bascule", popup_in_app: "Abre o Claude Bascule", popup_resume: "Retomar", popup_no_host: "Este navegador não chega ao Claude Bascule. Instalar de novo o Claude Bascule neste computador repõe a ligação.",
     auto_on: "Troca automática ativada", auto_off: "Troca automática desativada",
     settings: "Definições", win_close: "Fechar", win_min: "Minimizar", win_max: "Maximizar",
     accounts_sub_on_other: "{n} contas · antecipação a {p} %", accounts_sub_off_other: "{n} contas · antecipação desativada",

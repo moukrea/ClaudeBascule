@@ -2,8 +2,9 @@
 //! One JSON object per line: `{id, method, params}` → `{id, ok, result|error}`.
 //! Methods: state, switch, reread, limit.report, resume.add, resume.send, resume.dismiss, settings.get,
 //! settings.set, login.start, login.code, login.cancel, accounts.add, accounts.remove,
-//! accounts.export, accounts.import, the browser's web.* and the Claude Code mod's mod.* (its
-//! sessions' reports and polls; install, remove, status).
+//! accounts.export, accounts.import; the browser's (`BROWSER_METHODS`) and its popup's
+//! (`POPUP_METHODS`); the Claude Code mod's mod.* (its sessions' reports and polls; install,
+//! remove, status).
 
 use crate::config::{AccountList, Settings};
 use crate::daemon::Cmd;
@@ -26,8 +27,7 @@ pub fn socket_path(paths: &Paths) -> PathBuf {
     paths.state.join("bascule.sock")
 }
 
-/// What a browser's native messaging host may ask (on the sockets made for Flatpak browsers, which
-/// answer nothing else).
+/// What a browser's native messaging host may ask for the Connector extension.
 pub const BROWSER_METHODS: &[&str] = &[
     "web.hello",
     "web.next",
@@ -35,6 +35,16 @@ pub const BROWSER_METHODS: &[&str] = &[
     "web.result",
     "web.cic_done",
 ];
+
+/// What the Connector's popup may ask (`popup.rs`): a view without tokens, switch, re-read,
+/// resume or dismiss, the automatic switch, open the app.
+pub const POPUP_METHODS: &[&str] = crate::popup::METHODS;
+
+/// Whether a browser may call `method`: the same list for its native messaging host and for the
+/// sockets made for Flatpak browsers, which answer nothing else.
+pub fn browser_may(method: &str) -> bool {
+    BROWSER_METHODS.contains(&method) || POPUP_METHODS.contains(&method)
+}
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct LoginState {
@@ -119,7 +129,7 @@ pub fn serve(
                     for stream in l.incoming().flatten() {
                         let ctx = ctx.clone();
                         std::thread::spawn(move || {
-                            let _ = client(&ctx, Stream::Unix(stream), Some(BROWSER_METHODS));
+                            let _ = client(&ctx, Stream::Unix(stream), true);
                         });
                     }
                 });
@@ -129,7 +139,7 @@ pub fn serve(
             for stream in listener.incoming().flatten() {
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
-                    let _ = client(&ctx, Stream::Unix(stream), None);
+                    let _ = client(&ctx, Stream::Unix(stream), false);
                 });
             }
         });
@@ -140,7 +150,7 @@ pub fn serve(
             for stream in listener.incoming().flatten() {
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
-                    let _ = client(&ctx, Stream::Tcp(stream), None);
+                    let _ = client(&ctx, Stream::Tcp(stream), false);
                 });
             }
         });
@@ -148,8 +158,8 @@ pub fn serve(
     Ok(())
 }
 
-/// One connection; `allowed` limits the methods it may call.
-fn client(ctx: &Arc<Ctx>, stream: Stream, allowed: Option<&[&str]>) -> Result<()> {
+/// One connection; a browser's (`browser`) may call `browser_may` methods only.
+fn client(ctx: &Arc<Ctx>, stream: Stream, browser: bool) -> Result<()> {
     let mut w = stream.try_clone()?;
     for line in BufReader::new(stream).lines() {
         let line = line?;
@@ -176,7 +186,7 @@ fn client(ctx: &Arc<Ctx>, stream: Stream, allowed: Option<&[&str]>) -> Result<()
                     .unwrap_or("")
                     .to_string();
                 let params = m.get("params").cloned().unwrap_or(json!({}));
-                if allowed.is_some_and(|a| !a.contains(&method.as_str())) {
+                if browser && !browser_may(&method) {
                     (id, Err(anyhow::anyhow!("not allowed")))
                 } else {
                     (id, dispatch(ctx, &method, &params))
@@ -513,22 +523,28 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             hub.status = Some(st.clone());
             Ok(json!(st))
         }
+        m if POPUP_METHODS.contains(&m) => {
+            crate::popup::call(m, p, &ctx.paths, |m, p| dispatch(ctx, m, p))
+        }
         "web.hello" => {
             let mut hub = ctx.web.lock().unwrap();
             hub.seen_ms = now_ms();
             hub.browser = p.get("browser").and_then(Value::as_str).map(str::to_string);
             hub.version = p.get("version").and_then(Value::as_str).map(str::to_string);
-            // An unpacked extension keeps running its old code after an update: reload it.
-            let installed = crate::platform::extension_dir()
-                .and_then(|d| std::fs::read_to_string(d.join("manifest.json")).ok())
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .and_then(|m| m.get("version").and_then(Value::as_str).map(str::to_string));
-            if let (Some(have), Some(new)) = (hub.version.clone(), installed) {
-                if crate::update::newer(&new, &have) {
+            // An unpacked extension keeps running its old code after an update rewrote its folder:
+            // the answer carries the folder's version, and the extension reloads itself once when
+            // it differs from its own (background.js). A Connector older than that is reloaded
+            // from here, once per version (a browser loading another folder would loop).
+            let folder = crate::web::folder_version();
+            if let (Some(have), Some(new)) = (hub.version.clone(), folder.clone()) {
+                let reloads_itself = p.get("self_update").and_then(Value::as_bool) == Some(true);
+                if have != new && !reloads_itself && hub.reload_for.as_deref() != Some(new.as_str())
+                {
+                    hub.reload_for = Some(new);
                     hub.queue.push_back(json!({"type": "reload"}));
                 }
             }
-            Ok(json!({"ok": true}))
+            Ok(json!({"ok": true, "folder_version": folder}))
         }
         // Long poll from the browser: the next command, or null after `timeout_ms`.
         "web.next" => {
