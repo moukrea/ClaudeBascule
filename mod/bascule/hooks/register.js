@@ -46,8 +46,9 @@ export function register(on) {
 
   on('prompt.submit', async ($, e, next) => {
     const result = await next(e)
-    // The first thing the person typed names the session in Claude Bascule.
-    const typed = e.origin && (e.origin.kind === 'composer' || e.origin.kind === 'bridge')
+    // The first prompt the person (or the SDK host, `claude -p`) gave names the session.
+    const kind = e.origin && e.origin.kind
+    const typed = kind === 'composer' || kind === 'bridge' || kind === 'sdk'
     if (me && !me.titled && typed && !e.command && result && typeof result.drop !== 'string') {
       me.titled = true
       me.title = titleOf(e.text, me.cwd)

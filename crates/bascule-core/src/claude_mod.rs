@@ -398,6 +398,10 @@ impl ModHub {
                 if s.status == "busy" {
                     let at = r.get("at_ms").and_then(Value::as_i64).unwrap_or(now);
                     s.busy_at_ms = Some(at.max(s.busy_at_ms.unwrap_or(0)));
+                    // A turn after the limit: the session no longer shows it.
+                    if s.last_turn.ended_at_ms.is_some_and(|ended| at > ended) {
+                        s.last_turn = LastTurn::default();
+                    }
                 }
             }
             "title" => {
@@ -568,6 +572,7 @@ mod tests {
             300,
         );
         assert!(!h.sessions["a"].hit_limit());
+        assert_eq!(h.sessions["a"].last_turn, LastTurn::default());
         // A hello again (the service restarted) keeps what it knew.
         h.limit("a", None, None, 400);
         h.report(&hello("a"), 500);
