@@ -178,6 +178,22 @@ function wglyph(name) {
   svg.append(p);
   return svg;
 }
+// The top bar holds on one line whatever the language and the links' states: when its content is
+// wider than the window, it sheds one step more (style.css, .bar.shed1 to .shed5) until it fits.
+const BAR_SHEDS = 5;
+function fitBar() {
+  const bar = frame.querySelector(".bar");
+  const fits = () => {
+    const s = getComputedStyle(bar);
+    const kids = [...bar.children].filter((c) => c.offsetWidth);
+    const need = kids.reduce((n, c) => n + c.scrollWidth, 0) + parseFloat(s.columnGap) * (kids.length - 1) + parseFloat(s.paddingLeft) + parseFloat(s.paddingRight);
+    return need + 2 <= bar.clientWidth; // scrollWidth is rounded
+  };
+  for (let step = 0; step <= BAR_SHEDS; step++) {
+    for (let k = 1; k <= BAR_SHEDS; k++) bar.classList.toggle("shed" + k, k <= step);
+    if (fits()) return;
+  }
+}
 function renderWindowButtons() {
   frame.classList.toggle("wc-right", wcSide === "right");
   frame.classList.toggle("wc-left", wcSide !== "right");
@@ -188,6 +204,7 @@ function renderWindowButtons() {
   const min = btn("n", "min", tr("win_min"), () => win().minimize());
   const max = btn("x", "max", tr("win_max"), () => win().toggleMaximize());
   fill(document.getElementById("wc"), wcOrder === "macos" ? [close, min, max] : [min, max, close]);
+  fitBar();
 }
 async function syncMaximized() {
   try {
@@ -198,7 +215,7 @@ async function syncMaximized() {
 }
 let resizeTimer = null;
 try { win().onResized(() => { syncMaximized(); moveTabIndicator(false); clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (S && page === "accounts") render(true); }, 150); }); } catch { /* outside Tauri */ }
-window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (S && page === "accounts") render(true); }, 150); });
+window.addEventListener("resize", () => { fitBar(); moveTabIndicator(false); clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (S && page === "accounts") render(true); }, 150); });
 syncMaximized();
 window.addEventListener("focus", () => frame.classList.remove("unfocused"));
 window.addEventListener("blur", () => frame.classList.add("unfocused"));
@@ -364,8 +381,6 @@ function renderBar() {
     tabBtns[p].classList.toggle("sel", p === page);
     tabBtns[p].setAttribute("aria-selected", String(p === page));
   }
-  moveTabIndicator(!firstBar);
-  firstBar = false;
   const j = S.jaunt === "connected" ? "ok" : S.jaunt === "absent" ? "absent" : S.jaunt === "not_enrolled" ? "enroll" : "down";
   const link = document.getElementById("link");
   const lampClass = { ok: "", absent: " idle", enroll: " warn", down: " off" }[j];
@@ -396,9 +411,12 @@ function renderBar() {
   const sb = document.getElementById("settings-btn");
   sb.dataset.tip = tr("settings");
   sb.setAttribute("aria-label", tr("settings"));
+  fitBar();
+  moveTabIndicator(!firstBar);
+  firstBar = false;
 }
 document.getElementById("settings-btn").addEventListener("click", () => openSettings());
-if (document.fonts) document.fonts.ready.then(() => moveTabIndicator(false));
+if (document.fonts) document.fonts.ready.then(() => { fitBar(); moveTabIndicator(false); });
 function go(p) {
   const changed = p !== page;
   page = p;
@@ -463,9 +481,13 @@ function renderAccounts(root) {
   const disabled = orderedAccounts().filter((x) => !rot.includes(x.name) && x.place !== "active");
   const shown = orderedAccounts().filter((x) => showDisabled || !disabled.includes(x));
   // One account: a card of normal width rather than one stretched over the window.
-  // Cards wrap onto more lines rather than getting too narrow, in balanced rows (4 → 2 × 2).
+  // Cards wrap onto more lines rather than getting too narrow, in balanced rows (4 → 2 × 2, 5 → 3 + 2).
+  // With many accounts the page widens past its usual 1180 px, so a wide window shows them side by side.
   const n = Math.max(1, shown.length);
-  const width = Math.max(320, (document.getElementById("page").clientWidth || 1000) - 56);
+  const pad = matchMedia("(max-width: 680px)").matches ? 28 : 56; // #page-in's side padding
+  const most = Math.max(1180 - 56, n * 340 + (n - 1) * 20);
+  root.style.maxWidth = most + pad + "px";
+  const width = Math.min(most, Math.max(260, (document.getElementById("page").clientWidth || 1000) - pad));
   const fit = Math.max(1, Math.floor((width + 20) / (290 + 20)));
   const rows = Math.ceil(n / Math.min(n, fit));
   const cols = Math.ceil(n / rows);
