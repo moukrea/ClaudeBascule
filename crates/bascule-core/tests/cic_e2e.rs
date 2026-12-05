@@ -68,6 +68,13 @@ fn serve(s: TcpStream, state: &Mutex<State>) {
     let html = "text/html; charset=utf-8";
     match (method.as_str(), path) {
         ("GET", "/options.html") => respond(s, "200 OK", html, "", OPTIONS),
+        ("POST", "/event") => {
+            // What the page saw (its events), traced with BASCULE_A11Y_DEBUG.
+            if debug() {
+                println!("page: {}", String::from_utf8_lossy(&body));
+            }
+            respond(s, "204 No Content", "text/plain", "", "")
+        }
         ("GET", "/oauth/authorize") => {
             if state.lock().unwrap().claude.is_some() {
                 respond(s, "200 OK", html, "", AUTHORIZE)
@@ -139,6 +146,10 @@ impl Server {
     fn origin(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
+}
+
+fn debug() -> bool {
+    std::env::var_os("BASCULE_A11Y_DEBUG").is_some()
 }
 
 fn chrome_program() -> Option<PathBuf> {
@@ -221,7 +232,11 @@ impl Chrome {
             .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(if debug() {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
             .spawn()
             .expect("start Chrome");
         // Reopening a page goes to this same browser (its profile).

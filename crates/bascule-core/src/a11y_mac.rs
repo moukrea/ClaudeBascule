@@ -193,9 +193,14 @@ pub(crate) struct Ax {
     /// Browsers whose accessibility a move turned on (and the attribute), turned off again at
     /// the end.
     turned_on: Vec<(El, &'static str)>,
+    /// Browsers that did not answer yet (just started), asked again at the next walk.
+    pending: Vec<i32>,
     attrs: CFArray<CFString>,
     debug: bool,
 }
+
+/// The browser is busy (just started) and did not take the request.
+const AX_CANNOT_COMPLETE: AXError = -25204;
 
 /// Running processes of the browser a move works in.
 fn processes(browser: &Browser) -> Vec<i32> {
@@ -243,16 +248,25 @@ impl Ax {
             cfstr("AXValue"),
             cfstr("AXChildren"),
         ]);
+        let pids = processes(browser);
         let mut ax = Ax {
-            pids: processes(browser),
+            pending: pids.clone(),
+            pids,
             turned_on: vec![],
             attrs,
             debug: std::env::var_os("BASCULE_A11Y_DEBUG").is_some(),
         };
-        for pid in ax.pids.clone() {
+        ax.switch_on();
+        ax
+    }
+
+    /// Ask each browser to build its pages' tree. Chrome reacts to `AXEnhancedUserInterface`
+    /// though AppKit then answers that the attribute is not implemented; only a browser that
+    /// does not answer at all (just started) is asked again.
+    fn switch_on(&mut self) {
+        for pid in std::mem::take(&mut self.pending) {
             let app = El(unsafe { AXUIElementCreateApplication(pid) });
             unsafe { AXUIElementSetMessagingTimeout(app.0, 3.0) };
-            // Chrome builds its pages' tree once an assistive app asks for it.
             for attr in SWITCHES {
                 let was_on = copy(&app, attr)
                     .and_then(|v| v.downcast::<CFBoolean>())
@@ -267,16 +281,21 @@ impl Ax {
                         CFBoolean::true_value().as_CFTypeRef(),
                     )
                 };
-                if ax.debug {
+                if self.debug {
                     eprintln!("a11y: {attr} on {pid}: {set}");
                 }
+                if set == AX_CANNOT_COMPLETE {
+                    self.pending.push(pid);
+                    break;
+                }
+                if set == AX_OK || *attr == "AXEnhancedUserInterface" {
+                    self.turned_on.push((app.clone(), attr));
+                }
                 if set == AX_OK {
-                    ax.turned_on.push((app.clone(), attr));
                     break;
                 }
             }
         }
-        ax
     }
 
     fn apps(&self) -> Vec<El> {
@@ -309,12 +328,14 @@ impl Desktop for Ax {
     type Node = El;
 
     fn browsers(&mut self) -> bool {
+        self.switch_on();
         self.apps()
             .iter()
             .any(|a| copy(a, "AXWindows").is_some_and(|w| !elements(w.as_CFTypeRef()).is_empty()))
     }
 
     fn documents(&mut self) -> Vec<(El, String)> {
+        self.switch_on();
         let mut docs = vec![];
         let mut seen = std::collections::BTreeMap::<String, usize>::new();
         for app in self.apps() {

@@ -69,6 +69,9 @@ function menuButton(button, menu, place) {
     open = v; button.setAttribute("aria-expanded", String(v));
     if (v) { openedAt = t; place.append(menu); } else menu.remove();
   };
+  // The test traces what the page saw.
+  const trace = (e) => fetch("/event", { method: "POST", body: `${button.textContent.trim()}: ${e.type} button ${e.button} detail ${e.detail} at ${Math.round(e.timeStamp)} (open ${open}, since ${Math.round(e.timeStamp - openedAt)})` }).catch(() => {});
+  for (const t of ["pointerdown", "mousedown", "mouseup", "click", "focus", "blur"]) button.addEventListener(t, trace, true);
   button.addEventListener("pointerdown", () => { pointer = true; });
   button.addEventListener("mousedown", (e) => { if (e.button === 0) set(!open, e.timeStamp); });
   button.addEventListener("click", (e) => {
@@ -138,6 +141,9 @@ async function refresh() {
 }
 refresh();
 setInterval(refresh, 700);
+const seen = () => fetch("/event", { method: "POST", body: `page ${document.visibilityState}, focus ${document.hasFocus()}` }).catch(() => {});
+seen();
+document.addEventListener("visibilitychange", seen);
 </script>
 </body>
 </html>
