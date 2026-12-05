@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Claude Bascule</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<header class="bar">
+  <div class="mark" aria-hidden="true"><span class="glyph"></span></div>
+  <span class="wordmark">Claude Bascule</span>
+  <span class="grow"></span>
+  <span id="upd"></span>
+  <span id="auto"></span>
+  <button id="reread" class="icon-btn" type="button" hidden></button>
+</header>
+<div id="banner" class="banner" hidden></div>
+<main id="page"></main>
+<footer class="foot">
+  <button id="open" class="btn" type="button"></button>
+  <span id="ver" class="ver"></span>
+</footer>
+<div id="tip" class="tip" role="tooltip" hidden></div>
+<div id="toasts" class="toasts" aria-live="polite"></div>
+<script src="shared/i18n.js"></script>
+<script src="shared/avatars.js"></script>
+<script src="popup.js"></script>
+</body>
+</html>

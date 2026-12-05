@@ -1,13 +1,15 @@
 // Claude Bascule Connector: tells Claude Bascule which account claude.ai is signed in with in this
 // browser (and its session, kept by Claude Bascule in its private vault), and applies the session
 // Claude Bascule asks for. It talks only to the Claude Bascule program on this computer, through
-// the browser's native messaging. Cookies are never logged.
+// the browser's native messaging. Cookies are never logged. It also relays its popup's requests
+// (popup.html), and reloads itself when Claude Bascule's update rewrote its folder.
 "use strict";
 
 const HOST = "io.github.moukrea.claudebascule";
 const SESSION = ["sessionKey", "sessionKeyV3", "sessionKeyLC", "sessionKeyV3LC", "routingHint", "lastActiveOrg"];
 
 let port = null;
+let hostError = null; // why the browser could not start Claude Bascule (not installed here...)
 let nextId = 1;
 const pending = new Map();
 let applying = false; // our own cookie changes are not captures
@@ -23,13 +25,42 @@ function connect() {
   }
   port.onMessage.addListener(onMessage);
   port.onDisconnect.addListener(() => {
-    void chrome.runtime.lastError;
+    const e = chrome.runtime.lastError;
+    hostError = e && e.message ? e.message : "disconnected";
     port = null;
-    for (const [, p] of pending) p.reject(new Error("disconnected"));
+    for (const [, p] of pending) p.reject(new Error(hostError));
     pending.clear();
   });
-  rpc("web.hello", { version: chrome.runtime.getManifest().version, browser: navigator.userAgent }).catch(() => {});
+  hostError = null;
+  hello();
   capture();
+}
+
+// ---- Updates: the folder this extension is loaded from is rewritten by each Claude Bascule
+// update, but the browser keeps running the code it loaded. The service tells the folder's version
+// in its answer to the hello; when it differs from ours, the extension reloads, once per version.
+const MANIFEST = chrome.runtime.getManifest();
+
+function hello() {
+  rpc("web.hello", { version: MANIFEST.version, browser: navigator.userAgent, self_update: true })
+    .then((r) => selfUpdate(r && r.folder_version))
+    .catch(() => {});
+}
+
+async function selfUpdate(folder) {
+  if (!folder || folder === MANIFEST.version) return;
+  // A copy from a store updates through its store; only a folder loaded unpacked is ours to reload.
+  if (MANIFEST.update_url) return;
+  const self = chrome.management && chrome.management.getSelf ? await chrome.management.getSelf().catch(() => null) : null;
+  if (self && self.installType !== "development") return;
+  // Never in a loop: once for this change of version (a browser that loads another folder
+  // stays as it is), and at most three times in ten minutes.
+  const now = Date.now();
+  const { reloads = [] } = await chrome.storage.local.get("reloads");
+  const recent = reloads.filter((r) => now - r.at < 600000);
+  if (reloads.some((r) => r.from === MANIFEST.version && r.to === folder) || recent.length >= 3) return;
+  await chrome.storage.local.set({ reloads: [...reloads.slice(-9), { from: MANIFEST.version, to: folder, at: now }] });
+  chrome.runtime.reload();
 }
 
 function rpc(method, params) {
@@ -152,7 +183,11 @@ async function handle(cmd) {
     }
     rpc("web.result", { ok, to: cmd.to, error }).catch(() => {});
   } else if (cmd.type === "reload") {
-    chrome.runtime.reload();
+    // The service restarted (an update, often) while the browser kept its link: say hello again,
+    // whose answer tells whether this code is still the folder's (older Connectors reloaded at
+    // once).
+    hello();
+    capture();
   } else if (cmd.type === "cic_begin") {
     try {
       await cicBegin(cmd);
@@ -229,6 +264,21 @@ chrome.cookies.onChanged.addListener((info) => {
   if (applying || c.domain.replace(/^\./, "") !== "claude.ai" || !SESSION.includes(c.name)) return;
   clearTimeout(captureTimer);
   captureTimer = setTimeout(capture, 2000);
+});
+
+// ---- The popup (popup.html): its requests go to the service through the native host. Only the
+// methods the service allows a browser (control::POPUP_METHODS) get through there.
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  if (sender.id !== chrome.runtime.id || !msg || typeof msg.popup !== "string") return false;
+  connect();
+  if (!port) {
+    reply({ error: "host", detail: hostError });
+    return false;
+  }
+  rpc("popup." + msg.popup, msg.params || {})
+    .then((result) => reply({ result }))
+    .catch((e) => reply({ error: port ? "service" : "host", detail: String(e && e.message ? e.message : e) }));
+  return true;
 });
 
 chrome.runtime.onStartup.addListener(connect);

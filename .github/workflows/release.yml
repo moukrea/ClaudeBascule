@@ -69,6 +69,9 @@ jobs:
           # Windows checkouts have CRLF line endings.
           perl -0pi -e 's/(\[workspace\.package\]\r?\nversion = ")[^"]*"/${1}$ENV{VERSION}"/' Cargo.toml
           grep -q "^version = \"$VERSION\"" Cargo.toml || { echo "::error::could not set the version in Cargo.toml"; exit 1; }
+          # The browser extension carries the same version: a new one makes it reload its folder.
+          perl -pi -e 's/("version":\s*")[^"]*"/${1}$ENV{VERSION}"/' extension/chrome/manifest.json
+          grep -q "\"version\": \"$VERSION\"" extension/chrome/manifest.json || { echo "::error::could not set the version in the extension's manifest"; exit 1; }
       - name: Build (Linux)
         if: matrix.kind == 'linux'
         run: |

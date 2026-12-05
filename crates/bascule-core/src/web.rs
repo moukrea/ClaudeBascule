@@ -120,6 +120,15 @@ pub fn account_for(
     None
 }
 
+/// The version of the extension's folder the installer writes (`platform::extension_dir`; the
+/// copies made for Flatpak browsers are refreshed from it when the service starts).
+pub fn folder_version() -> Option<String> {
+    let dir = crate::platform::extension_dir()?;
+    let text = std::fs::read_to_string(dir.join("manifest.json")).ok()?;
+    let manifest: Value = serde_json::from_str(&text).ok()?;
+    manifest.get("version")?.as_str().map(str::to_string)
+}
+
 /// What the browser side knows and is asked, shared by the daemon and the control endpoint.
 #[derive(Default)]
 pub struct WebHub {
@@ -131,6 +140,8 @@ pub struct WebHub {
     pub version: Option<String>,
     /// A reload was asked of an extension that polled without saying hello (once per service run).
     pub reload_asked: bool,
+    /// The folder version an older Connector was asked to reload for (once per version).
+    pub reload_for: Option<String>,
     /// When the browser first polled this service (a fresh extension says hello right away).
     pub first_poll_ms: i64,
     /// The account claude.ai is signed in with in that browser, None when signed out or unknown.

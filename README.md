@@ -91,6 +91,11 @@ or on its own from an account's menu. It needs its small companion extension,
 3. Sign each account in to claude.ai once in that browser (the button **Sign in in the browser**
    opens the page). Claude Bascule keeps each session in its private folder, like the tokens.
 
+The extension follows Claude Bascule's updates by itself: each update rewrites its folder, and
+the extension reloads its new code. Its toolbar button (pin it from the puzzle-piece menu) opens a
+small Claude Bascule, even with the window closed: your accounts and their quotas, switching,
+the sessions to resume, and the automatic switch.
+
 The Claude in Chrome extension keeps its own sign-in, and Claude Code's browser tools only reach
 it when it is signed in with the same account. On Linux, after **Settings → Browser → Prepare
 Chrome** and one restart of Chrome, Claude Bascule signs it out and in again by itself at each
