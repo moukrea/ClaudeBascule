@@ -16,7 +16,7 @@ pub const CIC_ID: &str = "fcoeoabgfenejglbffodgkkbkcdhcgfn";
 pub const CIC_CLIENT: &str = "dae2cad8-15c5-43d2-9046-fcaecc135fa4";
 
 /// Claude in Chrome's buttons in its own languages (its i18n ids PlBReUqqzW and odXlk858Gb).
-const LOGOUT: &[&str] = &[
+pub(crate) const LOGOUT: &[&str] = &[
     "Abmelden",
     "Cerrar sesión",
     "Esci",
@@ -28,7 +28,7 @@ const LOGOUT: &[&str] = &[
     "ログアウト",
     "로그아웃",
 ];
-const SIGNIN: &[&str] = &[
+pub(crate) const SIGNIN: &[&str] = &[
     "Accedi",
     "Anmelden",
     "Fazer login",
@@ -41,7 +41,7 @@ const SIGNIN: &[&str] = &[
     "로그인",
 ];
 /// claude.ai's consent page.
-const APPROVE: &[&str] = &[
+pub(crate) const APPROVE: &[&str] = &[
     "Autoriser",
     "Authorize",
     "Allow",

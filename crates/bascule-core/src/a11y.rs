@@ -1,12 +1,32 @@
-//! Driving the Claude in Chrome extension through the desktop's accessibility layer, like a screen
+//! Driving the Claude in Chrome extension through the system's accessibility, like a screen
 //! reader: no Chrome security prompt is involved, so it runs unattended on the user's own browser
-//! session. Linux (AT-SPI) for now: Chrome must run with its accessibility on, which Claude Bascule
-//! sets once (Chrome's launcher gets `--force-renderer-accessibility`; the session's accessibility
-//! is turned on, without any screen reader).
+//! session.
+//!
+//! - Linux (AT-SPI, `a11y_linux.py`): Chrome must run with its accessibility on, which Claude
+//!   Bascule sets once (Chrome's launcher gets `--force-renderer-accessibility`; the session's
+//!   accessibility is turned on, without any screen reader).
+//! - Windows (UI Automation, `a11y_win.rs`): nothing to prepare.
+//! - macOS (Accessibility API, `a11y_mac.rs`): the user allows Claude Bascule in System Settings
+//!   → Privacy & Security → Accessibility.
+//!
+//! Windows and macOS take the steps of `a11y_flow.rs`; the Linux helper takes the same ones.
+
+// Compiled everywhere so its tests run on every system; Linux runs the Python helper instead.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[path = "a11y_flow.rs"]
+mod flow;
+#[cfg(target_os = "macos")]
+#[path = "a11y_mac.rs"]
+mod mac;
+#[cfg(windows)]
+#[path = "a11y_win.rs"]
+mod win;
+
+pub use flow::Pages;
 
 #[cfg(target_os = "linux")]
 use anyhow::Context;
-use anyhow::{bail, Result};
+use anyhow::Result;
 #[cfg(target_os = "linux")]
 use serde_json::Value;
 
@@ -40,24 +60,24 @@ pub const LOGIN_SECS: u64 = 600;
 #[cfg(target_os = "linux")]
 fn run(
     args: &[&str],
-    launcher: Option<&std::path::Path>,
+    env: &[(&str, String)],
     deadline: std::time::Duration,
     mut on_stage: impl FnMut(&str) -> Option<std::time::Duration>,
 ) -> Result<Value> {
     use std::io::{BufRead, Write};
     let mut cmd = std::process::Command::new("python3");
-    // The helper reopens a page with the browser's own command (a Flatpak browser's is not the
-    // program its process runs).
-    if let Some(l) = launcher {
-        cmd.env("BASCULE_BROWSER", l);
-    }
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
     let mut child = cmd
         .arg("-I")
         .arg("-")
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(if std::env::var_os("BASCULE_A11Y_DEBUG").is_some() {
+            std::process::Stdio::inherit()
+        } else {
+            std::process::Stdio::null()
+        })
         .spawn()
         .context("python3 is needed to drive Chrome's accessibility")?;
     child
@@ -97,7 +117,7 @@ fn run(
         if std::time::Instant::now() > until {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("the desktop's accessibility did not answer in time (restart Chrome, or log out and in)");
+            anyhow::bail!("the desktop's accessibility did not answer in time (restart Chrome, or log out and in)");
         }
     }
     let _ = child.wait();
@@ -105,9 +125,20 @@ fn run(
 }
 
 /// "unsupported", "off" (not prepared), "restart" (prepared, the running browser started without
-/// the flag), "ready". Read from the launchers and the browsers' command lines only: it never
-/// queries the accessibility bus (a periodic tree walk over a big browser can wedge it).
+/// the flag), "permission" (macOS: the user has not allowed Claude Bascule to use the
+/// accessibility), "ready". Read from the launchers, the browsers' command lines and the
+/// permission only: it never walks a browser's tree (a periodic walk over a big browser can wedge
+/// the accessibility bus).
 pub fn state() -> String {
+    #[cfg(windows)]
+    return "ready".into();
+    #[cfg(target_os = "macos")]
+    return if mac::trusted() {
+        "ready"
+    } else {
+        "permission"
+    }
+    .into();
     #[cfg(target_os = "linux")]
     {
         if !prepared() {
@@ -151,7 +182,7 @@ pub fn state() -> String {
             "ready".into()
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     "unsupported".into()
 }
 
@@ -163,21 +194,47 @@ fn user_entries() -> std::path::PathBuf {
         .join("applications")
 }
 
-/// Whether a browser launcher already carries the flag.
+/// Linux: whether a browser launcher already carries the flag. macOS: whether the user allowed
+/// Claude Bascule to use the accessibility. Windows needs nothing.
 pub fn prepared() -> bool {
+    #[cfg(windows)]
+    return true;
+    #[cfg(target_os = "macos")]
+    return mac::trusted();
     #[cfg(target_os = "linux")]
     {
         ENTRIES.iter().any(|e| {
             std::fs::read_to_string(user_entries().join(e)).is_ok_and(|t| t.contains(FLAG))
         })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     false
 }
 
-/// Turn the session's accessibility on (no screen reader) and give the installed browsers'
-/// launchers the accessibility flag. Takes effect when the browser next starts.
+/// Linux: turn the session's accessibility on (no screen reader) and give the installed browsers'
+/// launchers the accessibility flag; it takes effect when the browser next starts. macOS: show the
+/// system's prompt for the Accessibility permission, then its settings page (the user allows
+/// Claude Bascule there; nothing is changed here). Windows: nothing to do.
 pub fn prepare() -> Result<usize> {
+    #[cfg(windows)]
+    return Ok(0);
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ASKED: AtomicBool = AtomicBool::new(false);
+        if mac::trusted() {
+            return Ok(0);
+        }
+        // macOS shows its prompt once per app: later, its settings page opens instead.
+        if !ASKED.swap(true, Ordering::SeqCst) {
+            mac::ask();
+        } else {
+            let _ = crate::platform::open_url(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            );
+        }
+        Ok(0)
+    }
     #[cfg(target_os = "linux")]
     {
         let _ = std::process::Command::new("gsettings")
@@ -217,12 +274,12 @@ pub fn prepare() -> Result<usize> {
             .arg(&dest)
             .status();
         if done == 0 && !prepared() {
-            bail!("no Chromium-based browser launcher found");
+            anyhow::bail!("no Chromium-based browser launcher found");
         }
         Ok(done)
     }
-    #[cfg(not(target_os = "linux"))]
-    bail!("only on Linux for now")
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    anyhow::bail!("not on this system")
 }
 
 /// An `Exec=` line that starts the browser with the accessibility flag: right after its program,
@@ -246,6 +303,18 @@ fn with_flag(line: &str, app_id: &str) -> String {
     format!("Exec={}", out.join(" "))
 }
 
+/// The browser a move works in.
+#[derive(Clone, Debug, Default)]
+pub struct Browser {
+    /// Its program, which also reopens Claude in Chrome's options (on Linux a Flatpak browser's
+    /// command, not the program its process runs). None: any Chromium-based browser.
+    pub exe: Option<std::path::PathBuf>,
+    /// Arguments given before the page's address when reopening it (tests: their own profile).
+    pub args: Vec<String>,
+    /// Only these processes (tests); empty: every process of `exe`.
+    pub pids: Vec<u32>,
+}
+
 /// Sign Claude in Chrome out and in again with claude.ai's current session, approving the consent
 /// only when the page names `email`. Its options page must be open. When claude.ai turns out to be
 /// signed out, `on_stage("sign_in")` is called and the user has `LOGIN_SECS` to sign in there;
@@ -254,34 +323,97 @@ fn with_flag(line: &str, app_id: &str) -> String {
 pub fn resign_cic(
     email: &str,
     launcher: Option<&std::path::Path>,
+    on_stage: impl FnMut(&str),
+) -> Result<()> {
+    let browser = Browser {
+        exe: launcher.map(std::path::Path::to_path_buf),
+        ..Browser::default()
+    };
+    resign_with(&Pages::default(), &browser, email, LOGIN_SECS, on_stage)
+}
+
+/// `resign_cic` on given pages and browser (tests point them at fixture pages and their own
+/// browser).
+pub fn resign_with(
+    pages: &Pages,
+    browser: &Browser,
+    email: &str,
+    login_secs: u64,
     mut on_stage: impl FnMut(&str),
 ) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        let login = LOGIN_SECS.to_string();
+        let login = login_secs.to_string();
+        let mut env = vec![
+            ("BASCULE_A11Y_OPTIONS", pages.options.clone()),
+            ("BASCULE_A11Y_CLAUDE", pages.claude.clone()),
+        ];
+        if let Some(exe) = &browser.exe {
+            env.push(("BASCULE_BROWSER", exe.display().to_string()));
+        }
+        if !browser.args.is_empty() {
+            env.push(("BASCULE_BROWSER_ARGS", browser.args.join("\n")));
+        }
+        if !browser.pids.is_empty() {
+            let pids: Vec<String> = browser.pids.iter().map(u32::to_string).collect();
+            env.push(("BASCULE_A11Y_PIDS", pids.join(",")));
+        }
         let v = run(
             &["resign", email, &login],
-            launcher,
+            &env,
             std::time::Duration::from_secs(150),
             |stage| {
                 on_stage(stage);
-                (stage == "sign_in").then(|| std::time::Duration::from_secs(LOGIN_SECS + 90))
+                (stage == "sign_in").then(|| std::time::Duration::from_secs(login_secs + 90))
             },
         )?;
         if v["ok"].as_bool() == Some(true) {
             return Ok(());
         }
-        bail!(
+        anyhow::bail!(
             "{}",
             v["error"]
                 .as_str()
                 .unwrap_or("Claude in Chrome was not moved")
         );
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(windows, target_os = "macos"))]
     {
-        let _ = (email, launcher, &mut on_stage);
-        bail!("only on Linux for now")
+        #[cfg(target_os = "macos")]
+        if !mac::trusted() {
+            anyhow::bail!("Claude Bascule is not allowed to use the accessibility (System Settings, Privacy & Security, Accessibility)");
+        }
+        #[cfg(windows)]
+        let mut desktop = win::Uia::new(browser)?;
+        #[cfg(target_os = "macos")]
+        let mut desktop = mac::Ax::new(browser);
+        let mut open = || open_page(browser, &pages.options);
+        let r = flow::Flow {
+            d: &mut desktop,
+            pages,
+            open_options: &mut open,
+            on_stage: &mut on_stage,
+        }
+        .resign(email, login_secs as f64);
+        r.map_err(|e| anyhow::anyhow!(e))
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    {
+        let _ = (pages, browser, email, login_secs, &mut on_stage);
+        anyhow::bail!("not on this system")
+    }
+}
+
+/// Open a page in a new tab of the running browser.
+#[cfg(any(windows, target_os = "macos"))]
+fn open_page(browser: &Browser, url: &str) -> bool {
+    match &browser.exe {
+        Some(exe) => {
+            let mut c = std::process::Command::new(exe);
+            c.args(&browser.args).arg(url);
+            crate::platform::detach(&mut c).spawn().is_ok()
+        }
+        None => crate::platform::open_in_browser("chrome", url).is_ok(),
     }
 }
 

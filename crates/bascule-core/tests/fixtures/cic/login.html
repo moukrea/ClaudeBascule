@@ -1,0 +1,33 @@
+<!doctype html>
+<!--
+  Test fixture: stands in for claude.ai's sign-in page, shown instead of the consent page when the
+  browser is signed out of claude.ai. The test signs the "user" in; the page then goes on to the
+  address it was given, as claude.ai does.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Claude</title>
+<style>
+  body { margin: 0; font: 15px system-ui, sans-serif; display: grid; place-items: center; min-height: 100vh; background: #faf9f5; }
+  form { width: 360px; display: grid; gap: 12px; }
+  input, button { font: inherit; padding: 10px; border-radius: 8px; border: 1px solid #ccc; }
+</style>
+</head>
+<body>
+<form onsubmit="return false">
+  <h1>Log in or sign up</h1>
+  <label>Email <input type="email" autocomplete="off"></label>
+  <button>Continue with email</button>
+</form>
+<script>
+const back = new URLSearchParams(location.search).get("returnTo") || "/";
+setInterval(async () => {
+  try {
+    const st = await (await fetch("/state", { cache: "no-store" })).json();
+    if (st.claude) location.href = back;
+  } catch (e) {}
+}, 700);
+</script>
+</body>
+</html>

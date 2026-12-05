@@ -223,20 +223,61 @@ methods only (`web.hello`, `web.next`, `web.capture`, `web.result`, `web.cic_don
 popup's `popup.*`: `control::browser_may`). No Flatpak permission is changed. The browser Claude Bascule works with is the setting `browser`
 (`chrome`, `chrome-flatpak`...; Chrome first when empty).
 
-### Moving Claude in Chrome without the user (Linux)
+### Moving Claude in Chrome without the user
 
-With Chrome started with `--force-renderer-accessibility` (Claude Bascule adds it to the browsers'
-launchers), the service drives Claude in Chrome through the desktop's accessibility bus, like a
-screen reader (`a11y_linux.py`, plain D-Bus calls through Gio; it reads only the pages shown,
-found by their `URI` document attribute):
+The service presses Claude in Chrome's buttons through the system's accessibility, like a screen
+reader. No Chrome security prompt is involved:
 
 1. The Connector puts claude.ai on the target account (or signs it out, its session saved first,
    when none is saved for the target); the service opens Claude in Chrome's options page and
    waits until claude.ai is on that account (or signed out).
-2. The helper presses **Log out**, then **Log in**, which opens claude.ai's consent page.
-3. It presses **Authorize** only when that page names the target's email. When claude.ai turns out
+2. It signs Claude in Chrome out: its **Log out** button (up to Claude in Chrome 1.0.109), or,
+   from 1.0.110 on, the **Log out** item of the account menu that ends the options page's sidebar
+   (a `button` with `aria-haspopup="menu"`; its menu exists only while open). The menu opens on
+   mousedown and the extension cancels the close that the following click would cause when that
+   click comes from no pointer (`detail` 0, within 500 ms), so a screen reader's press, which
+   sends both, leaves it open.
+3. It presses **Log in**, which opens claude.ai's consent page in a tab
+   (`claude.ai/oauth/authorize?client_id=dae2cad8-…`).
+4. It presses **Authorize** only when that page names the target's email. When claude.ai turns out
    to be signed out, its sign-in page shows instead: the service notifies the user, who has ten
-   minutes to sign in there; the helper then presses **Log in** again if needed and approves.
+   minutes to sign in there; **Log in** is pressed again if needed, then the consent is approved.
+
+The pages are found by their address (the document's `URI` attribute on Linux, the document's
+value in UI Automation, `AXURL` on macOS); only the browser's windows are walked, down to the
+pages they show (never into the tab strip), and only the two pages concerned are read. The
+buttons' names are Claude in Chrome's and claude.ai's in all their languages (`cdp.rs`).
+
+- **Linux** (`a11y_linux.py`, plain D-Bus calls through Gio; libatspi would load a whole
+  browser's tree first): Chrome must run with `--force-renderer-accessibility`, which **Prepare
+  Chrome** adds to the browsers' launchers, then one restart of Chrome. A button is pressed with
+  its first action, Chrome's default one (a click); the list of actions is never asked for, since
+  Ubuntu 22.04's AT-SPI bridge aborts Chrome when one of them has no name.
+- **Windows** (`a11y_win.rs`, UI Automation through the `windows` crate): nothing to prepare.
+  Chrome builds its pages' tree when a UI Automation client asks for it, and gives a page's
+  address as its document's value. A button is invoked; a button that opens a menu has no Invoke
+  pattern and its default action does nothing, so it is expanded (Chrome then clicks it), with the
+  other ways in turn until it reports its menu open. No window is brought forward.
+- **macOS** (`a11y_mac.rs`, the Accessibility API): Claude Bascule's service needs the
+  Accessibility permission, which only the user grants (`AXIsProcessTrustedWithOptions` shows
+  macOS's prompt; Settings → Browser shows its state). For a move, the service sets
+  `AXEnhancedUserInterface` (what VoiceOver sets) on the browser's application element, which
+  makes Chrome build its pages' tree without a launcher flag; AppKit answers that the attribute is
+  not implemented, but Chrome acts on it. `AXManualAccessibility` (Electron's) is tried first;
+  Chrome answers that it does not support it. A browser that has just started does not answer
+  yet and is asked again at each walk. The attribute is set back when the move ends, unless it
+  was already on. Buttons are pressed with `AXPress`.
+
+Windows and macOS share `a11y_flow.rs`, the same steps and deadlines as the Linux helper.
+`crates/bascule-core/tests/fixtures/cic` holds pages that stand in for Claude in Chrome's options
+page (the 1.0.110 layout, with its account menu's behaviour) and claude.ai's consent and sign-in
+pages; `tests/cic_e2e.rs` drives them in a real Chrome with a throwaway profile, in English,
+French and Japanese, signed in, signed out, with claude.ai on another account (never approved)
+and with claude.ai signed out until the "user" signs in. The CI job "Claude in Chrome move" runs
+it on ubuntu-22.04, windows-latest and macos-latest: GitHub's macOS runners already allow the
+runner's shell in Privacy & Security → Accessibility, so the test program, started from it, is
+allowed too. `BASCULE_A11Y_DEBUG=1` traces what each platform sees and presses, and what the
+fixture page receives.
 
 Whenever claude.ai is signed in with Claude Code's account while Claude in Chrome is on another
 one (a move that failed, a service restarted midway), the move is made again: at once after a new

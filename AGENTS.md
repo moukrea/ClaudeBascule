@@ -22,6 +22,9 @@
   permissions.
 - **The accessibility helper (`a11y_linux.py`) makes plain D-Bus calls** and walks only the pages
   it needs. libatspi loads a whole application's tree first and hangs on a browser with many tabs.
+  On Windows and macOS (`a11y_win.rs`, `a11y_mac.rs`) too, only the browser's windows are walked,
+  down to the pages they show, never into the tab strip. Never change a macOS privacy setting:
+  only the user grants the Accessibility permission.
 - **Artifacts are published by Claude Code, never by Claude Bascule** (`artifacts.rs`): a headless
   `claude -p` with `CLAUDE_CODE_ARTIFACT=1` and only Read and Artifact allowed. Never call an
   artifact API or the claude.ai connectors with an account's token.

@@ -102,3 +102,71 @@ jobs:
           set -e
           # Still running when the timeout stops it (124): it started.
           if [ "$code" -ne 124 ]; then echo "::error::bascule-app exited with $code instead of running"; exit 1; fi
+
+  cic:
+    # The unattended Claude in Chrome move, end to end: a real Chrome (throwaway profile) shows
+    # fixture pages that stand in for Claude in Chrome's options and claude.ai's consent, and the
+    # service's accessibility code drives them (crates/bascule-core/tests/cic_e2e.rs).
+    name: Claude in Chrome move (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cic-${{ hashFiles('Cargo.lock') }}
+      - name: Linux accessibility bus
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb at-spi2-core python3-gi dbus-x11 libatk-bridge2.0-0
+      - name: macOS accessibility permission (what the runner has)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          sw_vers
+          csrutil status || true
+          sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" \
+            "select client, client_type, auth_value from access where service = 'kTCCServiceAccessibility'" || true
+      - name: Build
+        shell: bash
+        run: cargo test -p bascule-core --test cic_e2e --no-run
+      - name: Run (Linux)
+        if: runner.os == 'Linux'
+        env:
+          BASCULE_A11Y_DEBUG: "1"
+        # As on a desktop, the accessibility bus and its registry run before Chrome starts.
+        run: |
+          dbus-run-session -- bash -c '
+            /usr/libexec/at-spi-bus-launcher --launch-immediately &
+            sleep 1
+            /usr/libexec/at-spi2-registryd &
+            sleep 1
+            xvfb-run -a -s "-screen 0 1280x900x24" \
+              cargo test -p bascule-core --test cic_e2e -- --ignored --nocapture --test-threads=1'
+
+      - name: Run
+        if: runner.os != 'Linux'
+        shell: bash
+        env:
+          BASCULE_A11Y_DEBUG: "1"
+        run: cargo test -p bascule-core --test cic_e2e -- --ignored --nocapture --test-threads=1
+      - name: Keep the Windows test program
+        if: runner.os == 'Windows' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cic-e2e-windows
+          path: target/debug/**/cic_e2e-*.exe
+          retention-days: 3

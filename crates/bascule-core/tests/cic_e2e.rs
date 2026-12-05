@@ -1,0 +1,425 @@
+//! End-to-end test of the unattended Claude in Chrome move through the system's accessibility:
+//! a real Chrome, started with a throwaway profile, shows fixture pages that stand in for Claude
+//! in Chrome's options page and claude.ai's consent and sign-in pages (`tests/fixtures/cic`),
+//! served here; `a11y::resign_with` drives them like it drives the real ones.
+//!
+//! Needs Chrome and a desktop session, so it is ignored by default:
+//!   cargo test -p bascule-core --test cic_e2e -- --ignored --nocapture --test-threads=1
+//! `BASCULE_TEST_CHROME` points at another Chrome program. Linux needs the session's
+//! accessibility bus (at-spi) and python3 with GLib bindings; macOS needs the Accessibility
+//! permission for the test program (the test says so and stops when it is missing).
+
+use bascule_core::a11y::{resign_with, Browser, Pages};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const OPTIONS: &str = include_str!("fixtures/cic/options.html");
+const AUTHORIZE: &str = include_str!("fixtures/cic/authorize.html");
+const LOGIN: &str = include_str!("fixtures/cic/login.html");
+
+/// What the fixture pages share: Claude in Chrome's account and claude.ai's, in this "browser".
+#[derive(Default, Debug)]
+struct State {
+    cic: Option<String>,
+    claude: Option<String>,
+    approved: Vec<String>,
+    logouts: u32,
+}
+
+struct Server {
+    port: u16,
+    state: Arc<Mutex<State>>,
+}
+
+fn respond(mut s: TcpStream, status: &str, kind: &str, extra: &str, body: &str) {
+    let _ = write!(
+        s,
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{extra}\r\n{body}",
+        body.len()
+    );
+}
+
+fn serve(s: TcpStream, state: &Mutex<State>) {
+    let mut r = BufReader::new(s.try_clone().unwrap());
+    let mut line = String::new();
+    if r.read_line(&mut line).is_err() {
+        return;
+    }
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let mut len = 0usize;
+    loop {
+        let mut h = String::new();
+        if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+            break;
+        }
+        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = v.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0u8; len];
+    let _ = r.read_exact(&mut body);
+    let path = target.split('?').next().unwrap_or("/");
+    let html = "text/html; charset=utf-8";
+    match (method.as_str(), path) {
+        ("GET", "/options.html") => respond(s, "200 OK", html, "", OPTIONS),
+        ("POST", "/event") => {
+            // What the page saw (its events), traced with BASCULE_A11Y_DEBUG.
+            if debug() {
+                println!("page: {}", String::from_utf8_lossy(&body));
+            }
+            respond(s, "204 No Content", "text/plain", "", "")
+        }
+        ("GET", "/oauth/authorize") => {
+            if state.lock().unwrap().claude.is_some() {
+                respond(s, "200 OK", html, "", AUTHORIZE)
+            } else {
+                // Signed out of claude.ai: its sign-in page, then back here.
+                let back: String = target
+                    .bytes()
+                    .map(|b| match b {
+                        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                            (b as char).to_string()
+                        }
+                        _ => format!("%{b:02X}"),
+                    })
+                    .collect();
+                respond(
+                    s,
+                    "302 Found",
+                    html,
+                    &format!("Location: /login?returnTo={back}\r\n"),
+                    "",
+                )
+            }
+        }
+        ("GET", "/login") => respond(s, "200 OK", html, "", LOGIN),
+        ("GET", "/state") => {
+            let st = state.lock().unwrap();
+            let v = serde_json::json!({"cic": st.cic, "claude": st.claude});
+            respond(s, "200 OK", "application/json", "", &v.to_string())
+        }
+        ("POST", "/cic/logout") => {
+            let mut st = state.lock().unwrap();
+            st.cic = None;
+            st.logouts += 1;
+            respond(s, "200 OK", "application/json", "", "{}")
+        }
+        ("POST", "/oauth/approve") => {
+            let mut st = state.lock().unwrap();
+            let who = st.claude.clone();
+            st.approved.extend(who.clone());
+            st.cic = who;
+            respond(s, "200 OK", "application/json", "", "{}")
+        }
+        ("GET", "/oauth/callback") => respond(
+            s,
+            "200 OK",
+            html,
+            "",
+            "<!doctype html><title>Claude</title><p>Signed in. You can close this tab.</p>",
+        ),
+        _ => respond(s, "404 Not Found", "text/plain", "", "not found"),
+    }
+}
+
+impl Server {
+    fn start(state: State) -> Server {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new(state));
+        let st = state.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let st = st.clone();
+                std::thread::spawn(move || serve(s, &st));
+            }
+        });
+        Server { port, state }
+    }
+
+    fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+fn debug() -> bool {
+    std::env::var_os("BASCULE_A11Y_DEBUG").is_some()
+}
+
+fn chrome_program() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("BASCULE_TEST_CHROME") {
+        return Some(PathBuf::from(p));
+    }
+    let candidates: Vec<PathBuf> = if cfg!(windows) {
+        ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .map(|d| PathBuf::from(d).join(r"Google\Chrome\Application\chrome.exe"))
+            .collect()
+    } else if cfg!(target_os = "macos") {
+        vec![PathBuf::from(
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        )]
+    } else {
+        [
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+        ]
+        .iter()
+        .flat_map(|n| {
+            std::env::var_os("PATH")
+                .map(|p| {
+                    std::env::split_paths(&p)
+                        .map(|d| d.join(n))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+        .collect()
+    };
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// A Chrome of its own (throwaway profile), stopped and removed on drop.
+struct Chrome {
+    child: Child,
+    profile: PathBuf,
+    browser: Browser,
+}
+
+impl Chrome {
+    fn start(url: &str) -> Chrome {
+        let exe = chrome_program().expect("Chrome not found (set BASCULE_TEST_CHROME)");
+        let profile = std::env::temp_dir().join(format!(
+            "bascule-cic-e2e-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&profile).unwrap();
+        let mut args = vec![format!("--user-data-dir={}", profile.display())];
+        let mut cmd = Command::new(&exe);
+        cmd.args(&args).args([
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-default-apps",
+            "--disable-sync",
+            // The extension opens claude.ai's page with the tabs API, which no pop-up blocker
+            // stops; the fixture opens it with window.open.
+            "--disable-popup-blocking",
+            "--window-size=1100,800",
+        ]);
+        if cfg!(target_os = "macos") {
+            cmd.arg("--use-mock-keychain");
+        }
+        if cfg!(target_os = "linux") {
+            // What "Prepare Chrome" gives the browser's launcher.
+            cmd.arg("--force-renderer-accessibility")
+                .arg("--password-store=basic")
+                .env("ACCESSIBILITY_ENABLED", "1");
+        }
+        let child = cmd
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(if debug() {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
+            .spawn()
+            .expect("start Chrome");
+        // Reopening a page goes to this same browser (its profile).
+        args.truncate(1);
+        let browser = Browser {
+            exe: Some(exe),
+            args,
+            pids: vec![child.id()],
+        };
+        std::thread::sleep(Duration::from_secs(4));
+        Chrome {
+            child,
+            profile,
+            browser,
+        }
+    }
+}
+
+impl Drop for Chrome {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // Its helper processes leave with it; the profile can then go.
+        for _ in 0..10 {
+            if std::fs::remove_dir_all(&self.profile).is_ok() || !self.profile.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
+struct Outcome {
+    result: anyhow::Result<()>,
+    stages: Vec<String>,
+    state: State,
+    secs: f64,
+}
+
+/// One move: Claude in Chrome on `cic`, claude.ai on `claude`, moving to `target`. With
+/// `signs_in`, the "user" signs claude.ai in with it once asked.
+fn run(
+    lang: &str,
+    cic: Option<&str>,
+    claude: Option<&str>,
+    target: &str,
+    signs_in: Option<&str>,
+) -> Outcome {
+    let server = Server::start(State {
+        cic: cic.map(str::to_string),
+        claude: claude.map(str::to_string),
+        ..State::default()
+    });
+    let pages = Pages {
+        options: format!("{}/options.html", server.origin()),
+        claude: server.origin(),
+    };
+    let chrome = Chrome::start(&format!("{}?lang={lang}", pages.options));
+    let mut stages = vec![];
+    let state = server.state.clone();
+    let signs_in = signs_in.map(str::to_string);
+    let started = std::time::Instant::now();
+    let result = resign_with(&pages, &chrome.browser, target, 60, |stage| {
+        println!("stage: {stage}");
+        stages.push(stage.to_string());
+        if stage == "sign_in" {
+            if let Some(who) = signs_in.clone() {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(3));
+                    state.lock().unwrap().claude = Some(who);
+                });
+            }
+        }
+    });
+    let secs = started.elapsed().as_secs_f64();
+    drop(chrome);
+    let state = std::mem::take(&mut *server.state.lock().unwrap());
+    println!("result: {result:?} in {secs:.1}s, stages {stages:?}, state {state:?}");
+    Outcome {
+        result,
+        stages,
+        state,
+        secs,
+    }
+}
+
+/// macOS: the test program needs the Accessibility permission, which a CI runner may not give.
+fn allowed() -> bool {
+    let st = bascule_core::a11y::state();
+    println!("accessibility state: {st}");
+    if st == "permission" {
+        println!("::warning::This program is not allowed to use the macOS accessibility (System Settings > Privacy & Security > Accessibility): the end-to-end moves were not run.");
+        return false;
+    }
+    true
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn moves_through_the_account_menu() {
+    if !allowed() {
+        return;
+    }
+    let o = run(
+        "en",
+        Some("alice@example.com"),
+        Some("bob@example.com"),
+        "bob@example.com",
+        None,
+    );
+    o.result.unwrap();
+    assert!(o.stages.is_empty());
+    assert_eq!(o.state.logouts, 1);
+    assert_eq!(o.state.approved, vec!["bob@example.com"]);
+    assert_eq!(o.state.cic.as_deref(), Some("bob@example.com"));
+    // Fast enough with nothing to wait for.
+    assert!(o.secs < 60.0, "took {:.1}s", o.secs);
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn moves_in_other_languages() {
+    if !allowed() {
+        return;
+    }
+    for lang in ["fr", "ja"] {
+        let o = run(
+            lang,
+            Some("alice@example.com"),
+            Some("bob@example.com"),
+            "bob@example.com",
+            None,
+        );
+        o.result.unwrap();
+        assert_eq!(o.state.approved, vec!["bob@example.com"], "{lang}");
+    }
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn signs_in_when_signed_out() {
+    if !allowed() {
+        return;
+    }
+    let o = run("en", None, Some("bob@example.com"), "bob@example.com", None);
+    o.result.unwrap();
+    assert_eq!(o.state.logouts, 0);
+    assert_eq!(o.state.cic.as_deref(), Some("bob@example.com"));
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn never_approves_another_account() {
+    if !allowed() {
+        return;
+    }
+    let o = run(
+        "en",
+        Some("alice@example.com"),
+        Some("carol@example.com"),
+        "bob@example.com",
+        None,
+    );
+    let e = o.result.unwrap_err().to_string();
+    assert!(e.contains("not signed in with bob@example.com"), "{e}");
+    assert!(o.state.approved.is_empty());
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn waits_for_the_user_to_sign_in_to_claude_ai() {
+    if !allowed() {
+        return;
+    }
+    let o = run(
+        "en",
+        Some("alice@example.com"),
+        None,
+        "bob@example.com",
+        Some("bob@example.com"),
+    );
+    o.result.unwrap();
+    assert_eq!(o.stages, vec!["sign_in", "approving"]);
+    assert_eq!(o.state.approved, vec!["bob@example.com"]);
+}

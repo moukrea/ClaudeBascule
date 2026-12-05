@@ -1,0 +1,149 @@
+<!doctype html>
+<!--
+  Test fixture: stands in for Claude in Chrome's options page (as of its version 1.0.110) in the
+  accessibility end-to-end test. Written for Claude Bascule; no code of the extension is used.
+  What matters for the test is the accessibility tree:
+  - signed in: a sidebar with the settings' navigation, then the account button
+    (aria-haspopup="menu"); its menu holds the account's email and a "Log out" menu item, and
+    exists only while the menu is open. The settings that follow hold another menu button.
+  - signed out: a "Log in" heading and a "Log in" button, which opens claude.ai's consent page in
+    a new tab.
+  The account button opens its menu on mousedown and ignores the click that follows within 500 ms
+  when it comes from no pointer (detail 0), as the extension's menu does.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Claude Options</title>
+<style>
+  body { margin: 0; font: 15px system-ui, sans-serif; color: #29261b; background: #faf9f5; }
+  .shell { display: flex; min-height: 100vh; }
+  .side { width: 256px; display: flex; flex-direction: column; border-right: 1px solid #ddd; }
+  .side header { padding: 24px; }
+  .side h1 { font-size: 18px; margin: 0; }
+  nav ul { list-style: none; margin: 0; padding: 0 16px; }
+  nav button, .account, .row button { font: inherit; background: none; border: 0; padding: 8px; text-align: start; width: 100%; cursor: pointer; }
+  .foot { margin-top: auto; border-top: 1px solid #ddd; padding: 8px 16px; position: relative; }
+  .account { display: flex; gap: 8px; align-items: center; }
+  .avatar { width: 24px; height: 24px; border-radius: 50%; background: #c96442; color: #fff; display: grid; place-items: center; font-size: 12px; }
+  .who small { display: block; color: #6b6a63; }
+  [role=menu] { position: absolute; bottom: 56px; left: 16px; width: 272px; background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 4px; box-shadow: 0 4px 16px #0002; }
+  [role=menu] .head { padding: 8px; color: #6b6a63; word-break: break-word; }
+  [role=menuitem], [role=menuitemradio] { padding: 8px; border-radius: 6px; cursor: pointer; }
+  [role=menuitem]:hover { background: #f0eee6; }
+  [role=separator] { border-top: 1px solid #eee; margin: 4px 0; }
+  main { flex: 1; padding: 32px; }
+  .row { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #eee; padding: 8px 0; position: relative; }
+  .row button { width: auto; }
+  .signedout { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  .signedout h2 { font-size: 28px; margin: 20px 0 0; }
+  .primary { margin-top: 20px; font: inherit; padding: 10px 24px; border: 0; border-radius: 8px; background: #c96442; color: #fff; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+const LANG = new URLSearchParams(location.search).get("lang") || "en";
+const T = {
+  en: { settings: "Claude in Chrome settings", permissions: "Permissions", shortcuts: "Shortcuts", options: "Options", personal: "Personal", logout: "Log out", login: "Log in", more: "More actions", forget: "Forget this site", available: "Claude in Chrome is available to all paid plan subscribers" },
+  fr: { settings: "Paramètres de Claude in Chrome", permissions: "Autorisations", shortcuts: "Raccourcis", options: "Options", personal: "Personnel", logout: "Se déconnecter", login: "Se connecter", more: "Plus d'actions", forget: "Oublier ce site", available: "Claude in Chrome est disponible pour tous les abonnés payants" },
+  ja: { settings: "Claude in Chrome の設定", permissions: "権限", shortcuts: "ショートカット", options: "オプション", personal: "個人用", logout: "ログアウト", login: "ログイン", more: "その他の操作", forget: "このサイトを削除", available: "Claude in Chrome はすべての有料プランで利用できます" },
+}[LANG];
+const root = document.getElementById("root");
+let shown = undefined;
+
+function h(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v);
+  }
+  for (const k of kids) e.append(k);
+  return e;
+}
+
+// A menu button as the extension's: opens on mousedown; the click that follows from no pointer
+// (screen readers, keyboard) within 500 ms does not close it again.
+function menuButton(button, menu, place) {
+  let open = false, openedAt = -Infinity, pointer = false;
+  const set = (v, t) => {
+    open = v; button.setAttribute("aria-expanded", String(v));
+    if (v) { openedAt = t; place.append(menu); } else menu.remove();
+  };
+  // The test traces what the page saw.
+  const trace = (e) => fetch("/event", { method: "POST", body: `${button.textContent.trim()}: ${e.type} button ${e.button} detail ${e.detail} at ${Math.round(e.timeStamp)} (open ${open}, since ${Math.round(e.timeStamp - openedAt)})` }).catch(() => {});
+  for (const t of ["pointerdown", "mousedown", "mouseup", "click", "focus", "blur"]) button.addEventListener(t, trace, true);
+  button.addEventListener("pointerdown", () => { pointer = true; });
+  button.addEventListener("mousedown", (e) => { if (e.button === 0) set(!open, e.timeStamp); });
+  button.addEventListener("click", (e) => {
+    if (pointer) { pointer = false; return; }
+    if (open && e.detail === 0 && e.timeStamp - openedAt < 500) return;
+    set(!open, e.timeStamp);
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && open) set(false, e.timeStamp); });
+}
+
+function signedIn(st) {
+  const name = st.cic.split("@")[0].replace(/^./, (c) => c.toUpperCase()) + " Example";
+  const account = h("button", { class: "account", "aria-haspopup": "menu", "aria-expanded": "false", id: "account" },
+    h("span", { class: "avatar", "aria-hidden": "true" }, name[0]),
+    h("span", { class: "who" }, name, h("small", {}, T.personal)),
+    h("span", { "aria-hidden": "true" }, "▾"));
+  const menu = h("div", { role: "menu", "aria-labelledby": "account" },
+    h("div", { class: "head" }, st.cic),
+    h("div", { role: "menuitemradio", "aria-checked": "true", tabindex: "-1" }, T.personal),
+    h("div", { role: "separator" }),
+    h("div", { role: "menuitem", tabindex: "-1", onclick: async () => {
+      await fetch("/cic/logout", { method: "POST" });
+      location.reload();
+    } }, T.logout));
+  const foot = h("div", { class: "foot" }, account);
+  menuButton(account, menu, foot);
+  const more = h("button", { "aria-haspopup": "menu", "aria-expanded": "false" }, "⋯ " + T.more);
+  const moreRow = h("div", { class: "row" }, h("span", {}, "claude.ai"), more);
+  menuButton(more, h("div", { role: "menu" }, h("div", { role: "menuitem", tabindex: "-1" }, T.forget)), moreRow);
+  return h("div", { class: "shell" },
+    h("div", { class: "side" },
+      h("header", {}, h("h1", {}, T.settings)),
+      h("nav", {}, h("ul", {},
+        h("li", {}, h("button", {}, T.permissions)),
+        h("li", {}, h("button", {}, T.shortcuts)),
+        h("li", {}, h("button", {}, T.options)))),
+      foot),
+    h("main", {}, h("h2", {}, T.permissions), moreRow));
+}
+
+function signedOut() {
+  return h("main", { class: "signedout" },
+    h("img", { alt: "Login", width: "96", height: "96", src: "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><circle cx="48" cy="48" r="40" fill="#c96442"/></svg>') }),
+    h("h2", {}, T.login),
+    h("p", {}, T.available),
+    h("button", { class: "primary", onclick: () => {
+      // The extension opens claude.ai's consent page in a new tab.
+      const q = new URLSearchParams({
+        client_id: "dae2cad8-15c5-43d2-9046-fcaecc135fa4", response_type: "code",
+        scope: "user:profile user:inference user:chat",
+        redirect_uri: "chrome-extension://fcoeoabgfenejglbffodgkkbkcdhcgfn/oauth_callback.html",
+        state: Math.random().toString(36).slice(2), code_challenge: "fixture", code_challenge_method: "S256", lang: LANG,
+      });
+      window.open("/oauth/authorize?" + q, "_blank");
+    } }, T.login));
+}
+
+async function refresh() {
+  try {
+    const st = await (await fetch("/state", { cache: "no-store" })).json();
+    // The page changes when the account does (the extension reloads it after a sign-in).
+    if (st.cic !== shown) {
+      shown = st.cic;
+      root.replaceChildren(st.cic ? signedIn(st) : signedOut());
+    }
+  } catch (e) {}
+}
+refresh();
+setInterval(refresh, 700);
+const seen = () => fetch("/event", { method: "POST", body: `page ${document.visibilityState}, focus ${document.hasFocus()}` }).catch(() => {});
+seen();
+document.addEventListener("visibilitychange", seen);
+</script>
+</body>
+</html>
