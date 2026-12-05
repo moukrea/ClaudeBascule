@@ -283,10 +283,37 @@ fn spawn_keeper() {
 }
 
 pub struct Cdp {
-    stream: crate::platform::Stream,
-    reader: std::io::BufReader<crate::platform::Stream>,
-    key: Option<String>,
+    link: Link,
     next: u64,
+}
+
+/// How requests reach the browser: through the keeper, or straight to a browser of its own (tests).
+enum Link {
+    Keeper {
+        stream: crate::platform::Stream,
+        reader: std::io::BufReader<crate::platform::Stream>,
+        key: Option<String>,
+    },
+    Direct(Box<std::sync::Mutex<(WebSocket<TcpStream>, u64)>>),
+}
+
+/// Where a scripted search looks: a button, a menu item, or the `n`th button that opens a menu.
+#[derive(Clone, Copy)]
+enum Pick {
+    Button,
+    MenuItem,
+    MenuButton(usize),
+}
+
+impl Pick {
+    /// A JavaScript expression for the element (`L` holds the labels), or `undefined`.
+    fn js(self) -> String {
+        match self {
+            Pick::Button => "[...document.querySelectorAll('button')].find(b => L.includes(b.innerText.trim()) && !b.disabled)".into(),
+            Pick::MenuItem => "[...document.querySelectorAll('[role=menuitem]')].find(b => L.includes(b.innerText.trim()))".into(),
+            Pick::MenuButton(n) => format!("[...document.querySelectorAll('button[aria-haspopup=menu],button[aria-haspopup=true]')].filter(b => !b.disabled)[{n}]"),
+        }
+    }
 }
 
 impl Cdp {
@@ -302,9 +329,11 @@ impl Cdp {
                 let stream = ep.stream;
                 stream.set_read_timeout(Some(Duration::from_secs(90)))?;
                 let mut c = Cdp {
-                    reader: std::io::BufReader::new(stream.try_clone()?),
-                    stream,
-                    key: ep.key,
+                    link: Link::Keeper {
+                        reader: std::io::BufReader::new(stream.try_clone()?),
+                        stream,
+                        key: ep.key,
+                    },
                     next: 0,
                 };
                 if c.call("Browser.getVersion", json!({}), None).is_ok() {
@@ -331,13 +360,31 @@ impl Cdp {
             .set_read_timeout(Some(Duration::from_secs(90)))
             .ok()?;
         let mut c = Cdp {
-            reader: std::io::BufReader::new(stream.try_clone().ok()?),
-            stream,
-            key: ep.key,
+            link: Link::Keeper {
+                reader: std::io::BufReader::new(stream.try_clone().ok()?),
+                stream,
+                key: ep.key,
+            },
             next: 0,
         };
         c.call("Browser.getVersion", json!({}), None).ok()?;
         Some(c)
+    }
+
+    /// Straight to a browser's DevTools endpoint, without the keeper: for a browser of its own,
+    /// as tests start (`--remote-debugging-port`), which asks nobody.
+    pub fn direct(port: u16, path: &str) -> Result<Cdp> {
+        let stream = TcpStream::connect(("127.0.0.1", port)).context("connect to Chrome")?;
+        let (ws, _) = tungstenite::client(format!("ws://127.0.0.1:{port}{path}"), stream)
+            .map_err(|e| anyhow::anyhow!("Chrome refused the connection: {e}"))?;
+        ws.get_ref()
+            .set_read_timeout(Some(Duration::from_secs(60)))?;
+        let mut c = Cdp {
+            link: Link::Direct(Box::new(std::sync::Mutex::new((ws, 0)))),
+            next: 0,
+        };
+        c.call("Browser.getVersion", json!({}), None)?;
+        Ok(c)
     }
 
     pub fn connect() -> Result<Cdp> {
@@ -352,11 +399,19 @@ impl Cdp {
         if let Some(s) = session {
             msg["sessionId"] = json!(s);
         }
-        let msg = crate::platform::keyed(msg, &self.key);
-        writeln!(self.stream, "{msg}")?;
+        let (stream, reader, key) = match &mut self.link {
+            Link::Direct(ws) => return relay(ws, msg),
+            Link::Keeper {
+                stream,
+                reader,
+                key,
+            } => (stream, reader, key),
+        };
+        let msg = crate::platform::keyed(msg, key);
+        writeln!(stream, "{msg}")?;
         loop {
             let mut line = String::new();
-            if self.reader.read_line(&mut line)? == 0 {
+            if reader.read_line(&mut line)? == 0 {
                 bail!("the connection to Chrome closed");
             }
             let v: Value = serde_json::from_str(line.trim_end())?;
@@ -420,8 +475,9 @@ impl Cdp {
     /// A scripted click (enough for Claude in Chrome's own buttons, whatever the window state).
     fn js_click(&mut self, session: &str, labels: &[&str]) -> bool {
         let expr = format!(
-            "(() => {{ const L = {}; const b = [...document.querySelectorAll('button')].find(b => L.includes(b.innerText.trim()) && !b.disabled); if (!b) return false; b.click(); return true; }})()",
-            serde_json::to_string(labels).unwrap_or_default()
+            "(() => {{ const L = {}; const b = {}; if (!b) return false; b.click(); return true; }})()",
+            serde_json::to_string(labels).unwrap_or_default(),
+            Pick::Button.js()
         );
         self.eval(session, &expr)
             .ok()
@@ -447,12 +503,68 @@ impl Cdp {
 
     /// The centre of the first enabled button whose text is one of `labels`.
     fn find(&mut self, session: &str, labels: &[&str]) -> Option<(f64, f64)> {
+        self.locate(session, Pick::Button, labels)
+    }
+
+    /// The centre of the element `pick` finds (scrolled into view).
+    fn locate(&mut self, session: &str, pick: Pick, labels: &[&str]) -> Option<(f64, f64)> {
         let expr = format!(
-            "(() => {{ const L = {}; const b = [...document.querySelectorAll('button')].find(b => L.includes(b.innerText.trim()) && !b.disabled); if (!b) return null; b.scrollIntoView({{block:'center'}}); const r = b.getBoundingClientRect(); return r.width ? [r.x + r.width/2, r.y + r.height/2] : null; }})()",
-            serde_json::to_string(labels).unwrap_or_default()
+            "(() => {{ const L = {}; const b = {}; if (!b) return null; b.scrollIntoView({{block:'center'}}); const r = b.getBoundingClientRect(); return r.width ? [r.x + r.width/2, r.y + r.height/2] : null; }})()",
+            serde_json::to_string(labels).unwrap_or_default(),
+            pick.js()
         );
         let v = self.eval(session, &expr).ok()?;
         Some((v.get(0)?.as_f64()?, v.get(1)?.as_f64()?))
+    }
+
+    /// A real click at a point of the page, as a mouse gives it.
+    fn press_at(&mut self, session: &str, (x, y): (f64, f64)) -> Result<()> {
+        for t in ["mouseMoved", "mousePressed", "mouseReleased"] {
+            self.call(
+                "Input.dispatchMouseEvent",
+                json!({"type": t, "x": x, "y": y, "button": "left", "clickCount": 1}),
+                Some(session),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A scripted press: the events a mouse press gives the element (pointerdown, mousedown,
+    /// pointerup, mouseup, click), which also reach a page Chrome does not show (a window
+    /// covered by others), where real mouse events do not. Whether the element was there.
+    fn js_press(&mut self, session: &str, pick: Pick, labels: &[&str]) -> bool {
+        let expr = format!(
+            "(() => {{ const L = {}; const b = {}; if (!b) return false; b.focus(); \
+             const r = b.getBoundingClientRect(); \
+             const o = {{ bubbles: true, cancelable: true, composed: true, view: window, button: 0, \
+             clientX: r.x + r.width / 2, clientY: r.y + r.height / 2, pointerId: 1, pointerType: 'mouse', isPrimary: true }}; \
+             b.dispatchEvent(new PointerEvent('pointerdown', {{ ...o, buttons: 1 }})); \
+             b.dispatchEvent(new MouseEvent('mousedown', {{ ...o, buttons: 1, detail: 1 }})); \
+             b.dispatchEvent(new PointerEvent('pointerup', o)); \
+             b.dispatchEvent(new MouseEvent('mouseup', {{ ...o, detail: 1 }})); \
+             b.dispatchEvent(new MouseEvent('click', {{ ...o, detail: 1 }})); return true; }})()",
+            serde_json::to_string(labels).unwrap_or_default(),
+            pick.js()
+        );
+        self.eval(session, &expr)
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    /// The Escape key (closes an open menu): scripted, then a real one.
+    fn escape(&mut self, session: &str) {
+        let _ = self.eval(
+            session,
+            "(document.activeElement || document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }))",
+        );
+        for t in ["keyDown", "keyUp"] {
+            let _ = self.call(
+                "Input.dispatchKeyEvent",
+                json!({"type": t, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27}),
+                Some(session),
+            );
+        }
     }
 
     /// A real click (pages may ignore scripted ones) on a button, waiting for it to appear.
@@ -461,20 +573,59 @@ impl Cdp {
         while Instant::now() < end {
             if self.find(session, labels).is_some() {
                 std::thread::sleep(Duration::from_millis(400));
-                if let Some((x, y)) = self.find(session, labels) {
-                    for t in ["mouseMoved", "mousePressed", "mouseReleased"] {
-                        self.call(
-                            "Input.dispatchMouseEvent",
-                            json!({"type": t, "x": x, "y": y, "button": "left", "clickCount": 1}),
-                            Some(session),
-                        )?;
-                    }
+                if let Some(at) = self.find(session, labels) {
+                    self.press_at(session, at)?;
                     return Ok(true);
                 }
             }
             std::thread::sleep(Duration::from_millis(300));
         }
         Ok(false)
+    }
+
+    /// Open the page's menus in turn (up to three, in page order: Claude in Chrome's account
+    /// menu ends its sidebar) until one holds a Log out item. Whether one did; it stays open.
+    fn open_account_menu(&mut self, session: &str) -> Result<bool> {
+        let _ = self.call("Page.bringToFront", json!({}), Some(session));
+        let open = |c: &mut Self| c.locate(session, Pick::MenuItem, LOGOUT).is_some();
+        for n in 0..3 {
+            // A scripted press, then a real one (the page may ignore scripted events).
+            if !self.js_press(session, Pick::MenuButton(n), &[]) {
+                break;
+            }
+            if self.until(Duration::from_secs(3), open) {
+                return Ok(true);
+            }
+            self.escape(session);
+            if let Some(at) = self.locate(session, Pick::MenuButton(n), &[]) {
+                self.press_at(session, at)?;
+                if self.until(Duration::from_secs(3), open) {
+                    return Ok(true);
+                }
+                self.escape(session);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Signed in, Claude in Chrome shows its Log out button (up to 1.0.109) or its account menu
+    /// (1.0.110 and later); signed out, its Log in button.
+    fn signed_in(&mut self, session: &str) -> bool {
+        self.find(session, SIGNIN).is_none()
+            && (self.find(session, LOGOUT).is_some()
+                || self.locate(session, Pick::MenuButton(0), &[]).is_some())
+    }
+
+    /// Whether Claude in Chrome's options name `email` (lowercase): in the page, or, from 1.0.110
+    /// on, in its account menu, opened for this and closed again.
+    fn shows_account(&mut self, session: &str, email: &str) -> Result<bool> {
+        if self.find(session, LOGOUT).is_some() {
+            return Ok(self.text(session).to_lowercase().contains(email));
+        }
+        let open = self.open_account_menu(session)?;
+        let named = open && self.text(session).to_lowercase().contains(email);
+        self.escape(session);
+        Ok(named)
     }
 
     fn text(&mut self, session: &str) -> String {
@@ -590,14 +741,24 @@ impl Cdp {
     /// Sign Claude in Chrome out and in again with claude.ai's current session, approving the
     /// consent for `email` only. Returns when its options page shows that account.
     pub fn resign_claude_in_chrome(&mut self, email: &str) -> Result<()> {
-        let options = format!("chrome-extension://{CIC_ID}/options.html");
-        let (otid, osid) = self.open(&options)?;
+        self.resign_claude_in_chrome_at(&crate::a11y::Pages::default(), email)
+    }
+
+    /// The same, with Claude in Chrome's options page at `pages.options` (tests point it at a
+    /// fixture page).
+    pub fn resign_claude_in_chrome_at(
+        &mut self,
+        pages: &crate::a11y::Pages,
+        email: &str,
+    ) -> Result<()> {
+        let (otid, osid) = self.open(&pages.options)?;
         let result = (|| -> Result<()> {
             self.front(&otid);
             std::thread::sleep(Duration::from_millis(1500));
-            // The page shows either its sign-out or its sign-in button once loaded.
+            // The page shows its sign-out button or account menu, or its sign-in button, once
+            // loaded.
             if !self.until(Duration::from_secs(15), |c| {
-                c.find(&osid, LOGOUT).is_some() || c.find(&osid, SIGNIN).is_some()
+                c.signed_in(&osid) || c.find(&osid, SIGNIN).is_some()
             }) {
                 let shown = self.buttons(&osid);
                 bail!("Claude in Chrome's options did not load (its page shows {shown})");
@@ -609,6 +770,25 @@ impl Cdp {
                     let _ = self.call("Page.bringToFront", json!({}), Some(&osid));
                     self.click(&osid, LOGOUT, Duration::from_secs(5))?;
                     self.until(Duration::from_secs(8), |c| c.find(&osid, SIGNIN).is_some());
+                }
+            } else if self.find(&osid, SIGNIN).is_none() {
+                // From 1.0.110 on, Log out is an item of the account menu, pressed like its
+                // button: scripted, then for real.
+                let out = |c: &mut Self| c.find(&osid, SIGNIN).is_some();
+                for _ in 0..2 {
+                    if self.open_account_menu(&osid)? {
+                        std::thread::sleep(Duration::from_millis(300));
+                        self.js_press(&osid, Pick::MenuItem, LOGOUT);
+                        if self.until(Duration::from_secs(5), out) {
+                            break;
+                        }
+                        if let Some(at) = self.locate(&osid, Pick::MenuItem, LOGOUT) {
+                            self.press_at(&osid, at)?;
+                        }
+                    }
+                    if self.until(Duration::from_secs(8), out) {
+                        break;
+                    }
                 }
             }
             if !self.until(Duration::from_secs(10), |c| c.find(&osid, SIGNIN).is_some()) {
@@ -682,11 +862,8 @@ impl Cdp {
             self.call("Page.reload", json!({}), Some(&osid))?;
             std::thread::sleep(Duration::from_millis(800));
             let lower = email.to_lowercase();
-            self.until(Duration::from_secs(15), |c| {
-                c.find(&osid, LOGOUT).is_some() && c.text(&osid).to_lowercase().contains(&lower)
-            });
-            let text = self.text(&osid).to_lowercase();
-            if self.find(&osid, LOGOUT).is_none() || !text.contains(&email.to_lowercase()) {
+            self.until(Duration::from_secs(15), |c| c.signed_in(&osid));
+            if !self.signed_in(&osid) || !self.shows_account(&osid, &lower)? {
                 let shown = self.buttons(&osid);
                 bail!("Claude in Chrome does not show {email} after signing in (its page shows {shown})");
             }

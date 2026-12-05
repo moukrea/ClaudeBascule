@@ -112,7 +112,8 @@ def fake_state(lang, n, variant=""):
     """The service's `state` answer, made up. variant: "" (all in rotation), "hidden" (one account out of
     rotation, shown), "banner" (every account out, waiting for one), "cic" (a Claude in Chrome move),
     "offline" (the browser not reachable and the Claude Code mod to update: the top bar's longest labels),
-    "mod_absent" (Claude Code without the mod)."""
+    "mod_absent" (Claude Code without the mod), "a11y_<state>" (the unattended Claude in Chrome move's
+    readiness: ready, restart, permission)."""
     accts = [account(t) for t in ACCOUNTS[:n]]
     names = [a["name"] for a in accts]
     rotation = [x for x in names if x != "ops"] if variant == "hidden" and "ops" in names else []
@@ -154,6 +155,8 @@ def fake_state(lang, n, variant=""):
            "extension_dir": "/home/user/.local/share/claude-bascule/extension/chrome-unpacked-connector"}
     if variant == "offline":
         web.update(connected=False, cdp="off", account=None, cic_account=None)
+    if variant.startswith("a11y_"):
+        web["a11y"] = variant[len("a11y_"):]
     if variant == "cic":
         web["cic_flow"] = {"id": 7, "to": names[-1], "restore": a0, "started_ms": NOW - 20_000, "stage": "waiting", "mode": "manual"}
     # The Claude Code mod: installed and current; older than the app ("offline"); missing ("mod_absent").
@@ -206,6 +209,7 @@ VIEWS = {
     "journal": "page = 'journal'; render(true);",
     **{f"settings:{t}": f"openSettings('{t}');" for t in SETTINGS_TABS},
     "settings:claude_code-absent": "openSettings('claude_code');",
+    **{f"settings:browser-{ax}": "openSettings('browser');" for ax in ("ready", "restart", "permission")},
     "mod-offer": "openModOffer();",
     "switch": "confirmSwitch(S.accounts.find((a) => a.place === 'resting') || S.accounts[0]);",
     "cic": "",
@@ -223,7 +227,8 @@ VIEWS = {
                "cli: ['restored_elsewhere', 'here', 'expired', 'none'][i % 4], web: ['restored', 'other_machine', 'here', 'none'][i % 4] })) });"),
 }
 VARIANT = {"accounts-hidden": "hidden", "accounts-banner": "banner", "accounts-offline": "offline", "cic": "cic",
-           "settings:claude_code-absent": "mod_absent", "mod-offer": "mod_absent"}
+           "settings:claude_code-absent": "mod_absent", "mod-offer": "mod_absent",
+           **{f"settings:browser-{ax}": f"a11y_{ax}" for ax in ("ready", "restart", "permission")}}
 # Views whose content changes with the number of accounts.
 PER_COUNT = ["accounts", "accounts-hidden", "menu", "settings:accounts", "settings:browser", "switch", "import"]
 

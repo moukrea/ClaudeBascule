@@ -233,15 +233,21 @@ reader. No Chrome security prompt is involved:
    waits until claude.ai is on that account (or signed out).
 2. It signs Claude in Chrome out: its **Log out** button (up to Claude in Chrome 1.0.109), or,
    from 1.0.110 on, the **Log out** item of the account menu that ends the options page's sidebar
-   (a `button` with `aria-haspopup="menu"`; its menu exists only while open). The menu opens on
-   mousedown and the extension cancels the close that the following click would cause when that
-   click comes from no pointer (`detail` 0, within 500 ms), so a screen reader's press, which
-   sends both, leaves it open.
+   (a `button` with `aria-haspopup="menu"`; its menu, and the account's email in it, exist only
+   while it is open). The menu opens on a press (mousedown); Chrome turns an assistive press into
+   a whole mouse click (pointerdown, mousedown, mouseup, click), which opens it as a mouse does.
 3. It presses **Log in**, which opens claude.ai's consent page in a tab
    (`claude.ai/oauth/authorize?client_id=dae2cad8-…`).
 4. It presses **Authorize** only when that page names the target's email. When claude.ai turns out
    to be signed out, its sign-in page shows instead: the service notifies the user, who has ten
    minutes to sign in there; **Log in** is pressed again if needed, then the consent is approved.
+
+When Chrome's remote debugging is allowed instead (`cdp.rs`), the same steps run through its
+DevTools protocol: the account menu and its **Log out** item get the events a mouse press gives,
+scripted in the page first (they also reach a page Chrome does not show, in a window covered by
+others, where Chrome drops real mouse events), then real ones (`Input.dispatchMouseEvent`). Once
+signed in again, the options page is checked to name the account, in that menu, which is closed
+again.
 
 The pages are found by their address (the document's `URI` attribute on Linux, the document's
 value in UI Automation, `AXURL` on macOS); only the browser's windows are walked, down to the
@@ -271,10 +277,11 @@ buttons' names are Claude in Chrome's and claude.ai's in all their languages (`c
 Windows and macOS share `a11y_flow.rs`, the same steps and deadlines as the Linux helper.
 `crates/bascule-core/tests/fixtures/cic` holds pages that stand in for Claude in Chrome's options
 page (the 1.0.110 layout, with its account menu's behaviour) and claude.ai's consent and sign-in
-pages; `tests/cic_e2e.rs` drives them in a real Chrome with a throwaway profile, in English,
+pages; `tests/cic_e2e.rs` drives them in a real Chrome with a throwaway profile, through the accessibility and through DevTools, in English,
 French and Japanese, signed in, signed out, with claude.ai on another account (never approved)
 and with claude.ai signed out until the "user" signs in. The CI job "Claude in Chrome move" runs
-it on ubuntu-22.04, windows-latest and macos-latest: GitHub's macOS runners already allow the
+it on ubuntu-22.04 (through `tools/cic-e2e-linux.sh`, a session of its own that never touches the
+desktop's accessibility bus), windows-latest and macos-latest: GitHub's macOS runners already allow the
 runner's shell in Privacy & Security → Accessibility, so the test program, started from it, is
 allowed too. `BASCULE_A11Y_DEBUG=1` traces what each platform sees and presses, and what the
 fixture page receives.

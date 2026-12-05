@@ -25,6 +25,11 @@
   On Windows and macOS (`a11y_win.rs`, `a11y_mac.rs`) too, only the browser's windows are walked,
   down to the pages they show, never into the tab strip. Never change a macOS privacy setting:
   only the user grants the Accessibility permission.
+- **Run the Linux end-to-end test only through `tools/cic-e2e-linux.sh`**: it gives the test a
+  runtime folder, D-Bus session and accessibility bus of its own. `at-spi-bus-launcher` binds
+  `$XDG_RUNTIME_DIR/at-spi/bus` in any session: started with the desktop's runtime folder, it
+  takes the place of the desktop's own bus and breaks every app's accessibility until the user
+  logs in again.
 - **Artifacts are published by Claude Code, never by Claude Bascule** (`artifacts.rs`): a headless
   `claude -p` with `CLAUDE_CODE_ARTIFACT=1` and only Read and Artifact allowed. Never call an
   artifact API or the claude.ai connectors with an account's token.
