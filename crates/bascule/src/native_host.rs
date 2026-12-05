@@ -1,7 +1,8 @@
 //! The browser's native messaging host: Chrome (or Edge, Brave, Chromium) starts `bascule` with
 //! the extension's origin as argument; messages are 32-bit length-prefixed JSON on stdin/stdout.
 //! It relays the Connector extension's reports to the service and the service's commands to the
-//! extension. Cookies only pass through; nothing is written here or logged.
+//! extension, and the requests of the extension's popup. Cookies only pass through; nothing is
+//! written here or logged.
 
 use bascule_core::control;
 use bascule_core::paths::Paths;
@@ -10,8 +11,11 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// What the extension may ask the service.
-const ALLOWED: &[&str] = &["web.hello", "web.capture", "web.result", "web.cic_done"];
+/// What the extension may ask the service: the browser's methods (the same list a Flatpak
+/// browser's socket answers, `control::browser_may`), except `web.next`, which this host polls.
+fn allowed(method: &str) -> bool {
+    method != "web.next" && control::browser_may(method)
+}
 
 /// The service, through its usual endpoint or, for a browser installed with Flatpak (whose sandbox
 /// sees only its own folder), through the socket next to this copy of `bascule`.
@@ -80,23 +84,60 @@ pub fn run() {
     let mut stdin = std::io::stdin().lock();
     while let Some(m) = read_msg(&mut stdin) {
         let id = m.get("id").cloned().unwrap_or(Value::Null);
-        let method = m.get("method").and_then(Value::as_str).unwrap_or("");
-        let reply = if !ALLOWED.contains(&method) {
-            json!({"id": id, "error": "not allowed"})
-        } else {
-            let params = m.get("params").cloned().unwrap_or(json!({}));
-            match service.call(method, params) {
-                Ok(r) => json!({"id": id, "result": r}),
-                Err(e) => json!({"id": id, "error": format!("{e:#}")}),
+        let method = m
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !allowed(&method) {
+            write_msg(&out, &json!({"id": id, "error": "not allowed"}));
+            continue;
+        }
+        let params = m.get("params").cloned().unwrap_or(json!({}));
+        let popup = method.starts_with("popup.");
+        let answer = {
+            let (out, service) = (out.clone(), service.clone());
+            move || {
+                let reply = match service.call(&method, params) {
+                    Ok(r) => json!({"id": id, "result": r}),
+                    Err(e) => json!({"id": id, "error": format!("{e:#}")}),
+                };
+                write_msg(&out, &reply);
             }
         };
-        write_msg(&out, &reply);
+        // The popup's requests (a switch takes a few seconds) do not hold the Connector's reports,
+        // which keep their order.
+        if popup {
+            std::thread::spawn(answer);
+        } else {
+            answer();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allows_the_browser_methods_only() {
+        for m in ["web.hello", "web.capture", "popup.state", "popup.switch"] {
+            assert!(allowed(m), "{m}");
+        }
+        for m in [
+            "web.next",
+            "state",
+            "switch",
+            "settings.set",
+            "accounts.export",
+            "accounts.import",
+            "accounts.remove",
+            "login.start",
+            "web.forget",
+        ] {
+            assert!(!allowed(m), "{m}");
+        }
+    }
 
     #[test]
     fn frames() {

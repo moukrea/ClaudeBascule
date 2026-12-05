@@ -15,8 +15,11 @@
   into another browser (`account_session_invalid`, seen on 2026-11-24) and that browser ends up
   signed out. Backups restore it only on the computer that made them; never copy one elsewhere.
 - **Flatpak browsers get their own socket, which answers the browser's methods only**
-  (`control::BROWSER_METHODS`): their sandbox must never reach the rest (tokens, exports). Never
-  change a Flatpak app's permissions.
+  (`control::browser_may`: the Connector's `BROWSER_METHODS` and its popup's `POPUP_METHODS`, the
+  same list the native messaging host allows): their sandbox must never reach the rest (tokens,
+  exports, imports, account removal, sign-in). A popup method sends only what the popup shows
+  (`popup::view`) and takes only narrowed parameters (`popup::call`). Never change a Flatpak app's
+  permissions.
 - **The accessibility helper (`a11y_linux.py`) makes plain D-Bus calls** and walks only the pages
   it needs. libatspi loads a whole application's tree first and hangs on a browser with many tabs.
 - **Artifacts are published by Claude Code, never by Claude Bascule** (`artifacts.rs`): a headless

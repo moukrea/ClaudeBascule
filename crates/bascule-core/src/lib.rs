@@ -15,6 +15,7 @@ pub mod net;
 pub mod observe;
 pub mod paths;
 pub mod platform;
+pub mod popup;
 pub mod store;
 pub mod update;
 pub mod usage;

@@ -36,11 +36,26 @@ jobs:
         run: |
           node --check app/ui/app.js
           node --check app/ui/i18n.js
+          node --check extension/chrome/background.js
+          node --check extension/chrome/popup.js
           node -e '
             const vm = require("vm"); const c = {}; vm.createContext(c);
             vm.runInContext(require("fs").readFileSync("app/ui/i18n.js", "utf8") + ";this.I = I18N;", c);
             const en = Object.keys(c.I.en); let bad = 0;
             for (const [l, t] of Object.entries(c.I)) { const miss = en.filter((k) => !(k in t)); if (miss.length) { bad = 1; console.log(l, "misses", miss.join(", ")); } }
+            process.exit(bad);'
+      - name: The extension shares the app's files, its strings exist, its version is the release's
+        run: |
+          tools/sync-extension.sh --check
+          node -e '
+            const fs = require("fs"), vm = require("vm"); const c = {}; vm.createContext(c);
+            vm.runInContext(fs.readFileSync("extension/chrome/shared/i18n.js", "utf8") + ";this.I = I18N;", c);
+            const src = fs.readFileSync("extension/chrome/popup.js", "utf8"); let bad = 0;
+            for (const [, fn, k] of src.matchAll(/\b(trn?)\("([a-z0-9_]+)"\s*[,)]/g)) {
+              for (const key of fn === "trn" ? [k + "_one", k + "_other"] : [k]) if (!(key in c.I.en)) { bad = 1; console.log("popup.js uses a missing string:", key); }
+            }
+            const m = JSON.parse(fs.readFileSync("extension/chrome/manifest.json", "utf8"));
+            if (m.version !== "0.0.0") { bad = 1; console.log("extension/chrome/manifest.json: the version stays 0.0.0, the release sets it"); }
             process.exit(bad);'
 
   test:
