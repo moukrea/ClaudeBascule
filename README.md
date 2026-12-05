@@ -97,11 +97,17 @@ small Claude Bascule, even with the window closed: your accounts and their quota
 the sessions to resume, and the automatic switch.
 
 The Claude in Chrome extension keeps its own sign-in, and Claude Code's browser tools only reach
-it when it is signed in with the same account. On Linux, after **Settings → Browser → Prepare
-Chrome** and one restart of Chrome, Claude Bascule signs it out and in again by itself at each
-switch. If claude.ai turns out to be signed out in that browser, Claude Bascule asks you to sign
-in on the page it opened, then finishes on its own. Elsewhere, sign it out and in again from its
-panel (no code needed).
+it when it is signed in with the same account. Claude Bascule signs it out and in again by itself
+at each switch, pressing its buttons through your system's accessibility like a screen reader:
+
+- **Windows**: nothing to set up.
+- **macOS**: once, click **Settings → Browser → Allow** and allow Claude Bascule in the macOS
+  prompt (System Settings → Privacy & Security → Accessibility).
+- **Linux**: once, click **Settings → Browser → Prepare Chrome**, then restart Chrome.
+
+If claude.ai turns out to be signed out in that browser, Claude Bascule asks you to sign in on the
+page it opened, then finishes on its own. Without that setup, sign Claude in Chrome out and in
+again from its panel (no code needed).
 
 ## Artifacts follow the switch (optional)
 
