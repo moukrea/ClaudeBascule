@@ -403,7 +403,7 @@ body.max .rz { display: none; }
 .bar.shed5 .icon-btn { width: 34px; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 
-/* jaunt link states, update pill */
+/* link states (the Claude Code mod, the browser), update pill */
 .lamp.idle { background: var(--ink-3); }
 .lamp.warn { background: var(--caution); }
 .link-state.clickable { cursor: pointer; border-radius: 999px; height: 30px; padding: 0 12px; background: var(--soft); color: var(--ink-2); transition: background .15s, color .15s; }

@@ -1,0 +1,9 @@
+{
+  "name": "bascule",
+  "displayName": "Claude Bascule",
+  "version": "0.0.0",
+  "description": "Connects Claude Code sessions to Claude Bascule: reports a usage limit so it can switch accounts, and resumes the session when Claude Bascule asks.",
+  "author": { "name": "moukrea" },
+  "homepage": "https://github.com/moukrea/ClaudeBascule",
+  "license": "MIT"
+}

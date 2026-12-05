@@ -186,14 +186,16 @@ pub fn view(state: &Value) -> Value {
         "version": state["version"],
         "language": state["language"],
         "observe_only": state["observe_only"],
-        "jaunt": state["jaunt"],
         "auto_switch": settings["auto_switch"],
         "anticipate": settings["anticipate"],
         "threshold_percent": settings["threshold_percent"],
         "thresholds": settings["thresholds"],
         "active": active,
         "accounts": accounts,
-        "sessions": state["sessions"].as_array().map_or(0, Vec::len),
+        // The sessions the app shows: the interactive ones the Claude Code mod connected.
+        "sessions": state["sessions"].as_array().map_or(0, |all| {
+            all.iter().filter(|s| s["interactive"] == true).count()
+        }),
         "resume": resume,
         "web_account": state["web"]["account"],
         "update": if update["available"] == true { update["latest"].clone() } else { Value::Null },
@@ -206,7 +208,7 @@ mod tests {
 
     fn state() -> Value {
         json!({
-            "at": 1, "version": "0.14.0", "language": "fr", "observe_only": false, "jaunt": "connected",
+            "at": 1, "version": "0.14.0", "language": "fr", "observe_only": false,
             "active": "b",
             "settings": {"auto_switch": true, "anticipate": true, "threshold_percent": 95.0, "thresholds": {},
                 "rotation": ["c", "b"], "display_names": {"a": "Personal", "b": "Work", "c": "Lab"}, "avatar_icons": {"b": "briefcase"},
@@ -221,7 +223,8 @@ mod tests {
                 {"name": "c", "email": "c@example.com", "label": "Lab", "place": "signed_out", "in_rotation": true,
                     "usage": null, "usage_error": "signed out", "exhausted": {"windows": ["five_hour"], "until_ms": 77}},
             ],
-            "sessions": [{"session": "s1", "cwd": "/home/someone/code"}],
+            "sessions": [{"session": "s1", "cwd": "/home/someone/code", "interactive": true},
+                {"session": "s2", "cwd": "/home/someone/code", "interactive": false}],
             "resume": [{"session": "s1", "title": "Fix it", "cwd": "/home/someone/code", "state": "ready", "blocked_at_ms": 3,
                 "text": "custom", "note": null}],
             "events": [{"kind": "switch"}],
@@ -338,7 +341,11 @@ mod tests {
             "web.switch",
             "web.forget",
             "cdp.capture",
-            "jaunt.enroll",
+            "mod.report",
+            "mod.next",
+            "mod.install",
+            "mod.remove",
+            "mod.status",
         ] {
             assert!(!crate::control::browser_may(m), "{m}");
         }

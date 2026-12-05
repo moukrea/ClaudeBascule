@@ -40,8 +40,9 @@ pub struct Settings {
     pub auto_send: bool,
     /// Custom resume message; empty = the default for the system language.
     pub resume_message: String,
-    /// Observer: how often to poll jaunt when no event arrives.
-    pub observe_poll_seconds: u64,
+    /// When the window opens, offer to install the Claude Code mod while it is not installed
+    /// (off after « Don't ask again »).
+    pub offer_claude_mod: bool,
     /// Read the active account's quotas from the usage API this often (the only numbers used:
     /// a session's status line lags behind the account, docs/internals.md).
     pub active_poll_seconds: u64,
@@ -80,7 +81,7 @@ pub struct Settings {
     pub republish_artifacts: bool,
 }
 
-/// The languages Bascule ships, the same as jaunt and daffin.
+/// The languages Claude Bascule ships.
 pub const LANGUAGES: [&str; 6] = ["en", "fr", "de", "es", "it", "pt"];
 
 impl Default for Settings {
@@ -102,7 +103,7 @@ impl Default for Settings {
             rotation: vec![],
             auto_send: false,
             resume_message: String::new(),
-            observe_poll_seconds: 30,
+            offer_claude_mod: true,
             active_poll_seconds: 300,
             rate_limit_backoff_minutes: 10,
             anticipate_model_windows: true,

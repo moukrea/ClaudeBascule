@@ -19,11 +19,9 @@ pub struct Paths {
     pub config_dir: PathBuf,
     /// The live Claude Code identity Claude Bascule switches.
     pub main: Slot,
-    /// jaunt's local control endpoint: Unix socket, or `control.json` (Windows).
-    pub jaunt_socket: PathBuf,
-    pub jaunt_json: PathBuf,
-    /// Claude Bascule's jaunt service key (`jaunt agents enroll bascule ... --out`).
-    pub jaunt_key: PathBuf,
+    /// The `CLAUDE_CONFIG_DIR` given to Claude Code's CLI (`BASCULE_CLAUDE_DIR` in tests);
+    /// None: Claude Code's own default.
+    pub claude_config: Option<PathBuf>,
     /// Vault entries use files only (tests), never the macOS keychain.
     pub files_only: bool,
 }
@@ -69,16 +67,14 @@ impl Paths {
         };
         let state = env("BASCULE_STATE").unwrap_or(state_default);
         let config_dir = env("BASCULE_CONFIG").unwrap_or(config_default);
-        let main = match env("BASCULE_CLAUDE_DIR") {
+        let claude_config = env("BASCULE_CLAUDE_DIR");
+        let main = match &claude_config {
             Some(dir) => Slot::config_dir(dir).files_only(),
             None => Slot::main(&home),
         };
-        let (jaunt_socket, jaunt_json) = crate::platform::jaunt_paths(&home);
         Paths {
             vault: env("BASCULE_VAULT").unwrap_or_else(|| state.join("accounts")),
-            jaunt_key: state.join("jaunt-service.key"),
-            jaunt_socket: env("BASCULE_JAUNT_SOCKET").unwrap_or(jaunt_socket),
-            jaunt_json,
+            claude_config,
             home,
             state,
             config_dir,

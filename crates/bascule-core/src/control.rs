@@ -1,8 +1,10 @@
 //! The daemon's local socket for the mini-app and the CLI: `<state>/bascule.sock` (0600).
 //! One JSON object per line: `{id, method, params}` → `{id, ok, result|error}`.
-//! Methods: state, switch, reread, resume.add, resume.send, resume.dismiss, settings.get, settings.set,
-//! login.start, login.code, login.cancel, accounts.add, accounts.remove, accounts.export, accounts.import;
-//! the browser's (`BROWSER_METHODS`) and its popup's (`POPUP_METHODS`).
+//! Methods: state, switch, reread, limit.report, resume.add, resume.send, resume.dismiss, settings.get,
+//! settings.set, login.start, login.code, login.cancel, accounts.add, accounts.remove,
+//! accounts.export, accounts.import; the browser's (`BROWSER_METHODS`) and its popup's
+//! (`POPUP_METHODS`); the Claude Code mod's mod.* (its sessions' reports and polls; install,
+//! remove, status).
 
 use crate::config::{AccountList, Settings};
 use crate::daemon::Cmd;
@@ -63,6 +65,7 @@ struct Ctx {
     key: Option<String>,
     updates: Arc<Mutex<crate::update::UpdateState>>,
     web: Arc<Mutex<crate::web::WebHub>>,
+    mods: Arc<Mutex<crate::claude_mod::ModHub>>,
 }
 
 /// Windows (no Unix sockets): `{port, key, pid}` of a 127.0.0.1 listener; every line carries the key.
@@ -76,6 +79,7 @@ pub fn serve(
     tx: Sender<Cmd>,
     updates: Arc<Mutex<crate::update::UpdateState>>,
     web: Arc<Mutex<crate::web::WebHub>>,
+    mods: Arc<Mutex<crate::claude_mod::ModHub>>,
 ) -> Result<()> {
     // Windows has no Unix sockets: a 127.0.0.1 port, and a key every request must carry.
     #[cfg(not(unix))]
@@ -100,6 +104,7 @@ pub fn serve(
         key,
         updates,
         web,
+        mods,
     });
     #[cfg(unix)]
     {
@@ -430,33 +435,93 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             let _ = ctx.tx.lock().unwrap().send(Cmd::Restate);
             Ok(json!({"ok": true}))
         }
-        "jaunt.enroll" => {
-            // jaunt asks the user on a paired device (up to a few minutes).
-            let manifest = ctx.paths.state.join("jaunt-manifest.json");
-            crate::store::atomic_write(
-                &manifest,
-                &json!({"title": "Claude Bascule", "description": "Switches the Claude account before a usage limit and resumes the sessions a limit blocked.",
-                "rights": ["observe", "answer"], "topics": ["sessions", "rich.state"]}),
-            )?;
-            let out = crate::platform::jaunt()
-                .args(["agents", "enroll", "bascule", "--manifest"])
-                .arg(&manifest)
-                .arg("--out")
-                .arg(&ctx.paths.jaunt_key)
-                .output()
-                .context("run jaunt")?;
-            if !out.status.success() || !ctx.paths.jaunt_key.exists() {
-                bail!(
-                    "{}",
-                    String::from_utf8_lossy(&out.stderr)
-                        .trim()
-                        .lines()
-                        .last()
-                        .unwrap_or("jaunt refused the enrollment")
+        // The Claude Code mod, from a session: `hello`, `state`, `title`, `resume` (its answer to
+        // a resume request) or `limit` (a usage limit stopped the session's turn).
+        "mod.report" => {
+            if p.get("kind").and_then(Value::as_str) == Some("limit") {
+                let session = p
+                    .get("session")
+                    .and_then(Value::as_str)
+                    .context("no session")?
+                    .chars()
+                    .take(100)
+                    .collect();
+                let claim = p
+                    .get("claim")
+                    .and_then(Value::as_str)
+                    .map(|c| c.chars().filter(|c| !c.is_control()).take(40).collect());
+                let resets_at_ms = p.get("resets_at_ms").and_then(Value::as_i64);
+                let at_ms = p
+                    .get("at_ms")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_else(now_ms);
+                return ask(
+                    ctx,
+                    |reply| Cmd::ModLimit {
+                        session,
+                        claim,
+                        resets_at_ms,
+                        at_ms,
+                        reply,
+                    },
+                    long,
                 );
             }
-            log(&ctx.paths, "jaunt.enrolled", json!({}));
-            Ok(json!({"ok": true}))
+            let known = ctx.mods.lock().unwrap().report(p, now_ms());
+            Ok(json!({"ok": true, "known": known}))
+        }
+        // Long poll from a session's `bascule mod link`: its next command, or null after
+        // `timeout_ms`; `{"type": "hello"}` when the service does not know the session.
+        "mod.next" => {
+            let session = p
+                .get("session")
+                .and_then(Value::as_str)
+                .context("no session")?;
+            let timeout = p
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(20_000)
+                .min(60_000);
+            let until = std::time::Instant::now() + Duration::from_millis(timeout);
+            loop {
+                if let Some(c) = ctx.mods.lock().unwrap().next(session, now_ms()) {
+                    return Ok(c);
+                }
+                if std::time::Instant::now() >= until {
+                    return Ok(Value::Null);
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        // Install (or update), remove, or read the mod, through Claude Code's CLI.
+        "mod.install" | "mod.remove" | "mod.status" => {
+            if method == "mod.status" && p.get("refresh").and_then(Value::as_bool) != Some(true) {
+                return Ok(json!(ctx.mods.lock().unwrap().status));
+            }
+            {
+                let mut hub = ctx.mods.lock().unwrap();
+                if hub.working {
+                    bail!("busy");
+                }
+                hub.working = true;
+            }
+            let r = match method {
+                "mod.install" => crate::claude_mod::install(&ctx.paths),
+                "mod.remove" => crate::claude_mod::remove(&ctx.paths),
+                _ => Ok(crate::claude_mod::status(&ctx.paths)),
+            };
+            let mut hub = ctx.mods.lock().unwrap();
+            hub.working = false;
+            if method != "mod.status" {
+                log(
+                    &ctx.paths,
+                    method,
+                    json!({"ok": r.is_ok(), "error": r.as_ref().err().map(|e| format!("{e:#}"))}),
+                );
+            }
+            let st = r?;
+            hub.status = Some(st.clone());
+            Ok(json!(st))
         }
         m if POPUP_METHODS.contains(&m) => {
             crate::popup::call(m, p, &ctx.paths, |m, p| dispatch(ctx, m, p))

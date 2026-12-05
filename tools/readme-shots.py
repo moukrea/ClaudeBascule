@@ -39,7 +39,7 @@ def account(name, email, place, tier, windows, resets_left):
 def fake_state(lang):
     settings = {"active_poll_seconds": 300, "anticipate": True, "anticipate_model_windows": True, "auto_send": False, "auto_switch": True,
                 "collect_seconds": 30, "confirm_seconds": 20, "display_names": {}, "hide_emails": False, "language": lang,
-                "min_switch_gap_seconds": 300, "next_account_rule": "headroom", "notify": True, "observe_poll_seconds": 30,
+                "min_switch_gap_seconds": 300, "next_account_rule": "headroom", "notify": True, "offer_claude_mod": True,
                 "read_resets": True, "refresh_days_before": 3, "reread_resting_minutes": 15, "reset_margin_seconds": 120,
                 "resume_message": "", "rotation": [], "spontaneous_restart_seconds": 10, "switch_on_limit": True,
                 "threshold_percent": 95.0, "thresholds": {}, "check_updates": True,
@@ -50,11 +50,15 @@ def fake_state(lang):
         account("lab", "lab@example.net", "resting", "default_claude_max_5x", [win("five_hour", 12, 0.15), win("seven_day", 9, 6)], 1),
     ]
     sessions = [{"session": f"s{i}", "title": t, "cwd": f"~/code/{c}", "model": "claude-fable-5-2", "status": st, "dialog": None,
-                 "lastTurn": {"auto_resume_at": None, "ended_at": NOW - 300_000, "limit_kind": None, "reason": "final_message", "resets_at": None}}
+                 "interactive": True, "mod_version": "1.0.0",
+                 "lastTurn": {"ended_at_ms": None, "limit_kind": None, "reason": None, "resets_at_ms": None}}
                 for i, (t, c, st) in enumerate([("Refactor the billing module", "shop", "busy"), ("Write the release notes", "docs", "idle")])]
     events = [{"at": NOW - 3 * 3600_000, "kind": "daemon.start", "data": {}},
               {"at": NOW - 2 * 3600_000, "kind": "switch", "data": {"from": "lab", "to": "alex", "reason": "anticipate: seven_day 95%", "manual": False}}]
-    return {"accounts": accounts, "active": "alex", "at": NOW, "default_message": "Continue.", "events": events, "jaunt": "connected",
+    return {"accounts": accounts, "active": "alex", "at": NOW, "default_message": "Continue.", "events": events,
+            "claude_mod": {"status": {"claude": "2.1.337", "supported": True, "installed": "1.0.0", "enabled": True, "current": True,
+                                      "checked_ms": NOW, "error": None}, "working": False, "sessions": 2, "version": "1.0.0",
+                           "min_claude": "2.1.304"},
             "language": lang, "last_switch": None, "login": {}, "observe_only": False, "resume": [], "sessions": sessions,
             "settings": settings, "system_language": lang, "version": "1.0.0", "waiting_return": None,
             "update": {"current": "1.0.0", "available": False}, "platform": "linux"}

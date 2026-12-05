@@ -26,7 +26,8 @@ account **before** you hit a usage limit, and offers to resume the work a limit 
 - **All your quotas at a glance**: 5-hour, weekly and per-model limits of every account, and the
   resets Anthropic offers you.
 - **Switch by hand** whenever you like, in one click.
-- **Resume interrupted sessions** with a message of your choice (needs [jaunt](https://jaunt.one)).
+- **Resume interrupted sessions** with a message of your choice, on their own or in one click,
+  through Claude Bascule's mod for Claude Code.
 - **Everything adjustable**: thresholds, delays, the order of accounts, notifications, theme,
   language (English, French, German, Spanish, Italian, Portuguese).
 - **Updates itself**: when a new version is out, the app offers it.
@@ -62,20 +63,26 @@ and starts with your session.
 2. Click **Add an account** and sign in to each of your other Claude accounts in your browser.
 3. That's it: automatic switching is on (the lightning toggle at the top).
 
-## With or without jaunt
+## Resume sessions after a limit: the Claude Code mod
 
 Claude Bascule works on its own: it reads every account's quotas from Anthropic (the account in
 use every 5 minutes) and switches before the threshold.
 
-With [jaunt](https://jaunt.one) installed, it also sees your Claude Code sessions live, which adds:
+When you open the app, it offers to install its mod for Claude Code (Claude Code 2.1.304 or
+later). In each Claude Code session, the mod:
 
-- a switch the moment a session hits a limit, instead of at the next quota read;
-- fresher numbers for the account in use between two reads;
-- per-model limits (a model's weekly limit) counted only for models your sessions are using;
-- resuming the sessions a limit interrupted.
+- tells Claude Bascule the moment a usage limit stops the session, so it switches at once instead
+  of at the next quota read;
+- lets per-model limits (a model's weekly limit) count only for models your sessions are using;
+- resumes the session after the switch with your message: on its own, or when you click **Send**
+  in the app, as you choose in **Settings → Resume**. It only sends while the session is idle,
+  and never answers a question Claude Code is asking you.
 
-The jaunt dot at the top of the window shows the connection: green when connected; click it to
-connect when jaunt is installed but not connected yet.
+The mod is installed with Claude Code's own plugin command, for your user only, and follows the
+app's updates. It never reads your sign-in. **Settings → Claude Code** shows its version and the
+sessions connected, and installs, updates or removes it. A session that was already open connects
+at its next start or after `/reload-plugins`. The Claude Code dot at the top of the window shows
+how many sessions are connected.
 
 ## claude.ai in your browser (optional)
 

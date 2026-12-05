@@ -42,7 +42,7 @@ WIDTHS = [560, 640, 760, 900, 1080, 1280, 1600, 1920]
 HEIGHTS = [460, 700, 1000]
 LANGS = ["en", "fr", "de", "es", "it", "pt"]
 THEMES = ["light", "dark"]
-SETTINGS_TABS = ["switch", "thresholds", "delays", "accounts", "browser", "resume", "appearance", "advanced", "about"]
+SETTINGS_TABS = ["switch", "thresholds", "delays", "accounts", "browser", "resume", "claude_code", "appearance", "advanced", "about"]
 
 NOW = int(time.time() * 1000)
 HOUR, DAY = 3600_000, 86400_000
@@ -111,14 +111,15 @@ SESSION_TITLES = [("Refactor the billing module and its invoice exports to the n
 def fake_state(lang, n, variant=""):
     """The service's `state` answer, made up. variant: "" (all in rotation), "hidden" (one account out of
     rotation, shown), "banner" (every account out, waiting for one), "cic" (a Claude in Chrome move),
-    "offline" (the browser and jaunt not reachable: the top bar's longest labels)."""
+    "offline" (the browser not reachable and the Claude Code mod to update: the top bar's longest labels),
+    "mod_absent" (Claude Code without the mod)."""
     accts = [account(t) for t in ACCOUNTS[:n]]
     names = [a["name"] for a in accts]
     rotation = [x for x in names if x != "ops"] if variant == "hidden" and "ops" in names else []
     settings = {"active_poll_seconds": 300, "anticipate": True, "anticipate_model_windows": True, "auto_send": False, "auto_switch": True,
                 "collect_seconds": 30, "confirm_seconds": 20, "display_names": {t["name"]: t["alias"] for t in ACCOUNTS[:n] if "alias" in t},
                 "hide_emails": False, "language": lang, "min_switch_gap_seconds": 300, "next_account_rule": "headroom", "notify": True,
-                "observe_poll_seconds": 30, "read_resets": True, "refresh_days_before": 3, "reread_resting_minutes": 15, "reset_margin_seconds": 120,
+                "offer_claude_mod": True, "read_resets": True, "refresh_days_before": 3, "reread_resting_minutes": 15, "reset_margin_seconds": 120,
                 "resume_message": "", "rotation": rotation, "spontaneous_restart_seconds": 10, "switch_on_limit": True, "threshold_percent": 95.0,
                 "thresholds": {"five_hour": 90, "seven_day": 95, "model": 97}, "check_updates": True, "rate_limit_backoff_minutes": 60,
                 "web_follow": True, "cic_follow": True, "republish_artifacts": True, "browser": "chrome",
@@ -126,8 +127,9 @@ def fake_state(lang, n, variant=""):
     for a in accts:
         a["in_rotation"] = not rotation or a["name"] in rotation
     sessions = [{"session": f"s{i}", "title": t, "cwd": c, "model": "claude-fable-5-2", "status": st, "dialog": None,
-                 "lastTurn": {"auto_resume_at": None, "ended_at": NOW - 300_000, "limit_kind": "seven_day" if i == 2 else None,
-                              "reason": "limit" if i == 2 else "final_message", "resets_at": None}}
+                 "interactive": True, "mod_version": "1.0.0",
+                 "lastTurn": {"ended_at_ms": NOW - 300_000 if i == 2 else None, "limit_kind": "seven_day" if i == 2 else None,
+                              "reason": "limit" if i == 2 else None, "resets_at_ms": NOW + 2 * DAY if i == 2 else None}}
                 for i, (t, c, st) in enumerate(SESSION_TITLES)]
     resume = [{"session": "s0", "title": SESSION_TITLES[0][0], "cwd": SESSION_TITLES[0][1], "state": "ready", "blocked_at_ms": NOW - 2 * HOUR,
                "note": "limit: seven_day on " + names[0], "text": None},
@@ -154,10 +156,17 @@ def fake_state(lang, n, variant=""):
         web.update(connected=False, cdp="off", account=None, cic_account=None)
     if variant == "cic":
         web["cic_flow"] = {"id": 7, "to": names[-1], "restore": a0, "started_ms": NOW - 20_000, "stage": "waiting", "mode": "manual"}
+    # The Claude Code mod: installed and current; older than the app ("offline"); missing ("mod_absent").
+    mod = {"claude": "2.1.337", "supported": True, "installed": "1.0.0", "enabled": True, "current": True, "checked_ms": NOW, "error": None}
+    if variant == "offline":
+        mod.update(installed="0.9.0", current=False)
+    if variant == "mod_absent":
+        mod.update(installed=None, enabled=False, current=False)
     notes = ("# 1.1.0\n## New\n- The window stays tidy with five accounts or more, at every size.\n- Claude in Chrome moves on macOS and Windows too.\n"
              "## Fixes\n- A long account name no longer pushes the switch button out of its card.\n- Quotas read again after waking from sleep.")
     return {"accounts": accts, "active": a0, "at": NOW, "default_message": "Continue.", "events": events,
-            "jaunt": "connection refused" if variant == "offline" else "connected",
+            "claude_mod": {"status": mod, "working": False, "sessions": 0 if variant == "mod_absent" else len(sessions),
+                           "version": "1.0.0", "min_claude": "2.1.304"},
             "language": lang, "last_switch": None, "login": {}, "observe_only": False, "resume": resume, "sessions": sessions,
             "settings": settings, "system_language": lang, "version": "1.0.0",
             "waiting_return": [a0, NOW + 3 * HOUR] if variant == "banner" else None,
@@ -196,6 +205,8 @@ VIEWS = {
     "sessions": "page = 'sessions'; render(true);",
     "journal": "page = 'journal'; render(true);",
     **{f"settings:{t}": f"openSettings('{t}');" for t in SETTINGS_TABS},
+    "settings:claude_code-absent": "openSettings('claude_code');",
+    "mod-offer": "openModOffer();",
     "switch": "confirmSwitch(S.accounts.find((a) => a.place === 'resting') || S.accounts[0]);",
     "cic": "",
     "resets": "openResets(S.accounts.find((a) => a.usage && a.usage.resets) || S.accounts[0]);",
@@ -211,7 +222,8 @@ VIEWS = {
     "import": ("showImport({ accounts: S.accounts.map((a, i) => ({ name: a.name, status: ['added', 'completed', 'unchanged'][i % 3], "
                "cli: ['restored_elsewhere', 'here', 'expired', 'none'][i % 4], web: ['restored', 'other_machine', 'here', 'none'][i % 4] })) });"),
 }
-VARIANT = {"accounts-hidden": "hidden", "accounts-banner": "banner", "accounts-offline": "offline", "cic": "cic"}
+VARIANT = {"accounts-hidden": "hidden", "accounts-banner": "banner", "accounts-offline": "offline", "cic": "cic",
+           "settings:claude_code-absent": "mod_absent", "mod-offer": "mod_absent"}
 # Views whose content changes with the number of accounts.
 PER_COUNT = ["accounts", "accounts-hidden", "menu", "settings:accounts", "settings:browser", "switch", "import"]
 
@@ -220,7 +232,8 @@ PER_COUNT = ["accounts", "accounts-hidden", "menu", "settings:accounts", "settin
 PREPARE = """
     closePop(); while (modals.length) modals[modals.length - 1].close();
     cicShown = 0; cicSignShown = 0;
-    window.__CALLS__ = { 'accounts.export': { accounts: st.accounts.length, with_web: st.accounts.length - 1,
+    modOffered = true; // the offer to install the mod is its own view ("mod-offer")
+    window.__CALLS__ = { 'mod.status': st.claude_mod.status, 'accounts.export': { accounts: st.accounts.length, with_web: st.accounts.length - 1,
       path: '/home/user/Downloads/claude-bascule-backup-2026-12-05-made-up.json', dir: '/home/user/Downloads' } };
     theme = th; applyTheme();
     window.__STATE__ = st; lastJson = ''; await refresh(); render(true);

@@ -83,9 +83,9 @@ fi
 mkdir "$tmp/x"
 tar -xzf "$tmp/$asset" -C "$tmp/x"
 
-# Where claude and jaunt live, so the background service finds them.
+# Where claude lives, so the background service finds it.
 extra_path=""
-for tool in claude jaunt; do
+for tool in claude; do
   p=$(command -v "$tool" 2>/dev/null || true)
   if [ -n "$p" ]; then
     d=$(dirname "$p")

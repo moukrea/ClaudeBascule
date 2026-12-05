@@ -1,5 +1,5 @@
 //! Everything that differs between Linux, macOS and Windows: local IPC, notifications, starting
-//! the mini-app, the macOS keychain, finding `claude` and `jaunt`, detached processes.
+//! the mini-app, the macOS keychain, finding `claude` and `bascule`, detached processes.
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -134,11 +134,6 @@ pub fn claude() -> Command {
     tool("claude")
 }
 
-/// `jaunt`, found on PATH (on Windows it is `jaunt.cmd`).
-pub fn jaunt() -> Command {
-    tool("jaunt")
-}
-
 fn tool(name: &str) -> Command {
     #[cfg(windows)]
     {
@@ -198,6 +193,22 @@ pub fn app_path() -> Option<PathBuf> {
         "bascule-app"
     };
     let p = dir.join(name);
+    p.is_file().then_some(p)
+}
+
+/// The `bascule` command: ourselves, or the one installed next to us (the service may run as
+/// `bascule-app --service`).
+pub fn cli_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let name = if cfg!(windows) {
+        "bascule.exe"
+    } else {
+        "bascule"
+    };
+    if exe.file_name().is_some_and(|n| n == name) {
+        return Some(exe);
+    }
+    let p = exe.parent()?.join(name);
     p.is_file().then_some(p)
 }
 
@@ -380,29 +391,6 @@ pub fn keychain_delete(service: &str, account: &str) {
     let _ = Command::new("security")
         .args(["delete-generic-password", "-a", account, "-s", service])
         .output();
-}
-
-/// The jaunt local control endpoint: Unix socket, or `control.json` on Windows.
-pub fn jaunt_paths(home: &Path) -> (PathBuf, PathBuf) {
-    let state = if let Some(given) = std::env::var_os("jaunt_STATE").filter(|v| !v.is_empty()) {
-        PathBuf::from(given)
-    } else if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join("AppData/Local"))
-            .join("jaunt")
-    } else {
-        home.join(".local/share/jaunt")
-    };
-    (state.join("control.sock"), state.join("control.json"))
-}
-
-/// Whether jaunt looks installed on this machine.
-pub fn jaunt_installed(home: &Path) -> bool {
-    let (sock, json) = jaunt_paths(home);
-    sock.exists()
-        || json.exists()
-        || which(if cfg!(windows) { "jaunt.cmd" } else { "jaunt" }).is_some()
 }
 
 /// A JSON line with the endpoint's key added (Windows).

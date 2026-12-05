@@ -2,9 +2,9 @@
 //! switch on limit with a collection window, scheduled return, resume of blocked sessions.
 //! It serves its state and takes commands through `control` (the mini-app's socket).
 
+use crate::claude_mod::{ModHub, Session};
 use crate::config::{AccountList, Settings};
 use crate::engine::{self, Candidate, Exhausted, ExhaustedMap};
-use crate::jaunt::{Jaunt, SessionSummary};
 use crate::observe::{log, now_ms, AccountView};
 use crate::paths::Paths;
 use crate::usage::{self, Usage};
@@ -40,6 +40,15 @@ pub enum Cmd {
         request_at_ms: Option<i64>,
         reply: Reply,
     },
+    /// The Claude Code mod saw a usage limit stop a session's turn: `claim` is the full window
+    /// the session saw (`five_hour`, `seven_day`), `at_ms` when the turn stopped.
+    ModLimit {
+        session: String,
+        claim: Option<String>,
+        resets_at_ms: Option<i64>,
+        at_ms: i64,
+        reply: Reply,
+    },
     Send {
         sessions: Vec<String>,
         texts: BTreeMap<String, String>,
@@ -63,6 +72,13 @@ pub enum Cmd {
     /// show where each one stands now, and read the ones that changed at once.
     Restate,
 }
+
+/// When the account a session stopped on comes back with no switch, Claude Code continues the
+/// session by itself after the reset (its own automatic continue, after a random delay: 92 s in a
+/// test with Claude Code 2.1.337), and a mod's prompt does not cancel it. Claude Bascule waits this
+/// long for that turn before sending its own message, so the session is not continued twice.
+/// After a switch Claude Code drops its own continue (the login changed): no wait then.
+const OWN_CONTINUE_WAIT_S: i64 = 300;
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -93,6 +109,15 @@ pub struct Entry {
     pub ready_at_ms: i64,
     pub updated_ms: i64,
     pub note: Option<String>,
+    /// How many times the resume message was asked for, and the last request's id (the mod
+    /// submits each id once).
+    #[serde(skip)]
+    pub sends: u32,
+    #[serde(skip)]
+    pub request: Option<String>,
+    /// The account in use when the limit stopped the session.
+    #[serde(skip)]
+    pub account: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -120,7 +145,8 @@ pub struct Daemon {
     exhausted: ExhaustedMap,
     last_switch: Option<SwitchInfo>,
     rechecks: Vec<(Instant, String)>,
-    sessions: BTreeMap<String, SessionSummary>,
+    /// The sessions the Claude Code mod registered, as of the last `mod_tick`.
+    sessions: BTreeMap<String, Session>,
     seen: HashMap<String, String>,
     handled_limits: HashMap<String, i64>,
     /// Last known plan tier per account.
@@ -131,13 +157,8 @@ pub struct Daemon {
     resume: BTreeMap<String, Entry>,
     waiting_return: Option<(String, i64)>,
     events: VecDeque<Value>,
-    jaunt: Option<Jaunt>,
-    jaunt_state: String,
-    jaunt_retry: Instant,
-    jaunt_backoff: Duration,
-    next_summary: Instant,
-    dirty: bool,
-    last_summary: Instant,
+    /// When the sessions' models were last read from their transcripts.
+    models_read: Instant,
     anticipation_miss_logged: Option<Instant>,
     notified_ready: usize,
     shared: Arc<Mutex<Value>>,
@@ -146,6 +167,8 @@ pub struct Daemon {
     pub updates: Arc<Mutex<crate::update::UpdateState>>,
     /// claude.ai in the browser (the Connector extension), shared with the control endpoint.
     pub web: Arc<Mutex<crate::web::WebHub>>,
+    /// The Claude Code mod's sessions and status, shared with the control endpoint.
+    pub mods: Arc<Mutex<ModHub>>,
     /// Artifacts to publish again after a switch, one run at a time.
     art: Arc<Mutex<ArtQueue>>,
     update_busy: Arc<std::sync::atomic::AtomicBool>,
@@ -267,6 +290,38 @@ fn tr(lang: &str, key: &str) -> String {
             "Reset offerto disponibile: {a}.",
             "Reposição oferecida disponível: {a}.",
         ],
+        "not_connected" => [
+            "the session is no longer connected",
+            "la session n'est plus connectée",
+            "die Sitzung ist nicht mehr verbunden",
+            "la sesión ya no está conectada",
+            "la sessione non è più collegata",
+            "a sessão já não está ligada",
+        ],
+        "limit_switched" => [
+            "Usage limit: Claude Bascule switched to {a}.",
+            "Limite d'usage : Claude Bascule est passé sur {a}.",
+            "Nutzungslimit: Claude Bascule hat zu {a} gewechselt.",
+            "Límite de uso: Claude Bascule ha cambiado a {a}.",
+            "Limite di utilizzo: Claude Bascule è passato a {a}.",
+            "Limite de utilização: o Claude Bascule mudou para {a}.",
+        ],
+        "limit_resume_auto" => [
+            "This session resumes on its own.",
+            "Cette session va repartir toute seule.",
+            "Diese Sitzung läuft von selbst weiter.",
+            "Esta sesión se reanuda sola.",
+            "Questa sessione riprende da sola.",
+            "Esta sessão retoma sozinha.",
+        ],
+        "limit_resume_app" => [
+            "Resume it from Claude Bascule.",
+            "Relancez-la depuis Claude Bascule.",
+            "Setzen Sie sie in Claude Bascule fort.",
+            "Reanúdala desde Claude Bascule.",
+            "Riprendila da Claude Bascule.",
+            "Retome-a a partir do Claude Bascule.",
+        ],
         "not_restarted" => [
             "the session did not restart",
             "la session n'est pas repartie",
@@ -324,19 +379,14 @@ impl Daemon {
             resume: BTreeMap::new(),
             waiting_return: None,
             events: VecDeque::new(),
-            jaunt: None,
-            jaunt_state: "not connected".into(),
-            jaunt_retry: Instant::now(),
-            jaunt_backoff: Duration::from_secs(2),
-            next_summary: Instant::now(),
-            dirty: true,
-            last_summary: Instant::now() - Duration::from_secs(60),
+            models_read: Instant::now() - Duration::from_secs(60),
             anticipation_miss_logged: None,
             notified_ready: 0,
             shared,
             rx,
             update_busy: Default::default(),
             web: Default::default(),
+            mods: Default::default(),
             update_tried_ms: 0,
             a11y_checked_ms: 0,
             follow_override: None,
@@ -617,8 +667,8 @@ impl Daemon {
         let convs: Vec<String> = self
             .sessions
             .values()
-            .filter(|s| matches!(s.status.as_deref(), Some("busy") | Some("waiting")))
-            .filter_map(|s| s.conversation.clone())
+            .filter(|s| matches!(s.status.as_str(), "busy" | "waiting"))
+            .map(|s| s.session.clone())
             .collect();
         let mut out: Vec<String> = convs.iter().filter_map(|c| self.session_model(c)).collect();
         out.sort();
@@ -835,10 +885,10 @@ impl Daemon {
                     self.read_at.remove(f);
                 }
                 let ready_at = now + self.settings.collect_seconds as i64 * 1000;
-                let blocked: Vec<SessionSummary> = self
+                let blocked: Vec<Session> = self
                     .sessions
                     .values()
-                    .filter(|s| s.hit_limit())
+                    .filter(|s| s.interactive && s.hit_limit())
                     .cloned()
                     .collect();
                 for s in blocked {
@@ -864,11 +914,12 @@ impl Daemon {
 
     // ---- sessions ---------------------------------------------------------------------------
 
-    fn add_entry(&mut self, s: &SessionSummary, ready_at: i64) {
+    fn add_entry(&mut self, s: &Session, ready_at: i64) {
         let now = now_ms();
-        let blocked_at = s.last_turn.ended_at.map(|x| x as i64).unwrap_or(now);
-        let waiting = self
-            .active()
+        let blocked_at = s.last_turn.ended_at_ms.unwrap_or(now);
+        let active = self.active();
+        let waiting = active
+            .clone()
             .map(|a| {
                 self.exhausted
                     .get(&a)
@@ -887,10 +938,14 @@ impl Daemon {
             ready_at_ms: ready_at,
             updated_ms: now,
             note: None,
+            sends: 0,
+            request: None,
+            account: active.clone(),
         });
         if matches!(entry.state, EntryState::Resumed | EntryState::Failed) {
             entry.state = EntryState::Pending;
             entry.note = None;
+            entry.account = active;
         }
         entry.blocked_at_ms = blocked_at;
         entry.ready_at_ms = entry.ready_at_ms.max(ready_at);
@@ -946,42 +1001,79 @@ impl Daemon {
         let until = resets_at_ms
             .filter(|t| *t > now)
             .unwrap_or(now + 5 * 3600 * 1000);
-        self.mark_exhausted(&active, windows.clone(), until);
-        if !(self.can_auto() && self.settings.switch_on_limit) {
-            self.publish();
-            return Ok(json!({"switched": false, "reason": "auto_off", "active": active}));
-        }
         let reason = format!(
             "limit ({source}): {}",
             claim.as_deref().unwrap_or("unknown")
         );
-        let switched = self.switch_away(&active, &windows, &|_| 100.0, &reason);
+        Ok(self.limit_hit(&active, windows, until, &reason))
+    }
+
+    /// The active account hit a usage limit on `windows` until `until`: it is marked exhausted,
+    /// and Claude Bascule switches as the settings say (`switch_on_limit`). The answer is
+    /// `limit.report`'s (docs/internals.md).
+    fn limit_hit(&mut self, active: &str, windows: Vec<String>, until: i64, reason: &str) -> Value {
+        self.mark_exhausted(active, windows.clone(), until);
+        if !(self.can_auto() && self.settings.switch_on_limit) {
+            self.publish();
+            return json!({"switched": false, "reason": "auto_off", "active": active});
+        }
+        let switched = self.switch_away(active, &windows, &|_| 100.0, reason);
         self.publish();
         let now_active = self.active();
         if switched {
-            return Ok(
-                json!({"switched": true, "from": active, "to": now_active, "active": now_active}),
-            );
+            return json!({"switched": true, "from": active, "to": now_active, "active": now_active});
         }
         let back = self
             .waiting_return
             .as_ref()
             .map(|(n, at)| json!({"account": n, "at_ms": at}));
-        Ok(json!({"switched": false, "reason": "none_available", "active": active, "back": back}))
+        json!({"switched": false, "reason": "none_available", "active": active, "back": back})
     }
 
-    fn on_limit(&mut self, s: &SessionSummary) {
-        let now = now_ms();
-        let kind = s
-            .last_turn
-            .limit_kind
-            .clone()
-            .unwrap_or_else(|| "unknown".into());
-        self.event("session.limit", json!({"session": s.session, "title": s.title, "lastTurn": s.last_turn, "screen": s.screen_template, "raw": s.raw}));
-        if kind == "credits" {
-            return;
+    /// What the mod shows in the session after a limit: where Claude Bascule went, and how the
+    /// session goes on.
+    fn limit_message(&self, answer: &Value) -> Option<String> {
+        let lang = self.lang();
+        if answer["switched"] == true {
+            let to = answer["to"].as_str().unwrap_or_default();
+            let next = if self.settings.auto_send && !self.observe_only {
+                "limit_resume_auto"
+            } else {
+                "limit_resume_app"
+            };
+            return Some(format!(
+                "{} {}",
+                tr(&lang, "limit_switched").replace("{a}", &self.label(to)),
+                tr(&lang, next)
+            ));
         }
-        let ended = s.last_turn.ended_at.map(|x| x as i64).unwrap_or(now);
+        if answer["reason"] == "none_available" {
+            return Some(match self.waiting_return.as_ref() {
+                Some((n, at)) => format!(
+                    "{} {}",
+                    tr(&lang, "all_out"),
+                    tr(&lang, "back_at")
+                        .replace("{a}", &self.label(n))
+                        .replace("{t}", &hhmm(*at))
+                ),
+                None => tr(&lang, "all_out"),
+            });
+        }
+        None
+    }
+
+    /// A usage limit stopped a session's turn (the mod's report). A terminal session joins the
+    /// resume list. Unless the turn is a straggler from before the last switch, the active
+    /// account is handled as `limit.report` does; the answer is `limit.report`'s, with the
+    /// message the mod shows in the session.
+    fn on_limit(&mut self, s: &Session) -> Value {
+        let now = now_ms();
+        let kind = s.last_turn.limit_kind.clone();
+        self.event(
+            "session.limit",
+            json!({"session": s.session, "title": s.title, "lastTurn": s.last_turn}),
+        );
+        let ended = s.last_turn.ended_at_ms.unwrap_or(now);
         let collect_ms = self.settings.collect_seconds as i64 * 1000;
         let spontaneous = now + self.settings.spontaneous_restart_seconds as i64 * 1000;
         let straggler = self
@@ -995,79 +1087,125 @@ impl Daemon {
             .map(|ls| ls.at_ms + collect_ms)
             .unwrap_or(0)
             .max(spontaneous);
-        self.add_entry(s, ready);
-        if straggler {
-            return;
+        if s.interactive {
+            self.add_entry(s, ready);
         }
-        let Some(active) = self.active() else { return };
-        self.read_account(&active);
-        let u = self.usage_of(&active).cloned();
-        let windows = engine::windows_of_limit(&kind, u.as_ref());
-        let until = s
-            .last_turn
-            .resets_at
-            .map(|x| (x * 1000.0) as i64)
-            .or_else(|| {
-                u.as_ref().and_then(|u| {
-                    windows
-                        .iter()
-                        .filter_map(|w| u.window(w))
-                        .filter_map(|w| w.resets_at.as_deref())
-                        .filter_map(engine::parse_ms)
-                        .max()
+        let Some(active) = self.active() else {
+            return json!({"switched": false, "reason": "no_account"});
+        };
+        let mut answer = if straggler {
+            json!({"switched": false, "reason": "already_switched", "active": active})
+        } else {
+            // The session named the full window and its reset: no read needed to act on it.
+            let named = matches!(kind.as_deref(), Some("five_hour" | "seven_day"))
+                && s.last_turn.resets_at_ms.is_some_and(|t| t > now);
+            if !named {
+                self.read_account(&active);
+            }
+            let u = self.usage_of(&active).cloned();
+            let windows = engine::windows_of_claim(kind.as_deref(), u.as_ref());
+            let until = s
+                .last_turn
+                .resets_at_ms
+                .filter(|t| *t > now)
+                .or_else(|| {
+                    u.as_ref().and_then(|u| {
+                        windows
+                            .iter()
+                            .filter_map(|w| u.window(w))
+                            .filter_map(|w| w.resets_at.as_deref())
+                            .filter_map(engine::parse_ms)
+                            .max()
+                    })
                 })
-            })
-            .unwrap_or(now + 5 * 3600 * 1000);
-        self.mark_exhausted(&active, windows.clone(), until);
-        if self.can_auto() && self.settings.switch_on_limit {
-            let needed = if windows.is_empty() {
-                vec!["seven_day".to_string()]
-            } else {
-                windows
-            };
-            self.switch_away(&active, &needed, &|_| 100.0, &format!("limit: {kind}"));
-        }
+                .unwrap_or(now + 5 * 3600 * 1000);
+            let reason = format!("limit: {}", kind.as_deref().unwrap_or("unknown"));
+            self.limit_hit(&active, windows, until, &reason)
+        };
         if self.waiting_return.is_some() {
             if let Some(e) = self.resume.get_mut(&s.session) {
                 e.state = EntryState::Waiting;
             }
         }
+        answer["message"] = json!(self.limit_message(&answer));
+        answer
     }
 
-    fn record_sessions(&mut self, all: Vec<SessionSummary>) {
-        let mut alive = std::collections::HashSet::new();
-        for s in all.into_iter().filter(SessionSummary::is_claude) {
-            alive.insert(s.session.clone());
-            let d = s.digest();
+    /// The sessions the mod registered: take the hub's, log what changed, apply the mod's
+    /// answers to resume requests.
+    fn mod_tick(&mut self) {
+        let now = now_ms();
+        let (all, answers) = {
+            let mut hub = self.mods.lock().unwrap();
+            hub.expire(now);
+            (hub.sessions.clone(), std::mem::take(&mut hub.answers))
+        };
+        for s in all.values() {
+            let d = format!(
+                "{}|{}|{:?}|{:?}",
+                s.status, s.title, s.waiting_for, s.last_turn
+            );
             if self.seen.get(&s.session) != Some(&d) {
                 log(
                     &self.paths,
                     "session",
-                    json!({"session": s.session, "title": s.title, "status": s.status, "lastTurn": s.last_turn, "screen": s.screen_template}),
+                    json!({"session": s.session, "title": s.title, "status": s.status, "lastTurn": s.last_turn, "interactive": s.interactive}),
                 );
                 self.seen.insert(s.session.clone(), d);
             }
-            let ended = s.last_turn.ended_at.map(|x| x as i64).unwrap_or(0);
-            let new_limit = s.hit_limit() && self.handled_limits.get(&s.session) != Some(&ended);
-            self.sessions.insert(s.session.clone(), s.clone());
-            if new_limit {
-                self.handled_limits.insert(s.session.clone(), ended);
-                self.on_limit(&s);
+        }
+        self.seen.retain(|k, _| all.contains_key(k));
+        self.handled_limits.retain(|k, _| all.contains_key(k));
+        self.resume.retain(|k, _| all.contains_key(k));
+        self.sessions = all;
+        if self.models_read.elapsed() >= Duration::from_secs(10) {
+            self.models_read = Instant::now();
+            let convs: Vec<String> = self.sessions.keys().cloned().collect();
+            for c in &convs {
+                self.session_model(c);
             }
+            self.models.retain(|k, _| convs.contains(k));
         }
-        self.sessions.retain(|k, _| alive.contains(k));
-        self.seen.retain(|k, _| alive.contains(k));
-        self.resume
-            .retain(|k, e| alive.contains(k) || matches!(e.state, EntryState::Sending));
-        let convs: Vec<String> = self
-            .sessions
-            .values()
-            .filter_map(|s| s.conversation.clone())
-            .collect();
-        for c in &convs {
-            self.session_model(c);
+        for a in answers {
+            self.resume_answer(&a);
         }
-        self.models.retain(|k, _| convs.contains(k));
+    }
+
+    /// The mod's answer to a resume request: `sent`, `busy` (the session went on by itself),
+    /// `needs_you` (a prompt waits on the person), `refused` (Claude Code's reason) or `duplicate`.
+    fn resume_answer(&mut self, a: &Value) {
+        let session = a["session"].as_str().unwrap_or_default().to_string();
+        let now = now_ms();
+        let note = a["note"].as_str().map(str::to_string);
+        let Some(e) = self.resume.get_mut(&session) else {
+            return;
+        };
+        if e.request.is_none() || a["id"].as_str() != e.request.as_deref() {
+            return;
+        }
+        match a["outcome"].as_str().unwrap_or_default() {
+            "sent" => e.updated_ms = now,
+            "busy" => {
+                e.state = EntryState::Resumed;
+                e.updated_ms = now;
+            }
+            "needs_you" => {
+                e.state = EntryState::NeedsYou;
+                e.note = note.clone();
+                e.updated_ms = now;
+                self.event(
+                    "resume.needs_you",
+                    json!({"session": session, "dialog": note}),
+                );
+            }
+            "refused" => {
+                e.state = EntryState::Failed;
+                e.note = note.clone();
+                e.updated_ms = now;
+                self.event("resume.failed", json!({"session": session, "error": note}));
+            }
+            _ => {}
+        }
     }
 
     // ---- resume -----------------------------------------------------------------------------
@@ -1085,9 +1223,8 @@ impl Daemon {
                 continue;
             };
             if let Some(s) = &s {
-                let restarted = s.status.as_deref() == Some("busy")
-                    || (!s.hit_limit()
-                        && s.last_turn.ended_at.map(|x| x as i64).unwrap_or(0) > e.blocked_at_ms);
+                // A turn started after the one the limit stopped (by itself, or on our message).
+                let restarted = s.busy_at_ms.unwrap_or(0) > e.blocked_at_ms;
                 if restarted && e.state != EntryState::Resumed {
                     e.state = EntryState::Resumed;
                     e.updated_ms = now;
@@ -1101,7 +1238,12 @@ impl Daemon {
                 }
                 EntryState::Waiting if !active_exhausted && self.waiting_return.is_none() => {
                     e.state = EntryState::Pending;
-                    e.ready_at_ms = now + self.settings.spontaneous_restart_seconds as i64 * 1000;
+                    let mut wait = self.settings.spontaneous_restart_seconds as i64;
+                    // The same account is back: Claude Code continues the session by itself.
+                    if e.account.is_some() && e.account == self.active() {
+                        wait = wait.max(OWN_CONTINUE_WAIT_S);
+                    }
+                    e.ready_at_ms = now + wait * 1000;
                 }
                 EntryState::Pending if now >= e.ready_at_ms && !active_exhausted => {
                     e.state = if self.settings.auto_send && !self.observe_only {
@@ -1146,6 +1288,9 @@ impl Daemon {
         self.notified_ready = ready;
     }
 
+    /// Ask the session's mod to submit the resume message. The mod sends it only while the
+    /// session is idle, once per request, and answers (`resume_answer`); the turn it starts
+    /// confirms it (`Sent`, then `Resumed`).
     fn send_one(&mut self, k: &str, mut e: Entry) -> Entry {
         let now = now_ms();
         e.updated_ms = now;
@@ -1153,68 +1298,27 @@ impl Daemon {
             .text
             .clone()
             .unwrap_or_else(|| self.settings.resume_text());
-        let Some(j) = self.jaunt.as_mut() else {
+        let Some(s) = self.sessions.get(k) else {
             e.state = EntryState::Failed;
-            e.note = Some("jaunt not connected".into());
+            e.note = Some(tr(&self.lang(), "not_connected"));
             return e;
         };
-        let result = (|| -> anyhow::Result<String> {
-            let mut s = j
-                .summary(Some(&[k.to_string()]))?
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("session gone"))?;
-            if s.status.as_deref() == Some("busy") {
-                return Ok("busy".into());
-            }
-            if s.screen_kind.as_deref() == Some("dialog") {
-                let title = s.screen_title.clone().unwrap_or_default();
-                let limit_dialog = s.screen_template.as_deref() == Some("rate_limit_options")
-                    || title.to_lowercase().contains("limit");
-                if !(limit_dialog && s.dialog_with_esc()) {
-                    return Ok(format!("dialog:{title}"));
-                }
-                j.keys(&s, json!(["esc"]), &format!("bascule-esc-{now}"))?;
-                std::thread::sleep(Duration::from_millis(1500));
-                s = j
-                    .summary(Some(&[k.to_string()]))?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("session gone"))?;
-                if s.screen_kind.as_deref() == Some("dialog") {
-                    return Ok(format!("dialog:{}", s.screen_title.unwrap_or_default()));
-                }
-            }
-            let r = j.send(&s, &text, &format!("bascule-resume-{now}"))?;
-            Ok(r.get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("sent")
-                .to_string())
-        })();
-        match result {
-            Ok(st) if st == "busy" => e.state = EntryState::Resumed,
-            Ok(st) if st.starts_with("dialog:") => {
-                e.state = EntryState::NeedsYou;
-                e.note = Some(st.trim_start_matches("dialog:").to_string());
-                self.event("resume.needs_you", json!({"session": k, "dialog": e.note}));
-            }
-            Ok(st) => {
-                e.state = EntryState::Sent;
-                e.note = Some(st.clone());
-                self.event(
-                    "resume.sent",
-                    json!({"session": k, "status": st, "text": text}),
-                );
-            }
-            Err(err) => {
-                e.state = EntryState::Failed;
-                e.note = Some(format!("{err:#}"));
-                self.event(
-                    "resume.failed",
-                    json!({"session": k, "error": format!("{err:#}")}),
-                );
-            }
+        if s.busy_at_ms.unwrap_or(0) > e.blocked_at_ms {
+            e.state = EntryState::Resumed;
+            return e;
         }
+        e.sends += 1;
+        let id = format!("{}.{}", e.blocked_at_ms, e.sends);
+        {
+            let mut hub = self.mods.lock().unwrap();
+            let q = hub.queue.entry(k.to_string()).or_default();
+            q.retain(|c| c["type"] != "resume");
+            q.push_back(json!({"type": "resume", "id": id, "text": text}));
+        }
+        e.request = Some(id);
+        e.state = EntryState::Sent;
+        e.note = None;
+        self.event("resume.sent", json!({"session": k, "text": text}));
         e
     }
 
@@ -1275,6 +1379,49 @@ impl Daemon {
                 let r = self.limit_report(&source, claim, resets_at_ms, request_at_ms);
                 let _ = reply.send(r.map_err(|e| format!("{e:#}")));
             }
+            Cmd::ModLimit {
+                session,
+                claim,
+                resets_at_ms,
+                at_ms,
+                reply,
+            } => {
+                // The same stop reported twice: no turn started since the last limit.
+                let again = self
+                    .mods
+                    .lock()
+                    .unwrap()
+                    .sessions
+                    .get(&session)
+                    .is_some_and(|s| s.hit_limit());
+                if again || self.handled_limits.get(&session) == Some(&at_ms) {
+                    let _ = reply.send(Ok(json!({"switched": false, "reason": "duplicate"})));
+                    return;
+                }
+                self.handled_limits.insert(session.clone(), at_ms);
+                let known = {
+                    let mut hub = self.mods.lock().unwrap();
+                    hub.limit(&session, claim.clone(), resets_at_ms, at_ms);
+                    hub.sessions.get(&session).cloned()
+                };
+                // A session the mod did not register (it started before the service): the
+                // account is handled all the same; nothing to resume.
+                let s = known.clone().unwrap_or_else(|| Session {
+                    session: session.clone(),
+                    last_turn: crate::claude_mod::LastTurn {
+                        reason: Some("limit".into()),
+                        limit_kind: claim,
+                        resets_at_ms,
+                        ended_at_ms: Some(at_ms),
+                    },
+                    ..Default::default()
+                });
+                if known.is_some() {
+                    self.sessions.insert(session, s.clone());
+                }
+                let r = self.on_limit(&s);
+                let _ = reply.send(Ok(r));
+            }
             Cmd::Reread { reply } => {
                 self.read_due(true);
                 let _ = reply.send(Ok(json!({"ok": true})));
@@ -1300,7 +1447,7 @@ impl Daemon {
                 let now = now_ms();
                 let mut added = vec![];
                 for id in &sessions {
-                    if let Some(s) = self.sessions.get(id).cloned() {
+                    if let Some(s) = self.sessions.get(id).filter(|s| s.interactive).cloned() {
                         self.add_entry(&s, now);
                         if let Some(e) = self.resume.get_mut(id) {
                             e.state = EntryState::Ready;
@@ -1342,11 +1489,7 @@ impl Daemon {
     /// (setting `republish_artifacts`), in the background, one run at a time; a switch during a
     /// run waits its turn, and only the last one waiting counts.
     fn queue_artifacts(&mut self, from: Option<String>, to: &str) {
-        let convs: Vec<String> = self
-            .sessions
-            .values()
-            .filter_map(|s| s.conversation.clone())
-            .collect();
+        let convs: Vec<String> = self.sessions.keys().cloned().collect();
         let transcripts = crate::artifacts::transcripts(&self.paths.main.dir, &convs);
         if transcripts.is_empty() {
             return;
@@ -1571,16 +1714,22 @@ impl Daemon {
             .sessions
             .values()
             .map(|s| {
-                let model = s.conversation.as_ref().and_then(|c| models.get(c)).cloned();
-                json!({"session": s.session, "title": s.title, "cwd": s.cwd, "status": s.status, "lastTurn": s.last_turn, "dialog": s.screen_title, "model": model})
+                let model = models.get(&s.session).cloned();
+                json!({"session": s.session, "title": s.title, "cwd": s.cwd, "status": s.status, "lastTurn": s.last_turn,
+                    "dialog": s.waiting_for, "model": model, "interactive": s.interactive, "mod_version": s.mod_version})
             })
             .collect();
+        let claude_mod = {
+            let hub = self.mods.lock().unwrap();
+            json!({"status": hub.status, "working": hub.working, "sessions": hub.sessions.len(),
+                "version": env!("CARGO_PKG_VERSION"), "min_claude": crate::claude_mod::MIN_CLAUDE})
+        };
         let v = json!({
             "at": now_ms(), "version": env!("CARGO_PKG_VERSION"), "observe_only": self.observe_only,
             "language": self.lang(), "system_language": crate::config::system_language(), "default_message": self.settings.resume_text(),
             "settings": self.settings, "active": active, "last_switch": self.last_switch,
             "waiting_return": self.waiting_return, "accounts": accounts, "sessions": sessions,
-            "resume": self.resume.values().collect::<Vec<_>>(), "events": self.events, "jaunt": self.jaunt_state,
+            "resume": self.resume.values().collect::<Vec<_>>(), "events": self.events, "claude_mod": claude_mod,
             "update": *self.updates.lock().unwrap(), "platform": std::env::consts::OS, "web": self.web_view(),
         });
         if let Ok(mut g) = self.shared.lock() {
@@ -1611,92 +1760,24 @@ impl Daemon {
         }
     }
 
-    fn jaunt_tick(&mut self) {
-        if self.jaunt.is_none() {
-            if Instant::now() < self.jaunt_retry {
-                return;
-            }
-            // Without jaunt, Claude Bascule still switches; it only cannot follow and resume sessions.
-            if !crate::platform::jaunt_installed(&self.paths.home) {
-                self.jaunt_state = "absent".into();
-                self.jaunt_retry = Instant::now() + Duration::from_secs(30);
-                return;
-            }
-            if !self.paths.jaunt_key.exists() {
-                self.jaunt_state = "not_enrolled".into();
-                self.jaunt_retry = Instant::now() + Duration::from_secs(5);
-                return;
-            }
-            match Jaunt::connect(&self.paths).and_then(|mut j| {
-                j.subscribe(&["sessions", "rich.state"])?;
-                Ok(j)
-            }) {
-                Ok(j) => {
-                    self.jaunt = Some(j);
-                    self.jaunt_state = "connected".into();
-                    self.jaunt_backoff = Duration::from_secs(2);
-                    self.dirty = true;
-                }
-                Err(e) => {
-                    let msg = format!("{e:#}");
-                    if self.jaunt_state != msg {
-                        self.event("jaunt.down", json!({"error": msg}));
-                    }
-                    self.jaunt_state = msg;
-                    self.jaunt_retry = Instant::now() + self.jaunt_backoff;
-                    self.jaunt_backoff = (self.jaunt_backoff * 2).min(Duration::from_secs(60));
-                    return;
-                }
-            }
-        }
-        let due = (self.dirty && self.last_summary.elapsed() >= Duration::from_secs(2))
-            || Instant::now() >= self.next_summary;
-        if due {
-            let r = self.jaunt.as_mut().unwrap().summary(None);
-            match r {
-                Ok(all) => {
-                    self.record_sessions(all);
-                    self.last_summary = Instant::now();
-                    self.next_summary = self.last_summary
-                        + Duration::from_secs(self.settings.observe_poll_seconds.max(5));
-                    self.dirty = false;
-                }
-                Err(e) => self.drop_jaunt(e),
-            }
-        }
-    }
-
-    fn drop_jaunt(&mut self, e: anyhow::Error) {
-        self.jaunt = None;
-        self.jaunt_state = format!("{e:#}");
-        self.event("jaunt.lost", json!({"error": self.jaunt_state}));
-        self.jaunt_retry = Instant::now() + Duration::from_secs(2);
-    }
-
     fn wait(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        if let Some(j) = self.jaunt.as_mut() {
-            match j.next_event(Duration::from_millis(500)) {
-                Ok(Some(ev)) => {
-                    if ev.get("type").and_then(Value::as_str) == Some("service.closed") {
-                        self.drop_jaunt(anyhow::anyhow!(
-                            "jaunt closed the service: {}",
-                            ev.get("reason").unwrap_or(&Value::Null)
-                        ));
-                    } else {
-                        self.dirty = true;
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => self.drop_jaunt(e),
-            }
-        }
-        if let Ok(cmd) = self
-            .rx
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
+        if let Ok(cmd) = self.rx.recv_timeout(Duration::from_secs(1)) {
             self.handle(cmd);
         }
+    }
+
+    /// At start: an installed mod follows this version; then its status, for the app.
+    fn mod_start(&self) {
+        let paths = self.paths.clone();
+        let mods = self.mods.clone();
+        std::thread::spawn(move || {
+            mods.lock().unwrap().working = true;
+            let st = crate::claude_mod::sync(&paths);
+            log(&paths, "claude_mod.status", json!(st));
+            let mut hub = mods.lock().unwrap();
+            hub.status = Some(st);
+            hub.working = false;
+        });
     }
 
     pub fn run(&mut self, stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
@@ -1718,6 +1799,9 @@ impl Daemon {
             }
         }
         self.web.lock().unwrap().cic_account = crate::web::load_cic(&self.paths);
+        if !self.observe_only {
+            self.mod_start();
+        }
         // The app can show the accounts at once, before the first (possibly slow) quota reads.
         self.publish();
         while !stop() {
@@ -1767,7 +1851,7 @@ impl Daemon {
                 self.handle(cmd);
             }
             self.read_due(false);
-            self.jaunt_tick();
+            self.mod_tick();
             let now = now_ms();
             self.exhausted.retain(|_, e| e.until_ms + 120_000 > now);
             if let Some((name, at)) = self.waiting_return.clone() {
@@ -1843,6 +1927,7 @@ pub fn run_service(
         tx,
         daemon.updates.clone(),
         daemon.web.clone(),
+        daemon.mods.clone(),
     )?;
     let mut daemon = daemon;
     daemon.run(&|| false)
@@ -1938,5 +2023,314 @@ fn artifacts_worker(
                 json!({"to": req.to, "count": jobs.len(), "error": format!("{e:#}")}),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage::Window;
+    use std::path::PathBuf;
+
+    /// A scratch folder removed at the end of the test.
+    struct Tmp(PathBuf);
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn oauth(rt: &str) -> Value {
+        json!({"accessToken": format!("A-{rt}"), "refreshToken": rt, "expiresAt": 4102444800000_i64,
+            "refreshTokenExpiresAt": 4102444800000_i64})
+    }
+
+    fn usage(ws: &[(&str, f64)]) -> Usage {
+        Usage {
+            fetched_at: now_ms(),
+            windows: ws
+                .iter()
+                .map(|(n, p)| Window {
+                    name: n.to_string(),
+                    percent: *p,
+                    resets_at: None,
+                    active: false,
+                    severity: None,
+                })
+                .collect(),
+            resets: None,
+        }
+    }
+
+    /// Two accounts in throwaway folders: perso is active, pro rests in the vault with room.
+    /// Nothing reaches the network, the browser, the desktop or the mini-app.
+    fn daemon(tag: &str, auto_send: bool) -> (Daemon, Tmp) {
+        let root =
+            std::env::temp_dir().join(format!("bascule-daemon-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tmp = Tmp(root.clone());
+        let mut p = Paths::from_env();
+        p.home = root.join("home");
+        p.state = root.join("state");
+        p.vault = root.join("state/accounts");
+        p.config_dir = root.join("config");
+        p.files_only = true;
+        p.claude_config = Some(root.join("main"));
+        p.main = crate::store::Slot::config_dir(root.join("main")).files_only();
+        std::fs::create_dir_all(&p.state).unwrap();
+        // The mini-app counts as open: nothing starts it.
+        std::fs::write(p.state.join("app.pid"), std::process::id().to_string()).unwrap();
+        let mut list = AccountList::default();
+        list.add("perso@example.com").unwrap();
+        list.add("pro@example.com").unwrap();
+        list.save(&p.accounts_file()).unwrap();
+        p.main.set_oauth(Some(&oauth("RT-perso"))).unwrap();
+        p.main
+            .set_account(Some(&json!({"emailAddress": "perso@example.com"})))
+            .unwrap();
+        let pro = p.account_slot("pro");
+        pro.set_oauth(Some(&oauth("RT-pro"))).unwrap();
+        pro.set_account(Some(&json!({"emailAddress": "pro@example.com"})))
+            .unwrap();
+        let settings = Settings {
+            notify: false,
+            web_follow: false,
+            cic_follow: false,
+            read_resets: false,
+            auto_send,
+            collect_seconds: 0,
+            spontaneous_restart_seconds: 0,
+            ..Default::default()
+        };
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut d = Daemon::new(
+            p,
+            list,
+            settings,
+            false,
+            Arc::new(Mutex::new(json!({}))),
+            rx,
+        );
+        d.handle(Cmd::Restate);
+        for n in ["perso", "pro"] {
+            d.read_at.insert(n.into(), Instant::now());
+            d.backoff
+                .insert(n.into(), Instant::now() + Duration::from_secs(3600));
+        }
+        d.accounts.get_mut("pro").unwrap().usage =
+            Some(usage(&[("five_hour", 10.0), ("seven_day", 20.0)]));
+        d.accounts.get_mut("perso").unwrap().usage =
+            Some(usage(&[("five_hour", 100.0), ("seven_day", 40.0)]));
+        (d, tmp)
+    }
+
+    fn hello(d: &Daemon, id: &str, interactive: bool) {
+        let now = now_ms();
+        let mut hub = d.mods.lock().unwrap();
+        hub.report(
+            &json!({"kind": "hello", "session": id, "title": "Fix the login", "cwd": "/w",
+                "interactive": interactive, "status": "busy", "busy_at_ms": now - 60_000}),
+            now,
+        );
+    }
+
+    fn limit(d: &mut Daemon, id: &str, at: i64) -> Value {
+        let (tx, rx) = std::sync::mpsc::channel();
+        d.handle(Cmd::ModLimit {
+            session: id.into(),
+            claim: Some("five_hour".into()),
+            resets_at_ms: Some(at + 3_600_000),
+            at_ms: at,
+            reply: tx,
+        });
+        rx.recv().unwrap().unwrap()
+    }
+
+    fn state(d: &Daemon, id: &str) -> EntryState {
+        d.resume[id].state.clone()
+    }
+
+    #[test]
+    fn a_limit_switches_and_the_mod_resumes_the_session() {
+        let (mut d, _t) = daemon("switch", true);
+        hello(&d, "s1", true);
+        d.mod_tick();
+        let at = now_ms();
+        let r = limit(&mut d, "s1", at);
+        assert_eq!(r["switched"], true, "{r}");
+        assert_eq!(r["to"], "pro");
+        assert!(
+            r["message"].as_str().unwrap().contains("pro@example.com"),
+            "{r}"
+        );
+        assert_eq!(d.active().as_deref(), Some("pro"));
+        assert_eq!(d.exhausted["perso"].windows, vec!["five_hour".to_string()]);
+        // The same limit reported twice changes nothing, as does a second report of the same stop
+        // (no turn started since: the StopFailure hook and turn.complete both saw it).
+        assert_eq!(limit(&mut d, "s1", at)["reason"], "duplicate");
+        assert_eq!(limit(&mut d, "s1", at + 1)["reason"], "duplicate");
+        // Collected, then sent through the mod (auto_send).
+        assert_eq!(state(&d, "s1"), EntryState::Pending);
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Sending);
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Sent);
+        let cmd = d.mods.lock().unwrap().next("s1", now_ms()).unwrap();
+        assert_eq!(cmd["type"], "resume");
+        assert_eq!(cmd["text"], d.settings.resume_text());
+        let id = cmd["id"].as_str().unwrap().to_string();
+        // Nothing else waits: the request is made once.
+        d.process_resume();
+        assert_eq!(d.mods.lock().unwrap().next("s1", now_ms()), None);
+        // The mod submits it and the turn starts.
+        {
+            let mut hub = d.mods.lock().unwrap();
+            hub.report(
+                &json!({"kind": "resume", "session": "s1", "id": id, "outcome": "sent"}),
+                now_ms(),
+            );
+            hub.report(
+                &json!({"kind": "state", "session": "s1", "status": "busy", "at_ms": at + 5}),
+                now_ms(),
+            );
+        }
+        d.mod_tick();
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Resumed);
+    }
+
+    #[test]
+    fn with_no_account_left_the_session_waits_for_one_to_come_back() {
+        let (mut d, _t) = daemon("wait", true);
+        d.accounts.get_mut("pro").unwrap().usage =
+            Some(usage(&[("five_hour", 100.0), ("seven_day", 20.0)]));
+        hello(&d, "s1", true);
+        d.mod_tick();
+        let r = limit(&mut d, "s1", now_ms());
+        assert_eq!(r["reason"], "none_available", "{r}");
+        assert!(r["message"].as_str().is_some());
+        assert_eq!(d.active().as_deref(), Some("perso"));
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Waiting);
+        assert_eq!(d.mods.lock().unwrap().next("s1", now_ms()), None);
+        // The active account's window resets: Claude Code continues the session by itself, so
+        // Claude Bascule waits for that first, and sends nothing when it comes.
+        d.exhausted.clear();
+        d.waiting_return = None;
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Pending);
+        assert!(d.resume["s1"].ready_at_ms >= now_ms() + (OWN_CONTINUE_WAIT_S - 1) * 1000);
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Pending);
+        d.mods.lock().unwrap().report(
+            &json!({"kind": "state", "session": "s1", "status": "busy", "at_ms": now_ms() + 1}),
+            now_ms(),
+        );
+        d.mod_tick();
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Resumed);
+        assert_eq!(d.mods.lock().unwrap().next("s1", now_ms()), None);
+    }
+
+    #[test]
+    fn with_no_account_left_the_session_is_resumed_when_claude_code_does_not() {
+        let (mut d, _t) = daemon("wait-send", true);
+        d.accounts.get_mut("pro").unwrap().usage =
+            Some(usage(&[("five_hour", 100.0), ("seven_day", 20.0)]));
+        hello(&d, "s1", true);
+        d.mod_tick();
+        limit(&mut d, "s1", now_ms());
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Waiting);
+        d.exhausted.clear();
+        d.waiting_return = None;
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Pending);
+        // The wait is over and the session did not start: Claude Bascule resumes it.
+        d.resume.get_mut("s1").unwrap().ready_at_ms = now_ms();
+        d.process_resume();
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Sent);
+        assert_eq!(
+            d.mods.lock().unwrap().next("s1", now_ms()).unwrap()["type"],
+            "resume"
+        );
+    }
+
+    #[test]
+    fn without_auto_send_the_user_resumes_it_by_hand() {
+        let (mut d, _t) = daemon("manual", false);
+        hello(&d, "s1", true);
+        d.mod_tick();
+        limit(&mut d, "s1", now_ms());
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Ready);
+        d.process_resume();
+        assert_eq!(d.mods.lock().unwrap().next("s1", now_ms()), None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let texts = BTreeMap::from([("s1".to_string(), "Go on.".to_string())]);
+        d.handle(Cmd::Send {
+            sessions: vec!["s1".into()],
+            texts,
+            reply: tx,
+        });
+        rx.recv().unwrap().unwrap();
+        assert_eq!(state(&d, "s1"), EntryState::Sent);
+        let cmd = d.mods.lock().unwrap().next("s1", now_ms()).unwrap();
+        assert_eq!(cmd["text"], "Go on.");
+        // A prompt waits on the person: the mod sends nothing and says so.
+        d.mods.lock().unwrap().report(
+            &json!({"kind": "resume", "session": "s1", "id": cmd["id"], "outcome": "needs_you", "note": "permission prompt"}),
+            now_ms(),
+        );
+        d.mod_tick();
+        assert_eq!(state(&d, "s1"), EntryState::NeedsYou);
+        assert_eq!(d.resume["s1"].note.as_deref(), Some("permission prompt"));
+        // Sent again by hand: a new request, which Claude Code refuses.
+        let (tx, rx) = std::sync::mpsc::channel();
+        d.handle(Cmd::Send {
+            sessions: vec!["s1".into()],
+            texts: BTreeMap::new(),
+            reply: tx,
+        });
+        rx.recv().unwrap().unwrap();
+        let again = d.mods.lock().unwrap().next("s1", now_ms()).unwrap();
+        assert_ne!(again["id"], cmd["id"]);
+        d.mods.lock().unwrap().report(
+            &json!({"kind": "resume", "session": "s1", "id": again["id"], "outcome": "refused", "note": "stopped"}),
+            now_ms(),
+        );
+        d.mod_tick();
+        assert_eq!(state(&d, "s1"), EntryState::Failed);
+    }
+
+    #[test]
+    fn headless_and_vanished_sessions_are_not_offered() {
+        let (mut d, _t) = daemon("gone", true);
+        hello(&d, "p1", false);
+        hello(&d, "s1", true);
+        d.mod_tick();
+        let at = now_ms();
+        limit(&mut d, "p1", at);
+        // A headless run (claude -p) is not resumed; its limit still counts for the account.
+        assert!(!d.resume.contains_key("p1"));
+        assert_eq!(d.active().as_deref(), Some("pro"));
+        // A limit from a session the mod never introduced: handled, nothing to resume.
+        limit(&mut d, "unknown", at + 1);
+        assert!(!d.resume.contains_key("unknown"));
+        // s1 stopped later, as a straggler of the old account: listed, no second switch.
+        limit(&mut d, "s1", at + 2);
+        assert!(d.resume.contains_key("s1"));
+        // Its link goes silent: it leaves the list.
+        d.mods
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut("s1")
+            .unwrap()
+            .seen_ms = 0;
+        d.mod_tick();
+        assert!(!d.resume.contains_key("s1"));
+        assert!(!d.sessions.contains_key("s1"));
     }
 }
