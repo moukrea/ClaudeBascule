@@ -30,8 +30,14 @@
   fingerprint of the real credentials before and after any manual test and report a change.
 - Only `claudeAiOauth` (credentials) and `oauthAccount` (`.claude.json`) are ever written; every
   other key is preserved. Writes are atomic, private, and never through a symlink.
+- The Claude Code mod (`mod/`) is installed, updated and removed through Claude Code's own CLI
+  (`claude plugin marketplace add`, `claude plugin install --scope user`, `claude plugin
+  uninstall`): never edit Claude Code's settings or plugin files by hand. Install tests use a
+  throwaway `CLAUDE_CONFIG_DIR` and `HOME` (`claude_mod.rs`), never the real Claude Code.
 - Facts about Claude Code internals come from reading the installed bundle and change with updates:
   note the Claude Code version with any new observation in `docs/internals.md`.
-- Session detection and resume go through jaunt's service API; never simulate keystrokes when a
-  jaunt action exists.
+- Session detection and resume go through the Claude Code mod (`mod/`, `claude_mod.rs`): it reports
+  a limit and submits the resume message with the mods API (`$.prompt.submit`, only while the
+  session is idle, once per request). Never simulate keystrokes. The mod never reads credentials
+  and no token passes through it. Its tests run with `claude plugin test` in `mod/bascule`.
 - PR titles follow Conventional Commits; every merge on `main` is released (CONTRIBUTING.md).

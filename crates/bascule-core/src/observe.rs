@@ -53,7 +53,6 @@ pub struct Snapshot {
     pub active: Option<String>,
     pub accounts: Vec<AccountView>,
     pub sessions: Vec<Value>,
-    pub jaunt: String,
 }
 
 /// Read every account's quotas: the active one with the main token, resting ones with their

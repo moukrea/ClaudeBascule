@@ -1,0 +1,12 @@
+{
+  "name": "bascule",
+  "owner": { "name": "moukrea" },
+  "description": "Claude Bascule's mod for Claude Code, installed by the Claude Bascule app.",
+  "plugins": [
+    {
+      "name": "bascule",
+      "source": "./bascule",
+      "description": "Connects Claude Code sessions to Claude Bascule: reports a usage limit so it can switch accounts, and resumes the session when Claude Bascule asks."
+    }
+  ]
+}

@@ -109,6 +109,8 @@ const fmtDate = (iso) => new Date(iso).toLocaleDateString(lang, { day: "numeric"
 const acct = (id) => ((S && S.accounts) || []).find((a) => a.name === id);
 const lab = (id) => (id ? (acct(id) || {}).label || id : "");
 const sess = (id) => (((S && S.sessions) || []).find((s) => s.session === id) || {}).title || id;
+// The terminal sessions the Claude Code mod connected (a `claude -p` run is not resumed).
+const termSessions = () => ((S && S.sessions) || []).filter((s) => s.interactive);
 function plan(a) {
   const m = String(a.tier || "").match(/max_(\d+)x/);
   return m ? `Max ${m[1]}x` : a.subscription ? a.subscription[0].toUpperCase() + a.subscription.slice(1) : "";
@@ -357,7 +359,7 @@ let firstBar = true;
 function renderBar() {
   const ready = (S.resume || []).filter((e) => e.state === "ready").length;
   const rotNow = rotationOf(S.settings || {});
-  const counts = { accounts: [S.accounts.filter((x) => rotNow.includes(x.name) || x.place === "active").length, false], sessions: ready ? [ready, true] : [(S.sessions || []).length, false], journal: null };
+  const counts = { accounts: [S.accounts.filter((x) => rotNow.includes(x.name) || x.place === "active").length, false], sessions: ready ? [ready, true] : [termSessions().length, false], journal: null };
   for (const p of PAGES) {
     const c = counts[p];
     fill(tabBtns[p], tr("tab_" + p), c ? el("span", { class: "n" + (c[1] ? " hot" : ""), text: c[0] }) : null);
@@ -366,15 +368,16 @@ function renderBar() {
   }
   moveTabIndicator(!firstBar);
   firstBar = false;
-  const j = S.jaunt === "connected" ? "ok" : S.jaunt === "absent" ? "absent" : S.jaunt === "not_enrolled" ? "enroll" : "down";
+  // The Claude Code mod: the sessions it connected, or what it needs.
+  const cm = S.claude_mod || {};
+  const k = modState();
   const link = document.getElementById("link");
-  const lampClass = { ok: "", absent: " idle", enroll: " warn", down: " off" }[j];
-  const linkText = { ok: tr("jaunt_ok"), absent: tr("jaunt_absent"), enroll: tr("jaunt_enroll"), down: tr("jaunt_down") }[j];
-  fill(link, el("span", { class: "lamp" + lampClass }), el("span", { class: "lt", text: linkText }));
-  link.dataset.tip = { ok: tr("jaunt_tip"), absent: tr("jaunt_absent_tip"), enroll: tr("jaunt_enroll_tip"), down: String(S.jaunt) }[j];
-  link.classList.toggle("clickable", j === "enroll");
-  link.onclick = j === "enroll" ? openEnroll : null;
-  // The browser (Claude Bascule Connector), like jaunt.
+  const lampClass = { ok: "", checking: " idle", no_claude: " idle", old_claude: " warn", absent: " warn", off: " warn", outdated: " warn" }[k];
+  fill(link, el("span", { class: "lamp" + lampClass }), el("span", { class: "lt", text: tr("mod_link_" + k, { n: cm.sessions || 0 }) }));
+  link.dataset.tip = tr("mod_tip_" + k, { n: cm.sessions || 0, v: (cm.status || {}).claude || "", m: cm.min_claude || "" });
+  link.classList.add("clickable");
+  link.onclick = () => openSettings("claude_code");
+  // The browser (Claude Bascule Connector), like the mod.
   const w = S.web || {};
   const webEl = document.getElementById("web");
   const cicLabel = w.cic_account ? lab(w.cic_account) : tr("unknown");
@@ -825,21 +828,50 @@ function openAddAccount() {
   ] });
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") go(m); });
 }
-let enrolling = false;
-function openEnroll() {
-  const m = modal({ title: tr("enroll_title"), body: el("p", { text: tr("enroll_body") }), actions: [
-    { label: tr("cancel"), onClick: (mm) => mm.close() },
-    { label: tr("enroll_go"), primary: true, icon: "link", onClick: async (mm) => {
-      if (enrolling) return;
-      enrolling = true;
-      mm.setBody(el("div", { class: "wait" }, el("span", { class: "spinner" }), tr("enroll_wait")));
-      mm.setActions([{ label: tr("cancel"), onClick: (x) => x.close() }]);
-      try { await call("jaunt.enroll"); mm.close(); toast(tr("enroll_ok")); }
-      catch (e) { mm.setBody(el("p", { text: String(e) })); mm.setActions([{ label: tr("close"), onClick: (x) => x.close() }]); }
-      finally { enrolling = false; refresh(); }
-    } },
-  ] });
-  return m;
+// The Claude Code mod: where it stands, and the offer to install it.
+function modState() {
+  const cm = (S && S.claude_mod) || {};
+  const st = cm.status;
+  if (!st) return "checking";
+  if (!st.claude) return "no_claude";
+  if (!st.supported) return "old_claude";
+  if (!st.installed) return "absent";
+  if (!st.enabled) return "off";
+  return st.current ? "ok" : "outdated";
+}
+async function modAction(method, m, done) {
+  if (m) {
+    m.setClosable(false);
+    m.setBody(el("div", { class: "wait" }, el("span", { class: "spinner" }), tr(method === "mod.remove" ? "mod_removing" : "mod_installing")));
+    m.setActions([]);
+  }
+  try {
+    await call(method);
+    if (m) m.close();
+    toast(tr(method === "mod.remove" ? "mod_removed" : "mod_installed"));
+  } catch (e) {
+    if (m) { m.setClosable(true); m.setBody(el("p", { text: tr("mod_failed", { e: String(e) }) })); m.setActions([{ label: tr("close"), onClick: (mm) => mm.close() }]); }
+    else toast(tr("mod_failed", { e: String(e) }), "bad");
+  } finally {
+    if (done) done();
+    refresh();
+  }
+}
+function openModOffer() {
+  modal({ title: tr("mod_offer_title"), body: el("div", { style: "display:grid;gap:10px" }, el("p", { text: tr("mod_offer_body") }), el("p", { class: "muted small", text: tr("mod_offer_note") })),
+    actions: [
+      { label: tr("mod_never"), onClick: (m) => { m.close(); act(() => call("settings.set", { settings: { offer_claude_mod: false } })); } },
+      { label: tr("mod_later"), onClick: (m) => m.close() },
+      { label: tr("mod_install"), primary: true, icon: "download", onClick: (m) => modAction("mod.install", m) },
+    ] });
+}
+// Offered once per window, when Claude Code can run the mod and it is not installed.
+let modOffered = false;
+function maybeOfferMod() {
+  if (modOffered || modals.length || S.observe_only || S.settings.offer_claude_mod === false) return;
+  if ((S.claude_mod || {}).working || modState() !== "absent") return;
+  modOffered = true;
+  openModOffer();
 }
 function notesView(md) {
   const box = el("div", { class: "notes" });
@@ -964,7 +996,7 @@ const sendOne = (id, text) => act(() => call("resume.send", { sessions: [id], te
 function renderSessions(root) {
   const entries = S.resume || [];
   const sendable = entries.filter((e) => ["ready", "needs_you", "failed"].includes(e.state));
-  const n = (S.sessions || []).length;
+  const n = termSessions().length;
   root.append(el("div", { class: "head" },
     el("div", {}, el("h1", { text: tr("tab_sessions") }), el("div", { class: "sub", text: entries.length ? trn("sessions_sub_r", n, { r: entries.length }) : trn("sessions_sub", n) })),
     sendable.length >= 2 ? el("button", { class: "btn ink", type: "button", onclick: () => act(() => call("resume.send", { sessions: sendable.map((e) => e.session),
@@ -991,15 +1023,20 @@ function renderSessions(root) {
     root.append(list);
   }
   root.append(el("h2", { class: "sec", text: tr("all_sessions") }));
-  const ss = S.sessions || [];
-  if (!ss.length) { root.append(el("div", { class: "calm", text: tr("no_sessions") })); return; }
+  const ss = termSessions();
+  if (!ss.length) {
+    const absent = ["absent", "off", "outdated"].includes(modState());
+    root.append(el("div", { class: "calm" }, el("span", { text: tr(absent ? "no_sessions_mod" : "no_sessions") }),
+      absent ? el("button", { class: "btn ink", type: "button", onclick: () => openSettings("claude_code") }, icon("puzzle"), tr("stab_claude_code")) : null));
+    return;
+  }
   const panel = el("div", { class: "panel" }, el("div", { class: "prow h" }, el("span", { text: tr("col_session") }), el("span", { class: "md", text: tr("col_model") }),
     el("span", { text: tr("col_state") }), el("span", { class: "lt", text: tr("col_turn") }), el("span", {})));
   for (const s of ss) {
     const lt = s.lastTurn || {};
     const more = el("button", { class: "icon-btn", type: "button", "aria-label": "Menu" }, icon("more"));
     more.addEventListener("click", (ev) => { ev.stopPropagation(); menu(more, [{ icon: "plus", label: tr("add_resume"), onClick: () => act(() => call("resume.add", { sessions: [s.session] })) }]); });
-    const turn = lt.reason ? tr("lt_" + lt.reason) + (lt.limit_kind ? ` (${lt.limit_kind})` : "") + (lt.ended_at ? ` · ${fmtTime(lt.ended_at)}` : "") : "—";
+    const turn = lt.reason ? tr("lt_" + lt.reason) + (lt.limit_kind ? ` (${lt.limit_kind})` : "") + (lt.ended_at_ms ? ` · ${fmtTime(lt.ended_at_ms)}` : "") : "—";
     panel.append(el("div", { class: "prow" },
       el("span", { class: "ellipsis", text: s.title || s.session, "data-tip": s.title || s.session, "data-tip-sub": s.cwd || null }),
       el("span", { class: "md muted", text: s.model ? prettyModel(s.model) : "—", "data-tip": s.model || null }),
@@ -1039,8 +1076,6 @@ function evText(e) {
     case "login.adopted": return tr("ev_adopted", { a: lab(d.account) });
     case "settings.reloaded": return tr("ev_settings");
     case "daemon.start": return tr("ev_start");
-    case "jaunt.down": return tr("ev_jaunt_down");
-    case "jaunt.lost": return tr("ev_jaunt_lost");
     case "switch.failed": return tr("ev_switch_failed", { a: lab(d.to) });
     case "web.account": return tr("ev_web_account", { a: lab(d.account) });
     case "web.switched": return tr("ev_web_switched", { a: lab(d.account) });
@@ -1087,7 +1122,7 @@ function renderJournal(root) {
 }
 
 // ---------- settings ----------
-let settingsRepaint = null, settingsTabNow = null, lastWeb = "";
+let settingsRepaint = null, settingsTabNow = null, lastWeb = "", lastMod = "";
 function openSettings(startTab = "switch", focusKeys = []) {
   const d = JSON.parse(JSON.stringify(S.settings));
   d.thresholds = d.thresholds || {};
@@ -1097,6 +1132,7 @@ function openSettings(startTab = "switch", focusKeys = []) {
   let perWindow = Object.keys(d.thresholds).length > 0;
   let tab = startTab;
   let flashKeys = focusKeys; // highlighted at the first paint only
+  let modChecked = false;
   let dirty = false;
   let m = null;
   const actions = () => [{ label: tr("cancel"), onClick: (mm) => mm.close() }, { label: tr("save"), primary: true, disabled: !dirty, onClick: save }];
@@ -1106,7 +1142,7 @@ function openSettings(startTab = "switch", focusKeys = []) {
     return el("div", { class: "row" + (stack ? " stack" : "") + (disabled ? " disabled" : "") + (flashKeys.includes(key) ? " flash" : ""), "data-key": key }, el("div", { class: "rl", text: tr("s_" + key) }), help ? el("div", { class: "rh", text: help }) : null, el("div", { class: "rc" }, control));
   };
   const tg = (key, opts = {}) => row(key, toggle({ checked: d[key], onChange: (v) => { d[key] = v; touch(); paint(); } }), opts);
-  const STEP = { collect_seconds: 5, spontaneous_restart_seconds: 5, confirm_seconds: 5, reset_margin_seconds: 30, min_switch_gap_seconds: 1, active_poll_seconds: 30, rate_limit_backoff_minutes: 5, reread_resting_minutes: 1, observe_poll_seconds: 5 };
+  const STEP = { collect_seconds: 5, spontaneous_restart_seconds: 5, confirm_seconds: 5, reset_margin_seconds: 30, min_switch_gap_seconds: 1, active_poll_seconds: 30, rate_limit_backoff_minutes: 5, reread_resting_minutes: 1 };
   const num = (key, unit, { scale = 1, min = 0 } = {}) => {
     const step = STEP[key] || 1;
     const input = el("input", { type: "text", inputmode: "numeric", value: Math.round(d[key] / scale), "aria-label": tr("s_" + key) });
@@ -1135,7 +1171,7 @@ function openSettings(startTab = "switch", focusKeys = []) {
       } })),
       perWindow ? ["five_hour", "seven_day", "model"].map((k) => row("t_" + k, slider(() => d.thresholds[k] ?? d.threshold_percent, (v) => { d.thresholds[k] = v; }))) : null],
     delays: () => [num("collect_seconds", tr("unit_s")), num("spontaneous_restart_seconds", tr("unit_s")), num("confirm_seconds", tr("unit_s"), { min: 1 }), num("reset_margin_seconds", tr("unit_s")),
-      num("min_switch_gap_seconds", tr("unit_min"), { scale: 60 }), num("active_poll_seconds", tr("unit_s"), { min: 60 }), num("rate_limit_backoff_minutes", tr("unit_min"), { min: 1 }), num("reread_resting_minutes", tr("unit_min"), { min: 1 }), num("observe_poll_seconds", tr("unit_s"), { min: 5 })],
+      num("min_switch_gap_seconds", tr("unit_min"), { scale: 60 }), num("active_poll_seconds", tr("unit_s"), { min: 60 }), num("rate_limit_backoff_minutes", tr("unit_min"), { min: 1 }), num("reread_resting_minutes", tr("unit_min"), { min: 1 })],
     accounts: () => {
       const list = el("div", { class: "acct-list" });
       order.forEach((n, i) => {
@@ -1218,6 +1254,34 @@ function openSettings(startTab = "switch", focusKeys = []) {
       ta.addEventListener("input", () => { d.resume_message = ta.value; upd(); touch(); });
       upd();
       return [tg("auto_send"), row("resume_message", el("div", { style: "display:grid;gap:6px;width:100%" }, ta, eff), { stack: true })];
+    },
+    // The Claude Code mod: installed through Claude Code's own CLI, updated with the app.
+    claude_code: () => {
+      if (!modChecked) { modChecked = true; call("mod.status", { refresh: true }).then(() => refresh()).catch(() => {}); }
+      const cm = S.claude_mod || {};
+      const ms = cm.status || {};
+      const k = modState();
+      const status = {
+        checking: tr("mod_tip_checking"), no_claude: tr("mod_tip_no_claude"), old_claude: tr("mod_tip_old_claude", { v: ms.claude, m: cm.min_claude }),
+        absent: tr("mod_st_absent"), off: tr("mod_st_off", { v: ms.installed }), outdated: tr("mod_st_outdated", { v: ms.installed, c: cm.version }),
+        ok: tr("mod_st_ok", { v: ms.installed, n: cm.sessions || 0 }) }[k];
+      const busy = !!cm.working;
+      const btn = (method, label, iconName, ink) => el("button", { class: "btn" + (ink ? " ink" : ""), type: "button", disabled: busy,
+        onclick: () => modAction(method, null, paint) }, icon(iconName), label);
+      const acts = [];
+      if (k === "absent") acts.push(btn("mod.install", tr("mod_install"), "download", true));
+      if (k === "off" || k === "outdated") acts.push(btn("mod.install", tr(k === "off" ? "mod_enable" : "mod_update"), "download", true));
+      if (["ok", "off", "outdated"].includes(k)) acts.push(btn("mod.remove", tr("mod_remove"), "trash"));
+      return [
+        el("div", { class: "about" },
+          el("div", { class: "web-ico" + (k === "ok" ? " on" : "") }, icon("puzzle")),
+          el("div", {}, el("div", { class: "about-name", text: tr("mod_name") }),
+            el("div", { class: "about-st" + (k === "ok" ? " hot" : ""), text: busy ? tr("mod_working") : status }),
+            ms.claude ? el("div", { class: "muted small", text: tr("mod_claude_v", { v: ms.claude }) }) : null),
+          el("div", { class: "about-act" }, acts)),
+        el("p", { class: "muted small", text: tr("mod_help") }),
+        tg("offer_claude_mod"),
+      ];
     },
     // Applied at once: theme, colour and window buttons stay with this viewer; the language goes to the service (notifications follow).
     appearance: () => {
@@ -1315,6 +1379,8 @@ function render(force, pageChanged) {
   // The browser pane follows the extension's state live.
   const wj = JSON.stringify(S.web || {});
   if (wj !== lastWeb) { lastWeb = wj; if (settingsRepaint && settingsTabNow && settingsTabNow() === "browser") settingsRepaint(); }
+  const mj = JSON.stringify(S.claude_mod || {});
+  if (mj !== lastMod) { lastMod = mj; if (settingsRepaint && settingsTabNow && settingsTabNow() === "claude_code") settingsRepaint(); }
   const ready = (S.resume || []).filter((e) => e.state === "ready").length;
   if (ready > lastReady) {
     if (page !== "sessions") go("sessions");
@@ -1348,6 +1414,7 @@ async function refresh() {
     if (st.settings.check_updates !== false && (!up.checked_at || Date.now() - up.checked_at > 600000)) call("update.check").catch(() => {});
   }
   S = st;
+  maybeOfferMod();
   const j = JSON.stringify({ ...st, at: 0 });
   if (j !== lastJson) {
     lastJson = j;

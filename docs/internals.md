@@ -47,8 +47,9 @@ account's vault directory.
 and weekly windows, model-scoped weekly windows (`limits[]`), and, with `cedar_ember=1`, the
 offered resets (read only). A 429 is answered by backing off.
 
-Only these numbers are shown. A session's status line (through jaunt) is not used: it shows what
-that session's last request returned, so it lags behind the account whenever another session works.
+Only these numbers are shown. A session's own rate limits (its status line) are not used: they show
+what that session's last request returned, so they lag behind the account whenever another session
+works.
 Between two reads, a window whose reset time has passed shows 0; when a read fails, the card says
 when the numbers shown were read.
 
@@ -63,13 +64,59 @@ when the numbers shown were read.
 - **Next account**: the one with the most headroom on the windows that matter (or a fixed order).
   An exhausted account comes back after its reset time plus a margin.
 
-## jaunt
+## The Claude Code mod
 
-[jaunt](https://jaunt.one) exposes the Claude Code sessions of a machine to services enrolled with
-`jaunt agents enroll`. Claude Bascule connects to jaunt's local control endpoint (a Unix socket, or
-on Windows a 127.0.0.1 port with a key in `%LOCALAPPDATA%\jaunt\control.json`), subscribes to
-session events, and sends the resume message with jaunt's actions (never simulated keystrokes).
-Without jaunt, switching still works; blocked sessions just aren't resumed for you.
+Claude Bascule sees the Claude Code sessions through its own mod for Claude Code (`mod/`, a
+[mod](https://code.claude.com/docs/en/plugins/mods/overview) is a plugin whose hooks are a
+JavaScript module). Observed with Claude Code 2.1.337; the mod needs 2.1.304 or later.
+
+**Install.** The mod's files are embedded in the binary. The service writes them as a local
+marketplace in `<state>/claude-mod` (`.claude-plugin/marketplace.json` and the plugin `bascule/`,
+with a `hooks/where.js` naming this machine's `bascule` and the app's version), then runs Claude
+Code's own CLI: `claude plugin marketplace add <state>/claude-mod --scope user` and `claude plugin
+install bascule@bascule --scope user` (`claude plugin uninstall` and `claude plugin marketplace
+remove bascule` to remove it). The app offers this when it opens, the mod is missing and `claude
+--version` is new enough (« Don't ask again » sets `offer_claude_mod = false`); Settings → Claude
+Code shows `claude plugin list --json`'s entry and installs, updates or removes it.
+
+**Updates.** Claude Code loads a local marketplace's plugin in place, from the folder. When the app
+updates, the service rewrites the files at its start and runs `claude plugin update`; each session
+runs the new mod from its next start or `/reload-plugins`.
+
+**Transport.** The mod reaches the service through the `bascule` command, never over the network
+and without reading the endpoint's key: `$.process.spawn` keeps one `bascule mod link` child per
+session, which long-polls `mod.next` on the local endpoint (Unix socket, or the Windows port and
+key it reads itself) and prints each command as a JSON line; `$.process.run` of `bascule mod
+report` sends a report (JSON on stdin) to `mod.report`. The link ends with its Claude Code process
+(its parent, or `CLAUDE_PID`); a session whose link stops polling for a minute is dropped. The
+children inherit the session's environment, so `BASCULE_STATE` reaches a test service; a service
+started with `BASCULE_STATE` writes that folder into `where.js`.
+
+**What the mod reports** (`mod.report`, one JSON object with `session`, the conversation's id):
+
+- `hello`: at `session.start`, and again when the service asks (it restarted): title (the first
+  prompt's first line, else the folder), folder, `interactive` (a `claude -p` run is not offered
+  for resume), status, Claude Code's and the mod's versions.
+- `state`: each `session.state` (`busy`, `waiting` with what it waits on, `idle`).
+- `limit`: a turn stopped by a usage limit, once per turn. Where settings hooks run,
+  `classic.StopFailure` with `error: "rate_limit"`. Where they do not (an organization's built-in
+  guard skips `classic.*` hooks in a person's mods), a main-loop `turn.complete` with `reason:
+  "error"` while one of `$.session.usage().rateLimits` is at 100 %. `claim` is the full window
+  (`five_hour`, `seven_day`), `resets_at_ms` its reset. Model-scoped weekly windows are not in a
+  session's rate limits: without a claim, the service reads the active account and takes the
+  windows at their wall. The report takes `limit.report`'s path (mark the account exhausted, switch
+  as `switch_on_limit` says) and the session joins the resume list as below; the answer carries a
+  message the mod shows as a toast.
+- `resume`: its answer to a resume request: `sent`, `busy` (the session went on by itself),
+  `needs_you` (a prompt waits on the person), `refused` (Claude Code's reason) or `duplicate`.
+
+**Resume.** After a switch, the sessions a limit stopped are collected (`collect_seconds`), then
+sent the resume message: at once with `auto_send`, else when the user clicks Send. With no account
+left they wait; when the first account comes back (a return after its reset, or the active
+account's own reset), they are resumed then. To send, the service queues `{"type": "resume", "id",
+"text"}` for the session's link; the mod submits the text as the user's own (`$.prompt.submit({
+text, asUser: true })`) only while the session is idle, never twice for one id, and never over a
+prompt that waits on the person. The next turn's `busy` confirms it (`confirm_seconds`).
 
 ## claude.ai in the browser
 
@@ -140,7 +187,7 @@ the open sessions can no longer update their pages, and claude.ai in the browser
 the switch) cannot open them. With `republish_artifacts` on, after each switch Claude Bascule
 publishes those pages again under the new account (`crates/bascule-core/src/artifacts.rs`):
 
-1. It reads the transcripts of the sessions open in jaunt (`<claude dir>/projects/*/<conversation>.jsonl`)
+1. It reads the transcripts of the sessions the mod connected (`<claude dir>/projects/*/<conversation>.jsonl`)
    for successful publishes: the `Artifact` tool (`file_path`, `files`, `icon`, the link in its
    result) and the claude-artifacts connector's `publish_files` / `publish_version`. The last
    publish of each link counts; closed sessions are left out.
@@ -229,12 +276,13 @@ answer (one JSON line):
 account is still marked exhausted until its reset) or `none_available` (`back`: the first account
 to come back, and when). After a switch, every Claude Code session uses the new account from its
 next request: the proxy replays nothing and reads no credentials. A session that stopped on the
-limit is offered for resume as usual (jaunt).
+limit is offered for resume as usual (the Claude Code mod).
 
 ## Local endpoint
 
-The service answers the app and the CLI on `<state>/bascule.sock` (Unix) or, on Windows, on a
-127.0.0.1 port written with a random key in `<state>/control.json`; one JSON request per line.
+The service answers the app, the CLI and the Claude Code mod's `bascule mod` processes on
+`<state>/bascule.sock` (Unix) or, on Windows, on a 127.0.0.1 port written with a random key in
+`<state>/control.json`; one JSON request per line.
 
 ## Folders
 

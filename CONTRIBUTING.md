@@ -4,9 +4,10 @@
 
 | Path | What |
 | --- | --- |
-| `crates/bascule-core` | Everything that matters: vault and switch (`store`, `vault`), quotas (`usage`), rules (`engine`), the service (`daemon`, `control`), jaunt client, platform specifics (`platform`), self-update (`update`). |
+| `crates/bascule-core` | Everything that matters: vault and switch (`store`, `vault`), quotas (`usage`), rules (`engine`), the service (`daemon`, `control`), the Claude Code mod's install and sessions (`claude_mod`), platform specifics (`platform`), self-update (`update`). |
 | `crates/bascule` | The `bascule` command line (status, switch, login, daemon…). |
 | `app` | The window (Tauri 2, static HTML/CSS/JS in `app/ui`, no build step). `bascule-app --service` runs the service without a window. |
+| `mod` | Claude Bascule's mod for Claude Code (a local marketplace with the `bascule` plugin), embedded in the binary. Its tests: `claude plugin test` in `mod/bascule`. |
 | `extension/chrome` | Claude Bascule Connector, the browser extension for claude.ai (loaded unpacked; no build step). |
 | `dist` | Installers and packaging used by the release. |
 | `tools` | Icons, README images, version calculation, local install. |
@@ -17,6 +18,7 @@
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+(cd mod/bascule && claude plugin validate . && claude plugin test)   # the Claude Code mod
 tools/dev-install.sh        # Linux: build, package and install like a release
 ```
 

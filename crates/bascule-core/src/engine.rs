@@ -101,38 +101,29 @@ pub fn parse_ms(iso: &str) -> Option<i64> {
         .map(|t| t.timestamp_millis())
 }
 
-/// The windows a limit event concerns. `limitKind` from jaunt: `five_hour`, `weekly`, `model`, `credits`.
-/// For `model`, the active account's model windows at their wall (or its fullest model window).
-pub fn windows_of_limit(kind: &str, active: Option<&Usage>) -> Vec<String> {
-    match kind {
-        "five_hour" => vec!["five_hour".into()],
-        "weekly" => vec!["seven_day".into()],
-        "model" => {
-            let models: Vec<_> = active
-                .map(|u| {
-                    u.windows
-                        .iter()
-                        .filter(|w| w.name.starts_with("model:"))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let full: Vec<String> = models
-                .iter()
-                .filter(|w| w.percent >= 100.0)
-                .map(|w| w.name.clone())
-                .collect();
-            if !full.is_empty() {
-                full
-            } else {
-                models
-                    .iter()
-                    .max_by(|a, b| a.percent.total_cmp(&b.percent))
-                    .map(|w| vec![w.name.clone()])
-                    .unwrap_or_default()
-            }
-        }
-        _ => vec![],
+/// The windows a usage limit concerns. `claim`: the full window a session saw (`five_hour`,
+/// `seven_day`; `seven_day_opus` and `seven_day_sonnet` from a proxy's header). Without one: the
+/// active account's windows at their wall, else its fullest model window (model windows are not
+/// in a session's own rate limits), else the week.
+pub fn windows_of_claim(claim: Option<&str>, active: Option<&Usage>) -> Vec<String> {
+    if let Some(w @ ("five_hour" | "seven_day" | "seven_day_opus" | "seven_day_sonnet")) = claim {
+        return vec![w.to_string()];
     }
+    if let Some(u) = active {
+        let walls: Vec<String> = at_wall(u).into_iter().map(|(w, _)| w).collect();
+        if !walls.is_empty() {
+            return walls;
+        }
+        if let Some(m) = u
+            .windows
+            .iter()
+            .filter(|w| w.name.starts_with("model:"))
+            .max_by(|a, b| a.percent.total_cmp(&b.percent))
+        {
+            return vec![m.name.clone()];
+        }
+    }
+    vec!["seven_day".into()]
 }
 
 fn percent(u: &Usage, w: &str) -> f64 {
@@ -304,8 +295,26 @@ mod tests {
             cand("b", &[("seven_day", 56.0), ("model:Fable", 100.0)]),
             cand("c", &[("seven_day", 14.0), ("model:Fable", 24.0)]),
         ];
-        let needed = windows_of_limit("model", cands[0].usage.as_ref());
+        let needed = windows_of_claim(None, cands[0].usage.as_ref());
         assert_eq!(needed, vec!["model:Fable".to_string()]);
+        assert_eq!(
+            windows_of_claim(Some("five_hour"), cands[0].usage.as_ref()),
+            vec!["five_hour".to_string()]
+        );
+        // No wall yet: the fullest model window; nothing known: the week.
+        let near = cand(
+            "n",
+            &[
+                ("seven_day", 50.0),
+                ("model:Fable", 98.0),
+                ("model:Opus", 10.0),
+            ],
+        );
+        assert_eq!(
+            windows_of_claim(Some("spend_limit"), near.usage.as_ref()),
+            vec!["model:Fable".to_string()]
+        );
+        assert_eq!(windows_of_claim(None, None), vec!["seven_day".to_string()]);
         let got = pick_next(
             &s,
             &cands,

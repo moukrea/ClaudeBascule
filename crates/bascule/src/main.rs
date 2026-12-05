@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use bascule_core::config::{AccountList, Settings};
 use bascule_core::control;
 mod native_host;
-use bascule_core::jaunt::Jaunt;
+use bascule_core::claude_mod;
 use bascule_core::login::{self, Login};
 use bascule_core::observe;
 use bascule_core::paths::Paths;
@@ -62,7 +62,7 @@ enum Cmd {
     },
     /// Have Claude Code refresh a resting account's token now.
     Refresh { name: String },
-    /// Claude sessions seen through jaunt.
+    /// The Claude Code sessions the mod connected to the service.
     Sessions,
     /// The open sessions' artifacts the active account lacks (published under another account);
     /// --publish publishes them again under it now (Claude Code does it).
@@ -117,6 +117,27 @@ enum Cmd {
     Config,
     /// Remove a vault copy of the live tokens left by an interrupted switch.
     Heal,
+    /// Claude Bascule's mod for Claude Code, which reports usage limits and resumes sessions.
+    Mod {
+        #[command(subcommand)]
+        cmd: ModCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModCmd {
+    /// Install the mod into Claude Code (user scope, through its CLI), or bring it up to date.
+    Install,
+    /// Remove the mod from Claude Code.
+    Remove,
+    /// Whether the mod is installed, and the sessions connected now.
+    Status,
+    /// Run by the mod for a session's life: wait for the service's commands and print them.
+    #[command(hide = true)]
+    Link,
+    /// Run by the mod: send one report (JSON on stdin) and print the service's answer.
+    #[command(hide = true)]
+    Report,
 }
 
 fn main() {
@@ -428,13 +449,7 @@ fn run() -> Result<()> {
             let active = vault::active_account(&paths, &list)
                 .map(|a| a.name.clone())
                 .context("no active account")?;
-            let mut j = Jaunt::connect(&paths)?;
-            let convs: Vec<String> = j
-                .summary(None)?
-                .into_iter()
-                .filter(|s| s.is_claude())
-                .filter_map(|s| s.conversation)
-                .collect();
+            let convs = session_ids(&control::call(&paths, "state", json!({}))?);
             let found: Vec<_> = artifacts::transcripts(&paths.main.dir, &convs)
                 .iter()
                 .flat_map(|t| artifacts::scan(t))
@@ -472,23 +487,29 @@ fn run() -> Result<()> {
         }
         Cmd::Sessions => {
             let paths = Paths::from_env();
-            let mut j = Jaunt::connect(&paths)?;
-            for s in j.summary(None)?.into_iter().filter(|s| s.is_claude()) {
-                let lt = &s.last_turn;
+            let st = control::call(&paths, "state", json!({}))?;
+            for s in st["sessions"].as_array().into_iter().flatten() {
+                let lt = &s["lastTurn"];
                 println!(
-                    "{:<18} {:<8} {:<34} last turn: {}{}{}",
-                    s.session,
-                    s.status.as_deref().unwrap_or("-"),
-                    s.title.chars().take(34).collect::<String>(),
-                    lt.reason.as_deref().unwrap_or("-"),
-                    lt.limit_kind
-                        .as_deref()
-                        .map(|k| format!(" ({k})"))
-                        .unwrap_or_default(),
-                    s.screen_title
-                        .as_deref()
-                        .map(|t| format!("  [dialog: {t}]"))
-                        .unwrap_or_default()
+                    "{:<38} {:<8} {:<34} {}{}",
+                    s["session"].as_str().unwrap_or(""),
+                    s["status"].as_str().unwrap_or("-"),
+                    s["title"]
+                        .as_str()
+                        .unwrap_or("")
+                        .chars()
+                        .take(34)
+                        .collect::<String>(),
+                    if s["interactive"] == true {
+                        ""
+                    } else {
+                        "(claude -p) "
+                    },
+                    match (lt["reason"].as_str(), lt["limit_kind"].as_str()) {
+                        (Some("limit"), Some(k)) => format!("usage limit ({k})"),
+                        (Some("limit"), None) => "usage limit".to_string(),
+                        _ => String::new(),
+                    }
                 );
             }
         }
@@ -496,8 +517,10 @@ fn run() -> Result<()> {
             let (paths, list, settings) = load()?;
             if once {
                 let views = observe::read_accounts(&paths, &list, settings.read_resets)?;
-                let mut j = Jaunt::connect(&paths)?;
-                let sessions: Vec<_> = j.summary(None)?.into_iter().filter(|s| s.is_claude()).map(|s| json!({"session": s.session, "status": s.status, "lastTurn": s.last_turn})).collect();
+                // The sessions come from the running service (the mod reports to it).
+                let sessions = control::call(&paths, "state", json!({}))
+                    .map(|st| st["sessions"].clone())
+                    .unwrap_or(json!([]));
                 println!(
                     "{}",
                     serde_json::to_string_pretty(
@@ -616,6 +639,7 @@ fn run() -> Result<()> {
             );
             println!("# resume message: {}", settings.resume_text());
         }
+        Cmd::Mod { cmd } => run_mod(cmd)?,
         Cmd::Heal => {
             let (paths, list, _) = load()?;
             let fixed = vault::heal(&paths, &list)?;
@@ -627,6 +651,87 @@ fn run() -> Result<()> {
                     format!("removed duplicate copies: {}", fixed.join(", "))
                 }
             );
+        }
+    }
+    Ok(())
+}
+
+/// The ids of the sessions in the service's state (each a conversation's id).
+fn session_ids(state: &serde_json::Value) -> Vec<String> {
+    state["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["session"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn run_mod(cmd: ModCmd) -> Result<()> {
+    let paths = Paths::from_env();
+    // Install, remove and status go through the service when it runs, so the app sees the result.
+    let through = |method: &str, direct: fn(&Paths) -> Result<claude_mod::ModStatus>| {
+        if control::is_running(&paths) {
+            control::call(&paths, method, json!({"refresh": true}))
+        } else {
+            Ok(json!(direct(&paths)?))
+        }
+    };
+    match cmd {
+        ModCmd::Install => println!("{}", through("mod.install", claude_mod::install)?),
+        ModCmd::Remove => println!("{}", through("mod.remove", claude_mod::remove)?),
+        ModCmd::Status => {
+            println!("{}", through("mod.status", |p| Ok(claude_mod::status(p)))?);
+            if let Ok(st) = control::call(&paths, "state", json!({})) {
+                println!("sessions connected: {}", session_ids(&st).len());
+            }
+        }
+        ModCmd::Link => mod_link(&paths)?,
+        ModCmd::Report => {
+            use std::io::Read;
+            let mut text = String::new();
+            std::io::stdin().take(64 * 1024).read_to_string(&mut text)?;
+            let report: serde_json::Value = serde_json::from_str(text.trim()).context("report")?;
+            println!("{}", control::call(&paths, "mod.report", report)?);
+        }
+    }
+    Ok(())
+}
+
+/// `bascule mod link`: started by the mod for a session's life. Reads `{session, pid}` on stdin,
+/// then polls the service for that session's commands and prints each as a JSON line. Waits for
+/// the service while it is down, and ends with the Claude Code process it was started for.
+fn mod_link(paths: &Paths) -> Result<()> {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let intro: serde_json::Value = serde_json::from_str(line.trim()).context("introduction")?;
+    let session = intro["session"].as_str().context("no session")?.to_string();
+    let pid = intro["pid"].as_u64().map(|p| p as u32);
+    #[cfg(unix)]
+    let parent = std::os::unix::process::parent_id();
+    let alive = || {
+        #[cfg(unix)]
+        if std::os::unix::process::parent_id() != parent {
+            return false;
+        }
+        pid.is_none_or(bascule_core::platform::pid_alive)
+    };
+    let mut out = std::io::stdout();
+    while alive() {
+        match control::call(
+            paths,
+            "mod.next",
+            json!({"session": session, "timeout_ms": 20_000}),
+        ) {
+            Ok(serde_json::Value::Null) => {}
+            Ok(c) => {
+                // The mod is gone when its end of the pipe is: stop with it.
+                writeln!(out, "{c}")?;
+                out.flush()?;
+                if c["type"] == "hello" {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
+            Err(_) => std::thread::sleep(Duration::from_secs(5)),
         }
     }
     Ok(())
