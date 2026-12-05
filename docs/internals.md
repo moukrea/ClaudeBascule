@@ -101,8 +101,12 @@ started with `BASCULE_STATE` writes that folder into `where.js`.
 - `limit`: a turn stopped by a usage limit, once per turn. Where settings hooks run,
   `classic.StopFailure` with `error: "rate_limit"`. Where they do not (an organization's built-in
   guard skips `classic.*` hooks in a person's mods), a main-loop `turn.complete` with `reason:
-  "error"` while one of `$.session.usage().rateLimits` is at 100 %. `claim` is the full window
-  (`five_hour`, `seven_day`), `resets_at_ms` its reset. Model-scoped weekly windows are not in a
+  "error"` while one of `$.session.usage().rateLimits` is at 100 %. Both can arrive for one turn,
+  together: the mod checks one at a time, and the service drops a second report when no turn
+  started since. `claim` is the full window (`five_hour`, `seven_day`), `resets_at_ms` its reset:
+  Claude Code fills the session's rate limits from the response's
+  `anthropic-ratelimit-unified-5h-*` and `-7d-*` headers (`-utilization`, `-reset`, `-status`), on a
+  subscription only (an API key leaves them empty). Model-scoped weekly windows are not in a
   session's rate limits: without a claim, the service reads the active account and takes the
   windows at their wall. The report takes `limit.report`'s path (mark the account exhausted, switch
   as `switch_on_limit` says) and the session joins the resume list as below; the answer carries a
@@ -117,6 +121,15 @@ account's own reset), they are resumed then. To send, the service queues `{"type
 "text"}` for the session's link; the mod submits the text as the user's own (`$.prompt.submit({
 text, asUser: true })`) only while the session is idle, never twice for one id, and never over a
 prompt that waits on the person. The next turn's `busy` confirms it (`confirm_seconds`).
+
+**Claude Code's own continue** (Claude Code 2.1.337). After a usage limit, an interactive session
+shows « set to continue automatically » and continues by itself once the window resets, after a
+random delay (50 s and 92 s in two tries). It drops that continue when the login changed (« your login
+changed or ended »), which is what a switch does, and when the person types a prompt; a mod's
+`$.prompt.submit({ asUser: true })` does not cancel it. So after a switch Claude Bascule resumes as
+above, but when the account the session stopped on comes back with no switch, it waits up to 5
+minutes for Claude Code's own turn (which marks the session resumed) and sends its message only if
+none came.
 
 ## claude.ai in the browser
 

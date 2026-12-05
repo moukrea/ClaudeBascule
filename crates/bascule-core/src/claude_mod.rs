@@ -372,9 +372,15 @@ impl ModHub {
         };
         let kind = r.get("kind").and_then(Value::as_str).unwrap_or("");
         if kind == "hello" {
+            let known = self.sessions.contains_key(&id);
             let s = self.sessions.entry(id.clone()).or_default();
             s.session = id;
-            s.title = text(r, "title", 80).unwrap_or_default();
+            // A mod that reloaded (or restarted) no longer knows the first prompt: it says so
+            // with `titled: false`, and the title the session already had stays.
+            let titled = r.get("titled").and_then(Value::as_bool) != Some(false);
+            if titled || !known || s.title.is_empty() {
+                s.title = text(r, "title", 80).unwrap_or_default();
+            }
             s.cwd = text(r, "cwd", 1000);
             s.interactive = r.get("interactive").and_then(Value::as_bool) == Some(true);
             s.status = text(r, "status", 20).unwrap_or_else(|| "idle".into());
@@ -535,6 +541,12 @@ mod tests {
             &json!({"kind": "title", "session": "a", "title": "Other\u{7}"}),
             6_000,
         );
+        assert_eq!(h.sessions["a"].title, "Other");
+        // The mod reloaded: its hello no longer knows the first prompt, the title stays.
+        let mut again = hello("a");
+        again["title"] = json!("w");
+        again["titled"] = json!(false);
+        h.report(&again, 7_000);
         assert_eq!(h.sessions["a"].title, "Other");
         // Polling keeps it; silence past the TTL drops it and its queue.
         h.queue

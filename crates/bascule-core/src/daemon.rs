@@ -73,6 +73,13 @@ pub enum Cmd {
     Restate,
 }
 
+/// When the account a session stopped on comes back with no switch, Claude Code continues the
+/// session by itself after the reset (its own automatic continue, after a random delay: 92 s in a
+/// test with Claude Code 2.1.337), and a mod's prompt does not cancel it. Claude Bascule waits this
+/// long for that turn before sending its own message, so the session is not continued twice.
+/// After a switch Claude Code drops its own continue (the login changed): no wait then.
+const OWN_CONTINUE_WAIT_S: i64 = 300;
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryState {
@@ -108,6 +115,9 @@ pub struct Entry {
     pub sends: u32,
     #[serde(skip)]
     pub request: Option<String>,
+    /// The account in use when the limit stopped the session.
+    #[serde(skip)]
+    pub account: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -907,8 +917,9 @@ impl Daemon {
     fn add_entry(&mut self, s: &Session, ready_at: i64) {
         let now = now_ms();
         let blocked_at = s.last_turn.ended_at_ms.unwrap_or(now);
-        let waiting = self
-            .active()
+        let active = self.active();
+        let waiting = active
+            .clone()
             .map(|a| {
                 self.exhausted
                     .get(&a)
@@ -929,10 +940,12 @@ impl Daemon {
             note: None,
             sends: 0,
             request: None,
+            account: active.clone(),
         });
         if matches!(entry.state, EntryState::Resumed | EntryState::Failed) {
             entry.state = EntryState::Pending;
             entry.note = None;
+            entry.account = active;
         }
         entry.blocked_at_ms = blocked_at;
         entry.ready_at_ms = entry.ready_at_ms.max(ready_at);
@@ -1225,7 +1238,12 @@ impl Daemon {
                 }
                 EntryState::Waiting if !active_exhausted && self.waiting_return.is_none() => {
                     e.state = EntryState::Pending;
-                    e.ready_at_ms = now + self.settings.spontaneous_restart_seconds as i64 * 1000;
+                    let mut wait = self.settings.spontaneous_restart_seconds as i64;
+                    // The same account is back: Claude Code continues the session by itself.
+                    if e.account.is_some() && e.account == self.active() {
+                        wait = wait.max(OWN_CONTINUE_WAIT_S);
+                    }
+                    e.ready_at_ms = now + wait * 1000;
                 }
                 EntryState::Pending if now >= e.ready_at_ms && !active_exhausted => {
                     e.state = if self.settings.auto_send && !self.observe_only {
@@ -1368,7 +1386,15 @@ impl Daemon {
                 at_ms,
                 reply,
             } => {
-                if self.handled_limits.get(&session) == Some(&at_ms) {
+                // The same stop reported twice: no turn started since the last limit.
+                let again = self
+                    .mods
+                    .lock()
+                    .unwrap()
+                    .sessions
+                    .get(&session)
+                    .is_some_and(|s| s.hit_limit());
+                if again || self.handled_limits.get(&session) == Some(&at_ms) {
                     let _ = reply.send(Ok(json!({"switched": false, "reason": "duplicate"})));
                     return;
                 }
@@ -2139,8 +2165,10 @@ mod tests {
         );
         assert_eq!(d.active().as_deref(), Some("pro"));
         assert_eq!(d.exhausted["perso"].windows, vec!["five_hour".to_string()]);
-        // The same limit reported twice changes nothing.
+        // The same limit reported twice changes nothing, as does a second report of the same stop
+        // (no turn started since: the StopFailure hook and turn.complete both saw it).
         assert_eq!(limit(&mut d, "s1", at)["reason"], "duplicate");
+        assert_eq!(limit(&mut d, "s1", at + 1)["reason"], "duplicate");
         // Collected, then sent through the mod (auto_send).
         assert_eq!(state(&d, "s1"), EntryState::Pending);
         d.process_resume();
@@ -2185,11 +2213,41 @@ mod tests {
         d.process_resume();
         assert_eq!(state(&d, "s1"), EntryState::Waiting);
         assert_eq!(d.mods.lock().unwrap().next("s1", now_ms()), None);
-        // The active account's window resets: the session is resumed.
+        // The active account's window resets: Claude Code continues the session by itself, so
+        // Claude Bascule waits for that first, and sends nothing when it comes.
         d.exhausted.clear();
         d.waiting_return = None;
         d.process_resume();
         assert_eq!(state(&d, "s1"), EntryState::Pending);
+        assert!(d.resume["s1"].ready_at_ms >= now_ms() + (OWN_CONTINUE_WAIT_S - 1) * 1000);
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Pending);
+        d.mods.lock().unwrap().report(
+            &json!({"kind": "state", "session": "s1", "status": "busy", "at_ms": now_ms() + 1}),
+            now_ms(),
+        );
+        d.mod_tick();
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Resumed);
+        assert_eq!(d.mods.lock().unwrap().next("s1", now_ms()), None);
+    }
+
+    #[test]
+    fn with_no_account_left_the_session_is_resumed_when_claude_code_does_not() {
+        let (mut d, _t) = daemon("wait-send", true);
+        d.accounts.get_mut("pro").unwrap().usage =
+            Some(usage(&[("five_hour", 100.0), ("seven_day", 20.0)]));
+        hello(&d, "s1", true);
+        d.mod_tick();
+        limit(&mut d, "s1", now_ms());
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Waiting);
+        d.exhausted.clear();
+        d.waiting_return = None;
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Pending);
+        // The wait is over and the session did not start: Claude Bascule resumes it.
+        d.resume.get_mut("s1").unwrap().ready_at_ms = now_ms();
         d.process_resume();
         d.process_resume();
         assert_eq!(state(&d, "s1"), EntryState::Sent);

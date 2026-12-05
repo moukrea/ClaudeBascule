@@ -73,6 +73,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 /* Everything in the bar centres on the same line (no inline baselines). */
 .bar-left, .bar-right, .wc, #auto, #link, .bar .toggle { display: flex; align-items: center; }
 .bar .wordmark, .bar .tab { line-height: 1; }
+.wordmark, .tab, .link-state, .upd-pill { white-space: nowrap; }
 .bar-right { margin-left: auto; }
 /* The legal line at the bottom of the window. */
 /* Floats over the bottom of the page so card shadows fade under it instead of being cut. */
@@ -144,7 +145,8 @@ main { flex: 1; overflow: auto; }
 .cards.one { grid-template-columns: minmax(0, 560px); }
 .card { --hue: var(--ink-2); --surface: var(--card-lo); background: var(--surface); border-radius: 24px; box-shadow: none;
   position: relative; z-index: 1; transform: translateY(0) scale(1);
-  transition: transform .28s cubic-bezier(.2, .8, .2, 1), box-shadow .28s cubic-bezier(.2, .8, .2, 1), background .25s; padding: 26px 26px 22px; display: flex; flex-direction: column; gap: 26px; min-width: 0; }
+  transition: transform .28s cubic-bezier(.2, .8, .2, 1), box-shadow .28s cubic-bezier(.2, .8, .2, 1), background .25s; padding: 26px 26px 22px; display: flex; flex-direction: column; gap: 26px; min-width: 0;
+  container: card / inline-size; }
 /* The active account: a brighter surface with a soft lift and a solid badge; the others step back
    (muted text and initial; bars and buttons keep their colour). */
 .card.active { --surface: var(--card-hi); box-shadow: var(--lift), inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 35%, transparent); }
@@ -166,7 +168,16 @@ main { flex: 1; overflow: auto; }
 .badge.warn { background: var(--stop-soft); color: var(--stop); }
 .c-head .icon-btn { align-self: start; }
 .c-body { display: grid; gap: 22px; }
-.c-foot { margin-top: auto; display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 38px; }
+.c-foot { margin-top: auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; min-height: 38px; }
+.c-foot > :last-child { margin-left: auto; }
+/* A narrow card gives the name the card's whole width, under the avatar; the icons of where each
+   Claude is keep the top right corner. */
+@container card (max-width: 380px) {
+  .c-head { grid-template-columns: auto minmax(0, 1fr) auto; row-gap: 14px; }
+  .c-head .avatar { grid-row: 1; }
+  .c-top { grid-column: 3; grid-row: 1; align-self: center; margin-top: 0; }
+  .c-id { grid-column: 1 / -1; grid-row: 2; }
+}
 .c-foot .muted { font-size: 13px; white-space: nowrap; }
 
 /* Progress */
@@ -230,7 +241,7 @@ main { flex: 1; overflow: auto; }
 .menu-item:hover, .menu-item:focus-visible { background: var(--soft); outline: none; }
 .menu-item svg { width: 16px; height: 16px; color: var(--ink-3); }
 .menu-sep { height: 6px; }
-.select-btn { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 260px; padding: 9px 14px; border: 0; border-radius: 14px; background: var(--soft); cursor: pointer; text-align: left; }
+.select-btn { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: min(260px, 100%); max-width: 100%; padding: 9px 14px; border: 0; border-radius: 14px; background: var(--soft); cursor: pointer; text-align: left; }
 .select-btn:hover { background: var(--soft-2); }
 .select-btn .sv { display: grid; }
 .select-btn small, .opt small { color: var(--ink-3); font-size: 12.5px; }
@@ -242,25 +253,25 @@ main { flex: 1; overflow: auto; }
 @keyframes pop { from { opacity: 0; transform: translateY(-4px) scale(.98); } }
 
 /* Modal */
-.scrim { position: fixed; inset: 0; z-index: 40; border-radius: var(--win-r); background: var(--scrim); backdrop-filter: blur(6px); display: grid; place-items: center; padding: 24px; animation: fade .2s; }
+.scrim { position: fixed; inset: 0; z-index: 40; border-radius: var(--win-r); background: var(--scrim); backdrop-filter: blur(6px); display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: 24px; animation: fade .2s; }
 .modal { width: min(500px, 100%); max-height: calc(100vh - 48px); display: flex; flex-direction: column; background: var(--card); border-radius: 28px; box-shadow: var(--pop); animation: rise .25s cubic-bezier(.3, .7, .3, 1); }
 .modal.wide { width: min(860px, 100%); }
 .m-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 24px 22px 6px 28px; }
 .m-head h3 { margin: 0; font-size: 19px; font-weight: 600; letter-spacing: -.02em; }
 .m-body { padding: 12px 28px 8px; overflow: auto; }
 .m-body p { margin: 0; color: var(--ink-2); }
-.m-foot { display: flex; justify-content: flex-end; gap: 10px; padding: 18px 24px 24px; }
+.m-foot { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; padding: 18px 24px 24px; }
 .m-foot .left { margin-right: auto; font-size: 13px; color: var(--ink-3); align-self: center; }
 @keyframes fade { from { opacity: 0; } }
 @keyframes rise { from { opacity: 0; transform: translateY(12px) scale(.97); } }
 
 /* Settings */
-.settings-shell { display: grid; grid-template-columns: 180px 1fr; gap: 24px; min-height: 420px; }
+.settings-shell { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: 24px; min-height: 420px; }
 .stabs { display: grid; align-content: start; gap: 2px; }
 .stab { display: flex; align-items: center; height: 38px; padding: 0 14px; border: 0; background: none; border-radius: 12px; cursor: pointer; text-align: left; color: var(--ink-2); font-weight: 500; }
 .stab:hover { background: var(--soft); color: var(--ink); }
 .stab.sel { background: var(--accent-soft); color: var(--accent); }
-.pane { display: grid; align-content: start; gap: 4px; }
+.pane { display: grid; align-content: start; gap: 4px; min-width: 0; container: pane / inline-size; }
 .pane h4 { margin: 4px 0 10px; font-size: 17px; font-weight: 600; letter-spacing: -.015em; }
 .row { display: grid; grid-template-columns: 1fr auto; gap: 3px 24px; align-items: center; padding: 14px 16px; border-radius: 16px; }
 .row:hover { background: var(--hover); }
@@ -366,17 +377,30 @@ body.max .rz { display: none; }
 .seg2 button:hover { color: var(--ink); }
 .seg2 button.sel { color: var(--ink); }
 .fade-in { animation: pagein .26s cubic-bezier(.2, .8, .2, 1); }
-@media (max-width: 980px) { .cards { --cols: repeat(2, minmax(0, 1fr)) !important; align-items: stretch; } .prow { grid-template-columns: minmax(0, 1fr) 100px 110px 38px; } .prow .lt { display: none; } }
+@media (max-width: 980px) { .prow { grid-template-columns: minmax(0, 1fr) 100px 110px 38px; } .prow .lt { display: none; } }
 @media (max-width: 680px) {
-  .cards { --cols: minmax(0, 1fr) !important; }
   .prow { grid-template-columns: minmax(0, 1fr) 100px 38px; } .prow .md { display: none; }
-  .wordmark, .link-state .lt, .toggle > span:last-child { display: none; }
-  .bar { padding: 12px 14px; }
-  #page-in { padding: 12px 14px 40px; }
+  #page-in { padding: 12px 14px 96px; }
   .banner { margin: 0 14px 6px; }
-  .settings-shell { grid-template-columns: 1fr; }
-  .stabs { grid-auto-flow: column; overflow-x: auto; }
+  .settings-shell { grid-template-columns: minmax(0, 1fr); min-height: 0; }
+  .stabs { display: flex; flex-wrap: wrap; gap: 4px; }
+  .stab { height: 32px; padding: 0 12px; border-radius: 999px; font-size: 13.5px; }
 }
+/* The top bar keeps one line in every language and state: app.js (fitBar) sheds, step by step,
+   the wordmark, the links' labels (their lamps and tooltips stay), the update pill's text, the
+   mark and some spacing, then the tabs' plain counts, until it fits. */
+.bar.shed1 .wordmark { display: none; }
+.bar.shed2 .link-state .lt { display: none; }
+.bar.shed2 .link-state.clickable { padding: 0 11px; }
+.bar.shed3 .upd-pill { width: 30px; padding: 0; justify-content: center; }
+.bar.shed3 .upd-pill span { display: none; }
+.bar.shed4 { padding: 12px 14px; gap: 10px; }
+.bar.shed4 .bar-left, .bar.shed4 .bar-right { gap: 6px; }
+.bar.shed4 .mark { display: none; }
+.bar.shed5 .tab { padding: 0 11px; gap: 6px; }
+.bar.shed5 .tab .n:not(.hot) { display: none; }
+.bar.shed5 .wc { gap: 6px; }
+.bar.shed5 .icon-btn { width: 34px; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 
 /* link states (the Claude Code mod, the browser), update pill */
@@ -408,7 +432,13 @@ input.bad { box-shadow: 0 0 0 2px var(--stop) !important; }
 .btn.ink.danger { background: var(--stop); color: #fff; }
 .btn.ink.danger:hover { background: color-mix(in srgb, var(--stop) 88%, #000); }
 .add-row { justify-self: start; margin-top: 4px; }
-.acct-list { display: grid; gap: 8px; width: 100%; }
+.acct-list { display: grid; gap: 8px; width: 100%; container: acct / inline-size; }
+@container acct (max-width: 520px) {
+  .acct-item { grid-template-columns: auto auto minmax(0, 1fr) auto auto auto; row-gap: 6px; }
+  .acct-item > input[type=text] { grid-row: 2; grid-column: 3 / -1; }
+  .acct-item.web-item, .acct-item.imp-item { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .acct-item.web-item > .btn, .acct-item.imp-item > .btn { grid-column: 2 / -1; justify-self: start; }
+}
 /* Update modal */
 .upd { display: grid; gap: 18px; }
 .upd-notes { background: var(--soft); border-radius: 18px; padding: 16px 20px; max-height: 260px; overflow: auto; }
@@ -491,6 +521,13 @@ input.bad { box-shadow: 0 0 0 2px var(--stop) !important; }
 .sn.done svg { width: 14px; height: 14px; stroke-width: 2.6; }
 .about.cdp { margin-top: 10px; align-items: start; }
 .about.cdp .small { margin-top: 6px; max-width: 520px; }
+@container pane (max-width: 480px) {
+  .row:has(> .rc .select-btn, > .rc .slider, > .rc .seg2) { grid-template-columns: minmax(0, 1fr); }
+  .row:has(> .rc .select-btn, > .rc .slider, > .rc .seg2) .rc { grid-row: auto; grid-column: 1; margin-top: 10px; }
+  .about { grid-template-columns: auto minmax(0, 1fr); }
+  .about > .about-act:not(:empty) { grid-column: 2; justify-self: start; }
+  .about > .about-act:empty, .about > span:empty { display: none; }
+}
 
 /* Accounts header: icon-only actions and the follow toggles (marks in their knobs) */
 .head-actions { align-items: center; gap: 6px; }

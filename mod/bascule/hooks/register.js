@@ -18,8 +18,8 @@ const REPORT_MS = 15000
 
 /** The session as the service shows it; set at session.start. */
 let me = null
-/** The main loop's current turn, and whether its limit was already reported. */
-let turn = { id: null, limited: false }
+/** The main loop's current turn, whether its limit was already reported, and the check under way. */
+let turn = { id: null, limited: false, check: null }
 /** Resume requests already submitted, by id: never twice. */
 const submitted = new Set()
 /** Reports go one at a time, in the order of the events. */
@@ -58,7 +58,7 @@ export function register(on) {
   })
 
   on('turn.start', ($, e, next) => {
-    if (e.agentId === undefined) turn = { id: e.turnId, limited: false }
+    if (e.agentId === undefined) turn = { id: e.turnId, limited: false, check: null }
     return next(e)
   })
 
@@ -164,14 +164,21 @@ function answer($, id, outcome, note) {
 
 /**
  * A usage limit stopped the turn: report it once per turn, with the full window when the
- * session's rate limits show one. `needFull`: report only when a window is full.
+ * session's rate limits show one. `needFull`: report only when a window is full. The StopFailure
+ * hook and turn.complete can both get here at once: one check runs at a time.
  */
-async function limitHit($, how, needFull) {
-  if (turn.limited) return
+function limitHit($, how, needFull) {
+  const t = turn
+  t.check = (t.check || Promise.resolve()).then(() => limitCheck($, t, how, needFull))
+  return t.check
+}
+
+async function limitCheck($, t, how, needFull) {
+  if (t.limited) return
   const usage = await $.session.usage()
   const full = fullest(usage.rateLimits || [])
   if (needFull && !full) return
-  turn.limited = true
+  t.limited = true
   const at = await $.clock.now()
   const r = await report($, {
     kind: 'limit',
@@ -213,10 +220,9 @@ function report($, body) {
   return reports
 }
 
-/** What the service shows of the session. */
+/** What the service shows of the session; `titled: false` keeps the title the service knows (a reload). */
 function hello() {
-  const { titled, ...shown } = me
-  return { ...shown, kind: 'hello' }
+  return { ...me, kind: 'hello' }
 }
 
 /** What the link needs: the session to poll for, and the process it lives for. */

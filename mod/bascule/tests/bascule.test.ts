@@ -76,6 +76,7 @@ test('registers the session and starts the link', async ($, on) => {
     session: 'conv-1',
     cwd: '/work/project',
     title: 'project',
+    titled: false,
     interactive: true,
     status: 'idle',
     waiting_for: null,
@@ -139,6 +140,25 @@ test('a turn ending in an error while a window is full is a limit (settings hook
   expect(limits).toHaveLength(1)
   expect(limits[0].how).toBe('turn_error')
   expect(limits[0].claim).toBe('seven_day')
+})
+
+test('StopFailure and turn.complete arriving together report the limit once', async ($, on) => {
+  const s = stubs(on, { limits: [{ kind: 'five_hour', percentUsed: 100, resetsAt: '2026-12-05T20:00:00.000Z' }] })
+  await start($, s.clock)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await Promise.all([
+    $.classic.StopFailure({ error: 'rate_limit' }),
+    $.turn.complete({ turnId: 't1', reason: 'error', answer: '', durationMs: 5, isAborted: false }),
+  ])
+  await s.clock.settle()
+  const limits = s.reports.filter((r) => r.kind === 'limit')
+  expect(limits).toHaveLength(1)
+  expect(limits[0].how).toBe('stop_failure')
+  // The next turn's limit is reported again.
+  await $.turn.start({ text: 'go on', turnId: 't2' })
+  await $.classic.StopFailure({ error: 'rate_limit' })
+  await s.clock.settle()
+  expect(s.reports.filter((r) => r.kind === 'limit')).toHaveLength(2)
 })
 
 test('an error with no full window, a subagent or an interrupted turn is no limit', async ($, on) => {
