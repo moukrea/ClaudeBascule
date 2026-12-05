@@ -190,20 +190,34 @@ buttons' names are Claude in Chrome's and claude.ai's in all their languages (`c
 
 - **Linux** (`a11y_linux.py`, plain D-Bus calls through Gio; libatspi would load a whole
   browser's tree first): Chrome must run with `--force-renderer-accessibility`, which **Prepare
-  Chrome** adds to the browsers' launchers, then one restart of Chrome.
+  Chrome** adds to the browsers' launchers, then one restart of Chrome. A button is pressed with
+  its first action, Chrome's default one (a click); the list of actions is never asked for, since
+  Ubuntu 22.04's AT-SPI bridge aborts Chrome when one of them has no name.
 - **Windows** (`a11y_win.rs`, UI Automation through the `windows` crate): nothing to prepare.
-  Chrome builds its pages' tree when a UI Automation client asks for it. Buttons are invoked
-  (menu buttons expanded); no window is brought forward.
+  Chrome builds its pages' tree when a UI Automation client asks for it, and gives a page's
+  address as its document's value. A button is invoked; a button that opens a menu has no Invoke
+  pattern and its default action does nothing, so it is expanded (Chrome then clicks it), with the
+  other ways in turn until it reports its menu open. No window is brought forward.
 - **macOS** (`a11y_mac.rs`, the Accessibility API): Claude Bascule's service needs the
   Accessibility permission, which only the user grants (`AXIsProcessTrustedWithOptions` shows
   macOS's prompt; Settings → Browser shows its state). For a move, the service sets
-  `AXManualAccessibility` on the browser's application element, which makes Chromium build its
-  pages' tree without a launcher flag, and sets it back afterwards when it was off.
+  `AXEnhancedUserInterface` (what VoiceOver sets) on the browser's application element, which
+  makes Chrome build its pages' tree without a launcher flag; AppKit answers that the attribute is
+  not implemented, but Chrome acts on it. `AXManualAccessibility` (Electron's) is tried first;
+  Chrome answers that it does not support it. A browser that has just started does not answer
+  yet and is asked again at each walk. The attribute is set back when the move ends, unless it
+  was already on. Buttons are pressed with `AXPress`.
 
 Windows and macOS share `a11y_flow.rs`, the same steps and deadlines as the Linux helper.
 `crates/bascule-core/tests/fixtures/cic` holds pages that stand in for Claude in Chrome's options
-page and claude.ai's consent and sign-in pages; `tests/cic_e2e.rs` drives them in a real Chrome
-with a throwaway profile (CI job "Claude in Chrome move" on Linux, Windows and macOS).
+page (the 1.0.110 layout, with its account menu's behaviour) and claude.ai's consent and sign-in
+pages; `tests/cic_e2e.rs` drives them in a real Chrome with a throwaway profile, in English,
+French and Japanese, signed in, signed out, with claude.ai on another account (never approved)
+and with claude.ai signed out until the "user" signs in. The CI job "Claude in Chrome move" runs
+it on ubuntu-22.04, windows-latest and macos-latest: GitHub's macOS runners already allow the
+runner's shell in Privacy & Security → Accessibility, so the test program, started from it, is
+allowed too. `BASCULE_A11Y_DEBUG=1` traces what each platform sees and presses, and what the
+fixture page receives.
 
 Whenever claude.ai is signed in with Claude Code's account while Claude in Chrome is on another
 one (a move that failed, a service restarted midway), the move is made again: at once after a new

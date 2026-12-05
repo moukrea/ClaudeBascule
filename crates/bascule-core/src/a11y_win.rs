@@ -361,15 +361,16 @@ impl Desktop for Uia {
             }
             return done.is_ok();
         };
-        // A button that opens a menu: each way in turn, until the button says its menu is open.
+        // A button that opens a menu: Chrome clicks it on Expand (its default action does
+        // nothing there); the other ways in turn, until the button says its menu is open.
         let ways: [(&str, &dyn Fn() -> windows::core::Result<()>); 3] = [
+            ("expand", &|| unsafe { menu.Expand() }),
             ("default action", &|| unsafe {
                 node.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
                     UIA_LegacyIAccessiblePatternId,
                 )
                 .and_then(|p| p.DoDefaultAction())
             }),
-            ("expand", &|| unsafe { menu.Expand() }),
             ("invoke", &|| unsafe {
                 node.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                     .and_then(|p| p.Invoke())
