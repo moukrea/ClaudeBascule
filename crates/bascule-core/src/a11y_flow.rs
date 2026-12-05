@@ -236,7 +236,7 @@ impl<D: Desktop> Flow<'_, D> {
     pub(crate) fn resign(&mut self, email: &str, login_secs: f64) -> Result<(), String> {
         let email = email.to_lowercase();
         // A browser just started takes a moment to show its windows.
-        if self.wait(5.0, |f| f.d.browsers().then_some(())).is_none() {
+        if self.wait(15.0, |f| f.d.browsers().then_some(())).is_none() {
             return Err("no Chrome window is on the accessibility tree".into());
         }
         // Claude in Chrome's options page was opened by Claude Bascule.

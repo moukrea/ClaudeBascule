@@ -295,7 +295,7 @@ def probe():
 def resign(email, login_secs=600):
     email = email.lower()
     # A browser just started takes a moment to join the bus.
-    if not wait(browsers, 5):
+    if not wait(browsers, 15):
         return "Chrome is not on the desktop's accessibility bus (is it started with accessibility on?)"
     # Claude in Chrome's options page was opened by Claude Bascule.
     if not wait(lambda: page(is_options), 8) and not (open_options() and wait(lambda: page(is_options), 15)):
