@@ -266,15 +266,11 @@ def wait(fn, secs, step=0.5):
 
 
 def press(node):
-    r = call(node, "org.a11y.atspi.Action", "GetActions", None, "(a(sss))")
-    idx = 0
-    for i, a in enumerate(r[0] if r else []):
-        if a[0] in ("press", "click", "activate"):
-            idx = i
-            break
+    # Chrome's first action is the element's default one (a click). Its list of actions is never
+    # asked for: older AT-SPI bridges (Ubuntu 22.04's) abort Chrome when an action has no name.
     call(node, "org.a11y.atspi.Component", "GrabFocus", None, "(b)")
-    done = call(node, "org.a11y.atspi.Action", "DoAction", GLib.Variant("(i)", (idx,)), "(b)")
-    debug("press", name(node), r[0] if r else None, done)
+    done = call(node, "org.a11y.atspi.Action", "DoAction", GLib.Variant("(i)", (0,)), "(b)")
+    debug("press", name(node), done)
 
 
 def open_options():

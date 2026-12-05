@@ -337,34 +337,63 @@ impl Desktop for Uia {
     }
 
     fn press(&mut self, node: &IUIAutomationElement) -> bool {
-        // The page's default action is a click, as a screen reader's (buttons that open a menu
-        // have no Invoke pattern); Invoke, then Expand, when it is missing. No focus is moved:
-        // the user's window stays where it is.
-        let how = unsafe {
-            if let Ok(p) = node.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
-                UIA_LegacyIAccessiblePatternId,
-            ) {
-                ("default action", p.DoDefaultAction())
-            } else if let Ok(p) =
-                node.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-            {
-                ("invoke", p.Invoke())
-            } else if let Ok(p) = node.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+        // No focus is moved: the user's window stays where it is.
+        let menu = unsafe {
+            node.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                 UIA_ExpandCollapsePatternId,
-            ) {
-                ("expand", p.Expand())
-            } else {
-                ("nothing", Err(windows::core::Error::empty()))
-            }
-        };
-        if self.debug {
-            eprintln!(
-                "a11y: press {:?} by {}: {:?}",
-                Self::name(node),
-                how.0,
-                how.1
-            );
+            )
         }
-        how.1.is_ok()
+        .ok();
+        let Some(menu) = menu else {
+            // A plain button: Invoke, or its default action (a click) when it has no Invoke.
+            let done = unsafe {
+                match node.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                    Ok(p) => p.Invoke(),
+                    Err(_) => node
+                        .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                            UIA_LegacyIAccessiblePatternId,
+                        )
+                        .and_then(|p| p.DoDefaultAction()),
+                }
+            };
+            if self.debug {
+                eprintln!("a11y: press {:?}: {done:?}", Self::name(node));
+            }
+            return done.is_ok();
+        };
+        // A button that opens a menu: each way in turn, until the button says its menu is open.
+        let ways: [(&str, &dyn Fn() -> windows::core::Result<()>); 3] = [
+            ("default action", &|| unsafe {
+                node.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                    UIA_LegacyIAccessiblePatternId,
+                )
+                .and_then(|p| p.DoDefaultAction())
+            }),
+            ("expand", &|| unsafe { menu.Expand() }),
+            ("invoke", &|| unsafe {
+                node.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                    .and_then(|p| p.Invoke())
+            }),
+        ];
+        let open = || {
+            unsafe { menu.CurrentExpandCollapseState() }
+                .is_ok_and(|s| s == ExpandCollapseState_Expanded)
+        };
+        for (how, way) in ways {
+            let done = way();
+            if self.debug {
+                eprintln!("a11y: press {:?} by {how}: {done:?}", Self::name(node));
+            }
+            if done.is_err() {
+                continue;
+            }
+            for _ in 0..10 {
+                if open() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        }
+        false
     }
 }
