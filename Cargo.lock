@@ -162,6 +162,8 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "core-foundation",
+ "libc",
  "rustls",
  "rustls-native-certs",
  "serde",
@@ -171,6 +173,7 @@ dependencies = [
  "tungstenite",
  "ureq",
  "webpki-roots 0.26.11",
+ "windows",
 ]
 
 [[package]]

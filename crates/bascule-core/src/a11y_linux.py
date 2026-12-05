@@ -4,6 +4,9 @@
 # which hangs on a browser with many tabs. Only the pages concerned are walked here.
 #   python3 -I - probe          -> {"chrome": bool, "content": bool}
 #   python3 -I - resign <email> [login-seconds] -> {"stage": ...} lines, then {"ok": bool, "error": str|null}
+# The same steps as a11y_flow.rs (Windows, macOS). Tests point the pages at fixtures with
+# BASCULE_A11Y_OPTIONS and BASCULE_A11Y_CLAUDE, and keep to their browser with BASCULE_A11Y_PIDS
+# and BASCULE_BROWSER_ARGS.
 import json, os, subprocess, sys, time
 
 try:
@@ -20,6 +23,13 @@ APPROVE = {"Autoriser", "Authorize", "Allow", "Autorisieren", "Zulassen", "Autor
 BROWSERS = ("Chrome", "Chromium", "Brave", "Edge", "Vivaldi")
 DOCUMENTS = ("document web", "document frame")
 BUTTONS = ("push button", "button")
+# Buttons that open a menu (aria-haspopup), and menu items.
+MENU_BUTTONS = ("push button menu",)
+MENU_ITEMS = ("menu item",)
+STATE_EXPANDABLE, STATE_HAS_POPUP = 9, 42
+OPTIONS = os.environ.get("BASCULE_A11Y_OPTIONS") or "chrome-extension://%s/options.html" % CIC
+CLAUDE = os.environ.get("BASCULE_A11Y_CLAUDE") or "https://claude.ai"
+PIDS = {int(p) for p in os.environ.get("BASCULE_A11Y_PIDS", "").split(",") if p}
 ROOT = "/org/a11y/atspi/accessible/root"
 ACC = "org.a11y.atspi.Accessible"
 T = 3000  # milliseconds per call
@@ -84,28 +94,40 @@ def many(reqs):
 
 
 def walk(roots, visit, labels=True, budget=8000):
-    # Breadth first, one batch of calls per level: visit(node, role, name, text) -> "stop", "skip"
-    # (do not go below this node) or None. Names and texts are only read when `labels`.
-    level, n = list(roots), 0
+    # Breadth first, one batch of calls per level: visit(node, role, name, text, path) -> "stop",
+    # "skip" (do not go below this node) or None. `path` (child indexes from the root) sorts nodes
+    # in document order. Names and texts are only read when `labels`.
+    level, n = [(x, (i,)) for i, x in enumerate(roots)], 0
     while level and n < budget:
         n += len(level)
-        roles = many([(x, ACC, "GetRoleName", None, "(s)") for x in level])
+        nodes = [x for x, _ in level]
+        roles = many([(x, ACC, "GetRoleName", None, "(s)") for x in nodes])
         none = [None] * len(level)
-        names = many([(x, "org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", (ACC, "Name")), "(v)") for x in level]) if labels else none
-        texts = many([(x, "org.a11y.atspi.Text", "GetText", GLib.Variant("(ii)", (0, -1)), "(s)") for x in level]) if labels else none
+        names = many([(x, "org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", (ACC, "Name")), "(v)") for x in nodes]) if labels else none
+        texts = many([(x, "org.a11y.atspi.Text", "GetText", GLib.Variant("(ii)", (0, -1)), "(s)") for x in nodes]) if labels else none
         expand = []
-        for x, r, nm, tx in zip(level, roles, names, texts):
-            v = visit(x, r[0] if r else "", (nm[0] if nm else None) or "", tx[0] if tx else "")
+        for (x, path), r, nm, tx in zip(level, roles, names, texts):
+            v = visit(x, r[0] if r else "", (nm[0] if nm else None) or "", tx[0] if tx else "", path)
             if v == "stop":
                 return
             if v != "skip":
-                expand.append(x)
-        kids = many([(x, ACC, "GetChildren", None, "(a(so))") for x in expand])
-        level = [tuple(c) for k in kids if k for c in k[0]]
+                expand.append((x, path))
+        kids = many([(x, ACC, "GetChildren", None, "(a(so))") for x, _ in expand])
+        level = [(tuple(c), path + (i,)) for (_, path), k in zip(expand, kids) if k for i, c in enumerate(k[0])]
+
+
+def pid_of(app):
+    try:
+        return conn().call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                "GetConnectionUnixProcessID", GLib.Variant("(s)", (app[0],)),
+                                GLib.VariantType("(u)"), 0, T, None).unpack()[0]
+    except Exception:
+        return None
 
 
 def browsers():
-    return [c for c in children(("org.a11y.atspi.Registry", ROOT)) if any(b in name(c) for b in BROWSERS)]
+    apps = [c for c in children(("org.a11y.atspi.Registry", ROOT)) if any(b in name(c) for b in BROWSERS)]
+    return [a for a in apps if pid_of(a) in PIDS] if PIDS else apps
 
 
 # Browser interface parts that hold no page (not walked into).
@@ -119,7 +141,7 @@ def documents():
     # The pages shown (one per window, plus extension views), without walking into any of them.
     docs = []
 
-    def visit(node, r, nm, tx):
+    def visit(node, r, nm, tx, path):
         if r in DOCUMENTS:
             docs.append(node)
             return "skip"
@@ -131,20 +153,20 @@ def documents():
 
 
 def is_options(u):
-    return u.startswith("chrome-extension://%s/options.html" % CIC)
+    return u.startswith(OPTIONS)
 
 
 def is_consent(u):
     # Claude in Chrome's sign-in page on claude.ai (its client id is in the address).
-    return "/oauth/authorize" in u and (CIC_CLIENT in u or "client_id" not in u)
+    return u.startswith(CLAUDE + "/oauth/authorize") and (CIC_CLIENT in u or "client_id" not in u)
 
 
-def scan(doc, labels, email=None):
-    # A button among `labels` in the page, and whether the page shows `email`.
+def scan(doc, labels, email=None, roles=BUTTONS):
+    # A control among `labels` (of `roles`) in the page, and whether the page shows `email`.
     found = {"button": None, "named": email is None}
 
-    def visit(node, r, nm, tx):
-        if found["button"] is None and r in BUTTONS and nm.strip() in labels:
+    def visit(node, r, nm, tx, path):
+        if found["button"] is None and r in roles and nm.strip() in labels:
             found["button"] = node
         if not found["named"] and email in (nm + " " + tx).lower():
             found["named"] = True
@@ -160,12 +182,69 @@ def page(pred):
     return [d for d, u in documents() if pred(u)]
 
 
-def find(pred, labels):
+def find(pred, labels, roles=BUTTONS):
     for doc in page(pred):
-        b, _ = scan(doc, labels)
+        b, _ = scan(doc, labels, roles=roles)
         if b:
             return b
     return None
+
+
+def menu_buttons(doc):
+    # Buttons that open a menu, in document order (Claude in Chrome's account menu ends its
+    # sidebar, before the settings).
+    found = []
+
+    def visit(node, r, nm, tx, path):
+        if r in BUTTONS + MENU_BUTTONS:
+            found.append((path, node, r))
+        return None
+
+    walk([doc], visit, labels=False)
+    found.sort(key=lambda f: f[0])
+    states = many([(n, ACC, "GetState", None, "(au)") for _, n, _ in found])
+    out = []
+    for (_, n, r), st in zip(found, states):
+        bits = st[0] if st else []
+        has = lambda b: len(bits) > b // 32 and bits[b // 32] & (1 << (b % 32))
+        if r in MENU_BUTTONS or has(STATE_HAS_POPUP) or has(STATE_EXPANDABLE):
+            out.append(n)
+    return out
+
+
+def options_state():
+    # "out" (Log in shown), ("logout", node), ("menus", [nodes]) or None (not loaded).
+    for doc in page(is_options):
+        if scan(doc, SIGNIN)[0]:
+            return "out"
+        b = scan(doc, LOGOUT, roles=BUTTONS + MENU_ITEMS)[0]
+        if b:
+            return ("logout", b)
+        menus = menu_buttons(doc)
+        if menus:
+            return ("menus", menus)
+    return None
+
+
+def sign_out():
+    # Its Log out button (Claude in Chrome up to 1.0.109), or the Log out item of its account
+    # menu (1.0.110 and later).
+    for _ in range(2):
+        st = options_state()
+        if st == "out":
+            return True
+        if st and st[0] == "logout":
+            press(st[1])
+        elif st and st[0] == "menus":
+            for m in st[1][:3]:
+                press(m)
+                item = wait(lambda: find(is_options, LOGOUT, BUTTONS + MENU_ITEMS), 3)
+                if item:
+                    press(item)
+                    break
+        if wait(lambda: options_state() == "out", 8):
+            return True
+    return False
 
 
 def wait(fn, secs, step=0.5):
@@ -193,12 +272,9 @@ def open_options():
     try:
         exe = os.environ.get("BASCULE_BROWSER")
         if not exe:
-            app = browsers()[0]
-            pid = conn().call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus",
-                                   "org.freedesktop.DBus", "GetConnectionUnixProcessID", GLib.Variant("(s)", (app[0],)),
-                                   GLib.VariantType("(u)"), 0, T, None).unpack()[0]
-            exe = os.readlink("/proc/%d/exe" % pid)
-        subprocess.Popen([exe, "chrome-extension://%s/options.html" % CIC], stdin=subprocess.DEVNULL,
+            exe = os.readlink("/proc/%d/exe" % pid_of(browsers()[0]))
+        args = [a for a in os.environ.get("BASCULE_BROWSER_ARGS", "").split("\n") if a]
+        subprocess.Popen([exe] + args + [OPTIONS], stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         return True
     except Exception:
@@ -212,23 +288,18 @@ def probe():
 
 def resign(email, login_secs=600):
     email = email.lower()
-    if not browsers():
+    # A browser just started takes a moment to join the bus.
+    if not wait(browsers, 5):
         return "Chrome is not on the desktop's accessibility bus (is it started with accessibility on?)"
     # Claude in Chrome's options page was opened by Claude Bascule.
     if not wait(lambda: page(is_options), 8) and not (open_options() and wait(lambda: page(is_options), 15)):
         return "Claude in Chrome's options are not visible (is Chrome started with accessibility on?)"
-    if not wait(lambda: find(is_options, LOGOUT | SIGNIN), 15):
+    st = wait(options_state, 15)
+    if not st:
         return "Claude in Chrome's options did not load"
-    out = find(is_options, LOGOUT)
-    if out:
-        press(out)
-        if not wait(lambda: find(is_options, SIGNIN), 8):
-            out = find(is_options, LOGOUT)
-            if out:
-                press(out)
-            if not wait(lambda: find(is_options, SIGNIN), 8):
-                return "Claude in Chrome did not sign out"
-    sign_in = find(is_options, SIGNIN)
+    if st != "out" and not sign_out():
+        return "Claude in Chrome did not sign out"
+    sign_in = wait(lambda: find(is_options, SIGNIN), 5)
     if not sign_in:
         return "Claude in Chrome did not offer to sign in"
     press(sign_in)
@@ -236,7 +307,7 @@ def resign(email, login_secs=600):
 
 
 def is_login(u):
-    return u.startswith("https://claude.ai/login") or u.startswith("https://claude.ai/magic-link")
+    return u.startswith(CLAUDE + "/login") or u.startswith(CLAUDE + "/magic-link")
 
 
 def stage(name):
@@ -283,11 +354,18 @@ def approve(email, login_secs):
     if asked_login:
         stage("approving")
     time.sleep(1.0)  # the page settles before it accepts the press
-    # The first press may only focus the button: press again until the page goes.
+    # The first press may only focus the button: press again until the page goes. Only a
+    # consent page that names the account is pressed.
     for _ in range(6):
-        b = find(is_consent, APPROVE)
+        b, named = None, False
+        for doc in page(is_consent):
+            b, named = scan(doc, APPROVE, email)
+            if b:
+                break
         if not b:
             return None
+        if not named:
+            return "claude.ai is not signed in with %s in this browser" % email
         press(b)
         if wait(lambda: not find(is_consent, APPROVE), 5):
             return None

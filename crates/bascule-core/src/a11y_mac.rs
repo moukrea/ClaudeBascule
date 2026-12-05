@@ -1,0 +1,399 @@
+//! Claude in Chrome's pages through the macOS Accessibility API, like VoiceOver. Claude Bascule
+//! needs the Accessibility permission (System Settings → Privacy & Security → Accessibility),
+//! which only the user grants. Chrome builds its pages' accessibility tree once an assistive app
+//! sets `AXManualAccessibility` on it (the attribute Chromium reads for this, with no launcher
+//! flag); it is set back when the move ends, unless it was already on.
+
+use super::flow::{Control, Desktop, Kind, Page};
+use super::Browser;
+use core_foundation::array::{CFArray, CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex};
+use core_foundation::base::{CFGetTypeID, CFRelease, CFRetain, CFType, CFTypeRef, TCFType};
+use core_foundation::boolean::CFBoolean;
+use core_foundation::dictionary::CFDictionary;
+use core_foundation::string::{CFString, CFStringGetTypeID, CFStringRef};
+use core_foundation::url::{CFURLGetString, CFURLGetTypeID, CFURLRef};
+use std::ffi::c_void;
+
+type AXUIElementRef = *const c_void;
+type AXError = i32;
+const AX_OK: AXError = 0;
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+    static kAXTrustedCheckOptionPrompt: CFStringRef;
+    fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    fn AXUIElementCopyAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        value: *mut CFTypeRef,
+    ) -> AXError;
+    fn AXUIElementCopyMultipleAttributeValues(
+        element: AXUIElementRef,
+        attributes: *const c_void,
+        options: u32,
+        values: *mut *const c_void,
+    ) -> AXError;
+    fn AXUIElementSetAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        value: CFTypeRef,
+    ) -> AXError;
+    fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
+    fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, seconds: f32) -> AXError;
+}
+
+/// Whether Claude Bascule may use the accessibility (the user allowed it).
+pub(crate) fn trusted() -> bool {
+    unsafe { AXIsProcessTrusted() }
+}
+
+/// Ask macOS to show its prompt for the Accessibility permission (the user decides there).
+pub(crate) fn ask() -> bool {
+    unsafe {
+        let key = CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt);
+        let opts = CFDictionary::from_CFType_pairs(&[(key, CFBoolean::true_value())]);
+        AXIsProcessTrustedWithOptions(opts.as_concrete_TypeRef() as *const c_void)
+    }
+}
+
+/// Main programs of Chromium-based browsers (`<name>.app/Contents/MacOS/<name>`).
+const PROGRAMS: &[&str] = &[
+    "Google Chrome",
+    "Google Chrome Beta",
+    "Google Chrome Dev",
+    "Google Chrome Canary",
+    "Chromium",
+    "Brave Browser",
+    "Microsoft Edge",
+    "Vivaldi",
+];
+
+/// An accessibility element, owned (released on drop).
+pub(crate) struct El(AXUIElementRef);
+
+impl Clone for El {
+    fn clone(&self) -> Self {
+        unsafe { CFRetain(self.0) };
+        El(self.0)
+    }
+}
+
+impl Drop for El {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.0) };
+    }
+}
+
+fn cfstr(s: &str) -> CFString {
+    CFString::new(s)
+}
+
+/// A CF value as a string (strings and URLs), else empty.
+fn string(v: CFTypeRef) -> String {
+    unsafe {
+        if v.is_null() {
+            return String::new();
+        }
+        let t = CFGetTypeID(v);
+        if t == CFStringGetTypeID() {
+            CFString::wrap_under_get_rule(v as CFStringRef).to_string()
+        } else if t == CFURLGetTypeID() {
+            let s = CFURLGetString(v as CFURLRef);
+            if s.is_null() {
+                String::new()
+            } else {
+                CFString::wrap_under_get_rule(s).to_string()
+            }
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// The elements of a CF array of elements.
+fn elements(v: CFTypeRef) -> Vec<El> {
+    unsafe {
+        if v.is_null() || CFGetTypeID(v) != CFArrayGetTypeID() {
+            return vec![];
+        }
+        let n = CFArrayGetCount(v as _);
+        (0..n)
+            .map(|i| {
+                let e = CFArrayGetValueAtIndex(v as _, i);
+                CFRetain(e);
+                El(e)
+            })
+            .collect()
+    }
+}
+
+fn copy(el: &El, attr: &str) -> Option<CFType> {
+    unsafe {
+        let mut v: CFTypeRef = std::ptr::null();
+        (AXUIElementCopyAttributeValue(el.0, cfstr(attr).as_concrete_TypeRef(), &mut v) == AX_OK
+            && !v.is_null())
+        .then(|| CFType::wrap_under_create_rule(v))
+    }
+}
+
+/// Several attributes in one round trip; a missing one comes back as an error value (ignored by
+/// `string` and `elements`).
+fn many(el: &El, names: &CFArray<CFString>) -> Vec<Option<CFType>> {
+    unsafe {
+        let mut out: *const c_void = std::ptr::null();
+        if AXUIElementCopyMultipleAttributeValues(
+            el.0,
+            names.as_concrete_TypeRef() as *const c_void,
+            0,
+            &mut out,
+        ) != AX_OK
+            || out.is_null()
+        {
+            return vec![None; names.len() as usize];
+        }
+        let arr: CFArray<*const c_void> = CFArray::wrap_under_create_rule(out as _);
+        (0..arr.len())
+            .map(|i| {
+                arr.get(i)
+                    .map(|v| CFType::wrap_under_get_rule(*v as CFTypeRef))
+            })
+            .collect()
+    }
+}
+
+fn raw(v: &Option<CFType>) -> CFTypeRef {
+    v.as_ref().map_or(std::ptr::null(), |v| v.as_CFTypeRef())
+}
+
+/// Browser parts that hold no page (not walked into).
+const LEAVES: &[&str] = &[
+    "AXButton",
+    "AXCheckBox",
+    "AXImage",
+    "AXMenuButton",
+    "AXPopUpButton",
+    "AXRadioButton",
+    "AXStaticText",
+    "AXTextField",
+    "AXTextArea",
+    "AXToolbar",
+    "AXMenuBar",
+    "AXSlider",
+    "AXLink",
+];
+
+pub(crate) struct Ax {
+    pids: Vec<i32>,
+    /// Browsers whose accessibility a move turned on, turned off again at the end.
+    turned_on: Vec<El>,
+    attrs: CFArray<CFString>,
+    debug: bool,
+}
+
+/// Running processes of the browser a move works in.
+fn processes(browser: &Browser) -> Vec<i32> {
+    if !browser.pids.is_empty() {
+        return browser.pids.iter().map(|p| *p as i32).collect();
+    }
+    let mut pids = vec![0i32; 8192];
+    let n = unsafe {
+        libc::proc_listallpids(
+            pids.as_mut_ptr() as *mut c_void,
+            (pids.len() * std::mem::size_of::<i32>()) as i32,
+        )
+    };
+    pids.truncate(n.max(0) as usize);
+    let want = browser
+        .exe
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string());
+    pids.into_iter()
+        .filter(|pid| {
+            let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+            let len = unsafe {
+                libc::proc_pidpath(*pid, buf.as_mut_ptr() as *mut c_void, buf.len() as u32)
+            };
+            if len <= 0 {
+                return false;
+            }
+            let path = String::from_utf8_lossy(&buf[..len as usize]).to_string();
+            match &want {
+                Some(w) => &path == w,
+                None => PROGRAMS
+                    .iter()
+                    .any(|p| path.ends_with(&format!("{p}.app/Contents/MacOS/{p}"))),
+            }
+        })
+        .collect()
+}
+
+impl Ax {
+    pub(crate) fn new(browser: &Browser) -> Ax {
+        let attrs = CFArray::from_CFTypes(&[
+            cfstr("AXRole"),
+            cfstr("AXTitle"),
+            cfstr("AXDescription"),
+            cfstr("AXValue"),
+            cfstr("AXChildren"),
+        ]);
+        let mut ax = Ax {
+            pids: processes(browser),
+            turned_on: vec![],
+            attrs,
+            debug: std::env::var_os("BASCULE_A11Y_DEBUG").is_some(),
+        };
+        for pid in ax.pids.clone() {
+            let app = El(unsafe { AXUIElementCreateApplication(pid) });
+            unsafe { AXUIElementSetMessagingTimeout(app.0, 3.0) };
+            // Chrome builds its pages' tree once an assistive app asks for it.
+            let was_on = copy(&app, "AXManualAccessibility")
+                .and_then(|v| v.downcast::<CFBoolean>())
+                .is_some_and(bool::from);
+            if !was_on {
+                let set = unsafe {
+                    AXUIElementSetAttributeValue(
+                        app.0,
+                        cfstr("AXManualAccessibility").as_concrete_TypeRef(),
+                        CFBoolean::true_value().as_CFTypeRef(),
+                    )
+                };
+                if ax.debug {
+                    eprintln!("a11y: AXManualAccessibility on {pid}: {set}");
+                }
+                if set == AX_OK {
+                    ax.turned_on.push(app);
+                }
+            }
+        }
+        ax
+    }
+
+    fn apps(&self) -> Vec<El> {
+        self.pids
+            .iter()
+            .map(|pid| {
+                let app = El(unsafe { AXUIElementCreateApplication(*pid) });
+                unsafe { AXUIElementSetMessagingTimeout(app.0, 3.0) };
+                app
+            })
+            .collect()
+    }
+}
+
+impl Drop for Ax {
+    fn drop(&mut self) {
+        for app in &self.turned_on {
+            unsafe {
+                AXUIElementSetAttributeValue(
+                    app.0,
+                    cfstr("AXManualAccessibility").as_concrete_TypeRef(),
+                    CFBoolean::false_value().as_CFTypeRef(),
+                )
+            };
+        }
+    }
+}
+
+impl Desktop for Ax {
+    type Node = El;
+
+    fn browsers(&mut self) -> bool {
+        self.apps()
+            .iter()
+            .any(|a| copy(a, "AXWindows").is_some_and(|w| !elements(w.as_CFTypeRef()).is_empty()))
+    }
+
+    fn documents(&mut self) -> Vec<(El, String)> {
+        let mut docs = vec![];
+        for app in self.apps() {
+            let Some(windows) = copy(&app, "AXWindows") else {
+                continue;
+            };
+            let mut level = elements(windows.as_CFTypeRef());
+            let mut budget = 4000usize;
+            while !level.is_empty() && budget > 0 {
+                budget = budget.saturating_sub(level.len());
+                let mut next = vec![];
+                for el in level {
+                    let Some(role) = copy(&el, "AXRole").map(|r| string(r.as_CFTypeRef())) else {
+                        continue;
+                    };
+                    if role == "AXWebArea" {
+                        let url = copy(&el, "AXURL")
+                            .map(|u| string(u.as_CFTypeRef()))
+                            .unwrap_or_default();
+                        if self.debug {
+                            eprintln!("a11y: page {url:?}");
+                        }
+                        docs.push((el, url));
+                        continue;
+                    }
+                    if LEAVES.contains(&role.as_str()) {
+                        continue;
+                    }
+                    if let Some(kids) = copy(&el, "AXChildren") {
+                        next.extend(elements(kids.as_CFTypeRef()));
+                    }
+                }
+                level = next;
+            }
+        }
+        docs
+    }
+
+    fn page(&mut self, doc: &El) -> Page<El> {
+        let mut page = Page::default();
+        // Depth first, in document order.
+        let mut stack = vec![doc.clone()];
+        let mut budget = 5000usize;
+        while let Some(el) = stack.pop() {
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            let v = many(&el, &self.attrs);
+            let get = |i: usize| v.get(i).map(raw).unwrap_or(std::ptr::null());
+            let role = string(get(0));
+            let title = string(get(1));
+            let desc = string(get(2));
+            let value = string(get(3));
+            for s in [&title, &desc, &value] {
+                if !s.is_empty() {
+                    page.text.push_str(&s.to_lowercase());
+                    page.text.push(' ');
+                }
+            }
+            let name = if title.trim().is_empty() {
+                desc.clone()
+            } else {
+                title.clone()
+            };
+            if self.debug && !name.is_empty() {
+                eprintln!("a11y:   {role} {name:?}");
+            }
+            let kind = match role.as_str() {
+                "AXButton" => Some(Kind::Button),
+                "AXPopUpButton" | "AXMenuButton" => Some(Kind::MenuButton),
+                "AXMenuItem" => Some(Kind::MenuItem),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                page.controls.push(Control {
+                    node: el.clone(),
+                    kind,
+                    name,
+                });
+            }
+            let mut kids = elements(get(4));
+            kids.reverse();
+            stack.extend(kids);
+        }
+        page
+    }
+
+    fn press(&mut self, node: &El) -> bool {
+        unsafe { AXUIElementPerformAction(node.0, cfstr("AXPress").as_concrete_TypeRef()) == AX_OK }
+    }
+}

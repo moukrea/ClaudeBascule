@@ -1,0 +1,54 @@
+<!doctype html>
+<!--
+  Test fixture: stands in for claude.ai's consent page that Claude in Chrome's sign-in opens
+  (/oauth/authorize?client_id=...). Written for Claude Bascule. As on claude.ai, its buttons show
+  first and the account it signs in names itself a moment later.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Claude</title>
+<style>
+  body { margin: 0; font: 15px system-ui, sans-serif; color: #29261b; background: #faf9f5; display: grid; place-items: center; min-height: 100vh; }
+  .card { width: 420px; background: #fff; border: 1px solid #ddd; border-radius: 12px; padding: 32px; }
+  h1 { font-size: 22px; margin: 0 0 12px; }
+  .who { margin: 16px 0; padding: 10px; border-radius: 8px; background: #f0eee6; min-height: 20px; }
+  .acts { display: flex; gap: 12px; justify-content: flex-end; }
+  .acts button { font: inherit; padding: 10px 20px; border-radius: 8px; border: 1px solid #ccc; background: #fff; cursor: pointer; }
+  .acts .go { background: #29261b; color: #fff; border: 0; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1 id="title"></h1>
+  <p id="lead"></p>
+  <ul id="scopes"></ul>
+  <div class="who" id="who"></div>
+  <div class="acts"><button id="deny"></button><button class="go" id="go"></button></div>
+</div>
+<script>
+const params = new URLSearchParams(location.search);
+const LANG = params.get("lang") || "en";
+const T = {
+  en: { title: "Authorize Claude in Chrome", lead: "Claude in Chrome would like to connect to your Claude account.", scopes: ["Access your profile", "Use Claude on your behalf"], as: "Logged in as", deny: "Deny", go: "Authorize" },
+  fr: { title: "Autoriser Claude in Chrome", lead: "Claude in Chrome souhaite se connecter à votre compte Claude.", scopes: ["Accéder à votre profil", "Utiliser Claude en votre nom"], as: "Connecté en tant que", deny: "Refuser", go: "Autoriser" },
+  ja: { title: "Claude in Chrome を許可", lead: "Claude in Chrome が Claude アカウントへの接続を求めています。", scopes: ["プロフィールへのアクセス", "あなたに代わって Claude を使用"], as: "ログイン中:", deny: "拒否", go: "許可" },
+}[LANG];
+document.getElementById("title").textContent = T.title;
+document.getElementById("lead").textContent = T.lead;
+for (const s of T.scopes) { const li = document.createElement("li"); li.textContent = s; document.getElementById("scopes").append(li); }
+document.getElementById("deny").textContent = T.deny;
+document.getElementById("go").textContent = T.go;
+setTimeout(async () => {
+  const st = await (await fetch("/state", { cache: "no-store" })).json();
+  document.getElementById("who").textContent = T.as + " " + st.claude;
+}, 800);
+document.getElementById("deny").addEventListener("click", () => { location.href = "/oauth/denied"; });
+document.getElementById("go").addEventListener("click", async () => {
+  await fetch("/oauth/approve", { method: "POST" });
+  // claude.ai sends the browser on to the extension's callback page.
+  location.href = "/oauth/callback?code=fixture&state=" + encodeURIComponent(params.get("state") || "");
+});
+</script>
+</body>
+</html>
