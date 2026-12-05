@@ -1,15 +1,18 @@
-//! End-to-end test of the unattended Claude in Chrome move through the system's accessibility:
-//! a real Chrome, started with a throwaway profile, shows fixture pages that stand in for Claude
-//! in Chrome's options page and claude.ai's consent and sign-in pages (`tests/fixtures/cic`),
-//! served here; `a11y::resign_with` drives them like it drives the real ones.
+//! End-to-end test of the unattended Claude in Chrome move: a real Chrome, started with a
+//! throwaway profile, shows fixture pages that stand in for Claude in Chrome's options page and
+//! claude.ai's consent and sign-in pages (`tests/fixtures/cic`), served here. The system's
+//! accessibility (`a11y::resign_with`) and Chrome's DevTools protocol
+//! (`Cdp::resign_claude_in_chrome_at`, the `devtools_` tests) drive them like the real ones.
 //!
 //! Needs Chrome and a desktop session, so it is ignored by default:
 //!   cargo test -p bascule-core --test cic_e2e -- --ignored --nocapture --test-threads=1
-//! `BASCULE_TEST_CHROME` points at another Chrome program. Linux needs the session's
-//! accessibility bus (at-spi) and python3 with GLib bindings; macOS needs the Accessibility
-//! permission for the test program (the test says so and stops when it is missing).
+//! On Linux, run it through `tools/cic-e2e-linux.sh`, which gives it a session of its own
+//! (accessibility bus, display) and never touches the desktop's. `BASCULE_TEST_CHROME` points at
+//! another Chrome program. macOS needs the Accessibility permission for the test program (the
+//! accessibility tests say so and stop when it is missing).
 
 use bascule_core::a11y::{resign_with, Browser, Pages};
+use bascule_core::cdp::Cdp;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -196,7 +199,7 @@ struct Chrome {
 }
 
 impl Chrome {
-    fn start(url: &str) -> Chrome {
+    fn start(url: &str, extra: &[&str]) -> Chrome {
         let exe = chrome_program().expect("Chrome not found (set BASCULE_TEST_CHROME)");
         let profile = std::env::temp_dir().join(format!(
             "bascule-cic-e2e-{}-{}",
@@ -209,16 +212,18 @@ impl Chrome {
         std::fs::create_dir_all(&profile).unwrap();
         let mut args = vec![format!("--user-data-dir={}", profile.display())];
         let mut cmd = Command::new(&exe);
-        cmd.args(&args).args([
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-default-apps",
-            "--disable-sync",
-            // The extension opens claude.ai's page with the tabs API, which no pop-up blocker
-            // stops; the fixture opens it with window.open.
-            "--disable-popup-blocking",
-            "--window-size=1100,800",
-        ]);
+        cmd.args(&args)
+            .args([
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-default-apps",
+                "--disable-sync",
+                // The extension opens claude.ai's page with the tabs API, which no pop-up blocker
+                // stops; the fixture opens it with window.open.
+                "--disable-popup-blocking",
+                "--window-size=1100,800",
+            ])
+            .args(extra);
         if cfg!(target_os = "macos") {
             cmd.arg("--use-mock-keychain");
         }
@@ -294,7 +299,7 @@ fn run(
         options: format!("{}/options.html", server.origin()),
         claude: server.origin(),
     };
-    let chrome = Chrome::start(&format!("{}?lang={lang}", pages.options));
+    let chrome = Chrome::start(&format!("{}?lang={lang}", pages.options), &[]);
     let mut stages = vec![];
     let state = server.state.clone();
     let signs_in = signs_in.map(str::to_string);
@@ -319,6 +324,50 @@ fn run(
     Outcome {
         result,
         stages,
+        state,
+        secs,
+    }
+}
+
+/// The same move through Chrome's DevTools protocol (`cdp.rs`, the way that needs Chrome's remote
+/// debugging), straight to the test's own browser.
+fn run_cdp(lang: &str, cic: Option<&str>, claude: Option<&str>, target: &str) -> Outcome {
+    let server = Server::start(State {
+        cic: cic.map(str::to_string),
+        claude: claude.map(str::to_string),
+        ..State::default()
+    });
+    let pages = Pages {
+        options: format!("{}/options.html?lang={lang}", server.origin()),
+        claude: server.origin(),
+    };
+    let chrome = Chrome::start("about:blank", &["--remote-debugging-port=0"]);
+    // Chrome writes the port it chose, then its WebSocket path, in its profile.
+    let file = chrome.profile.join("DevToolsActivePort");
+    let mut endpoint = None;
+    for _ in 0..40 {
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            let mut lines = text.lines();
+            if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
+                if let Ok(port) = port.trim().parse::<u16>() {
+                    endpoint = Some((port, path.trim().to_string()));
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let (port, path) = endpoint.expect("Chrome's DevTools port");
+    let started = std::time::Instant::now();
+    let result =
+        Cdp::direct(port, &path).and_then(|mut cdp| cdp.resign_claude_in_chrome_at(&pages, target));
+    let secs = started.elapsed().as_secs_f64();
+    drop(chrome);
+    let state = std::mem::take(&mut *server.state.lock().unwrap());
+    println!("result: {result:?} in {secs:.1}s, state {state:?}");
+    Outcome {
+        result,
+        stages: vec![],
         state,
         secs,
     }
@@ -422,4 +471,57 @@ fn waits_for_the_user_to_sign_in_to_claude_ai() {
     o.result.unwrap();
     assert_eq!(o.stages, vec!["sign_in", "approving"]);
     assert_eq!(o.state.approved, vec!["bob@example.com"]);
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn devtools_moves_through_the_account_menu() {
+    let o = run_cdp(
+        "en",
+        Some("alice@example.com"),
+        Some("bob@example.com"),
+        "bob@example.com",
+    );
+    o.result.unwrap();
+    assert_eq!(o.state.logouts, 1);
+    assert_eq!(o.state.approved, vec!["bob@example.com"]);
+    assert_eq!(o.state.cic.as_deref(), Some("bob@example.com"));
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn devtools_moves_in_other_languages() {
+    for lang in ["fr", "ja"] {
+        let o = run_cdp(
+            lang,
+            Some("alice@example.com"),
+            Some("bob@example.com"),
+            "bob@example.com",
+        );
+        o.result.unwrap();
+        assert_eq!(o.state.approved, vec!["bob@example.com"], "{lang}");
+    }
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn devtools_signs_in_when_signed_out() {
+    let o = run_cdp("en", None, Some("bob@example.com"), "bob@example.com");
+    o.result.unwrap();
+    assert_eq!(o.state.logouts, 0);
+    assert_eq!(o.state.cic.as_deref(), Some("bob@example.com"));
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn devtools_never_approves_another_account() {
+    let o = run_cdp(
+        "en",
+        Some("alice@example.com"),
+        Some("carol@example.com"),
+        "bob@example.com",
+    );
+    let e = o.result.unwrap_err().to_string();
+    assert!(e.contains("not signed in with bob@example.com"), "{e}");
+    assert!(o.state.approved.is_empty());
 }
