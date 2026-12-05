@@ -294,7 +294,7 @@ enum Link {
         reader: std::io::BufReader<crate::platform::Stream>,
         key: Option<String>,
     },
-    Direct(std::sync::Mutex<(WebSocket<TcpStream>, u64)>),
+    Direct(Box<std::sync::Mutex<(WebSocket<TcpStream>, u64)>>),
 }
 
 /// Where a scripted search looks: a button, a menu item, or the `n`th button that opens a menu.
@@ -380,7 +380,7 @@ impl Cdp {
         ws.get_ref()
             .set_read_timeout(Some(Duration::from_secs(60)))?;
         let mut c = Cdp {
-            link: Link::Direct(std::sync::Mutex::new((ws, 0))),
+            link: Link::Direct(Box::new(std::sync::Mutex::new((ws, 0)))),
             next: 0,
         };
         c.call("Browser.getVersion", json!({}), None)?;
