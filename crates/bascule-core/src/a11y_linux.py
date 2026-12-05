@@ -33,6 +33,12 @@ PIDS = {int(p) for p in os.environ.get("BASCULE_A11Y_PIDS", "").split(",") if p}
 ROOT = "/org/a11y/atspi/accessible/root"
 ACC = "org.a11y.atspi.Accessible"
 T = 3000  # milliseconds per call
+DEBUG = bool(os.environ.get("BASCULE_A11Y_DEBUG"))
+
+
+def debug(*a):
+    if DEBUG:
+        print("a11y:", *a, file=sys.stderr, flush=True)
 
 _conn = None
 
@@ -149,7 +155,9 @@ def documents():
 
     walk([(a[0], ROOT) for a in browsers()], visit, labels=False)
     uris = many([(d, "org.a11y.atspi.Document", "GetAttributeValue", GLib.Variant("(s)", ("URI",)), "(s)") for d in docs])
-    return [(d, (u[0] if u else "")) for d, u in zip(docs, uris)]
+    out = [(d, (u[0] if u else "")) for d, u in zip(docs, uris)]
+    debug("pages", [u for _, u in out])
+    return out
 
 
 def is_options(u):
@@ -209,6 +217,7 @@ def menu_buttons(doc):
         has = lambda b: len(bits) > b // 32 and bits[b // 32] & (1 << (b % 32))
         if r in MENU_BUTTONS or has(STATE_HAS_POPUP) or has(STATE_EXPANDABLE):
             out.append(n)
+    debug("buttons", [(r, list(st[0]) if st else None) for (_, _, r), st in zip(found, states)], "menus", len(out))
     return out
 
 
@@ -264,7 +273,8 @@ def press(node):
             idx = i
             break
     call(node, "org.a11y.atspi.Component", "GrabFocus", None, "(b)")
-    call(node, "org.a11y.atspi.Action", "DoAction", GLib.Variant("(i)", (idx,)), "(b)")
+    done = call(node, "org.a11y.atspi.Action", "DoAction", GLib.Variant("(i)", (idx,)), "(b)")
+    debug("press", name(node), r[0] if r else None, done)
 
 
 def open_options():

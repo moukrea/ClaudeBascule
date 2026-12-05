@@ -1,8 +1,9 @@
 //! Claude in Chrome's pages through the macOS Accessibility API, like VoiceOver. Claude Bascule
 //! needs the Accessibility permission (System Settings → Privacy & Security → Accessibility),
 //! which only the user grants. Chrome builds its pages' accessibility tree once an assistive app
-//! sets `AXManualAccessibility` on it (the attribute Chromium reads for this, with no launcher
-//! flag); it is set back when the move ends, unless it was already on.
+//! sets `AXManualAccessibility` on it, or `AXEnhancedUserInterface` (VoiceOver's) when it does
+//! not take the first (no launcher flag); it is set back when the move ends, unless it was
+//! already on.
 
 use super::flow::{Control, Desktop, Kind, Page};
 use super::Browser;
@@ -167,6 +168,9 @@ fn raw(v: &Option<CFType>) -> CFTypeRef {
     v.as_ref().map_or(std::ptr::null(), |v| v.as_CFTypeRef())
 }
 
+/// Attributes that make Chromium build its pages' tree, in the order they are tried.
+const SWITCHES: &[&str] = &["AXManualAccessibility", "AXEnhancedUserInterface"];
+
 /// Browser parts that hold no page (not walked into).
 const LEAVES: &[&str] = &[
     "AXButton",
@@ -186,8 +190,9 @@ const LEAVES: &[&str] = &[
 
 pub(crate) struct Ax {
     pids: Vec<i32>,
-    /// Browsers whose accessibility a move turned on, turned off again at the end.
-    turned_on: Vec<El>,
+    /// Browsers whose accessibility a move turned on (and the attribute), turned off again at
+    /// the end.
+    turned_on: Vec<(El, &'static str)>,
     attrs: CFArray<CFString>,
     debug: bool,
 }
@@ -248,22 +253,26 @@ impl Ax {
             let app = El(unsafe { AXUIElementCreateApplication(pid) });
             unsafe { AXUIElementSetMessagingTimeout(app.0, 3.0) };
             // Chrome builds its pages' tree once an assistive app asks for it.
-            let was_on = copy(&app, "AXManualAccessibility")
-                .and_then(|v| v.downcast::<CFBoolean>())
-                .is_some_and(bool::from);
-            if !was_on {
+            for attr in SWITCHES {
+                let was_on = copy(&app, attr)
+                    .and_then(|v| v.downcast::<CFBoolean>())
+                    .is_some_and(bool::from);
+                if was_on {
+                    break;
+                }
                 let set = unsafe {
                     AXUIElementSetAttributeValue(
                         app.0,
-                        cfstr("AXManualAccessibility").as_concrete_TypeRef(),
+                        cfstr(attr).as_concrete_TypeRef(),
                         CFBoolean::true_value().as_CFTypeRef(),
                     )
                 };
                 if ax.debug {
-                    eprintln!("a11y: AXManualAccessibility on {pid}: {set}");
+                    eprintln!("a11y: {attr} on {pid}: {set}");
                 }
                 if set == AX_OK {
-                    ax.turned_on.push(app);
+                    ax.turned_on.push((app.clone(), attr));
+                    break;
                 }
             }
         }
@@ -284,11 +293,11 @@ impl Ax {
 
 impl Drop for Ax {
     fn drop(&mut self) {
-        for app in &self.turned_on {
+        for (app, attr) in &self.turned_on {
             unsafe {
                 AXUIElementSetAttributeValue(
                     app.0,
-                    cfstr("AXManualAccessibility").as_concrete_TypeRef(),
+                    cfstr(attr).as_concrete_TypeRef(),
                     CFBoolean::false_value().as_CFTypeRef(),
                 )
             };
@@ -307,6 +316,7 @@ impl Desktop for Ax {
 
     fn documents(&mut self) -> Vec<(El, String)> {
         let mut docs = vec![];
+        let mut seen = std::collections::BTreeMap::<String, usize>::new();
         for app in self.apps() {
             let Some(windows) = copy(&app, "AXWindows") else {
                 continue;
@@ -320,6 +330,9 @@ impl Desktop for Ax {
                     let Some(role) = copy(&el, "AXRole").map(|r| string(r.as_CFTypeRef())) else {
                         continue;
                     };
+                    if self.debug {
+                        *seen.entry(role.clone()).or_default() += 1;
+                    }
                     if role == "AXWebArea" {
                         let url = copy(&el, "AXURL")
                             .map(|u| string(u.as_CFTypeRef()))
@@ -339,6 +352,9 @@ impl Desktop for Ax {
                 }
                 level = next;
             }
+        }
+        if self.debug && docs.is_empty() {
+            eprintln!("a11y: no page; walked {seen:?}");
         }
         docs
     }

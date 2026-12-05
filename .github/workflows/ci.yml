@@ -145,9 +145,18 @@ jobs:
         run: cargo test -p bascule-core --test cic_e2e --no-run
       - name: Run (Linux)
         if: runner.os == 'Linux'
+        env:
+          BASCULE_A11Y_DEBUG: "1"
+        # As on a desktop, the accessibility bus and its registry run before Chrome starts.
         run: |
-          dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" \
-            cargo test -p bascule-core --test cic_e2e -- --ignored --nocapture --test-threads=1
+          dbus-run-session -- bash -c '
+            /usr/libexec/at-spi-bus-launcher --launch-immediately &
+            sleep 1
+            /usr/libexec/at-spi2-registryd &
+            sleep 1
+            xvfb-run -a -s "-screen 0 1280x900x24" \
+              cargo test -p bascule-core --test cic_e2e -- --ignored --nocapture --test-threads=1'
+
       - name: Run
         if: runner.os != 'Linux'
         shell: bash
@@ -159,5 +168,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: cic-e2e-windows
-          path: target/debug/deps/cic_e2e-*.exe
+          path: target/debug/**/cic_e2e-*.exe
           retention-days: 3

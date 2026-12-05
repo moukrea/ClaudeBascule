@@ -26,7 +26,7 @@ pub use flow::Pages;
 
 #[cfg(target_os = "linux")]
 use anyhow::Context;
-use anyhow::{bail, Result};
+use anyhow::Result;
 #[cfg(target_os = "linux")]
 use serde_json::Value;
 
@@ -73,7 +73,11 @@ fn run(
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(if std::env::var_os("BASCULE_A11Y_DEBUG").is_some() {
+            std::process::Stdio::inherit()
+        } else {
+            std::process::Stdio::null()
+        })
         .spawn()
         .context("python3 is needed to drive Chrome's accessibility")?;
     child
@@ -113,7 +117,7 @@ fn run(
         if std::time::Instant::now() > until {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("the desktop's accessibility did not answer in time (restart Chrome, or log out and in)");
+            anyhow::bail!("the desktop's accessibility did not answer in time (restart Chrome, or log out and in)");
         }
     }
     let _ = child.wait();
@@ -270,12 +274,12 @@ pub fn prepare() -> Result<usize> {
             .arg(&dest)
             .status();
         if done == 0 && !prepared() {
-            bail!("no Chromium-based browser launcher found");
+            anyhow::bail!("no Chromium-based browser launcher found");
         }
         Ok(done)
     }
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-    bail!("not on this system")
+    anyhow::bail!("not on this system")
 }
 
 /// An `Exec=` line that starts the browser with the accessibility flag: right after its program,
@@ -366,7 +370,7 @@ pub fn resign_with(
         if v["ok"].as_bool() == Some(true) {
             return Ok(());
         }
-        bail!(
+        anyhow::bail!(
             "{}",
             v["error"]
                 .as_str()
@@ -377,7 +381,7 @@ pub fn resign_with(
     {
         #[cfg(target_os = "macos")]
         if !mac::trusted() {
-            bail!("Claude Bascule is not allowed to use the accessibility (System Settings, Privacy & Security, Accessibility)");
+            anyhow::bail!("Claude Bascule is not allowed to use the accessibility (System Settings, Privacy & Security, Accessibility)");
         }
         #[cfg(windows)]
         let mut desktop = win::Uia::new(browser)?;
@@ -396,7 +400,7 @@ pub fn resign_with(
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         let _ = (pages, browser, email, login_secs, &mut on_stage);
-        bail!("not on this system")
+        anyhow::bail!("not on this system")
     }
 }
 

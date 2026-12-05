@@ -14,8 +14,14 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR};
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4};
 use windows::Win32::UI::Accessibility::*;
+
+/// MSAA roles and state (`LegacyIAccessible`): a button that opens a menu, a menu item, and the
+/// state of an element with a popup (Chromium sets them from `aria-haspopup` and `role`).
+const ROLE_BUTTONMENU: i32 = 0x39;
+const ROLE_MENUITEM: i32 = 0x0c;
+const STATE_HASPOPUP: i32 = 0x4000_0000;
 
 /// Programs of Chromium-based browsers (Chrome and Chromium share theirs).
 const PROGRAMS: &[&str] = &["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe"];
@@ -82,6 +88,17 @@ fn text(v: &VARIANT) -> String {
     }
 }
 
+fn number(v: &VARIANT) -> i32 {
+    unsafe {
+        let inner = &v.Anonymous.Anonymous;
+        if inner.vt == VT_I4 {
+            inner.Anonymous.lVal
+        } else {
+            0
+        }
+    }
+}
+
 fn flag(v: &VARIANT) -> bool {
     unsafe {
         let inner = &v.Anonymous.Anonymous;
@@ -126,6 +143,9 @@ impl Uia {
                 UIA_ProcessIdPropertyId,
                 UIA_ValueValuePropertyId,
                 UIA_IsExpandCollapsePatternAvailablePropertyId,
+                UIA_ExpandCollapseExpandCollapseStatePropertyId,
+                UIA_LegacyIAccessibleRolePropertyId,
+                UIA_LegacyIAccessibleStatePropertyId,
             ] {
                 cache.AddProperty(p)?;
             }
@@ -177,6 +197,12 @@ impl Uia {
         unsafe { el.GetCachedPropertyValue(UIA_ValueValuePropertyId) }
             .map(|v| text(&v))
             .unwrap_or_default()
+    }
+
+    fn int(el: &IUIAutomationElement, p: UIA_PROPERTY_ID) -> i32 {
+        unsafe { el.GetCachedPropertyValue(p) }
+            .map(|v| number(&v))
+            .unwrap_or(0)
     }
 
     fn expands(el: &IUIAutomationElement) -> bool {
@@ -276,17 +302,31 @@ impl Desktop for Uia {
             page.text.push(' ');
             page.text.push_str(&value.to_lowercase());
             page.text.push(' ');
-            let kind = if t == UIA_ButtonControlTypeId || t == UIA_MenuItemControlTypeId {
-                if Self::expands(&el) {
+            // A button that opens a menu shows as a button with the ExpandCollapse pattern, or,
+            // through MSAA, with the menu button role or the popup state.
+            let role = Self::int(&el, UIA_LegacyIAccessibleRolePropertyId);
+            let state = Self::int(&el, UIA_LegacyIAccessibleStatePropertyId);
+            let popup =
+                Self::expands(&el) || role == ROLE_BUTTONMENU || state & STATE_HASPOPUP != 0;
+            let kind = if role == ROLE_BUTTONMENU {
+                Kind::MenuButton
+            } else if t == UIA_MenuItemControlTypeId || role == ROLE_MENUITEM {
+                Kind::MenuItem
+            } else if t == UIA_ButtonControlTypeId {
+                if popup {
                     Kind::MenuButton
-                } else if t == UIA_ButtonControlTypeId {
-                    Kind::Button
                 } else {
-                    Kind::MenuItem
+                    Kind::Button
                 }
             } else {
                 continue;
             };
+            if self.debug {
+                let open = Self::int(&el, UIA_ExpandCollapseExpandCollapseStatePropertyId);
+                eprintln!(
+                    "a11y:   -> {kind:?} (role {role:#x}, state {state:#x}, expanded {open})"
+                );
+            }
             page.controls.push(Control {
                 node: el,
                 kind,
@@ -297,29 +337,34 @@ impl Desktop for Uia {
     }
 
     fn press(&mut self, node: &IUIAutomationElement) -> bool {
-        unsafe {
-            // Buttons and menu items are invoked; buttons that open a menu are expanded (the
-            // browser clicks them either way). No focus is moved: the user's window stays.
-            if let Ok(p) =
-                node.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-            {
-                if p.Invoke().is_ok() {
-                    return true;
-                }
-            }
+        // The page's default action is a click, as a screen reader's (buttons that open a menu
+        // have no Invoke pattern); Invoke, then Expand, when it is missing. No focus is moved:
+        // the user's window stays where it is.
+        let how = unsafe {
             if let Ok(p) = node.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
                 UIA_LegacyIAccessiblePatternId,
             ) {
-                if p.DoDefaultAction().is_ok() {
-                    return true;
-                }
-            }
-            if let Ok(p) = node.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                ("default action", p.DoDefaultAction())
+            } else if let Ok(p) =
+                node.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+            {
+                ("invoke", p.Invoke())
+            } else if let Ok(p) = node.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                 UIA_ExpandCollapsePatternId,
             ) {
-                return p.Expand().is_ok();
+                ("expand", p.Expand())
+            } else {
+                ("nothing", Err(windows::core::Error::empty()))
             }
-            false
+        };
+        if self.debug {
+            eprintln!(
+                "a11y: press {:?} by {}: {:?}",
+                Self::name(node),
+                how.0,
+                how.1
+            );
         }
+        how.1.is_ok()
     }
 }
