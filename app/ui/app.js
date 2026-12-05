@@ -1414,12 +1414,13 @@ async function refresh() {
     if (st.settings.check_updates !== false && (!up.checked_at || Date.now() - up.checked_at > 600000)) call("update.check").catch(() => {});
   }
   S = st;
-  maybeOfferMod();
   const j = JSON.stringify({ ...st, at: 0 });
   if (j !== lastJson) {
     lastJson = j;
     try { render(); } catch (e) { console.error(e); }
   }
+  // After render, which sets the language the offer is written in.
+  maybeOfferMod();
 }
 // Browsers installed here (Flatpak ones too on Linux), for the browser choice and the guide.
 let BROWSERS = [];
