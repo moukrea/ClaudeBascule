@@ -80,6 +80,11 @@ pub enum Cmd {
 /// After a switch Claude Code drops its own continue (the login changed): no wait then.
 const OWN_CONTINUE_WAIT_S: i64 = 300;
 
+/// An automatic update waits at most this long for a session to resume that waits on the person
+/// (« Send », a dialog) or on an account coming back: the resume is then withdrawn, as « Dismiss »
+/// does, and the update installs. The list lives in the service's memory, which the update ends.
+const UPDATE_HOLD_MS: i64 = 24 * 3600 * 1000;
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryState {
@@ -1564,16 +1569,7 @@ impl Daemon {
             }
             Cmd::Dismiss { sessions, reply } => {
                 for s in &sessions {
-                    // A request the mod may still hold (behind a dialog) is withdrawn.
-                    let Some(e) = self.resume.remove(s) else {
-                        continue;
-                    };
-                    if let Some(id) = e.request.filter(|_| e.state != EntryState::Resumed) {
-                        let mut hub = self.mods.lock().unwrap();
-                        let q = hub.queue.entry(s.clone()).or_default();
-                        q.retain(|c| c["type"] != "resume");
-                        q.push_back(json!({"type": "cancel", "id": id}));
-                    }
+                    self.withdraw_resume(s);
                 }
                 let _ = reply.send(Ok(json!({"ok": true})));
             }
@@ -1996,6 +1992,7 @@ impl Daemon {
             return;
         }
         self.update_waits = None;
+        self.withdraw_stale_resumes(&to);
         let a = match update::begin(&self.paths, &to, true) {
             Ok(a) => a,
             Err(e) => {
@@ -2015,6 +2012,45 @@ impl Daemon {
         std::thread::spawn(move || update::install(&paths, &a.to, open_window));
     }
 
+    /// Remove a session from the list to resume; a request the mod may still hold (behind a
+    /// dialog) is withdrawn from it.
+    fn withdraw_resume(&mut self, s: &str) -> Option<Entry> {
+        let e = self.resume.remove(s)?;
+        if let Some(id) = e.request.clone().filter(|_| e.state != EntryState::Resumed) {
+            let mut hub = self.mods.lock().unwrap();
+            let q = hub.queue.entry(s.to_string()).or_default();
+            q.retain(|c| c["type"] != "resume");
+            q.push_back(json!({"type": "cancel", "id": id}));
+        }
+        Some(e)
+    }
+
+    /// Before an automatic update: the sessions that waited longer than `UPDATE_HOLD_MS` on the
+    /// person or on an account are withdrawn from the list to resume, as « Dismiss » does, and
+    /// the journal says so (the update would end the list anyway).
+    fn withdraw_stale_resumes(&mut self, to: &str) {
+        let now = now_ms();
+        let stale: Vec<String> = self
+            .resume
+            .iter()
+            .filter(|(_, e)| {
+                matches!(
+                    e.state,
+                    EntryState::Waiting | EntryState::Ready | EntryState::NeedsYou
+                ) && now - e.updated_ms >= UPDATE_HOLD_MS
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in stale {
+            if let Some(e) = self.withdraw_resume(&k) {
+                self.event(
+                    "resume.withdrawn",
+                    json!({"session": k, "title": e.title, "why": "update", "to": to}),
+                );
+            }
+        }
+    }
+
     /// What an automatic update waits for. Installing stops the service and the window, and with
     /// them a switch settling, a Claude in Chrome move, a resume (the sessions to resume, kept in
     /// memory), a sign-in, or the Claude Code mod's install.
@@ -2030,11 +2066,15 @@ impl Daemon {
         {
             return Some("switch");
         }
-        if self
-            .resume
-            .values()
-            .any(|e| !matches!(e.state, EntryState::Resumed | EntryState::Failed))
-        {
+        // A resume under way holds the update; one waiting on the person or on an account, for
+        // a day at most (`UPDATE_HOLD_MS`).
+        if self.resume.values().any(|e| match e.state {
+            EntryState::Resumed | EntryState::Failed => false,
+            EntryState::Waiting | EntryState::Ready | EntryState::NeedsYou => {
+                now - e.updated_ms < UPDATE_HOLD_MS
+            }
+            EntryState::Pending | EntryState::Sending | EntryState::Sent => true,
+        }) {
             return Some("resume");
         }
         if self
@@ -3009,6 +3049,55 @@ mod tests {
         d.events.iter().filter(|e| e["kind"] == kind).collect()
     }
 
+    fn entry(session: &str, state: EntryState, updated_ms: i64) -> Entry {
+        Entry {
+            session: session.into(),
+            title: format!("title of {session}"),
+            cwd: None,
+            blocked_at_ms: 0,
+            limit_kind: None,
+            state,
+            text: None,
+            ready_at_ms: 0,
+            updated_ms,
+            note: None,
+            sends: 0,
+            request: None,
+            account: None,
+        }
+    }
+
+    #[test]
+    fn an_update_withdraws_a_resume_that_waited_a_day_and_keeps_the_others() {
+        let (mut d, _t) = daemon("upd-stale", false);
+        let old = now_ms() - UPDATE_HOLD_MS - 1000;
+        d.resume
+            .insert("ready".into(), entry("ready", EntryState::Ready, old));
+        // Held behind a dialog in the session: its request is withdrawn from the mod too.
+        let mut held = entry("held", EntryState::NeedsYou, old);
+        held.request = Some("held.1".into());
+        d.resume.insert("held".into(), held);
+        d.resume
+            .insert("waiting".into(), entry("waiting", EntryState::Waiting, old));
+        d.resume
+            .insert("fresh".into(), entry("fresh", EntryState::Ready, now_ms()));
+        d.resume
+            .insert("sent".into(), entry("sent", EntryState::Sent, old));
+        d.withdraw_stale_resumes("0.99.0");
+        let left: Vec<&str> = d.resume.keys().map(String::as_str).collect();
+        assert_eq!(left, vec!["fresh", "sent"]);
+        let ev = events_of(&d, "resume.withdrawn");
+        assert_eq!(ev.len(), 3);
+        assert!(ev
+            .iter()
+            .all(|e| e["data"]["why"] == "update" && e["data"]["to"] == "0.99.0"));
+        let hub = d.mods.lock().unwrap();
+        assert_eq!(
+            hub.queue["held"].back().unwrap(),
+            &json!({"type": "cancel", "id": "held.1"})
+        );
+    }
+
     #[test]
     fn the_service_says_the_update_installed() {
         let (mut d, _t) = daemon("upd-installed", false);
@@ -3107,25 +3196,21 @@ mod tests {
             EntryState::Sent,
             EntryState::NeedsYou,
         ] {
-            d.resume.insert(
-                "s1".into(),
-                Entry {
-                    session: "s1".into(),
-                    title: "t".into(),
-                    cwd: None,
-                    blocked_at_ms: 0,
-                    limit_kind: None,
-                    state,
-                    text: None,
-                    ready_at_ms: 0,
-                    updated_ms: 0,
-                    note: None,
-                    sends: 0,
-                    request: None,
-                    account: None,
-                },
-            );
+            d.resume
+                .insert("s1".into(), entry("s1", state.clone(), now_ms()));
             assert_eq!(d.update_blocker(), Some("resume"));
+            // One waiting on the person or on an account for a day no longer holds it; one
+            // under way does.
+            d.resume.get_mut("s1").unwrap().updated_ms = now_ms() - UPDATE_HOLD_MS;
+            let waits = matches!(
+                state,
+                EntryState::Waiting | EntryState::Ready | EntryState::NeedsYou
+            );
+            assert_eq!(
+                d.update_blocker(),
+                if waits { None } else { Some("resume") },
+                "{state:?}"
+            );
         }
         d.resume.get_mut("s1").unwrap().state = EntryState::Resumed;
         assert_eq!(d.update_blocker(), None);

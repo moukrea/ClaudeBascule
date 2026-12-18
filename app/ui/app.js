@@ -1104,7 +1104,7 @@ function renderSessions(root) {
 
 // ---------- journal ----------
 let filter = "all";
-const KIND = { switch: "sw", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.needs_you": "lim", all_exhausted: "lim",
+const KIND = { switch: "sw", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.withdrawn": "warn", "resume.needs_you": "lim", all_exhausted: "lim",
   "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "cic.switched": "sw", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn",
   "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim" };
 const group = (k) => (k.startsWith("switch") ? "switch" : k.includes("limit") || k === "all_exhausted" || k.startsWith("anticipate.") ? "limit" : k.startsWith("resume") ? "resume" : "system");
@@ -1124,6 +1124,7 @@ function evText(e) {
     case "resume.sent": return tr("ev_resume_sent", { s: sess(d.session) });
     case "resume.resumed": return tr("ev_resume_resumed", { s: sess(d.session) });
     case "resume.failed": return tr("ev_resume_failed", { s: sess(d.session) });
+    case "resume.withdrawn": return tr("ev_resume_withdrawn", { s: d.title || sess(d.session), v: d.to || "" });
     case "resume.needs_you": return tr("ev_resume_needs_you", { s: sess(d.session), d: d.dialog || "" });
     case "all_exhausted": return tr("ev_all_exhausted");
     case "anticipate.no_room": return tr("ev_no_room", { w: prettyWindows(d.over) });

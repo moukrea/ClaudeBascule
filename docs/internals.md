@@ -499,9 +499,17 @@ installs a newer release on its own when:
   [Folders](#folders)); a build run from a source tree never updates itself;
 - no update is under way, and that version did not fail in the last day;
 - nothing an update would cut short is under way: a switch (until `collect_seconds` + 60 s after
-  it, its quota re-reads and the artifacts published again), a session to resume (any entry not
-  yet resumed or failed, including one waiting for the person to send it, as the list lives in the
-  service's memory), a Claude in Chrome move, a sign-in, or the Claude Code mod's install.
+  it, its quota re-reads and the artifacts published again), a session to resume, a Claude in
+  Chrome move, a sign-in, or the Claude Code mod's install.
+
+A session to resume holds the update because the list lives in the service's memory, which the
+update ends. One being collected, sent or confirmed (`pending`, `sending`, `sent`) always holds
+it; these last minutes at most. One waiting on the person (`ready`: « Send » not clicked;
+`needs_you`: a dialog open) or on an account coming back (`waiting`) holds it for a day at most
+since its last change: nothing else ends such an entry until the session starts a turn (typed,
+or continued by Claude Code), is closed (its mod stops polling for a minute), or is dismissed.
+After that day the update withdraws it as « Dismiss » does (a request the mod holds is
+cancelled), journals `resume.withdrawn`, and installs.
 
 It downloads that exact version's installer and `SHA256SUMS` (`releases/download/v<version>/`),
 runs the installer only when its checksum is listed, and runs it with
