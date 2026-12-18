@@ -2,9 +2,13 @@
 //! reader: no Chrome security prompt is involved, so it runs unattended on the user's own browser
 //! session.
 //!
-//! - Linux (AT-SPI, `a11y_linux.py`): Chrome must run with its accessibility on, which Claude
-//!   Bascule sets once (Chrome's launcher gets `--force-renderer-accessibility`; the session's
-//!   accessibility is turned on, without any screen reader).
+//! - Linux (AT-SPI, `a11y_linux.py`): Chrome joins the desktop's accessibility bus only when it
+//!   starts with its accessibility on. Claude Bascule prepares the browsers' launchers by itself
+//!   (`prepare`: the user's own launcher overrides start the browser with
+//!   `ACCESSIBILITY_ENABLED=1` and `--force-renderer-accessibility`; the session's accessibility is
+//!   turned on, without any screen reader); Chrome is never restarted. A Chrome on the bus that
+//!   started without the flag gets its pages' accessibility at the move (the helper reads its
+//!   windows' attributes, as Orca does, which makes Chrome turn it on).
 //! - Windows (UI Automation, `a11y_win.rs`): nothing to prepare.
 //! - macOS (Accessibility API, `a11y_mac.rs`): the user allows Claude Bascule in System Settings
 //!   → Privacy & Security → Accessibility.
@@ -34,6 +38,14 @@ use serde_json::Value;
 const SCRIPT: &str = include_str!("a11y_linux.py");
 #[cfg(target_os = "linux")]
 const FLAG: &str = "--force-renderer-accessibility";
+/// Chromium joins the desktop's accessibility bus at start when this is in its environment
+/// (`ui/accessibility/platform/atk_util_auralinux.cc`, `ShouldEnableAccessibility`), whatever the
+/// desktop's own setting says; the flag alone does not make it join.
+#[cfg(target_os = "linux")]
+const ENV: &str = "ACCESSIBILITY_ENABLED=1";
+/// The first line of the launcher overrides Claude Bascule writes.
+#[cfg(target_os = "linux")]
+const MARK: &str = "# Claude Bascule: starts the browser with its accessibility on, for Claude in Chrome (Settings > Browser).";
 /// Desktop entries of Chromium-based browsers that get the flag.
 #[cfg(target_os = "linux")]
 const ENTRIES: &[&str] = &[
@@ -117,18 +129,20 @@ fn run(
         if std::time::Instant::now() > until {
             let _ = child.kill();
             let _ = child.wait();
-            anyhow::bail!("the desktop's accessibility did not answer in time (restart Chrome, or log out and in)");
+            anyhow::bail!("the desktop's accessibility did not answer in time");
         }
     }
     let _ = child.wait();
     last.context("no answer from the accessibility helper")
 }
 
-/// "unsupported", "off" (not prepared), "restart" (prepared, the running browser started without
-/// the flag), "permission" (macOS: the user has not allowed Claude Bascule to use the
-/// accessibility), "ready". Read from the launchers, the browsers' command lines and the
-/// permission only: it never walks a browser's tree (a periodic walk over a big browser can wedge
-/// the accessibility bus).
+/// "unsupported", "off" (not prepared), "restart" (prepared, but the running browser is not on
+/// the desktop's accessibility bus: it started without its accessibility, or the bus is gone; it
+/// is reachable again from its next start), "permission" (macOS: the user has not allowed Claude
+/// Bascule to use the accessibility), "ready". Read from the launchers, the browsers' processes
+/// and the permission; on Linux, whether a browser is on the bus is asked only when the browsers'
+/// processes change, and every 10 minutes (the applications on the bus, never a browser's tree:
+/// a periodic walk over a big browser can wedge the accessibility bus).
 pub fn state() -> String {
     #[cfg(windows)]
     return "ready".into();
@@ -141,49 +155,98 @@ pub fn state() -> String {
     .into();
     #[cfg(target_os = "linux")]
     {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        static SEEN: Mutex<Option<(Vec<u32>, String, Instant)>> = Mutex::new(None);
         if !prepared() {
             return "off".into();
         }
-        let mut running = false;
-        let mut flagged = false;
-        if let Ok(dir) = std::fs::read_dir("/proc") {
-            for e in dir.flatten() {
-                let Ok(cmd) = std::fs::read(e.path().join("cmdline")) else {
-                    continue;
-                };
-                let mut parts = cmd.split(|b| *b == 0).filter(|p| !p.is_empty());
-                let Some(prog) = parts.next() else { continue };
-                let prog = String::from_utf8_lossy(prog);
-                let base = prog.rsplit('/').next().unwrap_or("");
-                if !matches!(
-                    base,
-                    "chrome"
-                        | "google-chrome"
-                        | "chromium"
-                        | "chromium-browser"
-                        | "brave"
-                        | "msedge"
-                        | "vivaldi-bin"
-                ) {
-                    continue;
-                }
-                // The browser's main process (renderers and helpers carry --type=...).
-                let args: Vec<_> = parts.map(String::from_utf8_lossy).collect();
-                if args.iter().any(|a| a.starts_with("--type=")) {
-                    continue;
-                }
-                running = true;
-                flagged |= args.iter().any(|a| a == FLAG);
+        let pids = browser_pids();
+        if pids.is_empty() {
+            return "ready".into();
+        }
+        if let Some((seen, st, at)) = SEEN.lock().unwrap().as_ref() {
+            if *seen == pids && at.elapsed() < Duration::from_secs(600) {
+                return st.clone();
             }
         }
-        if running && !flagged {
-            "restart".into()
-        } else {
-            "ready".into()
+        let st = match on_bus(&[]) {
+            Some(true) => "ready",
+            Some(false) => "restart",
+            // The helper cannot run (no python3 or GLib bindings).
+            None => "unsupported",
         }
+        .to_string();
+        *SEEN.lock().unwrap() = Some((pids, st.clone(), Instant::now()));
+        st
     }
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     "unsupported".into()
+}
+
+/// The main processes of the Chromium-based browsers running (renderers and helpers carry
+/// `--type=...`), sorted.
+#[cfg(target_os = "linux")]
+fn browser_pids() -> Vec<u32> {
+    let mut out = Vec::new();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for e in dir.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(cmd) = std::fs::read(e.path().join("cmdline")) else {
+            continue;
+        };
+        let mut parts = cmd.split(|b| *b == 0).filter(|p| !p.is_empty());
+        let Some(prog) = parts.next() else { continue };
+        let prog = String::from_utf8_lossy(prog);
+        let base = prog.rsplit('/').next().unwrap_or("");
+        if !matches!(
+            base,
+            "chrome"
+                | "google-chrome"
+                | "chromium"
+                | "chromium-browser"
+                | "brave"
+                | "msedge"
+                | "vivaldi-bin"
+        ) {
+            continue;
+        }
+        if parts.any(|a| a.starts_with(b"--type=")) {
+            continue;
+        }
+        out.push(pid);
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Linux: whether a Chromium-based browser (only the processes `pids`, when given) is on the
+/// desktop's accessibility bus, from the applications listed there. None when it cannot be told
+/// (no python3 or GLib bindings, no bus). Elsewhere: None.
+pub fn on_bus(pids: &[u32]) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut env = vec![];
+        if !pids.is_empty() {
+            let list: Vec<String> = pids.iter().map(u32::to_string).collect();
+            env.push(("BASCULE_A11Y_PIDS", list.join(",")));
+        }
+        // A bus that does not answer counts as no browser on it; no python3 or GLib bindings (its
+        // "chrome" is null) as unknown.
+        match run(&["bus"], &env, std::time::Duration::from_secs(20), |_| None) {
+            Ok(v) => v["chrome"].as_bool(),
+            Err(e) => format!("{e:#}").contains("in time").then_some(false),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pids;
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -194,8 +257,10 @@ fn user_entries() -> std::path::PathBuf {
         .join("applications")
 }
 
-/// Linux: whether a browser launcher already carries the flag. macOS: whether the user allowed
-/// Claude Bascule to use the accessibility. Windows needs nothing.
+/// Linux: whether a browser launcher already starts the browser with its accessibility on (the
+/// environment variable and the flag; launchers prepared by Claude Bascule up to 0.16.1 have the
+/// flag only, and are prepared again). macOS: whether the user allowed Claude Bascule to use the
+/// accessibility. Windows needs nothing.
 pub fn prepared() -> bool {
     #[cfg(windows)]
     return true;
@@ -204,15 +269,20 @@ pub fn prepared() -> bool {
     #[cfg(target_os = "linux")]
     {
         ENTRIES.iter().any(|e| {
-            std::fs::read_to_string(user_entries().join(e)).is_ok_and(|t| t.contains(FLAG))
+            std::fs::read_to_string(user_entries().join(e))
+                .is_ok_and(|t| t.contains(FLAG) && t.contains(ENV))
         })
     }
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     false
 }
 
-/// Linux: turn the session's accessibility on (no screen reader) and give the installed browsers'
-/// launchers the accessibility flag; it takes effect when the browser next starts. macOS: show the
+/// Linux: turn the session's accessibility on (no screen reader) and have the installed
+/// browsers' launchers start them with their accessibility on (`with_access`), in the user's own
+/// launcher overrides (`~/.local/share/applications`) and the user's own autostart entries
+/// (`~/.config/autostart`), never in the system's: it takes effect when the browser next starts,
+/// and the running browser is left alone. An override the user wrote is kept and only gets the
+/// additions; one Claude Bascule wrote is written again from the system's launcher. macOS: show the
 /// system's prompt for the Accessibility permission, then its settings page (the user allows
 /// Claude Bascule there; nothing is changed here). Windows: nothing to do.
 pub fn prepare() -> Result<usize> {
@@ -244,34 +314,67 @@ pub fn prepare() -> Result<usize> {
                 "toolkit-accessibility",
                 "true",
             ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
         let dest = user_entries();
         std::fs::create_dir_all(&dest)?;
+        let user_flatpak =
+            crate::paths::home_dir().join(".local/share/flatpak/exports/share/applications");
+        let system_dirs = [
+            std::path::PathBuf::from("/usr/share/applications"),
+            std::path::PathBuf::from("/usr/local/share/applications"),
+            std::path::PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+            user_flatpak,
+        ];
         let mut done = 0;
         for e in ENTRIES {
-            let user_flatpak =
-                crate::paths::home_dir().join(".local/share/flatpak/exports/share/applications");
-            let system = [
-                std::path::PathBuf::from("/usr/share/applications"),
-                std::path::PathBuf::from("/usr/local/share/applications"),
-                std::path::PathBuf::from("/var/lib/flatpak/exports/share/applications"),
-                user_flatpak,
-            ]
-            .iter()
-            .map(|d| d.join(e))
-            .find(|p| p.is_file());
-            let Some(src) = system else { continue };
-            let text = std::fs::read_to_string(&src)?;
-            if text.contains(FLAG) {
-                continue;
-            }
             let app_id = e.trim_end_matches(".desktop");
-            let patched: Vec<String> = text.lines().map(|l| with_flag(l, app_id)).collect();
-            std::fs::write(dest.join(e), patched.join("\n") + "\n")?;
-            done += 1;
+            let user = dest.join(e);
+            let mine = std::fs::read_to_string(&user).ok();
+            let system = system_dirs.iter().map(|d| d.join(e)).find(|p| p.is_file());
+            // Written by Claude Bascule (marked, or with the flag only: 0.16.1 and before).
+            let ours = mine
+                .as_deref()
+                .is_some_and(|t| t.contains(MARK) || (t.contains(FLAG) && !t.contains(ENV)));
+            let (source, mark) = match (&mine, &system) {
+                (Some(t), _) if !ours => (t.clone(), false),
+                (_, Some(sys)) => match std::fs::read_to_string(sys) {
+                    Ok(t) => (t, true),
+                    Err(_) => continue,
+                },
+                (Some(t), None) => (t.clone(), true),
+                (None, None) => continue,
+            };
+            let text = launcher_with_access(&source, app_id, mark);
+            // Never through a symlink (a launcher the user links from elsewhere is left alone).
+            if mine.as_deref() != Some(text.as_str())
+                && crate::store::atomic_write_text(&user, &text, 0o644).is_ok()
+            {
+                done += 1;
+            }
+        }
+        // Browsers the user starts with the session.
+        let autostart = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| crate::paths::home_dir().join(".config"))
+            .join("autostart");
+        for e in ENTRIES {
+            let path = autostart.join(e);
+            let Ok(t) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let text = launcher_with_access(&t, e.trim_end_matches(".desktop"), false);
+            if text != t && crate::store::atomic_write_text(&path, &text, 0o644).is_ok() {
+                done += 1;
+            }
         }
         let _ = std::process::Command::new("update-desktop-database")
             .arg(&dest)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
         if done == 0 && !prepared() {
             anyhow::bail!("no Chromium-based browser launcher found");
@@ -282,25 +385,71 @@ pub fn prepare() -> Result<usize> {
     anyhow::bail!("not on this system")
 }
 
-/// An `Exec=` line that starts the browser with the accessibility flag: right after its program,
-/// or for a Flatpak app (`flatpak run ... <app id> ...`) right after the app id, among the
-/// browser's own arguments.
+/// A launcher (desktop entry) whose `Exec=` lines start the browser with its accessibility on,
+/// marked as Claude Bascule's when `mark`.
 #[cfg(target_os = "linux")]
-fn with_flag(line: &str, app_id: &str) -> String {
+fn launcher_with_access(text: &str, app_id: &str, mark: bool) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    if mark {
+        lines.push(MARK.to_string());
+    }
+    lines.extend(
+        text.lines()
+            .filter(|l| *l != MARK)
+            .map(|l| with_access(l, app_id)),
+    );
+    lines.join("\n") + "\n"
+}
+
+/// An `Exec=` line that starts the browser with its accessibility on: `ACCESSIBILITY_ENABLED=1` in
+/// its environment (through `env`, or flatpak's `--env=` for a Flatpak app), and the flag right
+/// after its program, or for a Flatpak app (`flatpak run ... <app id> ...`) right after the app
+/// id, among the browser's own arguments. What is already there is kept.
+#[cfg(target_os = "linux")]
+fn with_access(line: &str, app_id: &str) -> String {
     let Some(rest) = line.strip_prefix("Exec=") else {
         return line.to_string();
     };
-    let words: Vec<&str> = rest.split(' ').collect();
-    let at = if words.first().is_some_and(|w| w.ends_with("flatpak")) {
-        words.iter().position(|w| *w == app_id).map(|i| i + 1)
-    } else {
-        None
+    let mut words: Vec<String> = rest.split(' ').map(str::to_string).collect();
+    let has = |words: &[String], w: &str| words.iter().any(|x| x == w);
+    if words.first().is_some_and(|w| w.ends_with("flatpak")) {
+        let Some(i) = words.iter().position(|w| w == app_id) else {
+            return line.to_string();
+        };
+        if !has(&words, FLAG) {
+            words.insert(i + 1, FLAG.into());
+        }
+        let env = format!("--env={ENV}");
+        if !has(&words, &env) {
+            words.insert(i, env);
+        }
+        return format!("Exec={}", words.join(" "));
     }
-    .unwrap_or(1);
-    let mut out: Vec<&str> = words[..at.min(words.len())].to_vec();
-    out.push(FLAG);
-    out.extend_from_slice(&words[at.min(words.len())..]);
-    format!("Exec={}", out.join(" "))
+    // `env NAME=value ... program arguments`
+    let with_env = words
+        .first()
+        .is_some_and(|w| w == "env" || w.ends_with("/env"));
+    let mut program = 0;
+    if with_env {
+        program = 1;
+        while words
+            .get(program)
+            .is_some_and(|w| w.contains('=') && !w.starts_with('-'))
+        {
+            program += 1;
+        }
+    }
+    if !has(&words, FLAG) {
+        words.insert((program + 1).min(words.len()), FLAG.into());
+    }
+    if !has(&words, ENV) {
+        if with_env {
+            words.insert(1, ENV.into());
+        } else {
+            words.splice(0..0, ["env".to_string(), ENV.to_string()]);
+        }
+    }
+    format!("Exec={}", words.join(" "))
 }
 
 /// The browser a move works in.
@@ -422,15 +571,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flag_goes_among_the_browser_arguments() {
+    fn the_launcher_starts_the_browser_with_its_accessibility() {
         assert_eq!(
-            with_flag("Exec=/usr/bin/google-chrome-stable %U", "google-chrome"),
-            "Exec=/usr/bin/google-chrome-stable --force-renderer-accessibility %U"
+            with_access("Exec=/usr/bin/google-chrome-stable %U", "google-chrome"),
+            "Exec=env ACCESSIBILITY_ENABLED=1 /usr/bin/google-chrome-stable --force-renderer-accessibility %U"
         );
         assert_eq!(
-            with_flag("Exec=/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=/app/bin/chrome --file-forwarding com.google.Chrome @@u %U @@", "com.google.Chrome"),
-            "Exec=/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=/app/bin/chrome --file-forwarding com.google.Chrome --force-renderer-accessibility @@u %U @@"
+            with_access("Exec=/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=/app/bin/chrome --file-forwarding com.google.Chrome @@u %U @@", "com.google.Chrome"),
+            "Exec=/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=/app/bin/chrome --file-forwarding --env=ACCESSIBILITY_ENABLED=1 com.google.Chrome --force-renderer-accessibility @@u %U @@"
         );
-        assert_eq!(with_flag("Name=Chrome", "x"), "Name=Chrome");
+        // A launcher that already sets its environment.
+        assert_eq!(
+            with_access("Exec=env FOO=1 BAR=2 /usr/bin/chromium %U", "chromium"),
+            "Exec=env ACCESSIBILITY_ENABLED=1 FOO=1 BAR=2 /usr/bin/chromium --force-renderer-accessibility %U"
+        );
+        // Prepared up to 0.16.1 (the flag only): gets the environment variable.
+        assert_eq!(
+            with_access(
+                "Exec=/usr/bin/google-chrome-stable --force-renderer-accessibility %U",
+                "google-chrome"
+            ),
+            "Exec=env ACCESSIBILITY_ENABLED=1 /usr/bin/google-chrome-stable --force-renderer-accessibility %U"
+        );
+        // Already prepared: unchanged.
+        let done = "Exec=env ACCESSIBILITY_ENABLED=1 /usr/bin/google-chrome-stable --force-renderer-accessibility %U";
+        assert_eq!(with_access(done, "google-chrome"), done);
+        assert_eq!(with_access("Name=Chrome", "x"), "Name=Chrome");
+        // A Flatpak line without its app id is left as it is.
+        assert_eq!(
+            with_access("Exec=/usr/bin/flatpak run other.App", "com.google.Chrome"),
+            "Exec=/usr/bin/flatpak run other.App"
+        );
+    }
+
+    #[test]
+    fn a_launcher_is_marked_once() {
+        let system = "[Desktop Entry]\nName=Google Chrome\nExec=/usr/bin/google-chrome-stable %U\n";
+        let once = launcher_with_access(system, "google-chrome", true);
+        assert!(once.starts_with(MARK));
+        assert!(once.contains("Exec=env ACCESSIBILITY_ENABLED=1 /usr/bin/google-chrome-stable --force-renderer-accessibility %U"));
+        assert_eq!(launcher_with_access(&once, "google-chrome", true), once);
+        // The user's own launcher gets the additions, not the mark.
+        let own = launcher_with_access(system, "google-chrome", false);
+        assert!(!own.contains(MARK));
     }
 }

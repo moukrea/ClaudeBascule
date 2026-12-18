@@ -157,6 +157,11 @@ def fake_state(lang, n, variant=""):
         web.update(connected=False, cdp="off", account=None, cic_account=None)
     if variant.startswith("a11y_"):
         web["a11y"] = variant[len("a11y_"):]
+        # A move Claude in Chrome still owes, and what it waits for (the longest line: a retry).
+        hold = {"ready": "later", "restart": "chrome", "permission": "permission"}[web["a11y"]]
+        web["cic_hold"] = hold
+        web["cic_pending"] = {"to": names[-1], "failures": 2, "cause": "slow", "next_ms": NOW + 300_000,
+                              "error": "DevTools: not connected to Chrome; the desktop's accessibility did not answer in time"}
     if variant == "cic":
         web["cic_flow"] = {"id": 7, "to": names[-1], "restore": a0, "started_ms": NOW - 20_000, "stage": "waiting", "mode": "manual"}
     # The Claude Code mod: installed and current; older than the app ("offline"); missing ("mod_absent").

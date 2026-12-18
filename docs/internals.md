@@ -255,10 +255,44 @@ pages they show (never into the tab strip), and only the two pages concerned are
 buttons' names are Claude in Chrome's and claude.ai's in all their languages (`cdp.rs`).
 
 - **Linux** (`a11y_linux.py`, plain D-Bus calls through Gio; libatspi would load a whole
-  browser's tree first): Chrome must run with `--force-renderer-accessibility`, which **Prepare
-  Chrome** adds to the browsers' launchers, then one restart of Chrome. A button is pressed with
-  its first action, Chrome's default one (a click); the list of actions is never asked for, since
-  Ubuntu 22.04's AT-SPI bridge aborts Chrome when one of them has no name.
+  browser's tree first). A button is pressed with its first action, Chrome's default one (a
+  click); the list of actions is never asked for, since Ubuntu 22.04's AT-SPI bridge aborts Chrome
+  when one of them has no name. What Chromium does, read in its sources (`main`, December 2026):
+  - It joins the desktop's accessibility bus only when it starts, and only when
+    `ACCESSIBILITY_ENABLED`, `GNOME_ACCESSIBILITY` or `QT_ACCESSIBILITY` is `1` in its
+    environment, else when the bus launcher's `org.a11y.Status.IsEnabled` is true, else when
+    `org.gnome.desktop.interface toolkit-accessibility` is
+    (`ui/accessibility/platform/atk_util_auralinux.cc`, `ShouldEnableAccessibility`, called from
+    `InitializeAsync` at start). `--force-renderer-accessibility` is not checked there, and a
+    Chrome started off the bus cannot join it later (`InitializeAsync` runs again on key events
+    only once the native accessibility mode is already on). at-spi2-core 2.61 and later no longer
+    derive `IsEnabled` from `toolkit-accessibility`: it is true only while an assistive technology
+    listens to events (its NEWS, 2.61.0).
+  - On the bus, it builds its pages' accessibility once an assistive technology reads an object's
+    attributes or relations (`ax_platform_node_auralinux.cc`: `AtkGetAttributes` and
+    `AtkRefRelationSet` call `OnExtendedPropertiesUsedInWebContent`, "a good signal to enable
+    accessibility for Orca users"; the same in Chromium 110). The helper reads the attributes of
+    the browser's application and windows before each move (`wake`), so a Chrome on the bus started
+    without `--force-renderer-accessibility` needs no restart (`cic_e2e.rs` checks it).
+
+  So **Prepare Chrome**, which the service also does by itself while Claude in Chrome follows,
+  the Connector is there and Claude in Chrome is installed (`Daemon::a11y_tick`, once per run),
+  writes the user's own launcher overrides (`~/.local/share/applications`, a first line marks
+  them) and patches the user's own autostart entries (`~/.config/autostart`) so that they start
+  the browser with `env ACCESSIBILITY_ENABLED=1` (Flatpak: `flatpak run --env=…`) and
+  `--force-renderer-accessibility`, and sets `toolkit-accessibility` (no screen reader is
+  started, `screen-reader-enabled` is never touched). An override the user wrote keeps its content
+  and only gets these additions; the system's launchers are never changed; a running Chrome is
+  never restarted. `a11y::state()` says `restart` while the running browsers are not on the bus
+  (asked only when the browsers' processes change and every 10 minutes: the applications on the
+  bus, never a browser's tree), and `ready` again once a browser started with its accessibility.
+  Not usable without the user, so not used: `chrome://accessibility` (its switches set the same
+  modes, but they are pressed by hand, and for a Chrome off the bus `InitializeAsync` still checks
+  the environment and `IsEnabled`); the DevTools protocol's `Accessibility.enable` ("turns on
+  accessibility for the page", `Accessibility.pdl`; whether that reaches the desktop's tree was not
+  checked: it needs a DevTools connection, which moves Claude in Chrome by itself anyway). Not verified on a real desktop: a
+  Chrome restored by KDE's session manager (it restarts the command line, without the
+  environment variable; on at-spi2-core before 2.61 `toolkit-accessibility` still makes it join).
 - **Windows** (`a11y_win.rs`, UI Automation through the `windows` crate): nothing to prepare.
   Chrome builds its pages' tree when a UI Automation client asks for it, and gives a page's
   address as its document's value. A button is invoked; a button that opens a menu has no Invoke
@@ -286,10 +320,34 @@ runner's shell in Privacy & Security → Accessibility, so the test program, sta
 allowed too. `BASCULE_A11Y_DEBUG=1` traces what each platform sees and presses, and what the
 fixture page receives.
 
-Whenever claude.ai is signed in with Claude Code's account while Claude in Chrome is on another
-one (a move that failed, a service restarted midway), the move is made again: at once after a new
-claude.ai sign-in, else at most every 30 minutes. A Claude in Chrome the user moved by hand to
-another account stays there until the next switch.
+#### When a move runs, and what is asked (`cic.rs`)
+
+Claude in Chrome follows Claude Code's account with nothing asked of the user. The decisions are
+in `cic.rs` (tested on every system); the daemon applies them every second (`Daemon::cic_drive`):
+
+- **Ways.** DevTools first when a connection Chrome already allowed is open (the keeper's, or one
+  the user made with **Connect now**: never a new one, which would make Chrome ask), then the
+  accessibility when the Connector is connected and `a11y::state()` is `ready`. A move tries them
+  in turn (`web::start_cic`), so either one failing falls back on the other.
+- **No way now** (the browser closed, Chrome off the bus until its next start, macOS without the
+  permission): nothing runs and nothing fails; the move waits, shown in Settings → Browser
+  (`cic_hold`: `browser`, `chrome`, `permission`). It runs at the next chance: the Connector
+  connecting, `a11y::state()` turning `ready` (Chrome started again on the bus, the bus back, the
+  permission granted), DevTools allowed.
+- **A failed move** gets its cause from its error (`cic::cause`): `chrome`, `slow`, `other` are
+  tried again by themselves after 1, 5, 15, 60 minutes, then every 6 hours (`cic::retry_in`), and
+  at once on a new switch or the chances above; one log entry per try.
+- **What only the user can do** is asked once and waited for: claude.ai's sign-in (`sign_in`: no
+  session saved for the account, or claude.ai no longer accepts it; one notification per account,
+  or the claude.ai page the move opened, and the move runs again as soon as claude.ai is signed in
+  with that account), and on macOS the Accessibility permission (one notification and macOS's
+  prompt per run). A move needing a claude.ai sign-in already asked for does not start again.
+- A move Claude Bascule makes on its own never opens the window, the guided steps or a
+  notification; the window shows a move the user asked for, and the claude.ai sign-in a move
+  waits for. The guided move (the user signs Claude in Chrome out and in) only runs when the user
+  asks for a move and no way can do it.
+
+A Claude in Chrome the user moved by hand to another account stays there until the next switch.
 
 ## Artifacts after a switch
 

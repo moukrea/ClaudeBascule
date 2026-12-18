@@ -70,8 +70,8 @@ pub struct Settings {
     /// When Claude Code switches account, switch claude.ai in the browser too (needs the
     /// Claude Bascule Connector extension and a saved web session for the account). Off by default.
     pub web_follow: bool,
-    /// When Claude Code switches account, move the Claude in Chrome extension too (guided: it
-    /// must sign out and in again itself). On by default.
+    /// When Claude Code switches account, move the Claude in Chrome extension too (Claude Bascule
+    /// signs it out and in again by itself; see `cic.rs`). On by default.
     pub cic_follow: bool,
     /// The browser Claude Bascule works with (`platform::Browser::id`, such as `chrome` or
     /// `chrome-flatpak`); empty: the first one found (Chrome first).
