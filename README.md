@@ -82,7 +82,11 @@ later). In each Claude Code session, the mod:
 - lets per-model limits (a model's weekly limit) count only for models your sessions are using;
 - resumes the session after the switch with your message: on its own, or when you click **Send**
   in the app, as you choose in **Settings → Resume**. It only sends while the session is idle,
-  and never answers a question Claude Code is asking you.
+  and never answers a question Claude Code is asking you;
+- keeps Claude Code's usage-limit menu ("What do you want to do?") from holding the session when
+  Claude Bascule has switched accounts: the session shows where Claude Bascule went instead, and
+  `/rate-limit-options` still opens the menu. A menu that is open waits for you: the
+  session resumes as soon as you close it, and the app says so meanwhile.
 
 The mod is installed with Claude Code's own plugin command, for your user only, and follows the
 app's updates. It never reads your sign-in. **Settings → Claude Code** shows its version and the

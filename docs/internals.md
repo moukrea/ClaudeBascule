@@ -104,7 +104,7 @@ when the numbers shown were read.
 
 Claude Bascule sees the Claude Code sessions through its own mod for Claude Code (`mod/`, a
 [mod](https://code.claude.com/docs/en/plugins/mods/overview) is a plugin whose hooks are a
-JavaScript module). Observed with Claude Code 2.1.337; the mod needs 2.1.304 or later.
+JavaScript module). Observed with Claude Code 2.1.337 and 2.1.352; the mod needs 2.1.304 or later.
 
 **Install.** The mod's files are embedded in the binary. The service writes them as a local
 marketplace in `<state>/claude-mod` (`.claude-plugin/marketplace.json` and the plugin `bascule/`,
@@ -146,9 +146,16 @@ started with `BASCULE_STATE` writes that folder into `where.js`.
   session's rate limits: without a claim, the service reads the active account and takes the
   windows at their wall. The report takes `limit.report`'s path (mark the account exhausted, switch
   as `switch_on_limit` says) and the session joins the resume list as below; the answer carries a
-  message the mod shows as a toast.
+  message the mod shows as a toast, and `menu`, the text it answers Claude Code's usage-limit menu
+  with (below), when Claude Bascule takes the session on: it switched (or had just switched), or
+  it resumes the session when an account comes back. `menu` is null for a `claude -p` run and when
+  automatic switching or `switch_on_limit` is off: the menu is then Claude Code's as usual.
 - `resume`: its answer to a resume request: `sent`, `busy` (the session went on by itself),
-  `needs_you` (a prompt waits on the person), `refused` (Claude Code's reason) or `duplicate`.
+  `needs_you` (a prompt waits on the person; `limit_menu` when it is Claude Code's usage-limit
+  menu), `refused` (Claude Code's reason, after three tries ten seconds apart) or `duplicate`.
+  `needs_you` for a dialog between turns (the usage-limit menu, `dialog open`) is followed by
+  `sent` once the dialog closed and the mod sent the request (or `busy` when the session went on by
+  itself meanwhile).
 
 **Resume.** After a switch, the sessions a limit stopped are collected (`collect_seconds`), then
 sent the resume message: at once with `auto_send`, else when the user clicks Send. With no account
@@ -157,6 +164,46 @@ account's own reset), they are resumed then. To send, the service queues `{"type
 "text"}` for the session's link; the mod submits the text as the user's own (`$.prompt.submit({
 text, asUser: true })`) only while the session is idle, never twice for one id, and never over a
 prompt that waits on the person. The next turn's `busy` confirms it (`confirm_seconds`).
+
+A request the mod cannot send at once does not fail silently: the card shows why (`needs_you`
+with the dialog, `refused` with Claude Code's reason, "the session did not restart" when no turn
+followed a `sent` within `confirm_seconds`, "not connected" when the session's link is gone) and
+the journal has a `resume.needs_you` or `resume.failed` event. Dismissing a held request in the
+app sends the mod `{"type": "cancel", "id"}`, so it is not sent when the dialog closes.
+
+**The usage-limit menu** (Claude Code 2.1.352, observed with a throwaway `CLAUDE_CONFIG_DIR` and
+`HOME`, fake credentials and a local stand-in for the Messages API answering 429 with the
+`anthropic-ratelimit-unified-*` headers of a reached limit, in a network namespace with loopback
+only). When a turn stops on a usage limit, an interactive session shows "You've hit your 5-hour
+limit" (or "weekly limit") and then either:
+
+- with "Continue automatically at usage limit" on (`autoContinueAtUsageLimit`, the default) and a
+  reset less than a day away: "set to continue automatically at <time>" and a footer with a
+  countdown; the session is `idle` and a `$.prompt.submit` lands at once;
+- otherwise (that setting off, or a limit that resets more than a day later, such as a weekly
+  one): Claude Code runs `/rate-limit-options` by itself about 10 ms after the turn ends. The menu
+  ("What do you want to do?": stop and wait for the reset, wait here and continue automatically at
+  the reset, switch to usage credits) holds the session: `session.state` goes `busy`, then
+  `waiting` with `waitingFor: "dialog open"`, and back to `idle` only once someone answers it or
+  presses Escape. Under it, `$.prompt.submit` neither lands nor is refused: the call stays pending,
+  the prompt shows above the menu, no request is sent, and it enters as soon as the menu closes;
+  `$.command.run` queues the same way; `$.prompt.fill` answers `refusal: "dialog"`. A change of
+  credentials (a switch) leaves the menu open.
+
+The mods API has nothing that closes an open menu: `ui.key` is never raised under the engine's own
+menu, no render component draws it, `$.turn.abort` ends only a model turn, and a `command.run`
+hook's answer after `next(e)` "replaces a printed output, not a panel or prompt it opened". But
+the menu comes through `command.run` (`command: "rate-limit-options"`, `origin.kind: "composer"`,
+the same as when typed), and a hook that answers `{ text }` without calling `next(e)` runs no
+command: no menu opens, the text shows as the command's output under the mod's name, and the
+session goes back to `idle`. So the mod, for the first `rate-limit-options` run after a main-loop
+turn that stopped on a limit, waits for the service's answer to its limit report (10 s at most)
+and, when it carries `menu`, answers with that text (`isTextDisplayOnly`: it goes in no request).
+Any other run, a later one or one with no `menu`, opens the menu as usual. A resume request that
+finds the menu open (or another dialog between turns) is held: the mod answers `needs_you` and
+sends it once the session has been `idle` for 1.5 s with no turn started since. Outside the
+terminal (`claude -p`, the SDK stream that IDE and desktop hosts use) no menu opens: the host gets
+a `rate_limit_event` and the session is `idle`.
 
 **Claude Code's own continue** (Claude Code 2.1.337). After a usage limit, an interactive session
 shows « set to continue automatically » and continues by itself once the window resets, after a
