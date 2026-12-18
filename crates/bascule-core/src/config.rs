@@ -68,6 +68,9 @@ pub struct Settings {
     pub language: String,
     /// Look for a new release on GitHub every hour (and when the window opens).
     pub check_updates: bool,
+    /// Install a new release found by the check on its own, once no switch, Claude in Chrome move,
+    /// resume or sign-in is under way (`update.rs`). On by default.
+    pub auto_update: bool,
     /// When Claude Code switches account, switch claude.ai in the browser too (needs the
     /// Claude Bascule Connector extension and a saved web session for the account). Off by default.
     pub web_follow: bool,
@@ -115,6 +118,7 @@ impl Default for Settings {
             hide_emails: false,
             language: String::new(),
             check_updates: true,
+            auto_update: true,
             web_follow: false,
             cic_follow: true,
             browser: String::new(),

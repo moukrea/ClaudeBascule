@@ -4,7 +4,7 @@
 Renders app/ui in headless Chromium (Playwright) with a fake service state, at many window
 sizes, in the six UI languages, light and dark, with 1 to 8 accounts, on every page and in the
 dialogs a user opens (settings and each of its tabs, the switch dialog that says where each
-Claude goes, the Claude in Chrome move, resets, sign-in, import, update...). Each case is
+Claude goes, the Claude in Chrome move, resets, sign-in, import, update, an automatic update...). Each case is
 measured in the page; a problem is one of:
 
     hscroll    a container scrolls sideways (the window must never scroll horizontally)
@@ -134,7 +134,7 @@ def fake_state(lang, n, variant=""):
                 "hide_emails": False, "language": lang, "min_switch_gap_seconds": 300, "next_account_rule": "headroom", "notify": True,
                 "offer_claude_mod": True, "read_resets": True, "refresh_days_before": 3, "reread_resting_minutes": 15, "reset_margin_seconds": 120,
                 "resume_message": "", "rotation": rotation, "spontaneous_restart_seconds": 10, "switch_on_limit": True, "threshold_percent": 95.0,
-                "thresholds": {"five_hour": 90, "seven_day": 95, "model": 97}, "check_updates": True, "rate_limit_backoff_minutes": 60,
+                "thresholds": {"five_hour": 90, "seven_day": 95, "model": 97}, "check_updates": True, "auto_update": True, "rate_limit_backoff_minutes": 60,
                 "web_follow": True, "cic_follow": True, "republish_artifacts": True, "browser": "chrome",
                 "avatar_icons": {k: v for k, v in ICONS.items() if k in names}}
     for a in accts:
@@ -241,6 +241,7 @@ VIEWS = {
               "url: 'https://claude.ai/oauth/authorize?made-up', message: '' }; renderLogin();"),
     "guide": "await openBrowserGuide();",
     "update": "showUpdate();",
+    "update-auto": "S.update = { ...S.update, installing: S.update.latest }; updateNotices(S);",
     "export": "await exportAccounts([]);",
     "import": ("showImport({ accounts: S.accounts.map((a, i) => ({ name: a.name, status: ['added', 'completed', 'unchanged'][i % 3], "
                "cli: ['restored_elsewhere', 'here', 'expired', 'none'][i % 4], web: ['restored', 'other_machine', 'here', 'none'][i % 4] })) });"),

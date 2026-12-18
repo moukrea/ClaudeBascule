@@ -970,10 +970,32 @@ function showUpdate() {
       m.setBody(el("div", { class: "upd" }, updHero(`Claude Bascule ${up.latest}`, tr("update_failed")), why ? el("p", { class: "muted small", text: why }) : null));
       m.setActions(ask());
     };
-    try { await invoke("apply_update"); } catch (e) { failed(String(e)); return; }
+    try { await invoke("apply_update", { version: up.latest }); } catch (e) { failed(String(e)); return; }
     setTimeout(() => { if (modals.includes(m)) failed(""); }, 120000);
   }
   modal({ title: tr("update_avail_title"), body: offer(), actions: ask() });
+}
+// Automatic updates (the service installs a new version on its own): the window shows the one
+// being installed until the installer closes it, says « updated to X » once in the window that
+// opens next, and says when an update did not install (the journal says why).
+let autoUpd = null;
+function updateNotices(st) {
+  const up = st.update || {};
+  const done = up.installed;
+  if (done && done.at_ms && String(done.at_ms) !== store.get("updated_seen", "")) {
+    store.set("updated_seen", String(done.at_ms));
+    toast(tr("updated_to", { v: done.to }));
+  }
+  if (up.installing && !autoUpd) {
+    autoUpd = modal({ title: tr("update_installing_title"), actions: [], body: el("div", { class: "upd" },
+      updHero(tr("update_installing", { v: up.installing }), tr("update_restart_note")),
+      el("div", { class: "progress indeterminate", role: "progressbar", "aria-label": tr("update_installing_title") }, el("span"))) });
+    autoUpd.setClosable(false);
+  } else if (!up.installing && autoUpd) {
+    if (modals.includes(autoUpd)) autoUpd.close();
+    autoUpd = null;
+    toast(tr("update_failed"), "bad");
+  }
 }
 function openResets(a) {
   const rs = a.usage.resets;
@@ -1082,9 +1104,9 @@ function renderSessions(root) {
 
 // ---------- journal ----------
 let filter = "all";
-const KIND = { switch: "sw", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.needs_you": "lim", all_exhausted: "lim",
+const KIND = { switch: "sw", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.withdrawn": "warn", "resume.needs_you": "lim", all_exhausted: "lim",
   "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "cic.switched": "sw", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn",
-  "artifacts.republished": "sw", "artifacts.failed": "lim" };
+  "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim" };
 const group = (k) => (k.startsWith("switch") ? "switch" : k.includes("limit") || k === "all_exhausted" || k.startsWith("anticipate.") ? "limit" : k.startsWith("resume") ? "resume" : "system");
 // The pages an event names (artifacts published again), as links opened in the browser.
 function evLinks(e) {
@@ -1102,6 +1124,7 @@ function evText(e) {
     case "resume.sent": return tr("ev_resume_sent", { s: sess(d.session) });
     case "resume.resumed": return tr("ev_resume_resumed", { s: sess(d.session) });
     case "resume.failed": return tr("ev_resume_failed", { s: sess(d.session) });
+    case "resume.withdrawn": return tr("ev_resume_withdrawn", { s: d.title || sess(d.session), v: d.to || "" });
     case "resume.needs_you": return tr("ev_resume_needs_you", { s: sess(d.session), d: d.dialog || "" });
     case "all_exhausted": return tr("ev_all_exhausted");
     case "anticipate.no_room": return tr("ev_no_room", { w: prettyWindows(d.over) });
@@ -1123,6 +1146,9 @@ function evText(e) {
     case "cic.sign_in": return tr("ev_cic_sign_in", { a: lab(d.account) });
     case "cic.prepared": return d.error ? null : tr("ev_cic_prepared");
     case "usage.rate_limited": return tr("ev_rate_limited", { a: lab(d.account), m: Math.max(1, Math.round((d.retry_after_s || 600) / 60)) });
+    case "update.installing": return tr("ev_update_installing", { v: d.to });
+    case "update.installed": return tr("ev_update_installed", { v: d.to });
+    case "update.failed": return tr("ev_update_failed", { v: d.to }) + (d.why ? ` · ${d.why}` : "");
     default: return null;
   }
 }
@@ -1363,6 +1389,7 @@ function openSettings(startTab = "switch", focusKeys = []) {
             el("div", { class: "about-st" + (up.available ? " hot" : up.error ? " bad" : ""), text: [status, when].filter(Boolean).join(" · ") })),
           el("div", { class: "about-act" }, up.available ? el("button", { class: "btn ink", type: "button", onclick: () => { m.close(); openUpdate(); } }, icon("download"), tr("update_go")) : checkBtn)),
         tg("check_updates"),
+        tg("auto_update", { disabled: !d.check_updates }),
         el("p", { class: "muted small" }, el("a", { href: "#", onclick: (e) => { e.preventDefault(); invoke("open_url", { url: "https://github.com/moukrea/ClaudeBascule" }); } }, tr("source")), " · ", tr("disclaimer")),
       ];
     },
@@ -1465,6 +1492,7 @@ async function refresh() {
     try { render(); } catch (e) { console.error(e); }
   }
   // After render, which sets the language the offer is written in.
+  updateNotices(st);
   maybeOfferMod();
 }
 // Browsers installed here (Flatpak ones too on Linux), for the browser choice and the guide.

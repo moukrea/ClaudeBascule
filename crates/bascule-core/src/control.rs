@@ -60,6 +60,7 @@ struct Ctx {
     shared: Arc<Mutex<Value>>,
     tx: Mutex<Sender<Cmd>>,
     login: Arc<Mutex<LoginState>>,
+    /// The sign-in under way, shared with the service: no automatic update stops it.
     child: Arc<Mutex<Option<Login>>>,
     /// Windows: the key every request must carry.
     key: Option<String>,
@@ -80,6 +81,7 @@ pub fn serve(
     updates: Arc<Mutex<crate::update::UpdateState>>,
     web: Arc<Mutex<crate::web::WebHub>>,
     mods: Arc<Mutex<crate::claude_mod::ModHub>>,
+    login: Arc<Mutex<Option<Login>>>,
 ) -> Result<()> {
     // Windows has no Unix sockets: a 127.0.0.1 port, and a key every request must carry.
     #[cfg(not(unix))]
@@ -100,7 +102,7 @@ pub fn serve(
         shared,
         tx: Mutex::new(tx),
         login: Default::default(),
-        child: Default::default(),
+        child: login,
         key,
         updates,
         web,
@@ -803,8 +805,9 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
         }
         "update.check" => {
             let st = crate::update::check(env!("CARGO_PKG_VERSION"));
-            *ctx.updates.lock().unwrap() = st.clone();
-            Ok(serde_json::to_value(st)?)
+            let mut g = ctx.updates.lock().unwrap();
+            g.refresh(st);
+            Ok(serde_json::to_value(&*g)?)
         }
         "login.code" => {
             let code = p

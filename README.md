@@ -30,7 +30,8 @@ account **before** you hit a usage limit, and offers to resume the work a limit 
   through Claude Bascule's mod for Claude Code.
 - **Everything adjustable**: thresholds, delays, the order of accounts, notifications, theme,
   language (English, French, German, Spanish, Italian, Portuguese).
-- **Updates itself**: when a new version is out, the app offers it.
+- **Updates itself**: a new version installs on its own once nothing is under way (a switch, a
+  session to resume, a sign-in), or when you click **Update**. **Settings → About** turns it off.
 
 Your sign-in tokens stay on your computer. Claude Bascule only talks to Anthropic to read quotas,
 as Claude Code does.

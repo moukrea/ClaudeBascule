@@ -80,6 +80,11 @@ pub enum Cmd {
 /// After a switch Claude Code drops its own continue (the login changed): no wait then.
 const OWN_CONTINUE_WAIT_S: i64 = 300;
 
+/// An automatic update waits at most this long for a session to resume that waits on the person
+/// (« Send », a dialog) or on an account coming back: the resume is then withdrawn, as « Dismiss »
+/// does, and the update installs. The list lives in the service's memory, which the update ends.
+const UPDATE_HOLD_MS: i64 = 24 * 3600 * 1000;
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryState {
@@ -173,6 +178,11 @@ pub struct Daemon {
     art: Arc<Mutex<ArtQueue>>,
     update_busy: Arc<std::sync::atomic::AtomicBool>,
     update_tried_ms: i64,
+    /// Automatic updates: when they were last looked at, and what the one due waits for.
+    update_auto_ms: i64,
+    update_waits: Option<&'static str>,
+    /// The sign-in under way, shared with the control endpoint: no update stops it.
+    pub login: Arc<Mutex<Option<crate::login::Login>>>,
     a11y_checked_ms: i64,
     /// A background look at Chrome's accessibility and DevTools is running.
     a11y_busy: Arc<std::sync::atomic::AtomicBool>,
@@ -420,6 +430,9 @@ impl Daemon {
             web: Default::default(),
             mods: Default::default(),
             update_tried_ms: 0,
+            update_auto_ms: 0,
+            update_waits: None,
+            login: Default::default(),
             a11y_checked_ms: 0,
             a11y_busy: Default::default(),
             follow_override: None,
@@ -1556,16 +1569,7 @@ impl Daemon {
             }
             Cmd::Dismiss { sessions, reply } => {
                 for s in &sessions {
-                    // A request the mod may still hold (behind a dialog) is withdrawn.
-                    let Some(e) = self.resume.remove(s) else {
-                        continue;
-                    };
-                    if let Some(id) = e.request.filter(|_| e.state != EntryState::Resumed) {
-                        let mut hub = self.mods.lock().unwrap();
-                        let q = hub.queue.entry(s.clone()).or_default();
-                        q.retain(|c| c["type"] != "resume");
-                        q.push_back(json!({"type": "cancel", "id": id}));
-                    }
+                    self.withdraw_resume(s);
                 }
                 let _ = reply.send(Ok(json!({"ok": true})));
             }
@@ -1898,9 +1902,198 @@ impl Daemon {
         let (updates, busy) = (self.updates.clone(), self.update_busy.clone());
         std::thread::spawn(move || {
             let st = crate::update::check(env!("CARGO_PKG_VERSION"));
-            *updates.lock().unwrap() = st;
+            updates.lock().unwrap().refresh(st);
             busy.store(false, Ordering::SeqCst);
         });
+    }
+
+    /// At start: the update that started this version (the service's own, or the « Update »
+    /// button's) installed. The journal and the app say so.
+    fn update_start(&mut self) {
+        self.update_start_on(env!("CARGO_PKG_VERSION"));
+    }
+
+    fn update_start_on(&mut self, current: &str) {
+        use crate::update::{self, Outcome};
+        let Some(a) = update::load_attempt(&self.paths) else {
+            return;
+        };
+        if update::outcome(&a, current, None, now_ms()) != Outcome::Installed {
+            return;
+        }
+        let done = update::Attempt {
+            to: current.into(),
+            at_ms: now_ms(),
+            failed: None,
+            ..a
+        };
+        self.event(
+            "update.installed",
+            json!({"from": done.from, "to": done.to, "auto": done.auto}),
+        );
+        self.updates.lock().unwrap().installed = Some(done);
+        let _ = std::fs::remove_file(update::attempt_file(&self.paths));
+        let _ = std::fs::remove_file(update::exit_file(&self.paths));
+    }
+
+    /// Automatic updates: a newer release the check found is installed once nothing is under way
+    /// (`update_blocker`), with the release's installer, as the « Update » button does. An update
+    /// under way is followed until the service restarts on it, or reported failed.
+    fn auto_update_tick(&mut self) {
+        use crate::update::{self, Outcome};
+        let now = now_ms();
+        if now - self.update_auto_ms < 15_000 {
+            return;
+        }
+        self.update_auto_ms = now;
+        let mut attempt = update::load_attempt(&self.paths);
+        if let Some(a) = attempt.clone().filter(|a| a.failed.is_none()) {
+            let exit = std::fs::read_to_string(update::exit_file(&self.paths)).ok();
+            match update::outcome(&a, env!("CARGO_PKG_VERSION"), exit.as_deref(), now) {
+                Outcome::Running => return,
+                // An update from an older version than this one: done with.
+                Outcome::Installed => {
+                    let _ = std::fs::remove_file(update::attempt_file(&self.paths));
+                    attempt = None;
+                }
+                Outcome::Failed(why) => {
+                    self.event(
+                        "update.failed",
+                        json!({"to": a.to, "why": why, "auto": a.auto,
+                            "log": update::log_file(&self.paths)}),
+                    );
+                    let failed = update::Attempt {
+                        failed: Some(why),
+                        ..a
+                    };
+                    let _ = update::save_attempt(&self.paths, &failed);
+                    attempt = Some(failed);
+                    self.updates.lock().unwrap().installing = None;
+                    self.publish();
+                }
+            }
+        }
+        if !self.settings.check_updates
+            || !self.settings.auto_update
+            || self.observe_only
+            || !update::installed_copy()
+        {
+            return;
+        }
+        let st = self.updates.lock().unwrap().clone();
+        let Some(to) = update::due(&st, attempt.as_ref(), now) else {
+            return;
+        };
+        if let Some(what) = self.update_blocker() {
+            if self.update_waits != Some(what) {
+                self.update_waits = Some(what);
+                log(&self.paths, "update.waits", json!({"to": to, "for": what}));
+            }
+            return;
+        }
+        self.update_waits = None;
+        self.withdraw_stale_resumes(&to);
+        let a = match update::begin(&self.paths, &to, true) {
+            Ok(a) => a,
+            Err(e) => {
+                log(
+                    &self.paths,
+                    "update.error",
+                    json!({"to": to, "error": format!("{e:#}")}),
+                );
+                return;
+            }
+        };
+        self.updates.lock().unwrap().installing = Some(a.to.clone());
+        self.event("update.installing", json!({"from": a.from, "to": a.to}));
+        // The window shows it before the installer closes it.
+        self.publish();
+        let (paths, open_window) = (self.paths.clone(), app_running(&self.paths));
+        std::thread::spawn(move || update::install(&paths, &a.to, open_window));
+    }
+
+    /// Remove a session from the list to resume; a request the mod may still hold (behind a
+    /// dialog) is withdrawn from it.
+    fn withdraw_resume(&mut self, s: &str) -> Option<Entry> {
+        let e = self.resume.remove(s)?;
+        if let Some(id) = e.request.clone().filter(|_| e.state != EntryState::Resumed) {
+            let mut hub = self.mods.lock().unwrap();
+            let q = hub.queue.entry(s.to_string()).or_default();
+            q.retain(|c| c["type"] != "resume");
+            q.push_back(json!({"type": "cancel", "id": id}));
+        }
+        Some(e)
+    }
+
+    /// Before an automatic update: the sessions that waited longer than `UPDATE_HOLD_MS` on the
+    /// person or on an account are withdrawn from the list to resume, as « Dismiss » does, and
+    /// the journal says so (the update would end the list anyway).
+    fn withdraw_stale_resumes(&mut self, to: &str) {
+        let now = now_ms();
+        let stale: Vec<String> = self
+            .resume
+            .iter()
+            .filter(|(_, e)| {
+                matches!(
+                    e.state,
+                    EntryState::Waiting | EntryState::Ready | EntryState::NeedsYou
+                ) && now - e.updated_ms >= UPDATE_HOLD_MS
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in stale {
+            if let Some(e) = self.withdraw_resume(&k) {
+                self.event(
+                    "resume.withdrawn",
+                    json!({"session": k, "title": e.title, "why": "update", "to": to}),
+                );
+            }
+        }
+    }
+
+    /// What an automatic update waits for. Installing stops the service and the window, and with
+    /// them a switch settling, a Claude in Chrome move, a resume (the sessions to resume, kept in
+    /// memory), a sign-in, or the Claude Code mod's install.
+    fn update_blocker(&self) -> Option<&'static str> {
+        let now = now_ms();
+        let settle = (self.settings.collect_seconds as i64 + 60) * 1000;
+        if self
+            .last_switch
+            .as_ref()
+            .is_some_and(|s| now - s.at_ms < settle)
+            || !self.rechecks.is_empty()
+            || self.art.lock().unwrap().busy
+        {
+            return Some("switch");
+        }
+        // A resume under way holds the update; one waiting on the person or on an account, for
+        // a day at most (`UPDATE_HOLD_MS`).
+        if self.resume.values().any(|e| match e.state {
+            EntryState::Resumed | EntryState::Failed => false,
+            EntryState::Waiting | EntryState::Ready | EntryState::NeedsYou => {
+                now - e.updated_ms < UPDATE_HOLD_MS
+            }
+            EntryState::Pending | EntryState::Sending | EntryState::Sent => true,
+        }) {
+            return Some("resume");
+        }
+        if self
+            .web
+            .lock()
+            .unwrap()
+            .cic_flow
+            .as_ref()
+            .is_some_and(crate::web::moving)
+        {
+            return Some("claude_in_chrome");
+        }
+        if self.mods.lock().unwrap().working {
+            return Some("claude_mod");
+        }
+        if self.login.lock().unwrap().is_some() {
+            return Some("sign_in");
+        }
+        None
     }
 
     fn web_view(&self) -> Value {
@@ -2032,6 +2225,7 @@ impl Daemon {
             }
         }
         self.event("daemon.start", json!({"version": env!("CARGO_PKG_VERSION"), "observe_only": self.observe_only, "settings": self.settings}));
+        self.update_start();
         // First run: the account Claude Code is signed in with becomes the first account.
         if self.list.accounts.is_empty() {
             if let Some(email) = self.paths.main.email() {
@@ -2051,6 +2245,7 @@ impl Daemon {
         while !stop() {
             self.reload_settings();
             self.update_tick();
+            self.auto_update_tick();
             self.cic_tick();
             self.cic_reconcile();
             self.a11y_tick();
@@ -2189,6 +2384,7 @@ pub fn run_service(
         daemon.updates.clone(),
         daemon.web.clone(),
         daemon.mods.clone(),
+        daemon.login.clone(),
     )?;
     let mut daemon = daemon;
     daemon.run(&|| false)
@@ -2847,5 +3043,213 @@ mod tests {
         assert_eq!(state(&d, "s1"), EntryState::Failed);
         let failed = d.events.iter().rev().find(|e| e["kind"] == "resume.failed");
         assert_eq!(failed.unwrap()["data"]["why"], "not connected");
+    }
+
+    fn events_of<'a>(d: &'a Daemon, kind: &str) -> Vec<&'a Value> {
+        d.events.iter().filter(|e| e["kind"] == kind).collect()
+    }
+
+    fn entry(session: &str, state: EntryState, updated_ms: i64) -> Entry {
+        Entry {
+            session: session.into(),
+            title: format!("title of {session}"),
+            cwd: None,
+            blocked_at_ms: 0,
+            limit_kind: None,
+            state,
+            text: None,
+            ready_at_ms: 0,
+            updated_ms,
+            note: None,
+            sends: 0,
+            request: None,
+            account: None,
+        }
+    }
+
+    #[test]
+    fn an_update_withdraws_a_resume_that_waited_a_day_and_keeps_the_others() {
+        let (mut d, _t) = daemon("upd-stale", false);
+        let old = now_ms() - UPDATE_HOLD_MS - 1000;
+        d.resume
+            .insert("ready".into(), entry("ready", EntryState::Ready, old));
+        // Held behind a dialog in the session: its request is withdrawn from the mod too.
+        let mut held = entry("held", EntryState::NeedsYou, old);
+        held.request = Some("held.1".into());
+        d.resume.insert("held".into(), held);
+        d.resume
+            .insert("waiting".into(), entry("waiting", EntryState::Waiting, old));
+        d.resume
+            .insert("fresh".into(), entry("fresh", EntryState::Ready, now_ms()));
+        d.resume
+            .insert("sent".into(), entry("sent", EntryState::Sent, old));
+        d.withdraw_stale_resumes("0.99.0");
+        let left: Vec<&str> = d.resume.keys().map(String::as_str).collect();
+        assert_eq!(left, vec!["fresh", "sent"]);
+        let ev = events_of(&d, "resume.withdrawn");
+        assert_eq!(ev.len(), 3);
+        assert!(ev
+            .iter()
+            .all(|e| e["data"]["why"] == "update" && e["data"]["to"] == "0.99.0"));
+        let hub = d.mods.lock().unwrap();
+        assert_eq!(
+            hub.queue["held"].back().unwrap(),
+            &json!({"type": "cancel", "id": "held.1"})
+        );
+    }
+
+    #[test]
+    fn the_service_says_the_update_installed() {
+        let (mut d, _t) = daemon("upd-installed", false);
+        // Builds from source are 0.0.0: the release sets the version.
+        let current = "0.17.0";
+        crate::update::save_attempt(
+            &d.paths,
+            &crate::update::Attempt {
+                from: "0.16.1".into(),
+                to: current.into(),
+                at_ms: now_ms() - 60_000,
+                auto: true,
+                failed: None,
+            },
+        )
+        .unwrap();
+        // The same version as before: not installed (yet).
+        d.update_start_on("0.16.1");
+        assert!(events_of(&d, "update.installed").is_empty());
+        d.update_start_on(current);
+        let done = d.updates.lock().unwrap().installed.clone().unwrap();
+        assert_eq!(
+            (done.from.as_str(), done.to.as_str(), done.auto),
+            ("0.16.1", current, true)
+        );
+        let ev = events_of(&d, "update.installed");
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0]["data"]["to"], current);
+        assert!(crate::update::load_attempt(&d.paths).is_none());
+        // A later check keeps it for the app's « updated to ».
+        d.updates
+            .lock()
+            .unwrap()
+            .refresh(crate::update::UpdateState::default());
+        assert!(d.updates.lock().unwrap().installed.is_some());
+        // Nothing to say at the next start.
+        d.update_start_on(current);
+        assert_eq!(events_of(&d, "update.installed").len(), 1);
+    }
+
+    #[test]
+    fn an_update_that_did_not_install_is_reported_once() {
+        let (mut d, _t) = daemon("upd-failed", false);
+        let a = crate::update::begin(&d.paths, "99.0.0", true).unwrap();
+        d.updates.lock().unwrap().installing = Some(a.to.clone());
+        // The installer runs: nothing to say.
+        d.auto_update_tick();
+        assert!(events_of(&d, "update.failed").is_empty());
+        // The service restarted on the same version: not installed.
+        d.update_start();
+        assert!(events_of(&d, "update.installed").is_empty());
+        // The installer stopped (a download that does not match its checksum, for one).
+        std::fs::write(crate::update::exit_file(&d.paths), "1\n").unwrap();
+        d.update_auto_ms = 0;
+        d.auto_update_tick();
+        let ev = events_of(&d, "update.failed");
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0]["data"]["to"], "99.0.0");
+        assert_eq!(ev[0]["data"]["why"], "the installer stopped (exit code 1)");
+        assert!(d.updates.lock().unwrap().installing.is_none());
+        let kept = crate::update::load_attempt(&d.paths).unwrap();
+        assert!(kept.failed.is_some());
+        // Not reported again, and that version is not due again today.
+        d.update_auto_ms = 0;
+        d.auto_update_tick();
+        assert_eq!(events_of(&d, "update.failed").len(), 1);
+        let st = crate::update::UpdateState {
+            current: env!("CARGO_PKG_VERSION").into(),
+            latest: Some("99.0.0".into()),
+            available: true,
+            ..Default::default()
+        };
+        assert_eq!(crate::update::due(&st, Some(&kept), now_ms()), None);
+    }
+
+    #[test]
+    fn an_update_waits_for_a_switch_a_resume_a_move_or_the_mod() {
+        let (mut d, _t) = daemon("upd-waits", false);
+        assert_eq!(d.update_blocker(), None);
+        d.last_switch = Some(SwitchInfo {
+            at_ms: now_ms(),
+            from: Some("perso".into()),
+            to: "pro".into(),
+            reason: "limit".into(),
+            manual: false,
+        });
+        assert_eq!(d.update_blocker(), Some("switch"));
+        d.last_switch.as_mut().unwrap().at_ms = now_ms() - 10 * 60_000;
+        assert_eq!(d.update_blocker(), None);
+        // A session to resume, even one waiting for the person to send it.
+        for state in [
+            EntryState::Waiting,
+            EntryState::Pending,
+            EntryState::Ready,
+            EntryState::Sending,
+            EntryState::Sent,
+            EntryState::NeedsYou,
+        ] {
+            d.resume
+                .insert("s1".into(), entry("s1", state.clone(), now_ms()));
+            assert_eq!(d.update_blocker(), Some("resume"));
+            // One waiting on the person or on an account for a day no longer holds it; one
+            // under way does.
+            d.resume.get_mut("s1").unwrap().updated_ms = now_ms() - UPDATE_HOLD_MS;
+            let waits = matches!(
+                state,
+                EntryState::Waiting | EntryState::Ready | EntryState::NeedsYou
+            );
+            assert_eq!(
+                d.update_blocker(),
+                if waits { None } else { Some("resume") },
+                "{state:?}"
+            );
+        }
+        d.resume.get_mut("s1").unwrap().state = EntryState::Resumed;
+        assert_eq!(d.update_blocker(), None);
+        d.resume.get_mut("s1").unwrap().state = EntryState::Failed;
+        assert_eq!(d.update_blocker(), None);
+        let flow = |stage: &str| crate::web::CicFlow {
+            id: 1,
+            to: "pro".into(),
+            restore: None,
+            started_ms: now_ms(),
+            stage: stage.into(),
+            error: None,
+            mode: "auto".into(),
+            ended_ms: None,
+            by_user: false,
+        };
+        d.web.lock().unwrap().cic_flow = Some(flow("working"));
+        assert_eq!(d.update_blocker(), Some("claude_in_chrome"));
+        d.web.lock().unwrap().cic_flow = Some(flow("done"));
+        assert_eq!(d.update_blocker(), None);
+        d.mods.lock().unwrap().working = true;
+        assert_eq!(d.update_blocker(), Some("claude_mod"));
+        d.mods.lock().unwrap().working = false;
+        assert_eq!(d.update_blocker(), None);
+    }
+
+    #[test]
+    fn a_build_outside_the_install_folder_never_updates_itself() {
+        // The tests run from the build folder: the service would not start an installer.
+        assert!(!crate::update::installed_copy());
+        let (mut d, _t) = daemon("upd-copy", false);
+        *d.updates.lock().unwrap() = crate::update::UpdateState {
+            current: env!("CARGO_PKG_VERSION").into(),
+            latest: Some("99.0.0".into()),
+            available: true,
+            ..Default::default()
+        };
+        d.auto_update_tick();
+        assert!(crate::update::load_attempt(&d.paths).is_none());
+        assert!(d.updates.lock().unwrap().installing.is_none());
     }
 }
