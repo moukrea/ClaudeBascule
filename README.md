@@ -70,6 +70,12 @@ account counts as signed out, is never switched to, and its card offers the same
 account in use is the one whose sign-in ended, Claude Code is signed out: with automatic switching
 on, Claude Bascule moves it to another account.
 
+When it can drive your browser (as for Claude in Chrome: Chrome's accessibility with the Connector,
+or a DevTools connection you allowed), Claude Bascule signs the account in again by itself during
+those three days, with the claude.ai session it keeps for that account, and puts claude.ai back as
+it was. The card says what it waits for when it cannot yet; if claude.ai itself needs you to sign
+in to that account, you are asked once.
+
 ## Resume sessions after a limit: the Claude Code mod
 
 Claude Bascule works on its own: it reads every account's quotas from Anthropic (the account in

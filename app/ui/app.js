@@ -548,11 +548,16 @@ function renderAccounts(root) {
     const resetsBtn = rs ? el("button", { class: "resets" + (left ? " has" : ""), type: "button", onclick: () => openResets(a) }, icon("gift"), left ? trn("resets", left) : tr("resets_none")) : el("span", {});
     const action = active ? el("span", { class: "muted", text: trn("active", sessions) })
       : a.place === "resting" ? el("button", { class: "btn ink", type: "button", onclick: () => confirmSwitch(a) }, icon("swap"), tr("switch_here"))
-      : el("button", { class: "btn ink", type: "button", onclick: () => startLogin(a) }, icon("key"), tr(a.ended ? "sign_in_again" : "sign_in"));
+      : el("button", { class: "btn ink", type: "button", onclick: () => (a.ended ? renewNow(a) : startLogin(a)) }, icon("key"), tr(a.ended ? "sign_in_again" : "sign_in"));
     const err = a.usage_error && a.place !== "signed_out" ? el("div", { class: "err", text: usageError(a.usage_error, a.usage && a.usage.fetched_at), "data-tip": a.usage_error }) : null;
-    const notice = a.ended ? el("div", { class: "notice" }, el("span", { text: tr(a.ended === "time_limit" ? "ended_time_limit" : "ended_other") }))
-      : a.renew_by && a.place !== "signed_out" ? el("div", { class: "notice" }, el("span", { text: tr("renew_before", { d: fmtDeadline(a.renew_by) }) }),
-        el("button", { class: "btn", type: "button", onclick: () => startLogin(a) }, icon("key"), tr("sign_in_again")))
+    // Claude Bascule renews a sign-in by itself (a.renew): running, or what it waits for.
+    const rn = a.renew, renewing = rn && rn.running;
+    const renewLine = renewing ? el("span", { class: "renew-state" }, el("span", { class: "spinner" }), tr("renew_running"))
+      : rn && rn.hold && rn.hold !== "busy" ? el("span", { class: "renew-state", text: rn.hold === "later" ? tr("renew_hold_later", { t: fmtTime(rn.next_ms) }) : tr("renew_hold_" + rn.hold), "data-tip": rn.error || null })
+      : null;
+    const notice = a.ended ? el("div", { class: "notice" }, el("span", { text: tr(a.ended === "time_limit" ? "ended_time_limit" : "ended_other") }), renewLine)
+      : a.renew_by && a.place !== "signed_out" ? el("div", { class: "notice" }, el("span", { text: tr("renew_before", { d: fmtDeadline(a.renew_by) }) }), renewLine,
+        renewing ? null : el("button", { class: "btn", type: "button", onclick: () => renewNow(a) }, icon("key"), tr("sign_in_again")))
       : null;
     const card = el("article", { class: "card" + (active ? " active" : ""), style: `--hue:${hueOf(a.name)}` }, head, body, notice, err, el("div", { class: "c-foot" }, resetsBtn, action));
     // The card hovered last is on top; the one left behind finishes shrinking underneath it.
@@ -1013,6 +1018,14 @@ function openResets(a) {
 }
 
 // ---------- sign-in ----------
+// Sign an account in again: Claude Bascule renews it by itself in the browser when it can (its
+// card shows the progress), else the user signs in by hand.
+async function renewNow(a) {
+  let r = null;
+  try { r = await call("renew.start", { account: a.name }); } catch (e) { r = null; }
+  if (r && r.mode === "auto") { toast(tr("renew_running")); refresh(); return; }
+  startLogin(a);
+}
 let loginModal = null, loginFor = null, loginKey = "";
 function startLogin(a) {
   loginFor = a.name;

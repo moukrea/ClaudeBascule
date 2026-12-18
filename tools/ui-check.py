@@ -77,8 +77,9 @@ ACCOUNTS = [
          windows=[win("five_hour", 100, 0.1), win("seven_day", 97, 2)], resets=grants(1, now=True),
          exhausted={"windows": ["five_hour"], "until_ms": NOW + 2 * DAY + 5 * HOUR}, usage_error="HTTP 429 Too Many Requests"),
     dict(name="research", email="maximilian.vandenberghe-oconnor@research-department.example.org", place="signed_out", tier="default_claude_max_5x",
-         windows=None, ended="time_limit"),
+         windows=None, ended="time_limit", renew={"running": False, "hold": "browser"}),
     dict(name="ops", email="ops@example.com", place="resting", tier="default_claude_pro", subscription="pro", renew_by=NOW + 2 * DAY + 5 * HOUR,
+         renew={"running": False, "hold": "sign_in"},
          windows=[win("five_hour", 45, 0.2), win("seven_day", 62, 4), win("seven_day_opus", 80, 4), win("seven_day_sonnet", 12, 4)], resets=None),
     dict(name="design", email="design.team@example.org", place="resting", tier="default_claude_max_5x",
          windows=[win("five_hour", 3, 0.2), win("seven_day", 5, 6)], resets=grants(0), usage_error="refresh: token not moved"),
@@ -104,7 +105,7 @@ def account(t, hide_from_web=False):
         token = {"expires_at": NOW + DAY, "refresh_expires_at": t.get("renew_by") or NOW + 30 * DAY}
     return {"name": t["name"], "email": t["email"], "label": label, "has_alias": "alias" in t, "place": t["place"], "in_rotation": True,
             "exhausted": t.get("exhausted"), "subscription": t.get("subscription", "max" if t.get("tier") else None), "tier": t.get("tier"),
-            "token": token, "ended": t.get("ended"), "renew_by": t.get("renew_by"),
+            "token": token, "ended": t.get("ended"), "renew_by": t.get("renew_by"), "renew": t.get("renew"),
             "usage": usage, "usage_error": t.get("usage_error")}
 
 
@@ -119,14 +120,16 @@ def fake_state(lang, n, variant=""):
     rotation, shown), "banner" (every account out, waiting for one), "cic" (a Claude in Chrome move),
     "offline" (the browser not reachable and the Claude Code mod to update: the top bar's longest labels),
     "mod_absent" (Claude Code without the mod), "a11y_<state>" (the unattended Claude in Chrome move's
-    readiness: ready, restart, permission), "renew" (the active account's sign-in ends in a day),
-    "ended" (the active account's sign-in ended: Claude Code is signed out)."""
+    readiness: ready, restart, permission), "renew" (the active account's sign-in ends in a day and is
+    being renewed), "ended" (the active account's sign-in ended: Claude Code is signed out; its renewal
+    failed and is tried again later)."""
     accts = [account(t) for t in ACCOUNTS[:n]]
     if variant == "renew":
-        accts[0].update(renew_by=NOW + DAY, token={"expires_at": NOW + HOUR, "refresh_expires_at": NOW + DAY})
+        accts[0].update(renew_by=NOW + DAY, token={"expires_at": NOW + HOUR, "refresh_expires_at": NOW + DAY}, renew={"running": True})
     if variant == "ended":
         accts[0].update(place="signed_out", ended="time_limit", usage=None, usage_error="signed out",
-                        token={"expires_at": 0, "refresh_expires_at": NOW - HOUR})
+                        token={"expires_at": 0, "refresh_expires_at": NOW - HOUR},
+                        renew={"running": False, "hold": "later", "next_ms": NOW + 15 * 60_000, "error": "Claude Code's sign-in page did not open"})
     names = [a["name"] for a in accts]
     rotation = [x for x in names if x != "ops"] if variant == "hidden" and "ops" in names else []
     settings = {"active_poll_seconds": 300, "anticipate": True, "anticipate_model_windows": True, "auto_send": False, "auto_switch": True,

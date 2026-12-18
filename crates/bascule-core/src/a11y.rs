@@ -553,6 +553,70 @@ pub fn resign_with(
     }
 }
 
+/// Press Authorize on Claude Code's consent page for `email` (a sign-in renewal, `renew.rs`):
+/// the page is already open, on the account's claude.ai session.
+pub fn authorize_code(email: &str, launcher: Option<&std::path::Path>) -> Result<()> {
+    let browser = Browser {
+        exe: launcher.map(std::path::Path::to_path_buf),
+        ..Browser::default()
+    };
+    authorize_with(&Pages::default(), &browser, email)
+}
+
+/// `authorize_code` on given pages and browser (tests point them at fixture pages and their own
+/// browser).
+pub fn authorize_with(pages: &Pages, browser: &Browser, email: &str) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut env = vec![("BASCULE_A11Y_CLAUDE", pages.claude.clone())];
+        if !browser.pids.is_empty() {
+            let pids: Vec<String> = browser.pids.iter().map(u32::to_string).collect();
+            env.push(("BASCULE_A11Y_PIDS", pids.join(",")));
+        }
+        let v = run(
+            &["authorize", email],
+            &env,
+            std::time::Duration::from_secs(120),
+            |_| None,
+        )?;
+        if v["ok"].as_bool() == Some(true) {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "{}",
+            v["error"]
+                .as_str()
+                .unwrap_or("Claude Code's sign-in was not authorized")
+        );
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        #[cfg(target_os = "macos")]
+        if !mac::trusted() {
+            anyhow::bail!("Claude Bascule is not allowed to use the accessibility (System Settings, Privacy & Security, Accessibility)");
+        }
+        #[cfg(windows)]
+        let mut desktop = win::Uia::new(browser)?;
+        #[cfg(target_os = "macos")]
+        let mut desktop = mac::Ax::new(browser);
+        let mut open = || false;
+        let mut stage = |_: &str| {};
+        let r = flow::Flow {
+            d: &mut desktop,
+            pages,
+            open_options: &mut open,
+            on_stage: &mut stage,
+        }
+        .authorize(email);
+        r.map_err(|e| anyhow::anyhow!(e))
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    {
+        let _ = (pages, browser, email);
+        anyhow::bail!("not on this system")
+    }
+}
+
 /// Open a page in a new tab of the running browser.
 #[cfg(any(windows, target_os = "macos"))]
 fn open_page(browser: &Browser, url: &str) -> bool {

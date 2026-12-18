@@ -202,6 +202,13 @@ async function handle(cmd) {
       const u = t.url || "";
       if (u.startsWith(`chrome-extension://${CIC_ID}/options.html`) || u.startsWith("https://claude.ai/oauth/authorize")) chrome.tabs.remove(t.id).catch(() => {});
     }
+  } else if (cmd.type === "renew_cleanup") {
+    // What a Claude Code sign-in renewal left: its consent page and Claude Code's success page.
+    for (const t of await chrome.tabs.query({})) {
+      const u = t.url || "";
+      if ((u.startsWith("https://claude.ai/oauth/authorize") && u.includes(CC_CLIENT)) || u.startsWith("https://claude.com/cai/oauth/authorize")
+        || u.startsWith("https://platform.claude.com/oauth/code/")) chrome.tabs.remove(t.id).catch(() => {});
+    }
   } else if (cmd.type === "login") {
     try {
       await capture();
@@ -219,6 +226,7 @@ async function handle(cmd) {
 // its sign-in page (claude.ai/oauth/authorize for its client) closing or leaving means done.
 const CIC_ID = "fcoeoabgfenejglbffodgkkbkcdhcgfn";
 const CIC_CLIENT = "dae2cad8-15c5-43d2-9046-fcaecc135fa4";
+const CC_CLIENT = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"; // Claude Code's (claude auth login)
 let cic = null; // { id, authTab }
 
 async function cicBegin(cmd) {

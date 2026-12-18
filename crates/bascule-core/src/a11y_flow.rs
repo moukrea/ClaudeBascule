@@ -9,8 +9,12 @@
 //! 4. Press **Authorize** only when that page names the target's email. When claude.ai turns out
 //!    signed out, its sign-in page shows instead: `sign_in` is reported, the user has `login_secs`
 //!    to sign in, then `approving` follows.
+//!
+//! A Claude Code sign-in renewal (`renew.rs`) takes step 4 alone (`Flow::authorize`), on Claude
+//! Code's consent page, which Claude Bascule opened; claude.ai's sign-in page there means its
+//! saved session for the account expired: nobody is waited for.
 
-use crate::cdp::{APPROVE, CIC_CLIENT, LOGOUT, SIGNIN};
+use crate::cdp::{APPROVE, CC_CLIENT, CIC_CLIENT, LOGOUT, SIGNIN};
 
 /// The controls a move presses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +105,11 @@ impl Pages {
     pub(crate) fn is_login(&self, u: &str) -> bool {
         u.starts_with(&format!("{}/login", self.claude))
             || u.starts_with(&format!("{}/magic-link", self.claude))
+    }
+
+    /// Claude Code's consent page on claude.ai (its client id is in the address).
+    pub(crate) fn is_code_consent(&self, u: &str) -> bool {
+        u.starts_with(&format!("{}/oauth/authorize", self.claude)) && u.contains(CC_CLIENT)
     }
 }
 
@@ -357,6 +366,83 @@ impl<D: Desktop> Flow<'_, D> {
     }
 }
 
+impl<D: Desktop> Flow<'_, D> {
+    /// Claude Code's sign-in renewal: press **Authorize** on its consent page (opened by Claude
+    /// Bascule) only when the page names `email`. claude.ai's sign-in page in its place means the
+    /// account's saved session expired: that is reported at once, as only the user can sign in.
+    pub(crate) fn authorize(&mut self, email: &str) -> Result<(), String> {
+        let email = email.to_lowercase();
+        if self.wait(15.0, |f| f.d.browsers().then_some(())).is_none() {
+            return Err("no Chrome window is on the accessibility tree".into());
+        }
+        let start = self.d.now();
+        let mut wrong_since: Option<f64> = None;
+        loop {
+            let now = self.d.now();
+            if now - start >= 40.0 {
+                return Err("Claude Code's sign-in page did not open".into());
+            }
+            let docs = self.d.documents();
+            let consent = docs
+                .iter()
+                .find(|(_, u)| self.pages.is_code_consent(u))
+                .map(|(d, _)| d.clone());
+            if let Some(consent) = consent {
+                let p = self.d.page(&consent);
+                let button = named(&p, &[Kind::Button], APPROVE).is_some();
+                if button && p.text.contains(&email) {
+                    break;
+                }
+                if button {
+                    let since = *wrong_since.get_or_insert(now);
+                    if now - since > 10.0 {
+                        return Err(format!(
+                            "claude.ai is not signed in with {email} in this browser"
+                        ));
+                    }
+                }
+            } else if docs
+                .iter()
+                .any(|(_, u)| self.pages.is_login(u) && (u.contains("oauth") || now - start > 8.0))
+            {
+                return Err(format!(
+                    "claude.ai is signed out in this browser: {email}'s saved session has expired"
+                ));
+            }
+            self.d.sleep(0.5);
+        }
+        self.d.sleep(1.0);
+        for _ in 0..6 {
+            let Some(b) = self.find(
+                Pages::is_code_consent,
+                &[Kind::Button],
+                APPROVE,
+                Some(&email),
+            ) else {
+                if self
+                    .find(Pages::is_code_consent, &[Kind::Button], APPROVE, None)
+                    .is_some()
+                {
+                    return Err(format!(
+                        "claude.ai is not signed in with {email} in this browser"
+                    ));
+                }
+                return Ok(());
+            };
+            self.d.press(&b);
+            let gone = |f: &mut Self| {
+                f.find(Pages::is_code_consent, &[Kind::Button], APPROVE, None)
+                    .is_none()
+                    .then_some(())
+            };
+            if self.wait(5.0, gone).is_some() {
+                return Ok(());
+            }
+        }
+        Err("claude.ai's consent was not accepted".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,6 +464,10 @@ mod tests {
         /// The user signs in to claude.ai at this time (after the sign-in page showed).
         user_signs_in: Option<(f64, String)>,
         login_tab: bool,
+        /// Claude Code's consent page, opened for a renewal (claude.ai signed out: its sign-in
+        /// page instead), and the accounts Claude Code was authorized for.
+        code_tab: bool,
+        code_approved: Vec<String>,
         /// Times Claude Bascule opened the options page again.
         reopened: std::rc::Rc<std::cell::Cell<u32>>,
         approved: Vec<String>,
@@ -402,6 +492,18 @@ mod tests {
             }
             if self.login_tab {
                 out.push(("login".into(), "https://claude.ai/login?r=1".into()));
+            }
+            if self.code_tab {
+                out.push(match self.claude {
+                    Some(_) => (
+                        "code".into(),
+                        format!("https://claude.ai/oauth/authorize?code=true&client_id={CC_CLIENT}&state=s"),
+                    ),
+                    None => (
+                        "login".into(),
+                        "https://claude.ai/login?returnTo=%2Foauth%2Fauthorize".into(),
+                    ),
+                });
             }
             out
         }
@@ -436,10 +538,18 @@ mod tests {
                         }
                     }
                 },
-                "consent" => {
+                "consent" | "code" => {
                     let who = self.claude.clone().unwrap_or_default();
                     Page {
-                        controls: vec![c("authorize", Kind::Button, "Authorize")],
+                        controls: vec![c(
+                            if doc == "code" {
+                                "code-authorize"
+                            } else {
+                                "authorize"
+                            },
+                            Kind::Button,
+                            "Authorize",
+                        )],
                         text: if self.t >= self.consent_at {
                             who
                         } else {
@@ -465,6 +575,10 @@ mod tests {
                     } else {
                         self.login_tab = true;
                     }
+                }
+                "code-authorize" => {
+                    self.code_approved.extend(self.claude.clone());
+                    self.code_tab = false;
                 }
                 "authorize" => {
                     self.approved.extend(self.claude.clone());
@@ -601,6 +715,60 @@ mod tests {
         assert_eq!(f.reopened.get(), 1);
     }
 
+    fn authorize(f: &mut Fake, email: &str) -> Result<(), String> {
+        let pages = Pages::default();
+        let mut open = || true;
+        let mut stage = |_: &str| {};
+        Flow {
+            d: f,
+            pages: &pages,
+            open_options: &mut open,
+            on_stage: &mut stage,
+        }
+        .authorize(email)
+    }
+
+    #[test]
+    fn a_renewal_authorizes_claude_code_for_the_account_only() {
+        let mut f = Fake {
+            claude: Some("b@x.io".into()),
+            code_tab: true,
+            consent_at: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(authorize(&mut f, "B@x.io"), Ok(()));
+        assert_eq!(f.code_approved, vec!["b@x.io"]);
+        assert_eq!(f.presses, vec!["code-authorize"]);
+        // Claude in Chrome is left alone.
+        assert!(f.approved.is_empty() && f.cic.is_none());
+        // claude.ai on another account: nothing is pressed.
+        let mut f = Fake {
+            claude: Some("c@x.io".into()),
+            code_tab: true,
+            ..Default::default()
+        };
+        let e = authorize(&mut f, "b@x.io").unwrap_err();
+        assert!(e.contains("not signed in with b@x.io"), "{e}");
+        assert!(f.presses.is_empty());
+    }
+
+    #[test]
+    fn a_renewal_meeting_claude_ai_signed_out_needs_the_user() {
+        let mut f = Fake {
+            claude: None,
+            code_tab: true,
+            ..Default::default()
+        };
+        let e = authorize(&mut f, "b@x.io").unwrap_err();
+        assert_eq!(crate::cic::cause(&e), crate::cic::Cause::SignIn, "{e}");
+        // At once: nobody is waited for.
+        assert!(f.t < 5.0);
+        // No page at all.
+        let mut f = Fake::default();
+        let e = authorize(&mut f, "b@x.io").unwrap_err();
+        assert_eq!(e, "Claude Code's sign-in page did not open");
+    }
+
     #[test]
     fn recognises_the_pages() {
         let p = Pages::default();
@@ -611,6 +779,12 @@ mod tests {
             "https://claude.ai/oauth/authorize?client_id={CIC_CLIENT}&response_type=code"
         )));
         assert!(!p.is_consent("https://claude.ai/oauth/authorize?client_id=other"));
+        let code = format!("https://claude.ai/oauth/authorize?code=true&client_id={CC_CLIENT}");
+        assert!(p.is_code_consent(&code));
+        assert!(!p.is_consent(&code));
+        assert!(!p.is_code_consent(&format!(
+            "https://claude.ai/oauth/authorize?client_id={CIC_CLIENT}"
+        )));
         assert!(p.is_login("https://claude.ai/login?returnTo=x"));
         assert!(!p.is_login("https://claude.ai.evil.example/login"));
     }

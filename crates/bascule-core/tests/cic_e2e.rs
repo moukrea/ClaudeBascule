@@ -3,6 +3,10 @@
 //! claude.ai's consent and sign-in pages (`tests/fixtures/cic`), served here. The system's
 //! accessibility (`a11y::resign_with`) and Chrome's DevTools protocol
 //! (`Cdp::resign_claude_in_chrome_at`, the `devtools_` tests) drive them like the real ones.
+//! The `renews_` tests do the same for a Claude Code sign-in renewal: Claude Code's consent page
+//! (`code-authorize.html`) approved for the account (`a11y::authorize_with`,
+//! `Cdp::authorize_claude_code_at`), which sends the browser to Claude Code's own address (served
+//! here too).
 //!
 //! Needs Chrome and a desktop session, so it is ignored by default:
 //!   cargo test -p bascule-core --test cic_e2e -- --ignored --nocapture --test-threads=1
@@ -11,7 +15,7 @@
 //! another Chrome program. macOS needs the Accessibility permission for the test program (the
 //! accessibility tests say so and stop when it is missing).
 
-use bascule_core::a11y::{resign_with, Browser, Pages};
+use bascule_core::a11y::{authorize_with, resign_with, Browser, Pages};
 use bascule_core::cdp::Cdp;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -23,6 +27,7 @@ use std::time::Duration;
 const OPTIONS: &str = include_str!("fixtures/cic/options.html");
 const AUTHORIZE: &str = include_str!("fixtures/cic/authorize.html");
 const LOGIN: &str = include_str!("fixtures/cic/login.html");
+const CODE_AUTHORIZE: &str = include_str!("fixtures/cic/code-authorize.html");
 
 /// What the fixture pages share: Claude in Chrome's account and claude.ai's, in this "browser".
 #[derive(Default, Debug)]
@@ -31,6 +36,9 @@ struct State {
     claude: Option<String>,
     approved: Vec<String>,
     logouts: u32,
+    /// The accounts Claude Code was authorized for, and the times its own address was reached.
+    code_approved: Vec<String>,
+    callbacks: u32,
 }
 
 struct Server {
@@ -79,8 +87,9 @@ fn serve(s: TcpStream, state: &Mutex<State>) {
             respond(s, "204 No Content", "text/plain", "", "")
         }
         ("GET", "/oauth/authorize") => {
+            let code = target.contains(bascule_core::cdp::CC_CLIENT);
             if state.lock().unwrap().claude.is_some() {
-                respond(s, "200 OK", html, "", AUTHORIZE)
+                respond(s, "200 OK", html, "", if code { CODE_AUTHORIZE } else { AUTHORIZE })
             } else {
                 // Signed out of claude.ai: its sign-in page, then back here.
                 let back: String = target
@@ -113,6 +122,30 @@ fn serve(s: TcpStream, state: &Mutex<State>) {
             st.logouts += 1;
             respond(s, "200 OK", "application/json", "", "{}")
         }
+        ("POST", "/oauth/approve") if target.contains("app=code") => {
+            let mut st = state.lock().unwrap();
+            let who = st.claude.clone();
+            st.code_approved.extend(who);
+            respond(s, "200 OK", "application/json", "", "{}")
+        }
+        // Claude Code's own address: it gets the code, then sends the browser to its success page.
+        ("GET", "/cc/callback") => {
+            state.lock().unwrap().callbacks += 1;
+            respond(
+                s,
+                "302 Found",
+                html,
+                "Location: /oauth/code/success?app=claude-code\r\n",
+                "",
+            )
+        }
+        ("GET", "/oauth/code/success") => respond(
+            s,
+            "200 OK",
+            html,
+            "",
+            "<!doctype html><title>Claude</title><p>Signed in to Claude Code. You can close this tab.</p>",
+        ),
         ("POST", "/oauth/approve") => {
             let mut st = state.lock().unwrap();
             let who = st.claude.clone();
@@ -412,6 +445,89 @@ fn run_cdp(lang: &str, cic: Option<&str>, claude: Option<&str>, target: &str) ->
     }
 }
 
+/// Claude Code's sign-in page as `claude auth login` hands it over (here on the fixture server,
+/// its own address too).
+fn code_url(server: &Server, lang: &str) -> String {
+    let o = server.origin();
+    format!(
+        "{o}/oauth/authorize?code=true&client_id={}&response_type=code&redirect_uri={o}/cc/callback&state=st&login_hint=bob%40example.com&lang={lang}",
+        bascule_core::cdp::CC_CLIENT
+    )
+}
+
+/// A renewal's consent through the system's accessibility: Claude Bascule opened Claude Code's
+/// page (here, Chrome starts on it), claude.ai being on `claude`.
+fn renew(lang: &str, claude: Option<&str>, target: &str) -> Outcome {
+    let server = Server::start(State {
+        claude: claude.map(str::to_string),
+        ..State::default()
+    });
+    let pages = Pages {
+        options: format!("{}/options.html", server.origin()),
+        claude: server.origin(),
+    };
+    let chrome = Chrome::start(&code_url(&server, lang), &[]);
+    let started = std::time::Instant::now();
+    let result = authorize_with(&pages, &chrome.browser, target);
+    let secs = started.elapsed().as_secs_f64();
+    // Claude Code's address is reached a moment after the press.
+    std::thread::sleep(Duration::from_secs(2));
+    drop(chrome);
+    let state = std::mem::take(&mut *server.state.lock().unwrap());
+    println!("result: {result:?} in {secs:.1}s, state {state:?}");
+    Outcome {
+        result,
+        stages: vec![],
+        state,
+        secs,
+    }
+}
+
+/// The same through Chrome's DevTools protocol: it opens the page itself.
+fn renew_cdp(lang: &str, claude: Option<&str>, target: &str) -> Outcome {
+    let server = Server::start(State {
+        claude: claude.map(str::to_string),
+        ..State::default()
+    });
+    let pages = Pages {
+        options: format!("{}/options.html", server.origin()),
+        claude: server.origin(),
+    };
+    let chrome = Chrome::start("about:blank", &["--remote-debugging-port=0"]);
+    let (port, path) = devtools_endpoint(&chrome);
+    let started = std::time::Instant::now();
+    let url = code_url(&server, lang);
+    let result = Cdp::direct(port, &path)
+        .and_then(|mut cdp| cdp.authorize_claude_code_at(&pages, &url, target));
+    let secs = started.elapsed().as_secs_f64();
+    drop(chrome);
+    let state = std::mem::take(&mut *server.state.lock().unwrap());
+    println!("result: {result:?} in {secs:.1}s, state {state:?}");
+    Outcome {
+        result,
+        stages: vec![],
+        state,
+        secs,
+    }
+}
+
+/// Chrome writes the port it chose, then its WebSocket path, in its profile.
+fn devtools_endpoint(chrome: &Chrome) -> (u16, String) {
+    let file = chrome.profile.join("DevToolsActivePort");
+    for _ in 0..40 {
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            let mut lines = text.lines();
+            if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
+                if let Ok(port) = port.trim().parse::<u16>() {
+                    return (port, path.trim().to_string());
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    panic!("Chrome's DevTools port")
+}
+
 /// macOS: the test program needs the Accessibility permission, which a CI runner may not give.
 fn allowed() -> bool {
     let st = bascule_core::a11y::state();
@@ -623,4 +739,85 @@ fn linux_a_chrome_off_the_bus_is_told_apart() {
         "{e}"
     );
     assert_eq!(server.state.lock().unwrap().logouts, 0);
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn renews_claude_code_for_the_account_only() {
+    if !allowed() {
+        return;
+    }
+    for lang in ["en", "fr"] {
+        let o = renew(lang, Some("bob@example.com"), "bob@example.com");
+        o.result.unwrap();
+        assert_eq!(o.state.code_approved, vec!["bob@example.com"], "{lang}");
+        assert_eq!(o.state.callbacks, 1, "{lang}");
+        // Claude in Chrome is left alone.
+        assert!(o.state.approved.is_empty() && o.state.logouts == 0);
+        assert!(o.secs < 60.0, "took {:.1}s", o.secs);
+    }
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn renews_never_for_another_account() {
+    if !allowed() {
+        return;
+    }
+    let o = renew("en", Some("carol@example.com"), "bob@example.com");
+    let e = o.result.unwrap_err().to_string();
+    assert!(e.contains("not signed in with bob@example.com"), "{e}");
+    assert!(o.state.code_approved.is_empty());
+    assert_eq!(o.state.callbacks, 0);
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn renews_with_claude_ai_signed_out_needs_the_user() {
+    if !allowed() {
+        return;
+    }
+    let o = renew("en", None, "bob@example.com");
+    let e = o.result.unwrap_err().to_string();
+    assert_eq!(
+        bascule_core::cic::cause(&e),
+        bascule_core::cic::Cause::SignIn,
+        "{e}"
+    );
+    assert!(o.state.code_approved.is_empty());
+    // Nobody is waited for.
+    assert!(o.secs < 30.0, "took {:.1}s", o.secs);
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn devtools_renews_claude_code_for_the_account_only() {
+    for lang in ["en", "ja"] {
+        let o = renew_cdp(lang, Some("bob@example.com"), "bob@example.com");
+        o.result.unwrap();
+        assert_eq!(o.state.code_approved, vec!["bob@example.com"], "{lang}");
+        assert_eq!(o.state.callbacks, 1, "{lang}");
+    }
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn devtools_renews_never_for_another_account() {
+    let o = renew_cdp("en", Some("carol@example.com"), "bob@example.com");
+    let e = o.result.unwrap_err().to_string();
+    assert!(e.contains("not signed in with bob@example.com"), "{e}");
+    assert!(o.state.code_approved.is_empty());
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn devtools_renews_with_claude_ai_signed_out_needs_the_user() {
+    let o = renew_cdp("en", None, "bob@example.com");
+    let e = o.result.unwrap_err().to_string();
+    assert_eq!(
+        bascule_core::cic::cause(&e),
+        bascule_core::cic::Cause::SignIn,
+        "{e}"
+    );
+    assert!(o.state.code_approved.is_empty());
 }

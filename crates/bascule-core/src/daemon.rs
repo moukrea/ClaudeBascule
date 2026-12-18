@@ -68,6 +68,12 @@ pub enum Cmd {
         account: String,
         reply: Reply,
     },
+    /// The user asks to sign an account in again: renewed unattended when a way is there
+    /// (`renew.rs`), else they sign in by hand.
+    Renew {
+        account: String,
+        reply: Reply,
+    },
     /// Accounts or their sign-ins changed on disk (an import, an account added or removed):
     /// show where each one stands now, and read the ones that changed at once.
     Restate,
@@ -219,6 +225,22 @@ fn tr(lang: &str, key: &str) -> String {
             "Inicia sesión con {a} una vez en claude.ai en Chrome (su sesión guardada falta o ya no se acepta). Después Claude Bascule cambia Claude in Chrome solo.",
             "Accedi con {a} una volta a claude.ai in Chrome (la sessione salvata manca o non è più accettata). Poi Claude Bascule sposta da solo Claude in Chrome.",
             "Inicie sessão com {a} uma vez no claude.ai no Chrome (a sessão guardada falta ou já não é aceite). Depois o Claude Bascule muda o Claude in Chrome sozinho.",
+        ],
+        "renew_sign_in_title" => [
+            "claude.ai: sign in once",
+            "claude.ai : une connexion",
+            "claude.ai: einmal anmelden",
+            "claude.ai: inicia sesión una vez",
+            "claude.ai: accedi una volta",
+            "claude.ai: inicie sessão uma vez",
+        ],
+        "renew_sign_in_body" => [
+            "Sign {a} in to claude.ai once in Chrome (its saved session is missing or no longer accepted). Claude Bascule then renews its Claude Code sign-in by itself.",
+            "Connectez {a} une fois à claude.ai dans Chrome (sa session enregistrée manque ou n'est plus acceptée). Claude Bascule renouvelle ensuite sa connexion Claude Code tout seul.",
+            "Melden Sie {a} einmal in Chrome bei claude.ai an (die gespeicherte Sitzung fehlt oder wird nicht mehr akzeptiert). Danach erneuert Claude Bascule seine Claude-Code-Anmeldung selbst.",
+            "Inicia sesión con {a} una vez en claude.ai en Chrome (su sesión guardada falta o ya no se acepta). Después Claude Bascule renueva solo su sesión de Claude Code.",
+            "Accedi con {a} una volta a claude.ai in Chrome (la sessione salvata manca o non è più accettata). Poi Claude Bascule rinnova da solo il suo accesso a Claude Code.",
+            "Inicie sessão com {a} uma vez no claude.ai no Chrome (a sessão guardada falta ou já não é aceite). Depois o Claude Bascule renova sozinho a sessão do Claude Code.",
         ],
         "cic_permission_title" => [
             "Claude in Chrome: one permission",
@@ -585,7 +607,13 @@ impl Daemon {
     fn read_due(&mut self, force_all: bool) {
         let active = self.active();
         let names: Vec<String> = self.list.accounts.iter().map(|a| a.name.clone()).collect();
+        // A sign-in runs in a resting account's vault entry: a read could refresh its tokens
+        // there meanwhile; it is read once the sign-in ends.
+        let signing = crate::login::busy().filter(|n| Some(n) != active.as_ref());
         for name in names {
+            if signing.as_ref() == Some(&name) {
+                continue;
+            }
             let period = if Some(&name) == active.as_ref() {
                 Duration::from_secs(self.settings.active_poll_seconds.max(15))
             } else {
@@ -1574,26 +1602,11 @@ impl Daemon {
                 let _ = reply.send(Ok(json!({"ok": true})));
             }
             Cmd::AdoptLogin { account, reply } => {
-                let r = (|| -> anyhow::Result<Value> {
-                    // A switch may have run since the sign-in finished: the account then rests,
-                    // and its new sign-in stays in its vault entry.
-                    if self.active().as_deref() != Some(account.as_str()) {
-                        return Ok(json!({"adopted": false}));
-                    }
-                    let slot = self.paths.account_slot(&account);
-                    let o = slot.oauth()?.ok_or_else(|| anyhow::anyhow!("no tokens"))?;
-                    self.paths.main.set_oauth(Some(&o))?;
-                    if let Some(a) = slot.account()? {
-                        self.paths.main.set_account(Some(&a))?;
-                    }
-                    slot.set_oauth(None)?;
-                    Ok(json!({"adopted": account}))
-                })();
-                self.event(
-                    "login.adopted",
-                    json!({"account": account, "ok": r.is_ok()}),
-                );
-                self.read_at.remove(&account);
+                let r = self.adopt_login(&account);
+                let _ = reply.send(r.map_err(|e| format!("{e:#}")));
+            }
+            Cmd::Renew { account, reply } => {
+                let r = self.renew_now(&account);
                 let _ = reply.send(r.map_err(|e| format!("{e:#}")));
             }
         }
@@ -1640,7 +1653,14 @@ impl Daemon {
         let now = now_ms();
         let mut hub = self.web.lock().unwrap();
         let mut missing = false;
-        if web && hub.connected(now) && hub.account.as_deref() != Some(to) {
+        // A sign-in renewal has claude.ai on its account: claude.ai follows once it is done.
+        if let Some(f) = hub
+            .renew_flow
+            .as_mut()
+            .filter(|f| web && crate::renew::running(f))
+        {
+            f.follow = Some(to.to_string());
+        } else if web && hub.connected(now) && hub.account.as_deref() != Some(to) {
             missing |= hub.push_switch(&self.paths, to).is_err();
         }
         hub.cic_by_hand = false;
@@ -1701,8 +1721,12 @@ impl Daemon {
             hub.a11y_state = st;
             hub.devtools = devtools;
             if newly {
+                let now = now_ms();
                 if let Some(p) = hub.cic_pending.as_mut() {
-                    p.nudge(now_ms());
+                    p.nudge(now);
+                }
+                for p in hub.renew_pending.values_mut() {
+                    p.nudge(now);
                 }
             }
             busy.store(false, Ordering::SeqCst);
@@ -1754,6 +1778,7 @@ impl Daemon {
                 && hub.captured_ms > 0
                 && hub.account.is_none()
                 && !hub.cic_flow.as_ref().is_some_and(crate::web::moving)
+                && !hub.renew_flow.as_ref().is_some_and(crate::renew::running)
                 && crate::web::has(&self.paths, &active)
             {
                 self.web_tried = Some((active.clone(), now));
@@ -1784,8 +1809,11 @@ impl Daemon {
         let mut hub = self.web.lock().unwrap();
         let connected = hub.connected(now);
         if connected && !self.was_connected {
-            // The browser (re)connected: a chance for a move that waited.
+            // The browser (re)connected: a chance for a move or a renewal that waited.
             if let Some(p) = hub.cic_pending.as_mut() {
+                p.nudge(now);
+            }
+            for p in hub.renew_pending.values_mut() {
                 p.nudge(now);
             }
         }
@@ -1797,7 +1825,9 @@ impl Daemon {
             by_hand: hub.cic_by_hand,
             target: target.as_deref(),
             cic_account: hub.cic_account.as_deref(),
-            moving: hub.cic_flow.as_ref().is_some_and(crate::web::moving),
+            // A sign-in renewal also changes claude.ai's account: the move waits for it.
+            moving: hub.cic_flow.as_ref().is_some_and(crate::web::moving)
+                || hub.renew_flow.as_ref().is_some_and(crate::renew::running),
             means: crate::cic::Means {
                 extension: connected,
                 access: hub.a11y_state == "ready",
@@ -1865,6 +1895,215 @@ impl Daemon {
                 }
             }
         }
+    }
+
+    /// A sign-in finished in the vault entry of `account` (by hand or renewed): when it is the
+    /// active account, its new tokens move into Claude Code's place.
+    fn adopt_login(&mut self, account: &str) -> anyhow::Result<Value> {
+        let r = (|| -> anyhow::Result<Value> {
+            // A switch may have run since the sign-in finished: the account then rests, and its
+            // new sign-in stays in its vault entry.
+            if self.active().as_deref() != Some(account) {
+                return Ok(json!({"adopted": false}));
+            }
+            let slot = self.paths.account_slot(account);
+            let o = slot.oauth()?.ok_or_else(|| anyhow::anyhow!("no tokens"))?;
+            self.paths.main.set_oauth(Some(&o))?;
+            if let Some(a) = slot.account()? {
+                self.paths.main.set_account(Some(&a))?;
+            }
+            slot.set_oauth(None)?;
+            Ok(json!({"adopted": account}))
+        })();
+        self.event(
+            "login.adopted",
+            json!({"account": account, "ok": r.is_ok()}),
+        );
+        self.read_at.remove(account);
+        r
+    }
+
+    /// What can drive the browser now, as last looked at (`a11y_tick`).
+    fn means(hub: &crate::web::WebHub, now: i64) -> crate::cic::Means {
+        crate::cic::Means {
+            extension: hub.connected(now),
+            access: hub.a11y_state == "ready",
+            devtools: hub.devtools,
+        }
+    }
+
+    /// Whether something else drives the browser or signs in now.
+    fn renew_busy(hub: &crate::web::WebHub) -> bool {
+        hub.renew_flow.as_ref().is_some_and(crate::renew::running)
+            || hub.cic_flow.as_ref().is_some_and(crate::web::moving)
+            || crate::login::busy().is_some()
+    }
+
+    /// Claude Code sign-ins renew with nothing asked of the user (`renew::decide`): each one that
+    /// ends within the days set (`refresh_days_before`) is owed a renewal, which runs as soon as a
+    /// way is there, one at a time; a failed one is tried again later and later, and one that
+    /// cannot run waits for its chance. An ended sign-in stays owed only when it already was (it
+    /// ended before it could be renewed) or the user asked (`renew_now`). Only claude.ai's own
+    /// sign-in needs the user: asked once per account.
+    fn renew_drive(&mut self) {
+        // An update installing stops the service soon: nothing starts that it would cut halfway.
+        if self.observe_only || self.updates.lock().unwrap().installing.is_some() {
+            return;
+        }
+        let now = now_ms();
+        let days = self.settings.refresh_days_before;
+        let mut hub = self.web.lock().unwrap();
+        // A renewal ended a while ago (its outcome shown); one stuck past every deadline of its
+        // steps counts as failed.
+        if let Some(f) = hub.renew_flow.clone() {
+            if f.ended_ms.is_some_and(|t| now - t > 30_000) {
+                hub.renew_flow = None;
+            } else if crate::renew::running(&f) && now - f.started_ms > 900_000 {
+                if let Some(rf) = hub.renew_flow.as_mut() {
+                    rf.stage = "failed".into();
+                    rf.ended_ms = Some(now);
+                }
+                hub.renew_pending
+                    .entry(f.account.clone())
+                    .or_insert_with(|| crate::cic::Pending::new(&f.account, now))
+                    .failed(crate::cic::Cause::Slow, "timeout", now);
+            }
+        }
+        for a in &self.list.accounts {
+            let st = self.accounts.get(&a.name).map(|v| &v.state);
+            let soon = st.and_then(|s| vault::renew_by(s, now, days)).is_some();
+            let ended = st.is_some_and(|s| s.ended.is_some());
+            // Renewed a moment ago: owed nothing until its new sign-in is read.
+            let renewed = hub
+                .renew_flow
+                .as_ref()
+                .is_some_and(|f| f.account == a.name && f.stage == "done");
+            if soon && !renewed && !hub.renew_pending.contains_key(&a.name) {
+                hub.renew_pending
+                    .insert(a.name.clone(), crate::cic::Pending::new(&a.name, now));
+            }
+            if (!soon && !ended) || renewed {
+                hub.renew_pending.remove(&a.name);
+            }
+        }
+        let names: Vec<String> = self.list.accounts.iter().map(|a| a.name.clone()).collect();
+        hub.renew_pending.retain(|k, _| names.contains(k));
+        let owed: Vec<String> = names
+            .into_iter()
+            .filter(|n| hub.renew_pending.contains_key(n))
+            .collect();
+        let pending = hub.renew_pending.clone();
+        hub.renew_hold.retain(|k, _| pending.contains_key(k));
+        let means = Self::means(&hub, now);
+        let access = hub.a11y_state.clone();
+        let mut busy = Self::renew_busy(&hub);
+        let mut start = None;
+        let mut ask = Vec::new();
+        for name in owed {
+            let decision = crate::renew::decide(&crate::renew::Situation {
+                now_ms: now,
+                owed: true,
+                busy,
+                means,
+                access: &access,
+                has_session: crate::web::has(&self.paths, &name),
+                pending: pending.get(&name),
+            });
+            match decision {
+                crate::renew::Decision::Idle => {}
+                crate::renew::Decision::Hold(why) => {
+                    if why == "sign_in" {
+                        ask.push(name.clone());
+                    }
+                    hub.renew_hold.insert(name, why.into());
+                }
+                crate::renew::Decision::Start(ways) => {
+                    hub.renew_hold.remove(&name);
+                    busy = true;
+                    start = Some((name, ways));
+                }
+            }
+        }
+        drop(hub);
+        for name in ask {
+            self.ask_web_sign_in(&name);
+        }
+        let Some((name, ways)) = start else {
+            return;
+        };
+        let Some(account) = self.list.by_name(&name).cloned() else {
+            return;
+        };
+        if let Err(e) = crate::renew::start(&self.web, &self.paths, &account, &ways, false, now) {
+            if let Some(p) = self.web.lock().unwrap().renew_pending.get_mut(&name) {
+                p.failed(crate::cic::Cause::Other, &format!("{e:#}"), now);
+            }
+        }
+    }
+
+    /// The user asks to sign `name` in again: it is owed a renewal from now on, tried at once
+    /// when a way is there ({"mode": "auto"}); else they sign in by hand ({"mode": "manual"},
+    /// with why it could not run unattended).
+    fn renew_now(&mut self, name: &str) -> anyhow::Result<Value> {
+        let account = self
+            .list
+            .by_name(name)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("unknown account '{name}'"))?;
+        let now = now_ms();
+        let mut hub = self.web.lock().unwrap();
+        if hub
+            .renew_flow
+            .as_ref()
+            .is_some_and(|f| f.account == name && crate::renew::running(f))
+        {
+            return Ok(json!({"mode": "auto"}));
+        }
+        hub.renew_pending
+            .entry(name.to_string())
+            .or_insert_with(|| crate::cic::Pending::new(name, now))
+            .nudge(now);
+        let decision = if self.observe_only {
+            crate::renew::Decision::Hold("later")
+        } else {
+            crate::renew::decide(&crate::renew::Situation {
+                now_ms: now,
+                owed: true,
+                busy: Self::renew_busy(&hub),
+                means: Self::means(&hub, now),
+                access: &hub.a11y_state,
+                has_session: crate::web::has(&self.paths, name),
+                pending: hub.renew_pending.get(name),
+            })
+        };
+        match decision {
+            crate::renew::Decision::Start(ways) => {
+                hub.renew_hold.remove(name);
+                drop(hub);
+                crate::renew::start(&self.web, &self.paths, &account, &ways, true, now)?;
+                Ok(json!({"mode": "auto"}))
+            }
+            crate::renew::Decision::Hold(why) => {
+                hub.renew_hold.insert(name.to_string(), why.into());
+                Ok(json!({"mode": "manual", "hold": why}))
+            }
+            crate::renew::Decision::Idle => Ok(json!({"mode": "manual", "hold": "busy"})),
+        }
+    }
+
+    /// Ask the user, once per account, to sign `name` in to claude.ai in the browser: only they
+    /// can (a password or a code), and both the Claude in Chrome moves and the sign-in renewals
+    /// wait for it.
+    fn ask_web_sign_in(&mut self, name: &str) {
+        if !self.sign_in_asked.insert(name.to_string()) {
+            return;
+        }
+        let lang = self.lang();
+        self.notify(
+            &tr(&lang, "renew_sign_in_title"),
+            &tr(&lang, "renew_sign_in_body").replace("{a}", &self.label(name)),
+            false,
+        );
     }
 
     /// A Claude in Chrome move failed (what it owes now was updated by `WebHub::end_cic`): what
@@ -2053,7 +2292,7 @@ impl Daemon {
 
     /// What an automatic update waits for. Installing stops the service and the window, and with
     /// them a switch settling, a Claude in Chrome move, a resume (the sessions to resume, kept in
-    /// memory), a sign-in, or the Claude Code mod's install.
+    /// memory), a sign-in (by hand or renewed), or the Claude Code mod's install.
     fn update_blocker(&self) -> Option<&'static str> {
         let now = now_ms();
         let settle = (self.settings.collect_seconds as i64 + 60) * 1000;
@@ -2090,7 +2329,18 @@ impl Daemon {
         if self.mods.lock().unwrap().working {
             return Some("claude_mod");
         }
-        if self.login.lock().unwrap().is_some() {
+        // A sign-in by hand, or one Claude Bascule renews (`renew.rs`: its `claude auth login`
+        // and claude.ai's account in the browser, put back when it ends).
+        if self.login.lock().unwrap().is_some()
+            || crate::login::busy().is_some()
+            || self
+                .web
+                .lock()
+                .unwrap()
+                .renew_flow
+                .as_ref()
+                .is_some_and(crate::renew::running)
+        {
             return Some("sign_in");
         }
         None
@@ -2115,6 +2365,23 @@ impl Daemon {
 
     fn publish(&self) {
         let active = self.active();
+        // Where each owed renewal stands (`renew_drive`): running, or why it waits, and its last
+        // failure.
+        let renewals: HashMap<String, Value> = {
+            let hub = self.web.lock().unwrap();
+            let running = hub
+                .renew_flow
+                .as_ref()
+                .filter(|f| crate::renew::running(f))
+                .map(|f| f.account.clone());
+            hub.renew_pending
+                .iter()
+                .map(|(n, p)| {
+                    (n.clone(), json!({"running": running.as_deref() == Some(n.as_str()),
+                        "hold": hub.renew_hold.get(n), "cause": p.cause, "error": p.error, "next_ms": p.next_ms}))
+                })
+                .collect()
+        };
         let accounts: Vec<Value> = self
             .list
             .accounts
@@ -2132,6 +2399,8 @@ impl Daemon {
                     // a new sign-in.
                     "ended": v.and_then(|v| v.state.ended.clone()),
                     "renew_by": v.and_then(|v| vault::renew_by(&v.state, now_ms(), self.settings.refresh_days_before)),
+                    // A renewal owed: Claude Bascule signs it in again by itself (`renew.rs`).
+                    "renew": renewals.get(&a.name),
                     // Plan tier (e.g. default_claude_max_20x): the mini-app greys the 5 h row on Max 20x.
                     "tier": v.and_then(|v| v.state.token.as_ref()).and_then(|t| t.tier.clone()).or_else(|| self.tiers.get(&a.name).cloned()),
                     "subscription": v.and_then(|v| v.state.token.as_ref()).and_then(|t| t.subscription.clone()),
@@ -2217,6 +2486,87 @@ impl Daemon {
         });
     }
 
+    /// What the browser side noted (the Connector, the Claude in Chrome moves, the sign-in
+    /// renewals): acted on, then logged.
+    fn take_web_notes(&mut self) {
+        let notes: Vec<(String, Value)> = self.web.lock().unwrap().notes.drain(..).collect();
+        for (kind, data) in notes {
+            // claude.ai newly signed in with an account: the sign-in a Claude in Chrome move
+            // waited for is done, it may follow at once. Not when the move itself put claude.ai
+            // on it (that would start a failed move again at once).
+            if kind == "web.account" {
+                self.web_tried = None;
+                let by_move = data["cic_move"].as_bool().unwrap_or(false);
+                if let Some(a) = data["account"].as_str().filter(|_| !by_move) {
+                    self.sign_in_asked.remove(a);
+                    let mut hub = self.web.lock().unwrap();
+                    if let Some(p) = hub
+                        .cic_pending
+                        .as_mut()
+                        .filter(|p| p.to == a && p.cause == Some(crate::cic::Cause::SignIn))
+                    {
+                        p.solved(now_ms());
+                    }
+                    if let Some(p) = hub
+                        .renew_pending
+                        .get_mut(a)
+                        .filter(|p| p.cause == Some(crate::cic::Cause::SignIn))
+                    {
+                        p.solved(now_ms());
+                    }
+                }
+            }
+            if kind == "cic.failed" {
+                self.cic_failed(&data);
+            }
+            // A renewal finished: the active account's new sign-in moves into Claude Code's
+            // place; where each account stands is looked at again (its card no longer asks to
+            // renew) and the account is read at the next turn.
+            if kind == "renew.done" {
+                if let Some(a) = data["account"].as_str().map(str::to_string) {
+                    let _ = self.adopt_login(&a);
+                    self.handle(Cmd::Restate);
+                    self.read_at.remove(&a);
+                }
+            }
+            if kind == "renew.failed" && data["cause"].as_str() == Some("sign_in") {
+                if let Some(a) = data["account"].as_str().map(str::to_string) {
+                    self.ask_web_sign_in(&a);
+                }
+            }
+            if kind == "artifacts.republished" || kind == "artifacts.failed" {
+                let lang = self.lang();
+                let to = data["to"].as_str().unwrap_or_default().to_string();
+                let (title, body) = if kind == "artifacts.failed" {
+                    (
+                        tr(&lang, "art_failed"),
+                        data["error"].as_str().unwrap_or_default().to_string(),
+                    )
+                } else {
+                    let n = data["items"].as_array().map(Vec::len).unwrap_or(0);
+                    (
+                        tr(&lang, "art_title"),
+                        tr(&lang, "art_body")
+                            .replace("{n}", &n.to_string())
+                            .replace("{a}", &self.label(&to)),
+                    )
+                };
+                self.notify(&title, &body, false);
+            }
+            if kind == "cic.sign_in" {
+                let to = data["account"].as_str().unwrap_or_default().to_string();
+                self.sign_in_asked.insert(to.clone());
+                let lang = self.lang();
+                self.notify(
+                    &tr(&lang, "cic_sign_in_title"),
+                    &tr(&lang, "cic_sign_in_body").replace("{a}", &self.label(&to)),
+                    false,
+                );
+            }
+            self.event(&kind, data);
+        }
+    }
+
     pub fn run(&mut self, stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
         crate::store::private_dir(&self.paths.state)?;
         if let Ok(fixed) = vault::heal(&self.paths, &self.list) {
@@ -2249,63 +2599,11 @@ impl Daemon {
             self.cic_tick();
             self.cic_reconcile();
             self.a11y_tick();
-            let notes: Vec<(String, Value)> = self.web.lock().unwrap().notes.drain(..).collect();
-            for (kind, data) in notes {
-                // claude.ai newly signed in with an account: the sign-in a Claude in Chrome move
-                // waited for is done, it may follow at once. Not when the move itself put claude.ai
-                // on it (that would start a failed move again at once).
-                if kind == "web.account" {
-                    self.web_tried = None;
-                    let by_move = data["cic_move"].as_bool().unwrap_or(false);
-                    if let Some(a) = data["account"].as_str().filter(|_| !by_move) {
-                        self.sign_in_asked.remove(a);
-                        let mut hub = self.web.lock().unwrap();
-                        if let Some(p) = hub
-                            .cic_pending
-                            .as_mut()
-                            .filter(|p| p.to == a && p.cause == Some(crate::cic::Cause::SignIn))
-                        {
-                            p.solved(now_ms());
-                        }
-                    }
-                }
-                if kind == "cic.failed" {
-                    self.cic_failed(&data);
-                }
-                if kind == "artifacts.republished" || kind == "artifacts.failed" {
-                    let lang = self.lang();
-                    let to = data["to"].as_str().unwrap_or_default().to_string();
-                    let (title, body) = if kind == "artifacts.failed" {
-                        (
-                            tr(&lang, "art_failed"),
-                            data["error"].as_str().unwrap_or_default().to_string(),
-                        )
-                    } else {
-                        let n = data["items"].as_array().map(Vec::len).unwrap_or(0);
-                        (
-                            tr(&lang, "art_title"),
-                            tr(&lang, "art_body")
-                                .replace("{n}", &n.to_string())
-                                .replace("{a}", &self.label(&to)),
-                        )
-                    };
-                    self.notify(&title, &body, false);
-                }
-                if kind == "cic.sign_in" {
-                    let to = data["account"].as_str().unwrap_or_default().to_string();
-                    self.sign_in_asked.insert(to.clone());
-                    let lang = self.lang();
-                    self.notify(
-                        &tr(&lang, "cic_sign_in_title"),
-                        &tr(&lang, "cic_sign_in_body").replace("{a}", &self.label(&to)),
-                        false,
-                    );
-                }
-                self.event(&kind, data);
-            }
+            self.take_web_notes();
             while let Ok(cmd) = self.rx.try_recv() {
                 self.handle(cmd);
             }
+            self.renew_drive();
             self.read_due(false);
             self.mod_tick();
             let now = now_ms();
@@ -3231,6 +3529,22 @@ mod tests {
         assert_eq!(d.update_blocker(), Some("claude_in_chrome"));
         d.web.lock().unwrap().cic_flow = Some(flow("done"));
         assert_eq!(d.update_blocker(), None);
+        // A sign-in renewal runs (`renew.rs`): installing would stop it halfway.
+        let renewal = |stage: &str| crate::renew::Flow {
+            id: 1,
+            account: "pro".into(),
+            stage: stage.into(),
+            by_user: false,
+            started_ms: now_ms(),
+            ended_ms: None,
+            error: None,
+            restore: None,
+            follow: None,
+        };
+        d.web.lock().unwrap().renew_flow = Some(renewal("working"));
+        assert_eq!(d.update_blocker(), Some("sign_in"));
+        d.web.lock().unwrap().renew_flow = Some(renewal("done"));
+        assert_eq!(d.update_blocker(), None);
         d.mods.lock().unwrap().working = true;
         assert_eq!(d.update_blocker(), Some("claude_mod"));
         d.mods.lock().unwrap().working = false;
@@ -3251,5 +3565,145 @@ mod tests {
         d.auto_update_tick();
         assert!(crate::update::load_attempt(&d.paths).is_none());
         assert!(d.updates.lock().unwrap().installing.is_none());
+    }
+
+    fn renewal(d: &Daemon, name: &str) -> Value {
+        published(d, name)["renew"].clone()
+    }
+
+    #[test]
+    fn a_sign_in_ending_soon_is_renewed_once_a_way_is_there_and_says_what_is_missing() {
+        let (mut d, _t) = daemon("renew-hold", false);
+        let mut o = oauth("RT-perso");
+        o["refreshTokenExpiresAt"] = json!(now_ms() + 2 * 86_400_000);
+        d.paths.main.set_oauth(Some(&o)).unwrap();
+        d.handle(Cmd::Restate);
+        d.renew_drive();
+        // Neither the Connector nor DevTools: it waits for the browser.
+        assert_eq!(renewal(&d, "perso")["hold"], "browser");
+        assert_eq!(renewal(&d, "perso")["running"], false);
+        assert_eq!(renewal(&d, "pro"), Value::Null);
+        // The Connector and Chrome's accessibility are there, but no claude.ai session is saved
+        // for perso: the user is asked once to sign it in to claude.ai.
+        {
+            let mut hub = d.web.lock().unwrap();
+            hub.seen_ms = now_ms();
+            hub.a11y_state = "ready".into();
+        }
+        d.renew_drive();
+        d.renew_drive();
+        assert_eq!(renewal(&d, "perso")["hold"], "sign_in");
+        assert!(d.sign_in_asked.contains("perso"));
+        // Something else drives the browser: nothing starts, nothing changes.
+        crate::web::save(
+            &d.paths,
+            "perso",
+            &crate::web::WebSession {
+                email: "perso@example.com".into(),
+                cookies: vec![],
+                saved_at: now_ms(),
+            },
+        )
+        .unwrap();
+        d.web.lock().unwrap().cic_flow = Some(crate::web::CicFlow {
+            id: 1,
+            to: "pro".into(),
+            restore: None,
+            started_ms: now_ms(),
+            stage: "working".into(),
+            error: None,
+            mode: "auto".into(),
+            ended_ms: None,
+            by_user: false,
+        });
+        d.renew_drive();
+        assert!(d.web.lock().unwrap().renew_flow.is_none());
+        // Renewed: owed nothing more.
+        d.paths.main.set_oauth(Some(&oauth("RT-perso"))).unwrap();
+        d.handle(Cmd::Restate);
+        d.renew_drive();
+        assert_eq!(renewal(&d, "perso"), Value::Null);
+    }
+
+    #[test]
+    fn signing_an_ended_account_in_again_is_owed_until_done_and_falls_back_to_the_user() {
+        let (mut d, _t) = daemon("renew-ended", false);
+        d.paths
+            .account_slot("pro")
+            .set_oauth(Some(&ended()))
+            .unwrap();
+        d.handle(Cmd::Restate);
+        d.renew_drive();
+        // Ended before it could be renewed, and nobody asked: nothing owed.
+        assert_eq!(renewal(&d, "pro"), Value::Null);
+        // The user asks; with no way to do it unattended, they sign in by hand, and the renewal
+        // stays owed (it runs by itself once a way is there).
+        let (tx, rx) = std::sync::mpsc::channel();
+        d.handle(Cmd::Renew {
+            account: "pro".into(),
+            reply: tx,
+        });
+        let r = rx.recv().unwrap().unwrap();
+        assert_eq!(r["mode"], "manual");
+        assert_eq!(r["hold"], "browser");
+        d.renew_drive();
+        assert_eq!(renewal(&d, "pro")["hold"], "browser");
+        // Signed in again (by hand): owed nothing more.
+        d.paths
+            .account_slot("pro")
+            .set_oauth(Some(&oauth("RT-pro-2")))
+            .unwrap();
+        d.handle(Cmd::Restate);
+        d.renew_drive();
+        assert_eq!(renewal(&d, "pro"), Value::Null);
+    }
+
+    #[test]
+    fn a_renewal_done_moves_the_active_sign_in_and_one_needing_claude_ai_asks_once() {
+        let (mut d, _t) = daemon("renew-done", false);
+        let mut o = oauth("RT-perso");
+        o["refreshTokenExpiresAt"] = json!(now_ms() + 86_400_000);
+        d.paths.main.set_oauth(Some(&o)).unwrap();
+        d.handle(Cmd::Restate);
+        d.renew_drive();
+        assert!(renewal(&d, "perso").is_object());
+        // The renewal of the active account landed in its vault entry.
+        let entry = d.paths.account_slot("perso");
+        entry.set_oauth(Some(&oauth("RT-perso-2"))).unwrap();
+        entry
+            .set_account(Some(&json!({"emailAddress": "perso@example.com"})))
+            .unwrap();
+        {
+            let mut hub = d.web.lock().unwrap();
+            hub.renew_pending.remove("perso");
+            hub.notes
+                .push_back(("renew.done".into(), json!({"account": "perso"})));
+        }
+        d.take_web_notes();
+        assert_eq!(
+            d.paths.main.oauth().unwrap().unwrap()["refreshToken"],
+            "RT-perso-2"
+        );
+        assert!(entry.oauth().unwrap().is_none(), "one live copy");
+        d.renew_drive();
+        assert_eq!(renewal(&d, "perso"), Value::Null);
+        assert_eq!(published(&d, "perso")["renew_by"], Value::Null);
+        // claude.ai's saved session for pro expired: the user is asked once, whatever the
+        // retries, and asked again only after signing it in to claude.ai once more.
+        for _ in 0..3 {
+            d.web.lock().unwrap().notes.push_back((
+                "renew.failed".into(),
+                json!({"account": "pro", "cause": "sign_in", "error": "saved session has expired"}),
+            ));
+            d.take_web_notes();
+        }
+        assert!(d.sign_in_asked.contains("pro"));
+        d.web
+            .lock()
+            .unwrap()
+            .notes
+            .push_back(("web.account".into(), json!({"account": "pro"})));
+        d.take_web_notes();
+        assert!(!d.sign_in_asked.contains("pro"));
     }
 }

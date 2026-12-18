@@ -156,17 +156,23 @@ pub fn switch(paths: &Paths, list: &AccountList, to: &str) -> Result<SwitchRepor
     if let (Some(name), Some(out)) = (&from, &outgoing) {
         let slot = paths.account_slot(name);
         private_dir(&slot.dir)?;
-        // An ended block (it keeps why it ended) never replaces a usable sign-in that a new
-        // sign-in just wrote into the vault entry.
+        // A new sign-in that landed in the vault entry and was not yet moved into Claude Code's
+        // place (a renewal, `daemon::Cmd::AdoptLogin`) stays there: an ended block, or an older
+        // sign-in (it ends first), never replaces it.
         let now = chrono::Utc::now().timestamp_millis();
         let kept = slot.oauth()?.filter(|o| sign_in_ended(o, now).is_none());
-        if kept.is_none() || sign_in_ended(out, now).is_none() {
+        let ends = |o: &Value| TokenInfo::of(o).refresh_expires_at.unwrap_or(0);
+        let newer = kept.as_ref().filter(|k| ends(k) > ends(out));
+        let usable = sign_in_ended(out, now).is_none();
+        if kept.is_none() || (usable && newer.is_none()) {
             slot.set_oauth(Some(out))?;
+            checked_in = Some(TokenInfo::of(out).refresh);
+        } else {
+            checked_in = kept.as_ref().map(|k| TokenInfo::of(k).refresh);
         }
         if let Some(acct) = paths.main.account()? {
             slot.set_account(Some(&acct))?;
         }
-        checked_in = Some(TokenInfo::of(out).refresh);
     }
     paths.main.set_oauth(Some(&incoming))?;
     let account_written = match &incoming_account {
@@ -506,6 +512,34 @@ mod tests {
         assert_eq!(a.oauth().unwrap().unwrap()["refreshToken"], "AR9");
         let s = states(&p, &list).unwrap();
         assert_eq!(s[0].place, Where::Resting);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_renewal_not_yet_moved_in_survives_a_switch_away() {
+        // a is active and its sign-in ends soon; its renewal landed in its vault entry, and a
+        // switch away runs before it moved into Claude Code's place: the renewal is kept.
+        let (p, list, root) = setup("renewed");
+        let now = chrono::Utc::now().timestamp_millis();
+        let day = 86_400_000;
+        p.main
+            .set_oauth(Some(&json!({"accessToken": "A1", "refreshToken": "AR", "refreshTokenExpiresAt": now + day})))
+            .unwrap();
+        let a = p.account_slot("a");
+        a.set_oauth(Some(&json!({"accessToken": "A2", "refreshToken": "AR2", "refreshTokenExpiresAt": now + 30 * day})))
+            .unwrap();
+        let r = switch(&p, &list, "b").unwrap();
+        assert_eq!(a.oauth().unwrap().unwrap()["refreshToken"], "AR2");
+        assert_eq!(
+            r.checked_in.as_deref(),
+            Some(crate::store::fp("AR2").as_str())
+        );
+        // An older sign-in left in the entry is replaced as before.
+        switch(&p, &list, "a").unwrap();
+        a.set_oauth(Some(&json!({"accessToken": "A0", "refreshToken": "AR0", "refreshTokenExpiresAt": now + 2 * day})))
+            .unwrap();
+        switch(&p, &list, "b").unwrap();
+        assert_eq!(a.oauth().unwrap().unwrap()["refreshToken"], "AR2");
         std::fs::remove_dir_all(root).unwrap();
     }
 
