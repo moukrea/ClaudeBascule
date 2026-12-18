@@ -102,6 +102,61 @@ fn profile_dirs() -> Vec<PathBuf> {
     }
 }
 
+/// Whether Claude in Chrome is installed in a profile of a Chromium-based browser (its folder
+/// under `Extensions`; Chrome's other channels and Flatpak installs too). None when no browser
+/// profile was found at all. Only used to avoid asking for what nobody needs (the macOS
+/// permission, preparing Linux launchers), never to skip a move.
+pub fn cic_installed() -> Option<bool> {
+    let mut roots = profile_dirs();
+    // Chrome's other channels.
+    let home = crate::paths::home_dir();
+    if cfg!(windows) {
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Local"));
+        for c in ["Chrome Beta", "Chrome Dev", "Chrome SxS"] {
+            roots.push(local.join("Google").join(c).join("User Data"));
+        }
+    } else if cfg!(target_os = "macos") {
+        let sup = home
+            .join("Library")
+            .join("Application Support")
+            .join("Google");
+        for c in ["Chrome Beta", "Chrome Dev", "Chrome Canary"] {
+            roots.push(sup.join(c));
+        }
+    } else {
+        for c in ["google-chrome-beta", "google-chrome-unstable"] {
+            roots.push(home.join(".config").join(c));
+        }
+    }
+    if cfg!(target_os = "linux") {
+        let var = crate::paths::home_dir().join(".var").join("app");
+        for (app, dir) in [
+            ("com.google.Chrome", "google-chrome"),
+            ("org.chromium.Chromium", "chromium"),
+            ("com.brave.Browser", "BraveSoftware/Brave-Browser"),
+            ("com.microsoft.Edge", "microsoft-edge"),
+            ("com.vivaldi.Vivaldi", "vivaldi"),
+        ] {
+            roots.push(var.join(app).join("config").join(dir));
+        }
+    }
+    let mut seen = false;
+    for root in roots {
+        let Ok(profiles) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        seen = true;
+        for p in profiles.flatten() {
+            if p.path().join("Extensions").join(CIC_ID).is_dir() {
+                return Some(true);
+            }
+        }
+    }
+    seen.then_some(false)
+}
+
 /// The browser endpoint (port, path) when remote debugging is on.
 pub fn endpoint() -> Option<(u16, String)> {
     for d in profile_dirs() {

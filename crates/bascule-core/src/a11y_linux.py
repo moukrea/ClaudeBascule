@@ -3,6 +3,8 @@
 # Plain D-Bus calls through Gio: libatspi loads a whole application's tree into its cache first,
 # which hangs on a browser with many tabs. Only the pages concerned are walked here.
 #   python3 -I - probe          -> {"chrome": bool, "content": bool}
+#   python3 -I - bus            -> {"chrome": bool}: a browser is on the bus (its application only,
+#                                  never its tree)
 #   python3 -I - resign <email> [login-seconds] -> {"stage": ...} lines, then {"ok": bool, "error": str|null}
 # The same steps as a11y_flow.rs (Windows, macOS). Tests point the pages at fixtures with
 # BASCULE_A11Y_OPTIONS and BASCULE_A11Y_CLAUDE, and keep to their browser with BASCULE_A11Y_PIDS
@@ -12,7 +14,7 @@ import json, os, subprocess, sys, time
 try:
     from gi.repository import Gio, GLib
 except Exception as e:  # no GLib bindings for Python on this system
-    print(json.dumps({"chrome": False, "content": False, "ok": False, "error": "no GLib bindings for Python: %s" % e}))
+    print(json.dumps({"chrome": None, "content": False, "ok": False, "error": "no GLib bindings for Python: %s" % e}))
     sys.exit(0)
 
 CIC = "fcoeoabgfenejglbffodgkkbkcdhcgfn"
@@ -273,6 +275,18 @@ def press(node):
     debug("press", name(node), done)
 
 
+def wake():
+    # Chrome builds its pages' accessibility only once an assistive technology uses it: started
+    # without --force-renderer-accessibility, its windows are on the bus but hold no page. Reading
+    # an object's attributes turns it on, for the whole browser (Chromium's
+    # ax_platform_node_auralinux.cc: AtkGetAttributes and AtkRefRelationSet, which Orca calls, enable
+    # the accessibility mode). Its application and windows are enough; harmless when already on.
+    apps = browsers()
+    nodes = apps + [c for a in apps for c in children(a)]
+    many([(x, ACC, "GetAttributes", None, "(a{ss})") for x in nodes])
+    debug("woke", len(nodes))
+
+
 def open_options():
     # Claude in Chrome's options in a new tab of the running browser (it went behind another tab).
     try:
@@ -296,10 +310,11 @@ def resign(email, login_secs=600):
     email = email.lower()
     # A browser just started takes a moment to join the bus.
     if not wait(browsers, 15):
-        return "Chrome is not on the desktop's accessibility bus (is it started with accessibility on?)"
+        return "Chrome is not on the desktop's accessibility bus"
+    wake()
     # Claude in Chrome's options page was opened by Claude Bascule.
     if not wait(lambda: page(is_options), 8) and not (open_options() and wait(lambda: page(is_options), 15)):
-        return "Claude in Chrome's options are not visible (is Chrome started with accessibility on?)"
+        return "Claude in Chrome's options are not visible"
     st = wait(options_state, 15)
     if not st:
         return "Claude in Chrome's options did not load"
@@ -383,6 +398,8 @@ if __name__ == "__main__":
     try:
         if cmd == "probe":
             print(json.dumps(probe()))
+        elif cmd == "bus":
+            print(json.dumps({"chrome": bool(browsers())}))
         elif cmd == "resign":
             err = resign(sys.argv[2], float(sys.argv[3]) if len(sys.argv) > 3 else 600)
             print(json.dumps({"ok": err is None, "error": err}))

@@ -191,6 +191,17 @@ fn chrome_program() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// How a Linux Chrome starts: as a prepared launcher starts it (its accessibility on and the
+/// flag), with its accessibility on but without the flag (started by another launcher on a
+/// desktop whose accessibility is on), or with its accessibility off (not on the bus at all).
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum Access {
+    Prepared,
+    NoFlag,
+    Off,
+}
+
 /// A Chrome of its own (throwaway profile), stopped and removed on drop.
 struct Chrome {
     child: Child,
@@ -200,6 +211,10 @@ struct Chrome {
 
 impl Chrome {
     fn start(url: &str, extra: &[&str]) -> Chrome {
+        Chrome::start_with(url, extra, Access::Prepared)
+    }
+
+    fn start_with(url: &str, extra: &[&str], access: Access) -> Chrome {
         let exe = chrome_program().expect("Chrome not found (set BASCULE_TEST_CHROME)");
         let profile = std::env::temp_dir().join(format!(
             "bascule-cic-e2e-{}-{}",
@@ -228,10 +243,23 @@ impl Chrome {
             cmd.arg("--use-mock-keychain");
         }
         if cfg!(target_os = "linux") {
-            // What "Prepare Chrome" gives the browser's launcher.
-            cmd.arg("--force-renderer-accessibility")
-                .arg("--password-store=basic")
-                .env("ACCESSIBILITY_ENABLED", "1");
+            cmd.arg("--password-store=basic")
+                .env_remove("GNOME_ACCESSIBILITY")
+                .env_remove("QT_ACCESSIBILITY");
+            match access {
+                // What a prepared launcher gives the browser.
+                Access::Prepared => {
+                    cmd.arg("--force-renderer-accessibility")
+                        .env("ACCESSIBILITY_ENABLED", "1");
+                }
+                Access::NoFlag => {
+                    cmd.env("ACCESSIBILITY_ENABLED", "1");
+                }
+                // Chromium then stays off the bus, whatever the desktop says.
+                Access::Off => {
+                    cmd.env("ACCESSIBILITY_ENABLED", "0");
+                }
+            }
         }
         let child = cmd
             .arg(url)
@@ -290,6 +318,17 @@ fn run(
     target: &str,
     signs_in: Option<&str>,
 ) -> Outcome {
+    run_with(lang, cic, claude, target, signs_in, Access::Prepared)
+}
+
+fn run_with(
+    lang: &str,
+    cic: Option<&str>,
+    claude: Option<&str>,
+    target: &str,
+    signs_in: Option<&str>,
+    access: Access,
+) -> Outcome {
     let server = Server::start(State {
         cic: cic.map(str::to_string),
         claude: claude.map(str::to_string),
@@ -299,7 +338,7 @@ fn run(
         options: format!("{}/options.html", server.origin()),
         claude: server.origin(),
     };
-    let chrome = Chrome::start(&format!("{}?lang={lang}", pages.options), &[]);
+    let chrome = Chrome::start_with(&format!("{}?lang={lang}", pages.options), &[], access);
     let mut stages = vec![];
     let state = server.state.clone();
     let signs_in = signs_in.map(str::to_string);
@@ -524,4 +563,64 @@ fn devtools_never_approves_another_account() {
     let e = o.result.unwrap_err().to_string();
     assert!(e.contains("not signed in with bob@example.com"), "{e}");
     assert!(o.state.approved.is_empty());
+}
+
+/// Linux: a Chrome that joined the accessibility bus without `--force-renderer-accessibility` (a
+/// launcher Claude Bascule did not prepare, on a desktop whose accessibility is on) shows no page
+/// there until an assistive technology uses it: the move turns its pages' accessibility on and
+/// goes on, no restart needed.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "needs Chrome and a desktop session"]
+fn linux_turns_on_the_pages_of_a_chrome_started_without_the_flag() {
+    let o = run_with(
+        "en",
+        Some("alice@example.com"),
+        Some("bob@example.com"),
+        "bob@example.com",
+        None,
+        Access::NoFlag,
+    );
+    o.result.unwrap();
+    assert_eq!(o.state.logouts, 1);
+    assert_eq!(o.state.approved, vec!["bob@example.com"]);
+    assert_eq!(o.state.cic.as_deref(), Some("bob@example.com"));
+}
+
+/// Linux: a Chrome started with its accessibility off is not on the bus (Claude Bascule's state
+/// then says it follows from Chrome's next start), and a move fails with the cause that makes it
+/// wait instead of asking anything.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "needs Chrome and a desktop session"]
+fn linux_a_chrome_off_the_bus_is_told_apart() {
+    let on = Chrome::start_with("about:blank", &[], Access::NoFlag);
+    assert_eq!(
+        bascule_core::a11y::on_bus(&on.browser.pids),
+        Some(true),
+        "a Chrome started with its accessibility on joins the bus"
+    );
+    drop(on);
+    let server = Server::start(State {
+        cic: Some("alice@example.com".into()),
+        claude: Some("bob@example.com".into()),
+        ..State::default()
+    });
+    let pages = Pages {
+        options: format!("{}/options.html", server.origin()),
+        claude: server.origin(),
+    };
+    let off = Chrome::start_with(&pages.options, &[], Access::Off);
+    assert_eq!(bascule_core::a11y::on_bus(&off.browser.pids), Some(false));
+    let e = resign_with(&pages, &off.browser, "bob@example.com", 60, |_| {})
+        .unwrap_err()
+        .to_string();
+    drop(off);
+    println!("off the bus: {e}");
+    assert_eq!(
+        bascule_core::cic::cause(&e),
+        bascule_core::cic::Cause::Chrome,
+        "{e}"
+    );
+    assert_eq!(server.state.lock().unwrap().logouts, 0);
 }

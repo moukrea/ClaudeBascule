@@ -105,16 +105,22 @@ the sessions to resume, and the automatic switch.
 
 The Claude in Chrome extension keeps its own sign-in, and Claude Code's browser tools only reach
 it when it is signed in with the same account. Claude Bascule signs it out and in again by itself
-at each switch, pressing its buttons through your system's accessibility like a screen reader:
+at each switch, pressing its buttons through your system's accessibility like a screen reader (or
+through Chrome's DevTools, when you already allowed Chrome's remote debugging). Nothing to do at a
+switch:
 
 - **Windows**: nothing to set up.
-- **macOS**: once, click **Settings → Browser → Allow** and allow Claude Bascule in the macOS
-  prompt (System Settings → Privacy & Security → Accessibility).
-- **Linux**: once, click **Settings → Browser → Prepare Chrome**, then restart Chrome.
+- **Linux**: nothing to set up either. Claude Bascule prepares Chrome's launchers by itself (they
+  start Chrome with its accessibility on); a Chrome that was already open follows from its next
+  start. Claude Bascule never closes Chrome.
+- **macOS**: only you can allow Claude Bascule to use the accessibility. The first time it is
+  needed, Claude Bascule asks once (a notification and macOS's prompt, or **Settings → Browser →
+  Allow**), then moves Claude in Chrome as soon as you allowed it.
 
-If claude.ai turns out to be signed out in that browser, Claude Bascule asks you to sign in on the
-page it opened, then finishes on its own. Without that setup, sign Claude in Chrome out and in
-again from its panel (no code needed).
+A move that cannot run yet (Chrome closed, or started before its accessibility was on) waits and
+runs at the next chance; one that failed is tried again by itself. The only other thing Claude
+Bascule may ask, once per account: to sign that account in to claude.ai in Chrome, when no session
+is saved for it or claude.ai no longer accepts the saved one. It then finishes on its own.
 
 ## Artifacts follow the switch (optional)
 

@@ -710,18 +710,21 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             }
             Ok(json!({"ok": true}))
         }
-        // Move Claude in Chrome to an account (the user signs it out and in; see web::CicFlow).
+        // Move Claude in Chrome to an account, on the user's request: unattended when a way is
+        // there, else guided (the user signs it out and in; see web::CicFlow).
         "web.cic_begin" => {
             let to = p
                 .get("to")
                 .and_then(Value::as_str)
                 .context("web.cic_begin needs 'to'")?;
-            if !ctx.web.lock().unwrap().connected(now_ms()) && crate::cdp::endpoint().is_none() {
+            let now = now_ms();
+            let ways = crate::web::ways_now(&ctx.web, &ctx.paths, now);
+            if ways.is_empty() && !ctx.web.lock().unwrap().connected(now) {
                 bail!("the browser extension is not connected");
             }
             let list = AccountList::load(&ctx.paths.accounts_file())?;
             let active = crate::vault::active_account(&ctx.paths, &list).map(|a| a.name.clone());
-            let mode = crate::web::start_cic(&ctx.web, &ctx.paths, to, false, now_ms())?;
+            let mode = crate::web::start_cic(&ctx.web, &ctx.paths, to, false, now, &ways, true)?;
             ctx.web.lock().unwrap().cic_by_hand = active.as_deref() != Some(to);
             Ok(json!({"mode": mode}))
         }
@@ -734,7 +737,8 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             let name = crate::web::cdp_capture(cdp, &ctx.paths, now_ms())?;
             Ok(json!({"account": name}))
         }
-        // Turn Chrome's accessibility on for unattended Claude in Chrome moves (Linux).
+        // Turn Chrome's accessibility on for unattended Claude in Chrome moves (Linux; macOS:
+        // shows the system's prompt). The service also does it by itself (Daemon::a11y_tick).
         "a11y.prepare" => {
             let n = crate::a11y::prepare()?;
             ctx.web.lock().unwrap().a11y_state = crate::a11y::state();
@@ -762,7 +766,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                         .is_none_or(|id| id == f.id)
             });
             if same {
-                hub.end_cic(&ctx.paths, ok, error);
+                hub.end_cic(&ctx.paths, ok, error, None);
             }
             Ok(json!({"ok": true}))
         }
@@ -770,7 +774,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             let mut hub = ctx.web.lock().unwrap();
             if hub.cic_flow.as_ref().is_some_and(|f| f.stage == "waiting") {
                 hub.queue.push_back(json!({"type": "cic_stop"}));
-                hub.end_cic(&ctx.paths, false, Some("cancelled".into()));
+                hub.end_cic(&ctx.paths, false, Some("cancelled".into()), None);
             }
             Ok(json!({"ok": true}))
         }
