@@ -248,7 +248,9 @@ function card(a) {
   const sub = [];
   if (plan(a)) sub.push(el("span", { text: plan(a) }));
   if (active && S.sessions) sub.push(el("span", { text: trn("active", S.sessions) }));
-  if (a.place === "signed_out") sub.push(el("span", { class: "warn", text: tr("signed_out") }));
+  // A Claude Code sign-in lasts 30 days: ended (a.ended), or to renew by a.renew_by. The app signs in.
+  if (a.place === "signed_out") sub.push(el("span", { class: "warn", text: tr(a.ended ? "signin_ended" : "signed_out") }));
+  else if (a.renew_by) sub.push(el("span", { class: "warn", text: tr("renew_short", { d: fmtWhen(a.renew_by) }) }));
   if (a.exhausted_until && a.exhausted_until > Date.now()) sub.push(el("span", { class: "warn", text: tr("until", { t: fmtWhen(a.exhausted_until) }) }));
   if (a.in_rotation === false) sub.push(el("span", { text: tr("out_rot") }));
   const sw = "switch:" + a.name;
@@ -258,7 +260,7 @@ function card(a) {
     action = el("button", { class: "btn go", type: "button", disabled: busy.has(sw) || null, onclick: () => { confirming = confirming === a.name ? null : a.name; paint(); } },
       busy.has(sw) ? el("span", { class: "spinner" }) : icon("swap"), tr("switch_here"));
   } else {
-    action = el("button", { class: "btn", type: "button", "data-tip": tr("popup_in_app"), onclick: openApp }, icon("key"), tr("sign_in"));
+    action = el("button", { class: "btn", type: "button", "data-tip": tr("popup_in_app"), onclick: openApp }, icon("key"), tr(a.ended ? "sign_in_again" : "sign_in"));
   }
   const web = S.web_account === a.name ? el("span", { class: "where", "data-tip": tr("where_web_on") }, icon("claude", CLAUDE, "brand")) : null;
   const head = el("div", { class: "c-head" }, avatar(a),

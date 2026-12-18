@@ -171,6 +171,36 @@ impl TokenInfo {
     }
 }
 
+/// Why a `claudeAiOauth` block is no usable sign-in any more, or None when it is one.
+///
+/// A Claude Code sign-in lasts 30 days: `refreshTokenExpiresAt` is the sign-in time plus 30 days
+/// and a refresh keeps it. Past it, Claude Code (2.1.352) rewrites the block without its tokens,
+/// `expiresAt: 0` and `loginEnded: "time_limit"`, keeping the plan and account fields
+/// (docs/internals.md). The reason is `loginEnded`'s value, `time_limit` when the refresh expiry
+/// passed before Claude Code said so, or `no_refresh_token`.
+pub fn sign_in_ended(oauth: &Value, now_ms: i64) -> Option<String> {
+    match oauth.get("loginEnded") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(r)) if !r.is_empty() => return Some(r.clone()),
+        Some(_) => return Some("ended".into()),
+    }
+    if oauth
+        .get("refreshToken")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return Some("no_refresh_token".into());
+    }
+    if oauth
+        .get("refreshTokenExpiresAt")
+        .and_then(Value::as_i64)
+        .is_some_and(|t| t > 0 && t <= now_ms)
+    {
+        return Some("time_limit".into());
+    }
+    None
+}
+
 pub fn access_token(oauth: &Value) -> Option<&str> {
     oauth
         .get("accessToken")
@@ -316,6 +346,41 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert!(atomic_write(&link, &json!({"a": 1})).is_err());
         fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn an_ended_sign_in_is_no_usable_one() {
+        let now = 1_800_000_000_000_i64;
+        // What Claude Code 2.1.352 left once the 30 days were over (values made up).
+        let ended = json!({"expiresAt": 0, "loginEnded": "time_limit", "refreshTokenExpiresAt": now - 1000,
+            "subscriptionType": "max", "rateLimitTier": "default_claude_max_20x", "scopes": ["user:inference"],
+            "accountUuid": "u", "organizationUuid": "o"});
+        assert_eq!(sign_in_ended(&ended, now).as_deref(), Some("time_limit"));
+        let live = json!({"accessToken": "a", "refreshToken": "r", "expiresAt": now + 1000,
+            "refreshTokenExpiresAt": now + 86_400_000});
+        assert_eq!(sign_in_ended(&live, now), None);
+        // No refresh expiry known (older blocks): usable while it has a refresh token.
+        assert_eq!(
+            sign_in_ended(&json!({"accessToken": "a", "refreshToken": "r"}), now),
+            None
+        );
+        assert_eq!(
+            sign_in_ended(&json!({"accessToken": "a", "refreshToken": ""}), now).as_deref(),
+            Some("no_refresh_token")
+        );
+        // The 30 days are over, Claude Code has not said so yet.
+        let mut late = live.clone();
+        late["refreshTokenExpiresAt"] = json!(now);
+        assert_eq!(sign_in_ended(&late, now).as_deref(), Some("time_limit"));
+        let mut other = live;
+        other["loginEnded"] = json!("revoked");
+        assert_eq!(sign_in_ended(&other, now).as_deref(), Some("revoked"));
+        // Its fingerprints say nothing either.
+        assert_eq!(TokenInfo::of(&ended).refresh, "-");
+        assert_eq!(
+            TokenInfo::of(&ended).tier.as_deref(),
+            Some("default_claude_max_20x")
+        );
     }
 
     #[test]

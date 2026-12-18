@@ -6,7 +6,7 @@
 
 use crate::config::{Account, AccountList};
 use crate::paths::Paths;
-use crate::store::{fp, private_dir, Slot, TokenInfo};
+use crate::store::{fp, private_dir, sign_in_ended, Slot, TokenInfo};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::Value;
@@ -20,7 +20,7 @@ pub enum Where {
     Active,
     /// Its tokens are in its vault entry.
     Resting,
-    /// No tokens anywhere: sign in.
+    /// No usable sign-in anywhere (none, or one that ended: `AccountState::ended`): sign in.
     SignedOut,
 }
 
@@ -30,6 +30,20 @@ pub struct AccountState {
     pub email: String,
     pub place: Where,
     pub token: Option<TokenInfo>,
+    /// Why its sign-in ended (`store::sign_in_ended`: `time_limit` after Claude Code's 30 days),
+    /// when the block Claude Code left is no usable sign-in. The place is then `SignedOut`, the
+    /// active account's included: Claude Code is signed out.
+    pub ended: Option<String>,
+}
+
+/// When the account's sign-in must be renewed by (Unix ms): its refresh expiry, once it is less
+/// than `days` away. A refresh keeps that date; only a new sign-in (`login.rs`) moves it.
+pub fn renew_by(state: &AccountState, now_ms: i64, days: u64) -> Option<i64> {
+    if state.place == Where::SignedOut || state.ended.is_some() {
+        return None;
+    }
+    let at = state.token.as_ref()?.refresh_expires_at?;
+    (at - now_ms < days as i64 * 86_400_000).then_some(at)
 }
 
 /// The account whose email is in the main slot's `oauthAccount`.
@@ -40,21 +54,24 @@ pub fn active_account<'a>(paths: &Paths, list: &'a AccountList) -> Option<&'a Ac
 pub fn states(paths: &Paths, list: &AccountList) -> Result<Vec<AccountState>> {
     let active = active_account(paths, list).map(|a| a.name.clone());
     let main_oauth = paths.main.oauth()?;
+    let now = chrono::Utc::now().timestamp_millis();
     let mut out = vec![];
     for a in &list.accounts {
-        let (place, token) = if Some(&a.name) == active.as_ref() && main_oauth.is_some() {
-            (Where::Active, main_oauth.as_ref().map(TokenInfo::of))
-        } else {
-            match paths.account_slot(&a.name).oauth()? {
-                Some(o) => (Where::Resting, Some(TokenInfo::of(&o))),
-                None => (Where::SignedOut, None),
-            }
+        let (oauth, place) = match &main_oauth {
+            Some(o) if Some(&a.name) == active.as_ref() => (Some(o.clone()), Where::Active),
+            _ => (paths.account_slot(&a.name).oauth()?, Where::Resting),
+        };
+        let ended = oauth.as_ref().and_then(|o| sign_in_ended(o, now));
+        let place = match (&oauth, &ended) {
+            (Some(_), None) => place,
+            _ => Where::SignedOut,
         };
         out.push(AccountState {
             name: a.name.clone(),
             email: a.email.clone(),
             place,
-            token,
+            token: oauth.as_ref().map(TokenInfo::of),
+            ended,
         });
     }
     Ok(out)
@@ -66,6 +83,14 @@ pub fn heal(paths: &Paths, list: &AccountList) -> Result<Vec<String>> {
     let Some(main) = paths.main.oauth()? else {
         return Ok(fixed);
     };
+    // A block without a refresh token holds nothing live (and its "-" would match every other one).
+    if main
+        .get("refreshToken")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return Ok(fixed);
+    }
     let live = TokenInfo::of(&main).refresh;
     for a in &list.accounts {
         let slot = paths.account_slot(&a.name);
@@ -109,6 +134,10 @@ pub fn switch(paths: &Paths, list: &AccountList, to: &str) -> Result<SwitchRepor
     let incoming = to_slot.oauth()?.with_context(|| {
         format!("{to} has no tokens in the vault: sign in first (bascule login {to})")
     })?;
+    // A block Claude Code emptied would sign Claude Code out.
+    if let Some(why) = sign_in_ended(&incoming, chrono::Utc::now().timestamp_millis()) {
+        bail!("{to}'s Claude Code sign-in ended ({why}): sign in again first (bascule login {to})");
+    }
     let incoming_account = to_slot.account()?;
     if let Some(email) = incoming_account
         .as_ref()
@@ -127,7 +156,13 @@ pub fn switch(paths: &Paths, list: &AccountList, to: &str) -> Result<SwitchRepor
     if let (Some(name), Some(out)) = (&from, &outgoing) {
         let slot = paths.account_slot(name);
         private_dir(&slot.dir)?;
-        slot.set_oauth(Some(out))?;
+        // An ended block (it keeps why it ended) never replaces a usable sign-in that a new
+        // sign-in just wrote into the vault entry.
+        let now = chrono::Utc::now().timestamp_millis();
+        let kept = slot.oauth()?.filter(|o| sign_in_ended(o, now).is_none());
+        if kept.is_none() || sign_in_ended(out, now).is_none() {
+            slot.set_oauth(Some(out))?;
+        }
         if let Some(acct) = paths.main.account()? {
             slot.set_account(Some(&acct))?;
         }
@@ -228,8 +263,14 @@ fn run_claude(slot: &Slot, is_main: bool, args: &[&str], secs: u64) -> Result<()
 pub fn refresh(slot: &Slot, is_main: bool, margin_ms: i64) -> Result<()> {
     let left =
         |s: &Slot| -> Result<i64> { Ok(expires_at(s)? - chrono::Utc::now().timestamp_millis()) };
-    if slot.oauth()?.is_none() || left(slot)? >= margin_ms {
-        return Ok(());
+    // Nothing to refresh: no sign-in, or one that ended (only a new sign-in helps).
+    match slot.oauth()? {
+        None => return Ok(()),
+        Some(o) if sign_in_ended(&o, chrono::Utc::now().timestamp_millis()).is_some() => {
+            return Ok(())
+        }
+        Some(_) if left(slot)? >= margin_ms => return Ok(()),
+        Some(_) => {}
     }
     let mut tries: Vec<(&[&str], u64)> = vec![(&["auth", "status"], 60)];
     if !is_main || std::env::var_os("BASCULE_CLAUDE_DIR").is_some() {
@@ -248,11 +289,14 @@ pub fn refresh(slot: &Slot, is_main: bool, margin_ms: i64) -> Result<()> {
     bail!("refresh: Claude Code did not refresh the token")
 }
 
-/// The slot's access token, refreshed first when it expires within `margin_ms`.
+/// The slot's access token, refreshed first when it expires within `margin_ms`; None without a
+/// usable sign-in.
 pub fn fresh_access(slot: &Slot, is_main: bool, margin_ms: i64) -> Result<Option<String>> {
     refresh(slot, is_main, margin_ms)?;
+    let now = chrono::Utc::now().timestamp_millis();
     Ok(slot
         .oauth()?
+        .filter(|o| sign_in_ended(o, now).is_none())
         .as_ref()
         .and_then(crate::store::access_token)
         .map(str::to_string))
@@ -382,6 +426,110 @@ mod tests {
         assert!(recheck_account(&p, &list, "b").unwrap());
         assert_eq!(p.main.email().as_deref(), Some("b@x.io"));
         assert!(!recheck_account(&p, &list, "b").unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The block Claude Code (2.1.352) leaves once a sign-in's 30 days are over: no tokens,
+    /// `expiresAt: 0`, `loginEnded`, the plan and account fields kept.
+    fn ended_block() -> Value {
+        json!({"expiresAt": 0, "loginEnded": "time_limit", "refreshTokenExpiresAt": 1_700_000_000_000_i64,
+            "subscriptionType": "max", "rateLimitTier": "default_claude_max_20x", "scopes": ["user:inference"],
+            "accountUuid": "u-b", "organizationUuid": "o-b"})
+    }
+
+    #[test]
+    fn an_ended_sign_in_is_signed_out_and_never_switched_to() {
+        let (p, list, root) = setup("ended");
+        let b = p.account_slot("b");
+        b.set_oauth(Some(&ended_block())).unwrap();
+        let s = states(&p, &list).unwrap();
+        assert_eq!(s[1].place, Where::SignedOut);
+        assert_eq!(s[1].ended.as_deref(), Some("time_limit"));
+        assert_eq!(
+            s[1].token.as_ref().unwrap().tier.as_deref(),
+            Some("default_claude_max_20x"),
+            "the plan stays readable"
+        );
+        assert_eq!(s[0].place, Where::Active);
+        assert_eq!(s[0].ended, None);
+        let e = switch(&p, &list, "b").unwrap_err().to_string();
+        assert!(e.contains("sign-in ended (time_limit)"), "{e}");
+        // Nothing moved: Claude Code keeps a's tokens, b keeps why it ended.
+        assert_eq!(p.main.oauth().unwrap().unwrap()["refreshToken"], "AR");
+        assert_eq!(b.oauth().unwrap().unwrap()["loginEnded"], "time_limit");
+        // Claude Code is never run for it, and it has no access token to read quotas with.
+        assert!(refresh(&b, false, i64::MAX).is_ok());
+        assert_eq!(fresh_access(&b, false, 600_000).unwrap(), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_active_account_whose_sign_in_ended_can_be_switched_away_from() {
+        let (p, list, root) = setup("ended-active");
+        p.main.set_oauth(Some(&ended_block())).unwrap();
+        let s = states(&p, &list).unwrap();
+        assert_eq!(
+            active_account(&p, &list).map(|a| a.name.as_str()),
+            Some("a")
+        );
+        assert_eq!(s[0].place, Where::SignedOut, "Claude Code is signed out");
+        assert_eq!(s[0].ended.as_deref(), Some("time_limit"));
+        // An ended block in Claude Code's place is no live token: heal leaves other ended
+        // entries alone (they share its empty fingerprint).
+        let b = p.account_slot("b");
+        let usable = b.oauth().unwrap().unwrap();
+        b.set_oauth(Some(&ended_block())).unwrap();
+        assert!(heal(&p, &list).unwrap().is_empty());
+        assert!(b.oauth().unwrap().is_some());
+        b.set_oauth(Some(&usable)).unwrap();
+        let r = switch(&p, &list, "b").unwrap();
+        assert_eq!(r.from.as_deref(), Some("a"));
+        assert_eq!(p.main.oauth().unwrap().unwrap()["refreshToken"], "BR");
+        // The ended block went back to a's entry, with its reason.
+        let s = states(&p, &list).unwrap();
+        assert_eq!(s[0].place, Where::SignedOut);
+        assert_eq!(s[0].ended.as_deref(), Some("time_limit"));
+        assert_eq!(s[1].place, Where::Active);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_ended_block_never_replaces_a_new_sign_in() {
+        // a's sign-in ended in Claude Code's place while a new sign-in of a was being written to
+        // its vault entry: switching away keeps the new one.
+        let (p, list, root) = setup("ended-new");
+        p.main.set_oauth(Some(&ended_block())).unwrap();
+        let a = p.account_slot("a");
+        a.set_oauth(Some(&json!({"accessToken": "A9", "refreshToken": "AR9"})))
+            .unwrap();
+        switch(&p, &list, "b").unwrap();
+        assert_eq!(a.oauth().unwrap().unwrap()["refreshToken"], "AR9");
+        let s = states(&p, &list).unwrap();
+        assert_eq!(s[0].place, Where::Resting);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn renewal_is_asked_days_before_the_sign_in_ends() {
+        let (p, list, root) = setup("renew");
+        let now = chrono::Utc::now().timestamp_millis();
+        let day = 86_400_000;
+        let b = p.account_slot("b");
+        b.set_oauth(Some(&json!({"accessToken": "B1", "refreshToken": "BR", "refreshTokenExpiresAt": now + 2 * day})))
+            .unwrap();
+        p.main
+            .set_oauth(Some(&json!({"accessToken": "A1", "refreshToken": "AR", "refreshTokenExpiresAt": now + 20 * day})))
+            .unwrap();
+        let s = states(&p, &list).unwrap();
+        assert_eq!(renew_by(&s[0], now, 3), None);
+        assert_eq!(renew_by(&s[1], now, 3), Some(now + 2 * day));
+        assert_eq!(renew_by(&s[1], now, 1), None);
+        // The active account too.
+        assert_eq!(renew_by(&s[0], now, 30), Some(now + 20 * day));
+        // Not once it ended: that is no renewal but a sign-in.
+        b.set_oauth(Some(&ended_block())).unwrap();
+        let s = states(&p, &list).unwrap();
+        assert_eq!(renew_by(&s[1], now, 3), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 

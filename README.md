@@ -63,6 +63,12 @@ and starts with your session.
 2. Click **Add an account** and sign in to each of your other Claude accounts in your browser.
 3. That's it: automatic switching is on (the lightning toggle at the top).
 
+A Claude Code sign-in lasts 30 days; using it does not extend it. Three days before an account's
+sign-in ends, its card asks you to sign in again and has the button for it; once it ended, the
+account counts as signed out, is never switched to, and its card offers the same button. When the
+account in use is the one whose sign-in ended, Claude Code is signed out: with automatic switching
+on, Claude Bascule moves it to another account.
+
 ## Resume sessions after a limit: the Claude Code mod
 
 Claude Bascule works on its own: it reads every account's quotas from Anthropic (the account in
@@ -137,7 +143,7 @@ rotation, claude.ai session and Claude Code sign-in. **Import a backup** (same p
 **Add an account**) adds the accounts that are missing and never overwrites what is already here.
 
 The file holds those accounts' sign-ins: keep it like a password. An import puts an account's
-Claude Code sign-in back when it has none on this computer. The claude.ai session only comes back
+Claude Code sign-in back when it has none on this computer (or one that ended). The claude.ai session only comes back
 on the computer that made the backup: claude.ai refuses a session moved to another browser, so
 on another computer sign the account in to claude.ai once there. Claude Code renews its sign-in every
 few hours and each renewal retires the previous one: the sign-in in a backup works as long as it

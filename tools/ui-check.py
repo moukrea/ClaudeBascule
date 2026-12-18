@@ -65,8 +65,9 @@ def grants(left, now=False):
 
 
 # Eight made-up accounts, the first n are used. Together they show every state a card can be in:
-# active, resting, exhausted (at its limit), signed out, quota read refused, out of rotation,
-# model windows (Fable, Opus, the Opus and Sonnet weeks), resets usable now or none, long names.
+# active, resting, exhausted (at its limit), signed out, a Claude Code sign-in that ended after its
+# 30 days or must be renewed soon, quota read refused, out of rotation, model windows (Fable, Opus,
+# the Opus and Sonnet weeks), resets usable now or none, long names.
 ACCOUNTS = [
     dict(name="alex", email="alex@example.com", place="active", tier="default_claude_max_20x",
          windows=[win("seven_day", 71, 3), win("model:Fable", 88, 3)], resets=grants(1)),
@@ -75,15 +76,15 @@ ACCOUNTS = [
     dict(name="lab", email="lab@example.net", place="resting", tier="default_claude_max_5x",
          windows=[win("five_hour", 100, 0.1), win("seven_day", 97, 2)], resets=grants(1, now=True),
          exhausted={"windows": ["five_hour"], "until_ms": NOW + 2 * DAY + 5 * HOUR}, usage_error="HTTP 429 Too Many Requests"),
-    dict(name="research", email="maximilian.vandenberghe-oconnor@research-department.example.org", place="signed_out", tier=None, windows=None),
-    dict(name="ops", email="ops@example.com", place="resting", tier="default_claude_pro", subscription="pro",
+    dict(name="research", email="maximilian.vandenberghe-oconnor@research-department.example.org", place="signed_out", tier="default_claude_max_5x",
+         windows=None, ended="time_limit"),
+    dict(name="ops", email="ops@example.com", place="resting", tier="default_claude_pro", subscription="pro", renew_by=NOW + 2 * DAY + 5 * HOUR,
          windows=[win("five_hour", 45, 0.2), win("seven_day", 62, 4), win("seven_day_opus", 80, 4), win("seven_day_sonnet", 12, 4)], resets=None),
     dict(name="design", email="design.team@example.org", place="resting", tier="default_claude_max_5x",
          windows=[win("five_hour", 3, 0.2), win("seven_day", 5, 6)], resets=grants(0), usage_error="refresh: token not moved"),
     dict(name="qa", email="qa-automation-pipeline@example.net", alias="QA", place="resting", tier="default_claude_max_20x",
          windows=[win("seven_day", 55, 1)], resets=grants(1)),
-    dict(name="night", email="night@example.com", place="resting", tier="default_claude_max_20x",
-         windows=[win("seven_day", 90, 0.5), win("model:Fable", 99, 0.5)], resets=grants(3)),
+    dict(name="night", email="night@example.com", place="signed_out", tier=None, windows=None),
 ]
 ICONS = {"alex": "rocket", "studio": "briefcase", "lab": "flask-conical", "ops": "terminal"}
 
@@ -96,9 +97,14 @@ def account(t, hide_from_web=False):
         usage = {"fetched_at": NOW - 25 * 60_000, "windows": windows,
                  "resets": None if rs is None else {"at_limit": False, "cooldown_until": None, "eligible": True, "grants": rs}}
     label = t.get("alias") or t["email"]
+    token = None
+    if t.get("ended"):
+        token = {"expires_at": 0, "refresh_expires_at": NOW - DAY}
+    elif t["place"] != "signed_out":
+        token = {"expires_at": NOW + DAY, "refresh_expires_at": t.get("renew_by") or NOW + 30 * DAY}
     return {"name": t["name"], "email": t["email"], "label": label, "has_alias": "alias" in t, "place": t["place"], "in_rotation": True,
             "exhausted": t.get("exhausted"), "subscription": t.get("subscription", "max" if t.get("tier") else None), "tier": t.get("tier"),
-            "token": {"expires_at": NOW + DAY, "refresh_expires_at": NOW + 30 * DAY} if t["place"] != "signed_out" else None,
+            "token": token, "ended": t.get("ended"), "renew_by": t.get("renew_by"),
             "usage": usage, "usage_error": t.get("usage_error")}
 
 
@@ -113,8 +119,14 @@ def fake_state(lang, n, variant=""):
     rotation, shown), "banner" (every account out, waiting for one), "cic" (a Claude in Chrome move),
     "offline" (the browser not reachable and the Claude Code mod to update: the top bar's longest labels),
     "mod_absent" (Claude Code without the mod), "a11y_<state>" (the unattended Claude in Chrome move's
-    readiness: ready, restart, permission)."""
+    readiness: ready, restart, permission), "renew" (the active account's sign-in ends in a day),
+    "ended" (the active account's sign-in ended: Claude Code is signed out)."""
     accts = [account(t) for t in ACCOUNTS[:n]]
+    if variant == "renew":
+        accts[0].update(renew_by=NOW + DAY, token={"expires_at": NOW + HOUR, "refresh_expires_at": NOW + DAY})
+    if variant == "ended":
+        accts[0].update(place="signed_out", ended="time_limit", usage=None, usage_error="signed out",
+                        token={"expires_at": 0, "refresh_expires_at": NOW - HOUR})
     names = [a["name"] for a in accts]
     rotation = [x for x in names if x != "ops"] if variant == "hidden" and "ops" in names else []
     settings = {"active_poll_seconds": 300, "anticipate": True, "anticipate_model_windows": True, "auto_send": False, "auto_switch": True,
@@ -209,6 +221,8 @@ VIEWS = {
     "accounts-hidden": "page = 'accounts'; showDisabled = true; render(true);",
     "accounts-banner": "page = 'accounts'; showDisabled = false; render(true);",
     "accounts-offline": "page = 'accounts'; showDisabled = false; render(true);",
+    "accounts-renew": "page = 'accounts'; showDisabled = false; render(true);",
+    "accounts-ended": "page = 'accounts'; showDisabled = false; render(true);",
     "menu": "page = 'accounts'; render(true); const b = document.querySelectorAll('.card .more'); b[b.length - 1].click();",
     "sessions": "page = 'sessions'; render(true);",
     "journal": "page = 'journal'; render(true);",
@@ -232,10 +246,11 @@ VIEWS = {
                "cli: ['restored_elsewhere', 'here', 'expired', 'none'][i % 4], web: ['restored', 'other_machine', 'here', 'none'][i % 4] })) });"),
 }
 VARIANT = {"accounts-hidden": "hidden", "accounts-banner": "banner", "accounts-offline": "offline", "cic": "cic",
+           "accounts-renew": "renew", "accounts-ended": "ended",
            "settings:claude_code-absent": "mod_absent", "mod-offer": "mod_absent",
            **{f"settings:browser-{ax}": f"a11y_{ax}" for ax in ("ready", "restart", "permission")}}
 # Views whose content changes with the number of accounts.
-PER_COUNT = ["accounts", "accounts-hidden", "menu", "settings:accounts", "settings:browser", "switch", "import"]
+PER_COUNT = ["accounts", "accounts-hidden", "accounts-renew", "accounts-ended", "menu", "settings:accounts", "settings:browser", "switch", "import"]
 
 # Puts the page in one case: no dialog open, the theme, the made-up state, then the view.
 # Expects st (the state), th (the theme) and code (the view's JavaScript).

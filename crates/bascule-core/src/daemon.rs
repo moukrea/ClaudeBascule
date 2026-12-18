@@ -536,8 +536,12 @@ impl Daemon {
         if let Some(t) = state.token.as_ref().and_then(|t| t.tier.clone()) {
             self.tiers.insert(name.to_string(), t);
         }
-        // Keep the last good numbers when a read fails.
-        let usage = usage.or_else(|| self.accounts.get(name).and_then(|v| v.usage.clone()));
+        // Keep the last good numbers when a read fails, unless the account has no usable sign-in
+        // (none, or one that ended): nothing could switch to it and its numbers will not move.
+        let usage = match state.place {
+            Where::SignedOut => None,
+            _ => usage.or_else(|| self.accounts.get(name).and_then(|v| v.usage.clone())),
+        };
         self.accounts.insert(
             name.to_string(),
             AccountView {
@@ -698,6 +702,18 @@ impl Daemon {
 
     /// After each read of the active account: global walls, anticipation.
     fn after_active_read(&mut self, active: &str) {
+        // Its sign-in ended in Claude Code's place (Claude Code's 30 days): Claude Code is signed
+        // out, so the automatic switch moves it to another account.
+        let ended = self
+            .accounts
+            .get(active)
+            .and_then(|v| v.state.ended.clone());
+        if let Some(why) = ended {
+            if self.can_auto() {
+                self.switch_away(active, &[], &|_| 100.0, &format!("signed_out: {why}"));
+            }
+            return;
+        }
         let Some(mut u) = self.usage_of(active).cloned() else {
             return;
         };
@@ -1371,7 +1387,12 @@ impl Daemon {
                         }
                         let name = st.name.clone();
                         match self.accounts.get_mut(&name) {
-                            Some(v) => v.state = st,
+                            Some(v) => {
+                                if st.place == Where::SignedOut {
+                                    v.usage = None;
+                                }
+                                v.state = st;
+                            }
                             None => {
                                 self.accounts.insert(
                                     name,
@@ -1486,6 +1507,11 @@ impl Daemon {
             }
             Cmd::AdoptLogin { account, reply } => {
                 let r = (|| -> anyhow::Result<Value> {
+                    // A switch may have run since the sign-in finished: the account then rests,
+                    // and its new sign-in stays in its vault entry.
+                    if self.active().as_deref() != Some(account.as_str()) {
+                        return Ok(json!({"adopted": false}));
+                    }
                     let slot = self.paths.account_slot(&account);
                     let o = slot.oauth()?.ok_or_else(|| anyhow::anyhow!("no tokens"))?;
                     self.paths.main.set_oauth(Some(&o))?;
@@ -1845,6 +1871,10 @@ impl Daemon {
                     "name": a.name, "email": shown_email, "label": self.settings.label_for(&a.name, &a.email), "has_alias": has_alias,
                     "place": v.map(|v| json!(v.state.place)).unwrap_or(json!("unknown")),
                     "token": v.and_then(|v| v.state.token.as_ref()).map(|t| json!({"expires_at": t.expires_at, "refresh_expires_at": t.refresh_expires_at})),
+                    // Its sign-in ended (why), or must be renewed by this time (ms): the card offers
+                    // a new sign-in.
+                    "ended": v.and_then(|v| v.state.ended.clone()),
+                    "renew_by": v.and_then(|v| vault::renew_by(&v.state, now_ms(), self.settings.refresh_days_before)),
                     // Plan tier (e.g. default_claude_max_20x): the mini-app greys the 5 h row on Max 20x.
                     "tier": v.and_then(|v| v.state.token.as_ref()).and_then(|t| t.tier.clone()).or_else(|| self.tiers.get(&a.name).cloned()),
                     "subscription": v.and_then(|v| v.state.token.as_ref()).and_then(|t| t.subscription.clone()),
@@ -2499,5 +2529,130 @@ mod tests {
         d.mod_tick();
         assert!(!d.resume.contains_key("s1"));
         assert!(!d.sessions.contains_key("s1"));
+    }
+
+    /// What Claude Code (2.1.352) leaves once a sign-in's 30 days are over.
+    fn ended() -> Value {
+        json!({"expiresAt": 0, "loginEnded": "time_limit", "refreshTokenExpiresAt": 1_700_000_000_000_i64,
+            "subscriptionType": "max", "rateLimitTier": "default_claude_max_20x", "scopes": ["user:inference"],
+            "accountUuid": "u", "organizationUuid": "o"})
+    }
+
+    fn published(d: &Daemon, name: &str) -> Value {
+        d.publish();
+        let v = d.shared.lock().unwrap().clone();
+        v["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn a_resting_sign_in_that_ended_is_signed_out_and_never_picked() {
+        let (mut d, _t) = daemon("ended", false);
+        d.paths
+            .account_slot("pro")
+            .set_oauth(Some(&ended()))
+            .unwrap();
+        // Read like any resting account: Claude Code is not run (no refresh token, nothing to
+        // refresh), no quota is read, and the numbers kept from before are dropped.
+        d.read_account("pro");
+        let v = &d.accounts["pro"];
+        assert_eq!(v.state.place, Where::SignedOut);
+        assert_eq!(v.state.ended.as_deref(), Some("time_limit"));
+        assert!(v.usage.is_none());
+        let c = d.candidates(Duration::from_secs(3600));
+        assert!(c.iter().all(|c| !c.available));
+        // The active account at its wall finds nowhere to go.
+        d.settings.switch_on_limit = true;
+        d.after_active_read("perso");
+        assert_eq!(d.active().as_deref(), Some("perso"));
+        // A manual switch is refused, and says why.
+        let e = d.do_switch("pro", "manual", true).unwrap_err().to_string();
+        assert!(e.contains("sign-in ended"), "{e}");
+        let a = published(&d, "pro");
+        assert_eq!(a["place"], "signed_out");
+        assert_eq!(a["ended"], "time_limit");
+        assert_eq!(a["renew_by"], Value::Null);
+        assert_eq!(a["tier"], "default_claude_max_20x");
+    }
+
+    #[test]
+    fn when_the_active_sign_in_ended_the_automatic_switch_moves_claude_code_away() {
+        let (mut d, _t) = daemon("ended-active", false);
+        d.paths.main.set_oauth(Some(&ended())).unwrap();
+        d.read_account("perso");
+        assert_eq!(d.accounts["perso"].state.place, Where::SignedOut);
+        // Off: nothing moves, the card says it.
+        d.settings.auto_switch = false;
+        d.after_active_read("perso");
+        assert_eq!(d.active().as_deref(), Some("perso"));
+        d.settings.auto_switch = true;
+        d.after_active_read("perso");
+        assert_eq!(d.active().as_deref(), Some("pro"));
+        assert_eq!(
+            d.paths.main.oauth().unwrap().unwrap()["refreshToken"],
+            "RT-pro"
+        );
+        assert_eq!(
+            d.last_switch.as_ref().unwrap().reason,
+            "signed_out: time_limit"
+        );
+        // perso's entry keeps why its sign-in ended.
+        let st = vault::states(&d.paths, &d.list).unwrap();
+        assert_eq!(st[0].ended.as_deref(), Some("time_limit"));
+    }
+
+    #[test]
+    fn a_renewal_is_asked_three_days_ahead_and_lands_in_the_right_place() {
+        let (mut d, _t) = daemon("renew", false);
+        let soon = now_ms() + 2 * 86_400_000;
+        let mut o = oauth("RT-perso");
+        o["refreshTokenExpiresAt"] = json!(soon);
+        d.paths.main.set_oauth(Some(&o)).unwrap();
+        d.handle(Cmd::Restate);
+        assert_eq!(published(&d, "perso")["renew_by"], soon);
+        assert_eq!(published(&d, "pro")["renew_by"], Value::Null);
+        // A new sign-in of the active account lands in its (empty) vault entry; the service
+        // moves it into Claude Code's place and clears the entry.
+        let entry = d.paths.account_slot("perso");
+        entry.set_oauth(Some(&oauth("RT-perso-2"))).unwrap();
+        entry
+            .set_account(Some(&json!({"emailAddress": "perso@example.com"})))
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        d.handle(Cmd::AdoptLogin {
+            account: "perso".into(),
+            reply: tx,
+        });
+        assert_eq!(rx.recv().unwrap().unwrap()["adopted"], "perso");
+        assert_eq!(
+            d.paths.main.oauth().unwrap().unwrap()["refreshToken"],
+            "RT-perso-2"
+        );
+        assert!(entry.oauth().unwrap().is_none(), "one live copy");
+        d.handle(Cmd::Restate);
+        assert_eq!(published(&d, "perso")["renew_by"], Value::Null);
+        // A switch ran before the service moved a new sign-in: it stays with its account,
+        // and the account now in Claude Code's place keeps its own tokens.
+        d.do_switch("pro", "manual", true).unwrap();
+        entry.set_oauth(Some(&oauth("RT-perso-3"))).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        d.handle(Cmd::AdoptLogin {
+            account: "perso".into(),
+            reply: tx,
+        });
+        assert_eq!(rx.recv().unwrap().unwrap()["adopted"], false);
+        assert_eq!(
+            d.paths.main.oauth().unwrap().unwrap()["refreshToken"],
+            "RT-pro"
+        );
+        assert_eq!(
+            entry.oauth().unwrap().unwrap()["refreshToken"],
+            "RT-perso-3"
+        );
     }
 }

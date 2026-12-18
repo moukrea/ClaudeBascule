@@ -161,6 +161,9 @@ pub fn view(state: &Value) -> Value {
                 "label": a["label"],
                 "icon": settings["avatar_icons"][name],
                 "place": a["place"],
+                // Its Claude Code sign-in ended (why), or must be renewed by then (ms).
+                "ended": a["ended"],
+                "renew_by": a["renew_by"],
                 "tier": a["tier"],
                 "subscription": a["subscription"],
                 "in_rotation": a["in_rotation"],
@@ -217,10 +220,11 @@ mod tests {
                 {"name": "a", "email": "a@example.com", "label": "Personal", "place": "resting", "in_rotation": false,
                     "token": {"expires_at": 5, "refresh_expires_at": 6}, "usage": null, "usage_error": "usage: HTTP 429, retry after 0s"},
                 {"name": "b", "email": "b@example.com", "label": "Work", "has_alias": true, "place": "active", "in_rotation": true,
-                    "tier": "default_claude_max_20x", "subscription": "max",
+                    "tier": "default_claude_max_20x", "subscription": "max", "renew_by": 1234,
                     "usage": {"fetched_at": 9, "windows": [{"name": "seven_day", "percent": 71.0, "resets_at": "2026-12-08T07:00:00Z", "active": true, "severity": "warning"}],
                         "resets": {"grants": []}}, "usage_error": null, "exhausted": null},
                 {"name": "c", "email": "c@example.com", "label": "Lab", "place": "signed_out", "in_rotation": true,
+                    "token": {"expires_at": 0, "refresh_expires_at": 6}, "ended": "time_limit", "renew_by": null,
                     "usage": null, "usage_error": "signed out", "exhausted": {"windows": ["five_hour"], "until_ms": 77}},
             ],
             "sessions": [{"session": "s1", "cwd": "/home/someone/code", "interactive": true},
@@ -259,8 +263,10 @@ mod tests {
         assert_eq!(v["accounts"][0]["label"], "Work");
         assert_eq!(v["accounts"][0]["icon"], "briefcase");
         assert_eq!(v["accounts"][0]["windows"][0]["percent"], 71.0);
+        assert_eq!(v["accounts"][0]["renew_by"], 1234);
         assert_eq!(v["accounts"][1]["exhausted_until"], 77);
         assert_eq!(v["accounts"][1]["error"], Value::Null);
+        assert_eq!(v["accounts"][1]["ended"], "time_limit");
         assert_eq!(v["accounts"][2]["error"], "rate_limited");
         assert_eq!(v["resume"][0]["title"], "Fix it");
         assert_eq!(v["sessions"], 1);
