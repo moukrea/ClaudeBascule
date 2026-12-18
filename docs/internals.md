@@ -40,6 +40,42 @@ slot only `claude auth status` runs (`claude mcp list` would start the user's ow
 Claude Code refreshes the active account's token while its sessions run. Signing in runs `claude auth login --email <email>` in the
 account's vault directory.
 
+### A sign-in lasts 30 days
+
+Observed with Claude Code 2.1.352 (December 2026, four accounts):
+
+- `claudeAiOauth.refreshTokenExpiresAt` is the sign-in time plus exactly 30 days, and a refresh
+  keeps it (each refresh changes the refresh token, not that date). Only a new sign-in (`claude
+  auth login`) gives 30 more days.
+- Once that time passed, Claude Code (run there by a refresh in a vault entry) rewrote the block:
+  `accessToken` and `refreshToken` removed, `expiresAt: 0`, a new key `loginEnded: "time_limit"`;
+  `refreshTokenExpiresAt`, `subscriptionType`, `rateLimitTier`, `scopes`, `accountUuid` and
+  `organizationUuid` kept.
+
+A block with `loginEnded`, without a refresh token, or whose refresh expiry passed is no usable
+sign-in (`store::sign_in_ended`; the reason is `loginEnded`'s value, `time_limit` for an expiry
+Claude Code has not acted on yet, or `no_refresh_token`). Its account is signed out, with the
+reason in `AccountState::ended`, in the service's and the popup's views and in `bascule status`:
+
+- `vault::switch` refuses to move it into Claude Code's place (that would sign Claude Code out);
+  the automatic switch, the popup and the app never offer it. Claude Code is not run for it, its
+  quotas are not read, and the numbers read before are dropped.
+- When it sits in Claude Code's place (the active account), Claude Code is signed out. With the
+  automatic switch on, the service switches to another account (reason `signed_out: <reason>`);
+  the switch checks the ended block in to the account's vault entry, unless a new sign-in is
+  already there.
+- Its card says the sign-in ended and offers the sign-in.
+
+From `refresh_days_before` days before the refresh expiry (3 by default), the card says by when to
+sign in again (`renew_by` in the service's view) and offers the same sign-in. A sign-in runs in the
+account's vault entry and replaces what it holds; it counts only when the entry then holds a usable
+block with a new refresh token for that account's email (`login::verify`). The active account's
+entry holds no token (they are checked out), so it serves as the sign-in's own folder: once the
+sign-in is verified, the service writes its `claudeAiOauth` and `oauthAccount` into Claude Code's
+place and clears the entry (`Cmd::AdoptLogin`, one live copy), provided the account is still the
+active one; after a switch in between, the new sign-in simply rests in its vault entry. Running
+sessions take the new tokens at their next request, as after a switch.
+
 ## Quotas
 
 `GET https://api.anthropic.com/api/oauth/usage?cedar_ember=1` with the account's access token,
@@ -389,7 +425,8 @@ publishes those pages again under the new account (`crates/bascule-core/src/arti
 
 `claude_code` is the account's `claudeAiOauth` and `oauthAccount` (Claude Code's own place for the
 active account, its vault entry otherwise). An import puts it back when the account has no
-sign-in here and the refresh token has not expired; a sign-in already here is never replaced.
+usable sign-in here and the backup's has not ended; a usable sign-in already here is never
+replaced. A sign-in that ended is not exported.
 Each refresh returns a new refresh token (observed on 2026-11-21 with Claude Code 2.1.330: the
 fingerprint changed, the refresh expiry stayed), so a backup's sign-in works until the original
 is renewed, and two computers holding the same one end with one signed out at the first renewal.

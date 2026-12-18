@@ -145,8 +145,14 @@ pub fn export(
                 } else {
                     paths.account_slot(&a.name)
                 };
+                // A sign-in that ended holds nothing to restore.
+                let now_ms = now.timestamp_millis();
                 match (slot.oauth().ok().flatten(), slot.account().ok().flatten()) {
-                    (Some(oauth), Some(account)) => Some(CliPart { oauth, account }),
+                    (Some(oauth), Some(account))
+                        if crate::store::sign_in_ended(&oauth, now_ms).is_none() =>
+                    {
+                        Some(CliPart { oauth, account })
+                    }
                     _ => None,
                 }
             },
@@ -222,7 +228,12 @@ fn restore_cli(
         return Ok("none");
     };
     let slot = paths.account_slot(name);
-    if active || slot.oauth()?.is_some() {
+    // A sign-in that ended here is no sign-in: the backup's may take its place.
+    if active
+        || slot
+            .oauth()?
+            .is_some_and(|o| crate::store::sign_in_ended(&o, now_ms).is_none())
+    {
         return Ok("here");
     }
     let same_email = c
@@ -230,15 +241,13 @@ fn restore_cli(
         .get("emailAddress")
         .and_then(Value::as_str)
         .is_some_and(|m| m.eq_ignore_ascii_case(&e.email));
-    if !same_email || !c.oauth.get("refreshToken").is_some_and(Value::is_string) {
+    if !same_email {
         return Ok("none");
     }
-    if c.oauth
-        .get("refreshTokenExpiresAt")
-        .and_then(Value::as_i64)
-        .is_some_and(|t| t <= now_ms)
-    {
-        return Ok("expired");
+    match crate::store::sign_in_ended(&c.oauth, now_ms).as_deref() {
+        None => {}
+        Some("time_limit") => return Ok("expired"),
+        Some(_) => return Ok("none"),
     }
     crate::store::private_dir(&slot.dir)?;
     slot.set_oauth(Some(&c.oauth))?;
@@ -580,6 +589,32 @@ mod tests {
         let r = import(&p, &b).unwrap();
         assert_eq!(item(&r, "pro").cli, "expired");
         assert!(p.account_slot("pro").oauth().unwrap().is_none());
+    }
+
+    #[test]
+    fn an_ended_sign_in_is_not_exported_and_a_backup_may_replace_it() {
+        let t = Tmp::new("ended");
+        let p = paths(t.path());
+        setup(&p);
+        let saved = export(&p, &["pro".into()], chrono::Utc::now()).unwrap();
+        // Claude Code ended pro's sign-in after its 30 days (Claude Code 2.1.352).
+        let pro = p.account_slot("pro");
+        pro.set_oauth(Some(&json!({"expiresAt": 0, "loginEnded": "time_limit",
+            "refreshTokenExpiresAt": 1000, "subscriptionType": "max"})))
+            .unwrap();
+        let b = export(&p, &["pro".into()], chrono::Utc::now()).unwrap();
+        assert!(b.accounts[0].claude_code.is_none());
+        // A backup with a sign-in still valid takes the ended one's place.
+        let r = import(&p, &saved).unwrap();
+        assert_eq!(item(&r, "pro").cli, "restored");
+        assert_eq!(pro.oauth().unwrap().unwrap()["refreshToken"], "RT-pro");
+        // And a backup whose sign-in ended restores nothing.
+        let mut ended = saved;
+        ended.accounts[0].claude_code.as_mut().unwrap().oauth["loginEnded"] = json!("time_limit");
+        pro.set_oauth(None).unwrap();
+        let r = import(&p, &ended).unwrap();
+        assert_eq!(item(&r, "pro").cli, "expired");
+        assert!(pro.oauth().unwrap().is_none());
     }
 
     #[test]

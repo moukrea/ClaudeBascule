@@ -106,6 +106,8 @@ const fmtWhen = (when) => {
   return d.toLocaleString(lang, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 };
 const fmtDate = (iso) => new Date(iso).toLocaleDateString(lang, { day: "numeric", month: "long", year: "numeric" });
+// A deadline, in full: the weekday, the date and the hour.
+const fmtDeadline = (ms) => new Date(ms).toLocaleString(lang, { weekday: "long", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" });
 const acct = (id) => ((S && S.accounts) || []).find((a) => a.name === id);
 const lab = (id) => (id ? (acct(id) || {}).label || id : "");
 const sess = (id) => (((S && S.sessions) || []).find((s) => s.session === id) || {}).title || id;
@@ -129,6 +131,7 @@ function why(reason, manual) {
   if (r.startsWith("limit")) return tr("why_limit", { w: prettyWindows(r.replace(/^limit( \([^)]*\))?:/, "").trim()) });
   if (r.startsWith("wall:")) return tr("why_wall", { w: prettyWindows(r.slice(5).trim()) });
   if (r.startsWith("return")) return tr("why_return");
+  if (r.startsWith("signed_out")) return tr("why_signed_out");
   return r;
 }
 const rotationOf = (st) => (st.rotation && st.rotation.length ? st.rotation : S.accounts.map((a) => a.name));
@@ -502,7 +505,9 @@ function renderAccounts(root) {
     const find = (n) => wins.find((w) => w.name === n);
     const is20x = /max_20x/.test(a.tier || "");
     // Where each Claude is (Claude Code, claude.ai, Claude in Chrome) shows as icons, top right.
-    const badges = a.place === "signed_out" ? [el("span", { class: "badge", text: tr("signed_out") })] : [];
+    // A Claude Code sign-in lasts 30 days: one that ended (a.ended, Claude Code's reason) is
+    // signed out; one that ends within a few days (a.renew_by) is renewed from the card.
+    const badges = a.place === "signed_out" ? [el("span", { class: "badge" + (a.ended ? " warn" : ""), text: tr(a.ended ? "signin_ended" : "signed_out") })] : [];
     if (plan(a)) badges.push(el("span", { text: plan(a) }));
     if (a.exhausted && a.exhausted.until_ms > Date.now()) badges.push(el("span", { class: "badge warn", text: tr("until", { t: fmtWhen(a.exhausted.until_ms) }) }));
     if (!rot.includes(a.name)) badges.push(el("span", { text: tr("out_rot") }));
@@ -518,7 +523,7 @@ function renderAccounts(root) {
         { icon: "download", label: tr("export_account"), onClick: () => exportAccounts([a.name]) },
         webCan(a) ? { icon: "globe", label: tr("web_switch"), onClick: () => act(() => call("web.switch", { to: a.name }), tr("web_switch_sent")) } : null,
         cicCan(a) ? { icon: "puzzle", label: tr("cic_switch"), onClick: () => startCic(a) } : null,
-        { icon: "key", label: a.place === "signed_out" ? tr("sign_in") : tr("sign_in_again"), onClick: () => startLogin(a) },
+        { icon: "key", label: a.place === "signed_out" && !a.ended ? tr("sign_in") : tr("sign_in_again"), onClick: () => startLogin(a) },
         "sep",
         { icon: "rotate", label: inRot ? tr("from_rot") : tr("to_rot"), onClick: () => {
           let next = inRot ? rotationOf(S.settings).filter((n) => n !== a.name) : [...rotationOf(S.settings), a.name];
@@ -543,9 +548,13 @@ function renderAccounts(root) {
     const resetsBtn = rs ? el("button", { class: "resets" + (left ? " has" : ""), type: "button", onclick: () => openResets(a) }, icon("gift"), left ? trn("resets", left) : tr("resets_none")) : el("span", {});
     const action = active ? el("span", { class: "muted", text: trn("active", sessions) })
       : a.place === "resting" ? el("button", { class: "btn ink", type: "button", onclick: () => confirmSwitch(a) }, icon("swap"), tr("switch_here"))
-      : el("button", { class: "btn ink", type: "button", onclick: () => startLogin(a) }, icon("key"), tr("sign_in"));
+      : el("button", { class: "btn ink", type: "button", onclick: () => startLogin(a) }, icon("key"), tr(a.ended ? "sign_in_again" : "sign_in"));
     const err = a.usage_error && a.place !== "signed_out" ? el("div", { class: "err", text: usageError(a.usage_error, a.usage && a.usage.fetched_at), "data-tip": a.usage_error }) : null;
-    const card = el("article", { class: "card" + (active ? " active" : ""), style: `--hue:${hueOf(a.name)}` }, head, body, err, el("div", { class: "c-foot" }, resetsBtn, action));
+    const notice = a.ended ? el("div", { class: "notice" }, el("span", { text: tr(a.ended === "time_limit" ? "ended_time_limit" : "ended_other") }))
+      : a.renew_by && a.place !== "signed_out" ? el("div", { class: "notice" }, el("span", { text: tr("renew_before", { d: fmtDeadline(a.renew_by) }) }),
+        el("button", { class: "btn", type: "button", onclick: () => startLogin(a) }, icon("key"), tr("sign_in_again")))
+      : null;
+    const card = el("article", { class: "card" + (active ? " active" : ""), style: `--hue:${hueOf(a.name)}` }, head, body, notice, err, el("div", { class: "c-foot" }, resetsBtn, action));
     // The card hovered last is on top; the one left behind finishes shrinking underneath it.
     card.addEventListener("mouseenter", () => { card.style.zIndex = String(++cardZ); });
     cards.append(card);
@@ -578,7 +587,7 @@ function whereIcons(a) {
   const w = S.web || {};
   const items = [
     { mark: icon("terminal"), on: a.place === "active", can: a.place === "resting",
-      onTip: tr("where_cli_on"), offTip: a.place === "signed_out" ? tr("where_cli_signed_out") : tr("where_cli_off"),
+      onTip: tr("where_cli_on"), offTip: a.place === "signed_out" ? tr(a.ended ? "signin_ended" : "where_cli_signed_out") : tr("where_cli_off"),
       go: () => act(() => call("switch", { to: a.name, web: false, cic: false }), tr("switched", { a: a.label })) },
     webOn() && (webHas(a.name) || w.account === a.name) ? { mark: brandIcon("claude"), on: w.account === a.name, can: webCan(a),
       onTip: tr("where_web_on"), offTip: tr("where_web_off"),

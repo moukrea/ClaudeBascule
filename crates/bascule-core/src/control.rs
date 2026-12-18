@@ -839,6 +839,7 @@ fn login_start(ctx: &Arc<Ctx>, name: &str) -> Result<Value> {
         .with_context(|| format!("unknown account '{name}'"))?
         .clone();
     let l = Login::start(&ctx.paths, &account)?;
+    let before = l.before.clone();
     *ctx.login.lock().unwrap() = LoginState {
         account: Some(name.into()),
         status: "running".into(),
@@ -864,7 +865,7 @@ fn login_start(ctx: &Arc<Ctx>, name: &str) -> Result<Value> {
         };
         *ctx2.child.lock().unwrap() = None;
         let mut result = match finished {
-            Some(true) => login::verify(&ctx2.paths, &account).map(|_| "done".to_string()),
+            Some(true) => login::verify(&ctx2.paths, &account, &before).map(|_| "done".to_string()),
             _ => Err(anyhow::anyhow!("the sign-in did not finish")),
         };
         // Signing the active account in again: its new tokens go to the main slot.

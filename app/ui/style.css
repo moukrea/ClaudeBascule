@@ -199,6 +199,10 @@ main { flex: 1; overflow: auto; }
 .resets.has { background: var(--go-soft); color: var(--go); }
 .resets svg { width: 15px; height: 15px; }
 .err { font-size: 12.5px; color: var(--caution); margin-top: -12px; }
+/* A sign-in that ended or must be renewed: what to do, and the button that does it. */
+.notice { display: grid; justify-items: start; gap: 10px; margin-top: -12px; font-size: 12.5px; line-height: 1.45; color: var(--caution); }
+.notice .btn { height: 32px; padding: 0 14px; font-size: 13px; }
+.notice .btn svg { width: 14px; height: 14px; }
 
 /* Lists (sessions, log) */
 .stack { display: grid; gap: 10px; }

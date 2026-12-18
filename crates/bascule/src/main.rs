@@ -233,6 +233,15 @@ fn windows(u: &Usage) -> String {
     parts.join(" · ")
 }
 
+/// Why an account is signed out when its Claude Code sign-in ended (`store::sign_in_ended`).
+fn ended_note(name: &str, why: &str) -> String {
+    let what = match why {
+        "time_limit" => "a Claude Code sign-in lasts 30 days".to_string(),
+        other => other.to_string(),
+    };
+    format!("sign-in ended ({what}): bascule login {name}")
+}
+
 fn run_daemon(
     paths: Paths,
     list: AccountList,
@@ -259,9 +268,10 @@ fn run() -> Result<()> {
                         Where::Resting => "resting",
                         Where::SignedOut => "signed out",
                     };
-                    let detail = match (&v.usage, &v.usage_error) {
-                        (Some(u), _) => windows(u),
-                        (None, Some(e)) => e.clone(),
+                    let detail = match (&v.usage, &v.usage_error, &v.state.ended) {
+                        (_, _, Some(why)) => ended_note(&v.state.name, why),
+                        (Some(u), _, _) => windows(u),
+                        (None, Some(e), _) => e.clone(),
                         _ => String::new(),
                     };
                     println!(
@@ -277,14 +287,28 @@ fn run() -> Result<()> {
                 }
                 for s in states {
                     let t = s.token.as_ref();
-                    println!(
-                        "{:<8} {:<10} {:<24} token until {}  refresh until {}",
-                        s.name,
-                        format!("{:?}", s.place).to_lowercase(),
-                        s.email,
-                        when(t.and_then(|t| t.expires_at)),
-                        when(t.and_then(|t| t.refresh_expires_at))
-                    );
+                    let place = match s.place {
+                        Where::Active => "active",
+                        Where::Resting => "resting",
+                        Where::SignedOut => "signed out",
+                    };
+                    match &s.ended {
+                        Some(why) => println!(
+                            "{:<8} {:<10} {:<24} {}",
+                            s.name,
+                            place,
+                            s.email,
+                            ended_note(&s.name, why)
+                        ),
+                        None => println!(
+                            "{:<8} {:<10} {:<24} token until {}  refresh until {}",
+                            s.name,
+                            place,
+                            s.email,
+                            when(t.and_then(|t| t.expires_at)),
+                            when(t.and_then(|t| t.refresh_expires_at))
+                        ),
+                    }
                 }
             }
         }
@@ -425,7 +449,7 @@ fn run() -> Result<()> {
                 }
                 std::thread::sleep(Duration::from_millis(150));
             }
-            login::verify(&paths, &account)?;
+            login::verify(&paths, &account, &l.before)?;
             observe::log(&paths, "login", json!({"name": account.name}));
             println!("{} signed in.", account.name);
         }

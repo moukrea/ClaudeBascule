@@ -30,7 +30,8 @@ pub struct Settings {
     pub min_switch_gap_seconds: u64,
     /// Re-read the quotas of resting accounts this often.
     pub reread_resting_minutes: u64,
-    /// Refresh a resting login this many days before its refresh token expires.
+    /// Ask for a new sign-in this many days before an account's Claude Code sign-in ends (its
+    /// refresh expiry: a sign-in lasts 30 days and a refresh does not extend it).
     pub refresh_days_before: u64,
     /// `headroom` (most room on the window concerned) or `order` (the `rotation` order).
     pub next_account_rule: String,
