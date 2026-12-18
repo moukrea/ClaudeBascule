@@ -49,6 +49,9 @@
   note the Claude Code version with any new observation in `docs/internals.md`.
 - Session detection and resume go through the Claude Code mod (`mod/`, `claude_mod.rs`): it reports
   a limit and submits the resume message with the mods API (`$.prompt.submit`, only while the
-  session is idle, once per request). Never simulate keystrokes. The mod never reads credentials
+  session is idle, once per request). The only Claude Code menu it answers is the usage-limit menu
+  Claude Code opens by itself right after a limit Claude Bascule takes on (a `command.run` hook
+  answering `/rate-limit-options` in its place); a dialog that is open waits for the person, and
+  the resume goes once it is closed. Never simulate keystrokes. The mod never reads credentials
   and no token passes through it. Its tests run with `claude plugin test` in `mod/bascule`.
 - PR titles follow Conventional Commits; every merge on `main` is released (CONTRIBUTING.md).

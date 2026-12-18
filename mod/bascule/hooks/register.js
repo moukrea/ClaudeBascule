@@ -7,6 +7,12 @@
 //   any limit report: it switches accounts, or marks the account exhausted.
 // - Resumes the session when the service asks: the resume message is submitted as the user's own,
 //   only while the session is idle, and once per request.
+// - Keeps Claude Code's usage-limit menu out of the way when the service takes the session on:
+//   after a limit, Claude Code may run /rate-limit-options by itself, and a menu then holds the
+//   session until someone answers it. When the service switched accounts (or will resume the
+//   session when an account comes back), the mod answers that command in its place, with the
+//   service's message. A menu that is open anyway (opened by hand, or before the service answered)
+//   is never answered for the person: the resume waits for it to close, then goes.
 //
 // It never reads credentials: the service and `bascule` own them, and no token passes here.
 import { BASCULE, STATE, VERSION } from './where.js'
@@ -15,12 +21,34 @@ import { BASCULE, STATE, VERSION } from './where.js'
 const RESTART_MS = 10000
 /** A report that takes longer than this is dropped. */
 const REPORT_MS = 15000
+/** The command Claude Code runs by itself after a usage limit to open its menu. */
+const LIMIT_MENU = 'rate-limit-options'
+/** How long the usage-limit menu waits for the service's answer to the limit before it opens. */
+const MENU_WAIT_MS = 10000
+/** A submit still pending after this is held behind a dialog: the service is told. */
+const SLOW_SUBMIT_MS = 3000
+/** How long the session stays idle after a dialog closed before a held resume goes. */
+const RELEASE_MS = 1500
+/** A submit Claude Code refused is tried again this many times, this far apart. */
+const SUBMIT_TRIES = 3
+const RETRY_MS = 10000
 
 /** The session as the service shows it; set at session.start. */
 let me = null
-/** The main loop's current turn, whether its limit was already reported, and the check under way. */
-let turn = { id: null, limited: false, check: null }
-/** Resume requests already submitted, by id: never twice. */
+/**
+ * The main loop's current turn: whether its limit was reported, the check under way, the service's
+ * answer to it, and whether Claude Code's usage-limit menu was already met after it.
+ */
+let turn = newTurn(null)
+/** Main-loop turns started: a turn after a resume was held means the session went on by itself. */
+let turns = 0
+/** Claude Code's usage-limit menu is open (its command runs). */
+let menuOpen = false
+/** The resume request being sent or waiting for the session to be idle: `{ id, text, turns }`. */
+let current = null
+/** Whether `current` waits for the session to be idle (a dialog or the limit menu is open). */
+let held = false
+/** Resume requests already taken, by id: never sent twice. */
 const submitted = new Set()
 /** Reports go one at a time, in the order of the events. */
 let reports = Promise.resolve(null)
@@ -41,6 +69,8 @@ export function register(on) {
       me.waiting_for = e.waitingFor ?? null
       report($, { kind: 'state', status: e.status, waiting_for: me.waiting_for, at_ms: at })
     }
+    // The dialog a held resume waited for is closed.
+    if (e.status === 'idle' && held) void release($)
     return result
   })
 
@@ -58,26 +88,64 @@ export function register(on) {
   })
 
   on('turn.start', ($, e, next) => {
-    if (e.agentId === undefined) turn = { id: e.turnId, limited: false, check: null }
+    if (e.agentId === undefined) {
+      turn = newTurn(e.turnId)
+      turns += 1
+    }
     return next(e)
   })
 
-  // Where settings hooks run, Claude Code says why the turn stopped.
+  // Where settings hooks run, Claude Code says why the turn stopped. The check starts at once, so
+  // that the usage-limit menu Claude Code may open next finds it under way.
   on('classic.StopFailure', async ($, e, next) => {
+    const check = e.error === 'rate_limit' ? limitHit($, 'stop_failure', false) : null
     const result = await next(e)
-    if (e.error === 'rate_limit') await limitHit($, 'stop_failure', false)
+    await check
     return result
   })
 
   // Everywhere else (an organization's built-in guard skips settings hooks in a person's mods): a
   // main-loop turn that ended in an error while a usage window is full stopped on that limit.
   on('turn.complete', async ($, e, next) => {
+    const limit = e.agentId === undefined && e.reason === 'error' && !e.isAborted
+    const check = limit ? limitHit($, 'turn_error', true) : null
     const result = await next(e)
-    if (e.agentId === undefined && e.reason === 'error' && !e.isAborted) {
-      await limitHit($, 'turn_error', true)
-    }
+    await check
     return result
   })
+
+  // Claude Code opens its usage-limit menu by running /rate-limit-options itself, as if typed,
+  // right after the turn a limit stopped (with "Continue automatically at usage limit" off, or
+  // when the limit resets more than a day later). The menu holds the session (`waiting`, `dialog
+  // open`) and every prompt submitted until someone answers it. The first such run after a limit
+  // the service takes on is answered here instead, with the service's message: no menu opens and
+  // the session stays idle for the resume. Any other run opens the menu as usual.
+  on('command.run', async ($, e, next) => {
+    if (e.command !== LIMIT_MENU) return next(e)
+    const t = turn
+    if (!t.menu && t.check && e.origin && e.origin.kind === 'composer') {
+      t.menu = true
+      await within($, t.check, MENU_WAIT_MS)
+      const text = t.limited && t.answer && t.answer.menu
+      if (typeof text === 'string' && text) return { text, isTextDisplayOnly: true }
+    }
+    menuOpen = true
+    try {
+      return await next(e)
+    } finally {
+      menuOpen = false
+      if (held) void release($)
+    }
+  })
+}
+
+function newTurn(id) {
+  return { id, limited: false, check: null, answer: null, menu: false }
+}
+
+/** Wait for `promise`, at most `ms`. */
+function within($, promise, ms) {
+  return Promise.race([Promise.resolve(promise).catch(() => null), $.clock.sleep(ms)])
 }
 
 /** Register the session and start the link for its life. */
@@ -144,18 +212,102 @@ async function order($, line) {
   if (!c) return
   // The service does not know the session (it started again): introduce it again.
   if (c.type === 'hello') return report($, hello())
+  // The service forgot a request (dismissed in the app): a held one is not sent.
+  if (c.type === 'cancel') {
+    if (current && current.id === c.id) {
+      current = null
+      held = false
+    }
+    return
+  }
   if (c.type !== 'resume' || typeof c.text !== 'string' || !c.text.trim() || !c.id) return
   if (submitted.has(c.id)) return answer($, c.id, 'duplicate', null)
-  const info = await $.session.info()
-  const state = info.state || { status: 'idle' }
+  submitted.add(c.id)
+  const req = { id: c.id, text: c.text, turns, releasing: false }
+  const state = await stateNow($)
+  // Claude Code's usage-limit menu, or another dialog between turns, holds the session: never
+  // answer it for the person. The request waits, and goes once the session is idle again.
+  if (menuOpen || (state.status === 'waiting' && state.waitingFor === 'dialog open')) {
+    current = req
+    held = true
+    return answer($, c.id, 'needs_you', menuOpen ? 'limit_menu' : state.waitingFor)
+  }
   // The session went on by itself: nothing to send.
   if (state.status === 'busy') return answer($, c.id, 'busy', null)
-  // A prompt waits on the person (a permission, a dialog): never answer it for them.
+  // A prompt waits on the person inside a turn (a permission, a question): theirs to answer.
   if (state.status === 'waiting') return answer($, c.id, 'needs_you', state.waitingFor || null)
-  submitted.add(c.id)
-  const r = await $.prompt.submit({ text: c.text, asUser: true })
-  if (r && typeof r.drop === 'string') return answer($, c.id, 'refused', r.drop)
-  return answer($, c.id, 'sent', null)
+  current = req
+  held = false
+  // Its outcome is reported before the next command is read, unless Claude Code holds it.
+  await within($, send($, req), SLOW_SUBMIT_MS + 1000)
+}
+
+async function stateNow($) {
+  const info = await $.session.info()
+  return (info && info.state) || { status: 'idle' }
+}
+
+/**
+ * A held request, once the dialog closed: send it if the session is still idle a moment later and
+ * did not go on by itself (a menu choice that continues, a prompt the person typed).
+ */
+async function release($) {
+  const req = current
+  if (!req || !held || menuOpen || req.releasing) return
+  req.releasing = true
+  try {
+    await $.clock.sleep(RELEASE_MS)
+    if (current !== req || !held || menuOpen) return
+    if (turns !== req.turns) {
+      current = null
+      held = false
+      return answer($, req.id, 'busy', null)
+    }
+    // Still behind a dialog: the next idle tries again.
+    if ((await stateNow($)).status !== 'idle' || current !== req || !held || menuOpen) return
+    held = false
+  } finally {
+    req.releasing = false
+  }
+  return send($, req)
+}
+
+/**
+ * Submit the resume message as the user's own. A refusal is tried again a few times while the
+ * session stays idle; a submit Claude Code keeps pending (a dialog opened meanwhile) is reported,
+ * and its outcome too once it lands.
+ */
+async function send($, req) {
+  for (let i = 1; ; i++) {
+    let settled = false
+    const pending = $.prompt.submit({ text: req.text, asUser: true }).then(
+      (r) => ((settled = true), r),
+      (err) => ((settled = true), { drop: String((err && err.message) || err || 'error') }),
+    )
+    await within($, pending, SLOW_SUBMIT_MS)
+    if (!settled) answer($, req.id, 'needs_you', menuOpen ? 'limit_menu' : 'dialog open')
+    const r = await pending
+    if (!(r && typeof r.drop === 'string')) {
+      if (current === req) current = null
+      return answer($, req.id, 'sent', null)
+    }
+    if (current !== req) return
+    if (i >= SUBMIT_TRIES) {
+      current = null
+      return answer($, req.id, 'refused', r.drop)
+    }
+    await $.clock.sleep(RETRY_MS)
+    if (current !== req) return
+    const state = await stateNow($)
+    if (turns !== req.turns || state.status === 'busy') {
+      current = null
+      return answer($, req.id, 'busy', null)
+    }
+    if (menuOpen || state.status === 'waiting') {
+      held = true
+      return answer($, req.id, 'needs_you', menuOpen ? 'limit_menu' : state.waitingFor || null)
+    }
+  }
 }
 
 function answer($, id, outcome, note) {
@@ -187,6 +339,7 @@ async function limitCheck($, t, how, needFull) {
     resets_at_ms: full && full.resetsAt ? Date.parse(full.resetsAt) || null : null,
     at_ms: at,
   })
+  t.answer = r
   if (r && typeof r.message === 'string' && r.message) $.ui.toast(r.message)
 }
 

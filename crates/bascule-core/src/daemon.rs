@@ -346,6 +346,22 @@ fn tr(lang: &str, key: &str) -> String {
             "la sessione non è ripartita",
             "a sessão não retomou",
         ],
+        "limit_menu_hint" => [
+            "Claude Code's own choices: /rate-limit-options.",
+            "Les choix de Claude Code : /rate-limit-options.",
+            "Die Optionen von Claude Code: /rate-limit-options.",
+            "Las opciones de Claude Code: /rate-limit-options.",
+            "Le opzioni di Claude Code: /rate-limit-options.",
+            "As opções do Claude Code: /rate-limit-options.",
+        ],
+        "limit_menu_open" => [
+            "Claude Code's usage-limit menu is open: once it is closed, the message goes by itself",
+            "le menu de limite d'usage de Claude Code est ouvert : dès qu'il est fermé, le message part tout seul",
+            "das Nutzungslimit-Menü von Claude Code ist offen: sobald es geschlossen ist, geht die Nachricht von selbst",
+            "el menú de límite de uso de Claude Code está abierto: en cuanto se cierre, el mensaje se envía solo",
+            "il menu del limite di utilizzo di Claude Code è aperto: appena viene chiuso, il messaggio parte da solo",
+            "o menu de limite de utilização do Claude Code está aberto: assim que for fechado, a mensagem segue sozinha",
+        ],
         _ => [key; 6],
     };
     let i = crate::config::LANGUAGES
@@ -1070,8 +1086,15 @@ impl Daemon {
     /// session goes on.
     fn limit_message(&self, answer: &Value) -> Option<String> {
         let lang = self.lang();
-        if answer["switched"] == true {
-            let to = answer["to"].as_str().unwrap_or_default();
+        // A straggler of the account Claude Bascule just left: the session is on the new one.
+        let to = if answer["switched"] == true {
+            answer["to"].as_str()
+        } else if answer["reason"] == "already_switched" {
+            answer["active"].as_str()
+        } else {
+            None
+        };
+        if let Some(to) = to {
             let next = if self.settings.auto_send && !self.observe_only {
                 "limit_resume_auto"
             } else {
@@ -1163,7 +1186,20 @@ impl Daemon {
                 e.state = EntryState::Waiting;
             }
         }
-        answer["message"] = json!(self.limit_message(&answer));
+        let message = self.limit_message(&answer);
+        // Claude Bascule takes the session on (it switched, or resumes it when an account comes
+        // back): the mod answers Claude Code's usage-limit menu with this text instead of letting
+        // the menu hold the session (docs/internals.md, "The usage-limit menu").
+        let takes_on = s.interactive
+            && self.resume.contains_key(&s.session)
+            && (answer["switched"] == true
+                || answer["reason"] == "already_switched"
+                || answer["reason"] == "none_available");
+        answer["menu"] = match (&message, takes_on) {
+            (Some(m), true) => json!(format!("{m} {}", tr(&self.lang(), "limit_menu_hint"))),
+            _ => Value::Null,
+        };
+        answer["message"] = json!(message);
         answer
     }
 
@@ -1213,6 +1249,7 @@ impl Daemon {
         let session = a["session"].as_str().unwrap_or_default().to_string();
         let now = now_ms();
         let note = a["note"].as_str().map(str::to_string);
+        let lang = self.lang();
         let Some(e) = self.resume.get_mut(&session) else {
             return;
         };
@@ -1220,12 +1257,26 @@ impl Daemon {
             return;
         }
         match a["outcome"].as_str().unwrap_or_default() {
-            "sent" => e.updated_ms = now,
+            // Submitted, possibly after a dialog held it (`needs_you` before): the next turn
+            // confirms it within `confirm_seconds`.
+            "sent" => {
+                if e.state == EntryState::NeedsYou {
+                    e.state = EntryState::Sent;
+                    e.note = None;
+                }
+                e.updated_ms = now;
+            }
             "busy" => {
                 e.state = EntryState::Resumed;
                 e.updated_ms = now;
             }
+            // The mod holds the request while a dialog is open and sends it once the session is
+            // idle again (`limit_menu`: Claude Code's usage-limit menu).
             "needs_you" => {
+                let note = match note.as_deref() {
+                    Some("limit_menu") => Some(tr(&lang, "limit_menu_open")),
+                    _ => note,
+                };
                 e.state = EntryState::NeedsYou;
                 e.note = note.clone();
                 e.updated_ms = now;
@@ -1337,6 +1388,10 @@ impl Daemon {
         let Some(s) = self.sessions.get(k) else {
             e.state = EntryState::Failed;
             e.note = Some(tr(&self.lang(), "not_connected"));
+            self.event(
+                "resume.failed",
+                json!({"session": k, "why": "not connected"}),
+            );
             return e;
         };
         if s.busy_at_ms.unwrap_or(0) > e.blocked_at_ms {
@@ -1501,7 +1556,16 @@ impl Daemon {
             }
             Cmd::Dismiss { sessions, reply } => {
                 for s in &sessions {
-                    self.resume.remove(s);
+                    // A request the mod may still hold (behind a dialog) is withdrawn.
+                    let Some(e) = self.resume.remove(s) else {
+                        continue;
+                    };
+                    if let Some(id) = e.request.filter(|_| e.state != EntryState::Resumed) {
+                        let mut hub = self.mods.lock().unwrap();
+                        let q = hub.queue.entry(s.clone()).or_default();
+                        q.retain(|c| c["type"] != "resume");
+                        q.push_back(json!({"type": "cancel", "id": id}));
+                    }
                 }
                 let _ = reply.send(Ok(json!({"ok": true})));
             }
@@ -2360,6 +2424,11 @@ mod tests {
             r["message"].as_str().unwrap().contains("pro@example.com"),
             "{r}"
         );
+        // Claude Bascule takes the session on: the mod answers Claude Code's usage-limit menu
+        // with the message, and says where Claude Code's own choices are.
+        let menu = r["menu"].as_str().unwrap();
+        assert!(menu.starts_with(r["message"].as_str().unwrap()), "{r}");
+        assert!(menu.ends_with("/rate-limit-options."), "{r}");
         assert_eq!(d.active().as_deref(), Some("pro"));
         assert_eq!(d.exhausted["perso"].windows, vec!["five_hour".to_string()]);
         // The same limit reported twice changes nothing, as does a second report of the same stop
@@ -2406,6 +2475,8 @@ mod tests {
         let r = limit(&mut d, "s1", now_ms());
         assert_eq!(r["reason"], "none_available", "{r}");
         assert!(r["message"].as_str().is_some());
+        // Resumed when an account comes back: the menu does not hold the session meanwhile.
+        assert!(r["menu"].as_str().is_some(), "{r}");
         assert_eq!(d.active().as_deref(), Some("perso"));
         d.process_resume();
         assert_eq!(state(&d, "s1"), EntryState::Waiting);
@@ -2508,16 +2579,25 @@ mod tests {
         hello(&d, "s1", true);
         d.mod_tick();
         let at = now_ms();
-        limit(&mut d, "p1", at);
+        let r = limit(&mut d, "p1", at);
         // A headless run (claude -p) is not resumed; its limit still counts for the account.
         assert!(!d.resume.contains_key("p1"));
         assert_eq!(d.active().as_deref(), Some("pro"));
+        assert_eq!(r["menu"], Value::Null, "{r}");
         // A limit from a session the mod never introduced: handled, nothing to resume.
-        limit(&mut d, "unknown", at + 1);
+        let r = limit(&mut d, "unknown", at + 1);
         assert!(!d.resume.contains_key("unknown"));
-        // s1 stopped later, as a straggler of the old account: listed, no second switch.
-        limit(&mut d, "s1", at + 2);
+        assert_eq!(r["menu"], Value::Null, "{r}");
+        // s1 stopped later, as a straggler of the old account: listed, no second switch, and
+        // told where Claude Bascule went.
+        let r = limit(&mut d, "s1", at + 2);
         assert!(d.resume.contains_key("s1"));
+        assert_eq!(r["reason"], "already_switched", "{r}");
+        assert!(
+            r["message"].as_str().unwrap().contains("pro@example.com"),
+            "{r}"
+        );
+        assert!(r["menu"].as_str().is_some(), "{r}");
         // Its link goes silent: it leaves the list.
         d.mods
             .lock()
@@ -2654,5 +2734,118 @@ mod tests {
             entry.oauth().unwrap().unwrap()["refreshToken"],
             "RT-perso-3"
         );
+    }
+
+    #[test]
+    fn with_automatic_switching_off_claude_codes_menu_stays() {
+        let (mut d, _t) = daemon("auto-off", true);
+        d.settings.switch_on_limit = false;
+        hello(&d, "s1", true);
+        d.mod_tick();
+        let r = limit(&mut d, "s1", now_ms());
+        assert_eq!(r["reason"], "auto_off", "{r}");
+        assert_eq!(r["menu"], Value::Null, "{r}");
+    }
+
+    #[test]
+    fn a_resume_held_behind_the_limit_menu_is_shown_then_confirmed() {
+        let (mut d, _t) = daemon("menu", true);
+        hello(&d, "s1", true);
+        d.mod_tick();
+        let at = now_ms();
+        limit(&mut d, "s1", at);
+        d.process_resume();
+        d.process_resume();
+        let cmd = d.mods.lock().unwrap().next("s1", now_ms()).unwrap();
+        // Claude Code's usage-limit menu holds the session: the mod waits and says so.
+        d.mods.lock().unwrap().report(
+            &json!({"kind": "resume", "session": "s1", "id": cmd["id"], "outcome": "needs_you", "note": "limit_menu"}),
+            now_ms(),
+        );
+        d.mod_tick();
+        assert_eq!(state(&d, "s1"), EntryState::NeedsYou);
+        let note = d.resume["s1"].note.clone().unwrap();
+        assert_eq!(note, tr(&d.lang(), "limit_menu_open"));
+        let journal = d
+            .events
+            .iter()
+            .rev()
+            .find(|e| e["kind"] == "resume.needs_you");
+        assert_eq!(journal.unwrap()["data"]["dialog"], json!(note));
+        // Nothing times out while it waits on the person.
+        d.resume.get_mut("s1").unwrap().updated_ms = 0;
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::NeedsYou);
+        // The menu closed: the mod sent it, and the next turn confirms it.
+        d.mods.lock().unwrap().report(
+            &json!({"kind": "resume", "session": "s1", "id": cmd["id"], "outcome": "sent"}),
+            now_ms(),
+        );
+        d.mod_tick();
+        assert_eq!(state(&d, "s1"), EntryState::Sent);
+        assert_eq!(d.resume["s1"].note, None);
+        d.mods.lock().unwrap().report(
+            &json!({"kind": "state", "session": "s1", "status": "busy", "at_ms": at + 5}),
+            now_ms(),
+        );
+        d.mod_tick();
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Resumed);
+    }
+
+    #[test]
+    fn a_sent_resume_that_never_starts_is_reported() {
+        let (mut d, _t) = daemon("confirm", true);
+        hello(&d, "s1", true);
+        d.mod_tick();
+        limit(&mut d, "s1", now_ms());
+        d.process_resume();
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Sent);
+        d.resume.get_mut("s1").unwrap().updated_ms = now_ms() - 60_000;
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Failed);
+        assert!(d.events.iter().any(|e| e["kind"] == "resume.failed"));
+    }
+
+    #[test]
+    fn dismissing_a_held_resume_withdraws_it_from_the_mod() {
+        let (mut d, _t) = daemon("dismiss", true);
+        hello(&d, "s1", true);
+        d.mod_tick();
+        limit(&mut d, "s1", now_ms());
+        d.process_resume();
+        d.process_resume();
+        let cmd = d.mods.lock().unwrap().next("s1", now_ms()).unwrap();
+        d.mods.lock().unwrap().report(
+            &json!({"kind": "resume", "session": "s1", "id": cmd["id"], "outcome": "needs_you", "note": "limit_menu"}),
+            now_ms(),
+        );
+        d.mod_tick();
+        let (tx, rx) = std::sync::mpsc::channel();
+        d.handle(Cmd::Dismiss {
+            sessions: vec!["s1".into()],
+            reply: tx,
+        });
+        rx.recv().unwrap().unwrap();
+        assert!(!d.resume.contains_key("s1"));
+        let cancel = d.mods.lock().unwrap().next("s1", now_ms()).unwrap();
+        assert_eq!(cancel, json!({"type": "cancel", "id": cmd["id"]}));
+        assert_eq!(d.mods.lock().unwrap().next("s1", now_ms()), None);
+    }
+
+    #[test]
+    fn a_session_gone_before_its_resume_is_in_the_journal() {
+        let (mut d, _t) = daemon("not-connected", true);
+        hello(&d, "s1", true);
+        d.mod_tick();
+        limit(&mut d, "s1", now_ms());
+        d.process_resume();
+        // The session's link stops just before the request goes.
+        d.sessions.remove("s1");
+        d.process_resume();
+        assert_eq!(state(&d, "s1"), EntryState::Failed);
+        let failed = d.events.iter().rev().find(|e| e["kind"] == "resume.failed");
+        assert_eq!(failed.unwrap()["data"]["why"], "not connected");
     }
 }
