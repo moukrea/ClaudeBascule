@@ -482,6 +482,46 @@ computer, and keeps the claude.ai session on the computer that made it (claude.a
 session copied into another browser). An import adds missing accounts, keeps the rotation membership and only fills
 what an existing account lacks (sign-in, session, display name, icon).
 
+## Updates
+
+The service looks for a new release on GitHub every hour (`check_updates`), and the window when
+it opens. Every release carries `install.sh`, `install.ps1`, the archives and `SHA256SUMS`. The
+installer checks the archive against `SHA256SUMS` and stops before it replaces anything when they
+differ; it then replaces the programs, restarts the service and, unless
+`CLAUDE_BASCULE_NO_LAUNCH` is set, opens the window again.
+
+**The « Update » button** runs the latest release's installer (`irm … | iex`, `curl … | sh`).
+
+**Automatic updates** (`auto_update`, on by default; off when `check_updates` is off). The service
+installs a newer release on its own when:
+
+- it runs from where the installer puts it (the Programs row of the table under
+  [Folders](#folders)); a build run from a source tree never updates itself;
+- no update is under way, and that version did not fail in the last day;
+- nothing an update would cut short is under way: a switch (until `collect_seconds` + 60 s after
+  it, its quota re-reads and the artifacts published again), a session to resume (any entry not
+  yet resumed or failed, including one waiting for the person to send it, as the list lives in the
+  service's memory), a Claude in Chrome move, a sign-in, or the Claude Code mod's install.
+
+It downloads that exact version's installer and `SHA256SUMS` (`releases/download/v<version>/`),
+runs the installer only when its checksum is listed, and runs it with
+`CLAUDE_BASCULE_VERSION=<version>`, so that the archive installed is the one checked. The installer
+runs on its own: a systemd unit of its own on Linux (the service's unit stops all its processes
+when it restarts), a process group of its own on macOS (launchd stops the service's group), and a
+process group of its own, out of the window's job, on Windows. When the window is closed, it stays
+closed (`CLAUDE_BASCULE_NO_LAUNCH=1`); when it is open, it shows the update being installed and
+opens again on the new version.
+
+**What the service says.** `update.json` (state folder) records the update under way: the version
+it starts from, the one it installs, when, and who started it (the button records it too, so that
+the service does not start its own meanwhile). The installer's output goes to `update.log`, and on
+Linux and macOS its exit code to `update.exit` (Windows: the service waits for it). The service the
+installer starts journals `update.installed` when it runs a newer version than the one recorded;
+the app then shows « updated to <version> » once. An installer that stops with an error, cannot be
+downloaded or does not match its checksum, or a service still on the old version 10 minutes later,
+is journaled as `update.failed` with the reason. The service does not install that version again
+on its own for a day; a newer release goes at once.
+
 ## For other programs
 
 `bascule usage --json` prints each account's windows as the service last read them, numbers only:

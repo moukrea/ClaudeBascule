@@ -50,84 +50,24 @@ fn open_folder(path: String) -> Result<(), String> {
     platform::open_folder(std::path::Path::new(&path)).map_err(|e| format!("{e:#}"))
 }
 
-/// Install the latest release over this one: the platform's install command, detached, which
-/// replaces the binaries, restarts the service and opens the app again.
+/// Install the latest release over this one: the platform's install command, on its own
+/// (`bascule_core::update::spawn_detached`), which replaces the binaries, restarts the service and
+/// opens the app again. `version`: the one offered, recorded so that the service does not start
+/// its own update meanwhile and the next one says it installed.
 #[tauri::command]
-fn apply_update() -> Result<(), String> {
-    let (program, args) = bascule_core::update::install_command();
-    // Linux: the window often runs in its own systemd unit, whose processes all stop with it; the
-    // installer closes the window, so it runs in a unit of its own (with the session's display,
-    // to open the new window).
-    #[cfg(target_os = "linux")]
-    {
-        let mut cmd = std::process::Command::new("systemd-run");
-        cmd.args(["--user", "--collect", "--quiet", "--unit"])
-            .arg(format!("claude-bascule-update-{}", std::process::id()));
-        for k in [
-            "DISPLAY",
-            "WAYLAND_DISPLAY",
-            "XDG_RUNTIME_DIR",
-            "DBUS_SESSION_BUS_ADDRESS",
-            "XDG_CURRENT_DESKTOP",
-            "XDG_SESSION_TYPE",
-            "PATH",
-            "HOME",
-        ] {
-            if let Ok(v) = std::env::var(k) {
-                cmd.arg(format!("--setenv={k}={v}"));
-            }
-        }
-        cmd.arg("--setenv=CLAUDE_BASCULE_RELAUNCH=1")
-            .arg(&program)
-            .args(&args);
-        if platform::detach(&mut cmd)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {
-            return Ok(());
-        }
+fn apply_update(version: Option<String>) -> Result<(), String> {
+    use bascule_core::update;
+    let paths = Paths::from_env();
+    if let Some(v) = version.as_deref().filter(|v| !v.is_empty()) {
+        let _ = update::begin(&paths, v, false);
     }
-    // The installer's output goes to update.log (state folder), for when an update does not finish.
-    let log = Paths::from_env().state.join("update.log");
-    let spawn = |extra_flags: u32| {
-        let mut cmd = std::process::Command::new(&program);
-        cmd.args(&args)
-            .env("CLAUDE_BASCULE_RELAUNCH", "1")
-            .stdin(std::process::Stdio::null());
-        match std::fs::File::create(&log) {
-            Ok(f) => {
-                if let Ok(f2) = f.try_clone() {
-                    cmd.stdout(f2);
-                }
-                cmd.stderr(f);
-            }
-            Err(_) => {
-                cmd.stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-            }
-        }
-        // Windows: PowerShell needs a console (a hidden one); a detached process gets none and
-        // PowerShell then runs nothing. Its own process group, out of the window's job if allowed,
-        // so closing the window does not stop it.
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | extra_flags);
-        }
-        #[cfg(not(windows))]
-        let _ = extra_flags;
-        cmd.spawn()
-    };
-    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    spawn(if cfg!(windows) {
-        CREATE_BREAKAWAY_FROM_JOB
-    } else {
-        0
-    })
-    .or_else(|_| spawn(0))
+    let (program, args) = update::install_command();
+    update::spawn_detached(
+        &program,
+        &args,
+        &[("CLAUDE_BASCULE_RELAUNCH", "1".into())],
+        &update::log_file(&paths),
+    )
     .map(|_| ())
     .map_err(|e| e.to_string())
 }
