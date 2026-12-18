@@ -128,6 +128,53 @@ impl Slot {
                 .map(str::to_string)
         })
     }
+
+    /// Record in `approvedAccountMoves` that a session started on any of `logins` (`login_key`)
+    /// may go on with any other, both ways: Claude Code's own "Continue, and don't ask again"
+    /// answer (docs/internals.md). Writes only when an entry is missing; other entries and keys
+    /// are kept. Returns how many entries were added.
+    pub fn approve_moves(&self, logins: &[String]) -> Result<usize> {
+        let Some(mut map) = read_object(&self.conf)? else {
+            return Ok(0);
+        };
+        let moves = map
+            .entry("approvedAccountMoves")
+            .or_insert_with(|| Value::Object(Map::new()));
+        // A shape this version does not know: leave it to Claude Code.
+        let Some(moves) = moves.as_object_mut() else {
+            return Ok(0);
+        };
+        let mut added = 0;
+        for from in logins {
+            for to in logins {
+                let key = format!("{from}>{to}");
+                if from != to && moves.get(&key) != Some(&Value::Bool(true)) {
+                    moves.insert(key, Value::Bool(true));
+                    added += 1;
+                }
+            }
+        }
+        if added > 0 {
+            atomic_write(&self.conf, &Value::Object(map))?;
+        }
+        Ok(added)
+    }
+}
+
+/// Claude Code's name for a sign-in in `approvedAccountMoves`:
+/// `login:<accountUuid>:<organizationUuid>`, from an `oauthAccount` object.
+pub fn login_key(account: &Value) -> Option<String> {
+    let s = |k: &str| {
+        account
+            .get(k)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty() && !v.contains([':', '>']))
+    };
+    Some(format!(
+        "login:{}:{}",
+        s("accountUuid")?,
+        s("organizationUuid")?
+    ))
 }
 
 /// A token's fingerprint: the first 10 hex digits of its SHA-256.

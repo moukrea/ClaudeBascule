@@ -6,7 +6,7 @@
 
 use crate::config::{Account, AccountList};
 use crate::paths::Paths;
-use crate::store::{fp, private_dir, sign_in_ended, Slot, TokenInfo};
+use crate::store::{fp, login_key, private_dir, sign_in_ended, Slot, TokenInfo};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::Value;
@@ -75,6 +75,50 @@ pub fn states(paths: &Paths, list: &AccountList) -> Result<Vec<AccountState>> {
         });
     }
     Ok(out)
+}
+
+/// Let a session go on when Claude Bascule moves Claude Code to another of the user's accounts.
+///
+/// Claude Code (seen in 2.1.341 to 2.1.352, behind a server flag since December 2026) holds a
+/// session whose sign-in changed since it started: "This session belongs to another account",
+/// with nothing sent until someone answers. Its "Continue, and don't ask again" answer is kept in
+/// `approvedAccountMoves`; this writes that answer for every pair of the listed accounts, both
+/// ways, so a switch never stops a session. Only accounts in the list count, with the account
+/// object Claude Code wrote for them (in its place for the active one, in the vault for the
+/// others). Returns how many entries were added.
+pub fn approve_moves(paths: &Paths, list: &AccountList) -> Result<usize> {
+    let mut logins: Vec<String> = vec![];
+    let mut add = |acct: Option<Value>| {
+        if let Some(k) = acct.as_ref().and_then(login_key) {
+            if !logins.contains(&k) {
+                logins.push(k);
+            }
+        }
+    };
+    let main = paths.main.account()?;
+    let main_listed = main
+        .as_ref()
+        .and_then(|a| a.get("emailAddress"))
+        .and_then(Value::as_str)
+        .is_some_and(|e| list.by_email(e).is_some());
+    if main_listed {
+        add(main);
+    }
+    for a in &list.accounts {
+        let acct = paths.account_slot(&a.name).account().ok().flatten();
+        let same = acct
+            .as_ref()
+            .and_then(|v| v.get("emailAddress"))
+            .and_then(Value::as_str)
+            .is_some_and(|e| e.eq_ignore_ascii_case(&a.email));
+        if same {
+            add(acct);
+        }
+    }
+    if logins.len() < 2 {
+        return Ok(0);
+    }
+    paths.main.approve_moves(&logins)
 }
 
 /// Remove a vault copy of the live tokens (left by an interrupted switch): one live copy.
@@ -357,6 +401,49 @@ mod tests {
         )
         .unwrap();
         (p, list, root)
+    }
+
+    #[test]
+    fn moves_between_listed_accounts_are_approved_both_ways() {
+        let (p, list, root) = setup("moves");
+        let ida = json!({"emailAddress": "a@x.io", "accountUuid": "ua", "organizationUuid": "oa"});
+        atomic_write(
+            &p.main.conf,
+            &json!({"oauthAccount": ida, "approvedAccountMoves": {"login:x:y>login:z:w": true}, "other": 1}),
+        )
+        .unwrap();
+        let idb = json!({"emailAddress": "b@x.io", "accountUuid": "ub", "organizationUuid": "ob"});
+        p.account_slot("b").set_account(Some(&idb)).unwrap();
+        // Not in the list: never approved.
+        let c = p.account_slot("c");
+        atomic_write(
+            &c.conf,
+            &json!({"oauthAccount": {"emailAddress": "c@x.io", "accountUuid": "uc", "organizationUuid": "oc"}}),
+        )
+        .unwrap();
+        assert_eq!(approve_moves(&p, &list).unwrap(), 2);
+        let conf: Value = serde_json::from_slice(&std::fs::read(&p.main.conf).unwrap()).unwrap();
+        let moves = conf["approvedAccountMoves"].as_object().unwrap();
+        assert_eq!(moves.len(), 3);
+        assert_eq!(moves["login:ua:oa>login:ub:ob"], true);
+        assert_eq!(moves["login:ub:ob>login:ua:oa"], true);
+        assert_eq!(moves["login:x:y>login:z:w"], true);
+        assert_eq!(conf["other"], 1);
+        // Nothing missing: nothing written.
+        assert_eq!(approve_moves(&p, &list).unwrap(), 0);
+        // After a switch the vault keeps a's object: still the same two entries.
+        switch(&p, &list, "b").unwrap();
+        assert_eq!(approve_moves(&p, &list).unwrap(), 0);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn accounts_without_ids_approve_nothing() {
+        let (p, list, root) = setup("moves1");
+        assert_eq!(approve_moves(&p, &list).unwrap(), 0);
+        let conf: Value = serde_json::from_slice(&std::fs::read(&p.main.conf).unwrap()).unwrap();
+        assert!(conf.get("approvedAccountMoves").is_none());
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]

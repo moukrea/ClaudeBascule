@@ -156,6 +156,10 @@ pub struct Daemon {
     exhausted: ExhaustedMap,
     last_switch: Option<SwitchInfo>,
     rechecks: Vec<(Instant, String)>,
+    /// When `approve_moves` last ran (`vault::approve_moves`).
+    moves_at: Option<Instant>,
+    /// The last error of `approve_moves`, logged once.
+    moves_error: Option<String>,
     /// The sessions the Claude Code mod registered, as of the last `mod_tick`.
     sessions: BTreeMap<String, Session>,
     seen: HashMap<String, String>,
@@ -434,6 +438,8 @@ impl Daemon {
             exhausted: ExhaustedMap::new(),
             last_switch: None,
             rechecks: vec![],
+            moves_at: None,
+            moves_error: None,
             sessions: BTreeMap::new(),
             seen: HashMap::new(),
             handled_limits: HashMap::new(),
@@ -939,6 +945,8 @@ impl Daemon {
 
     fn do_switch(&mut self, to: &str, reason: &str, manual: bool) -> anyhow::Result<Value> {
         let from = self.active();
+        // Before the sign-in changes: no session is held by "belongs to another account".
+        self.approve_moves(true);
         match vault::switch(&self.paths, &self.list, to) {
             Ok(report) => {
                 let now = now_ms();
@@ -2444,6 +2452,39 @@ impl Daemon {
         let _ = crate::store::atomic_write(&self.paths.snapshot_file(), &v);
     }
 
+    /// Keep Claude Code's "Continue, and don't ask again" answer written for every pair of the
+    /// listed accounts (`vault::approve_moves`): at once when `now`, else once a minute, since a
+    /// session that rewrites `.claude.json` from an older copy, a new account or a new sign-in
+    /// can each leave one missing.
+    fn approve_moves(&mut self, now: bool) {
+        if !self.settings.continue_sessions || self.observe_only {
+            return;
+        }
+        if !now
+            && self
+                .moves_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        self.moves_at = Some(Instant::now());
+        match vault::approve_moves(&self.paths, &self.list) {
+            Ok(added) => {
+                self.moves_error = None;
+                if added > 0 {
+                    self.event("moves.approved", json!({"added": added}));
+                }
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                if self.moves_error.as_deref() != Some(e.as_str()) {
+                    self.event("error", json!({"where": "approve_moves", "error": e}));
+                    self.moves_error = Some(e);
+                }
+            }
+        }
+    }
+
     fn reload_settings(&mut self) {
         let m = std::fs::metadata(self.paths.settings_file())
             .and_then(|m| m.modified())
@@ -2604,6 +2645,7 @@ impl Daemon {
                 self.handle(cmd);
             }
             self.renew_drive();
+            self.approve_moves(false);
             self.read_due(false);
             self.mod_tick();
             let now = now_ms();
@@ -2629,6 +2671,8 @@ impl Daemon {
                 if let Ok(true) = vault::recheck_account(&self.paths, &self.list, &n) {
                     self.event("switch.account_rewritten", json!({"to": n}));
                 }
+                // A session that rewrote `.claude.json` from an older copy may have dropped them.
+                self.approve_moves(true);
             }
             self.publish();
             self.wait();
