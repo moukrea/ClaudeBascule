@@ -1962,14 +1962,20 @@ impl Daemon {
             self.a11y_tick();
             let notes: Vec<(String, Value)> = self.web.lock().unwrap().notes.drain(..).collect();
             for (kind, data) in notes {
-                // claude.ai newly signed in with an account: what Claude in Chrome waited for is
-                // done, it may follow at once.
+                // claude.ai newly signed in with an account: the sign-in a Claude in Chrome move
+                // waited for is done, it may follow at once. Not when the move itself put claude.ai
+                // on it (that would start a failed move again at once).
                 if kind == "web.account" {
                     self.web_tried = None;
-                    if let Some(a) = data["account"].as_str() {
+                    let by_move = data["cic_move"].as_bool().unwrap_or(false);
+                    if let Some(a) = data["account"].as_str().filter(|_| !by_move) {
                         self.sign_in_asked.remove(a);
                         let mut hub = self.web.lock().unwrap();
-                        if let Some(p) = hub.cic_pending.as_mut().filter(|p| p.to == a) {
+                        if let Some(p) = hub
+                            .cic_pending
+                            .as_mut()
+                            .filter(|p| p.to == a && p.cause == Some(crate::cic::Cause::SignIn))
+                        {
                             p.solved(now_ms());
                         }
                     }

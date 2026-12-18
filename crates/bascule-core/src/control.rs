@@ -644,8 +644,12 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                         },
                     )?;
                     if hub.account.as_deref() != Some(name.as_str()) {
-                        hub.notes
-                            .push_back(("web.account".into(), json!({"account": name})));
+                        // During a Claude in Chrome move, claude.ai changes account for the move.
+                        let cic_move = hub.cic_flow.as_ref().is_some_and(crate::web::moving);
+                        hub.notes.push_back((
+                            "web.account".into(),
+                            json!({"account": name, "cic_move": cic_move}),
+                        ));
                     }
                     hub.account = Some(name.clone());
                     hub.account_checked = email_given;
