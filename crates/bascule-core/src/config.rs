@@ -83,6 +83,10 @@ pub struct Settings {
     /// After a switch, publish the open sessions' artifacts again under the new account, from
     /// their files on disk (`artifacts.rs`). Off by default.
     pub republish_artifacts: bool,
+    /// Answer Claude Code's "This session belongs to another account" for the listed accounts:
+    /// sessions go on with the account Claude Bascule switched to (`vault::approve_moves`). On by
+    /// default.
+    pub continue_sessions: bool,
 }
 
 /// The languages Claude Bascule ships.
@@ -123,6 +127,7 @@ impl Default for Settings {
             cic_follow: true,
             browser: String::new(),
             republish_artifacts: false,
+            continue_sessions: true,
         }
     }
 }

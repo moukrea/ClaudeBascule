@@ -39,8 +39,9 @@
 - **Never touch the real `~/.claude` (or the macOS keychain) during tests.** Use isolated folders
   through `BASCULE_CLAUDE_DIR`, `BASCULE_STATE`, `BASCULE_VAULT`, `BASCULE_CONFIG`. Record the
   fingerprint of the real credentials before and after any manual test and report a change.
-- Only `claudeAiOauth` (credentials) and `oauthAccount` (`.claude.json`) are ever written; every
-  other key is preserved. Writes are atomic, private, and never through a symlink.
+- Only `claudeAiOauth` (credentials), `oauthAccount` and `approvedAccountMoves` (`.claude.json`;
+  the latter only adds entries between listed accounts, `vault::approve_moves`) are ever written;
+  every other key is preserved. Writes are atomic, private, and never through a symlink.
 - The Claude Code mod (`mod/`) is installed, updated and removed through Claude Code's own CLI
   (`claude plugin marketplace add`, `claude plugin install --scope user`, `claude plugin
   uninstall`): never edit Claude Code's settings or plugin files by hand. Install tests use a

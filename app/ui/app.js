@@ -1235,7 +1235,7 @@ function openSettings(startTab = "switch", focusKeys = []) {
     return el("div", { class: "slider" }, r, out);
   };
   const panes = {
-    switch: () => [tg("auto_switch"), tg("anticipate", { disabled: !d.auto_switch }), tg("switch_on_limit", { disabled: !d.auto_switch }), tg("anticipate_model_windows", { disabled: !d.auto_switch || !d.anticipate }), tg("republish_artifacts")],
+    switch: () => [tg("auto_switch"), tg("anticipate", { disabled: !d.auto_switch }), tg("switch_on_limit", { disabled: !d.auto_switch }), tg("anticipate_model_windows", { disabled: !d.auto_switch || !d.anticipate }), tg("republish_artifacts"), tg("continue_sessions")],
     thresholds: () => [row("threshold_percent", slider(() => d.threshold_percent, (v) => { d.threshold_percent = v; })),
       row("per_window", toggle({ checked: perWindow, onChange: (v) => {
         perWindow = v;

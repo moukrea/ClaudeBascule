@@ -76,6 +76,10 @@ those three days, with the claude.ai session it keeps for that account, and puts
 it was. The card says what it waits for when it cannot yet; if claude.ai itself needs you to sign
 in to that account, you are asked once.
 
+Claude Code holds a session whose account changed since it started, until you say whether it
+goes on with the new one, which then receives its history. Claude Bascule answers yes for your
+listed accounts, so a switch never stops a session: **Settings → Switching** turns this off.
+
 ## Resume sessions after a limit: the Claude Code mod
 
 Claude Bascule works on its own: it reads every account's quotas from Anthropic (the account in

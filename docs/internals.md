@@ -166,6 +166,27 @@ when the numbers shown were read.
 - **Next account**: the one with the most headroom on the windows that matter (or a fixed order).
   An exhausted account comes back after its reset time plus a margin.
 
+### Sessions keep going on the new account
+
+Claude Code (2.1.341 to 2.1.352, turned on by a server flag in December 2026) records which
+sign-in started each session. When the sign-in changed since, the next message is not sent: "This
+session belongs to another account, so nothing was sent", and a dialog asks what to do (exit,
+change login, copy the session to the new account, continue, or "Continue, and don't ask again for
+<from> → <to>"). Continuing sends the session's history to the new account; the dialog says an
+organization's admins may be able to read it.
+
+The "don't ask again" answer is kept in the global config (`~/.claude.json`, or `.claude.json` in
+`CLAUDE_CONFIG_DIR`): `approvedAccountMoves`, one key per move, `true` as its value, each side
+written `login:<accountUuid>:<organizationUuid>` as in `oauthAccount`, joined by `>`:
+`login:<uuid>:<org>>login:<uuid>:<org>`. A running session reads it at its next message.
+
+With **Continue sessions on the new account** on (`continue_sessions`, the default), Claude
+Bascule writes that key for every pair of the listed accounts, both ways
+(`vault::approve_moves`): before each switch, a few seconds after it, and once a minute (a session
+that rewrites the file from an older copy, a new account or a new sign-in can each leave one
+missing). Only accounts in the list count, with the `oauthAccount` Claude Code wrote for them;
+nothing else in the file changes. A dialog that was already open stays for the person to answer.
+
 ## The Claude Code mod
 
 Claude Bascule sees the Claude Code sessions through its own mod for Claude Code (`mod/`, a

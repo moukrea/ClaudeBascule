@@ -406,6 +406,12 @@ fn run() -> Result<()> {
                 println!("Switched {from} → {name}.");
                 return Ok(());
             }
+            if Settings::load(&paths.settings_file())
+                .unwrap_or_default()
+                .continue_sessions
+            {
+                vault::approve_moves(&paths, &list)?;
+            }
             let report = vault::switch(&paths, &list, &name)?;
             observe::log(&paths, "switch", json!({"manual": true, "report": report}));
             std::thread::sleep(Duration::from_secs(3));
