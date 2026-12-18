@@ -80,6 +80,11 @@ fn service() -> anyhow::Result<()> {
 }
 
 fn main() {
+    // Started by Claude Code as `$BROWSER <address>` during a sign-in renewal the service runs:
+    // hand the address over (login::take_url) and open nothing.
+    if bascule_core::login::take_url() {
+        return;
+    }
     if std::env::args().any(|a| a == "--service") {
         if let Err(e) = service() {
             eprintln!("claude-bascule: {e:#}");

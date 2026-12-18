@@ -1,6 +1,8 @@
 //! Signing an account in through the tool : `claude auth login`
 //! in the account's own `CLAUDE_CONFIG_DIR` (docs/internals.md). Claude Code opens the browser
-//! itself; when the page shows a code instead, it is passed on stdin.
+//! itself; when the page shows a code instead, it is passed on stdin. A renewal Claude Bascule
+//! drives (`renew.rs`) has Claude Code hand its sign-in page's address over instead of opening it
+//! (`Handover`).
 
 use crate::config::Account;
 use crate::paths::Paths;
@@ -9,6 +11,51 @@ use anyhow::{bail, Context, Result};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{channel, Receiver};
+
+/// The environment variable that names the file where Claude Bascule's program, started by Claude
+/// Code as `$BROWSER <address>`, writes that address instead of opening it.
+pub const URL_TO: &str = "BASCULE_LOGIN_URL_TO";
+
+/// The account a sign-in runs for, in this process (one at a time: a sign-in by hand or a renewal).
+static BUSY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The account whose sign-in is running, if any.
+pub fn busy() -> Option<String> {
+    BUSY.lock().unwrap().clone()
+}
+
+/// Claude Code 2.1.352 opens its sign-in page with `$BROWSER <address>` (the program is started
+/// directly with the address as its only argument), else with the system's opener. With
+/// `$BROWSER` set to `program` and `URL_TO` to `file`, nothing opens: Claude Bascule's program
+/// writes the address to `file` (`take_url`).
+#[derive(Clone, Debug)]
+pub struct Handover {
+    pub program: std::path::PathBuf,
+    pub file: std::path::PathBuf,
+}
+
+/// The sign-in page's address when Claude Code started this program as `$BROWSER <address>`: a
+/// single argument, an https address (Windows may quote it).
+pub fn url_from_args(args: &[String]) -> Option<String> {
+    let [url] = args else { return None };
+    let url = url.trim().trim_matches('"');
+    (url.starts_with("https://") && !url.contains(char::is_whitespace)).then(|| url.to_string())
+}
+
+/// Called first by each of Claude Bascule's programs: when Claude Code started it to open its
+/// sign-in page during a renewal (`URL_TO` set, the address as the only argument), the address is
+/// written to that file (private) and nothing else runs. Returns whether it did so.
+pub fn take_url() -> bool {
+    let Some(to) = std::env::var_os(URL_TO) else {
+        return false;
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(url) = url_from_args(&args) else {
+        return false;
+    };
+    let _ = crate::store::atomic_write_text(std::path::Path::new(&to), &url, 0o600);
+    true
+}
 
 pub struct Login {
     pub child: Child,
@@ -20,12 +67,45 @@ pub struct Login {
     pub before: String,
 }
 
+impl Drop for Login {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        *BUSY.lock().unwrap() = None;
+    }
+}
+
 impl Login {
     /// Sign the account in again, in its vault entry: a new sign-in replaces what the entry holds
     /// (a sign-in that ended, or one that soon ends, docs/internals.md). The active account's
     /// entry holds no token (checked out): the new sign-in lands there, and the service then moves
     /// it into Claude Code's place (`daemon::Cmd::AdoptLogin`).
     pub fn start(paths: &Paths, account: &Account) -> Result<Self> {
+        Self::start_with(paths, account, None)
+    }
+
+    /// `start`, with Claude Code's sign-in page handed over rather than opened when `handover`
+    /// is given. One sign-in at a time (`busy`).
+    pub fn start_with(
+        paths: &Paths,
+        account: &Account,
+        handover: Option<&Handover>,
+    ) -> Result<Self> {
+        {
+            let mut busy = BUSY.lock().unwrap();
+            if let Some(other) = busy.as_deref() {
+                bail!("a sign-in is already running ({other})");
+            }
+            *busy = Some(account.name.clone());
+        }
+        let r = Self::spawn(paths, account, handover);
+        if r.is_err() {
+            *BUSY.lock().unwrap() = None;
+        }
+        r
+    }
+
+    fn spawn(paths: &Paths, account: &Account, handover: Option<&Handover>) -> Result<Self> {
         let slot = paths.account_slot(&account.name);
         private_dir(&paths.vault)?;
         private_dir(&slot.dir)?;
@@ -33,16 +113,19 @@ impl Login {
             .oauth()?
             .map(|o| TokenInfo::of(&o).refresh)
             .unwrap_or_else(|| "-".into());
-        let mut child = crate::platform::claude()
-            .args(["auth", "login", "--email", &account.email])
+        let mut cmd = crate::platform::claude();
+        cmd.args(["auth", "login", "--email", &account.email])
             .env("CLAUDE_CONFIG_DIR", &slot.dir)
             .env("DISABLE_AUTOUPDATER", "1")
             .current_dir(&slot.dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("run claude auth login")?;
+            .stderr(Stdio::piped());
+        if let Some(h) = handover {
+            let _ = std::fs::remove_file(&h.file);
+            cmd.env("BROWSER", &h.program).env(URL_TO, &h.file);
+        }
+        let mut child = cmd.spawn().context("run claude auth login")?;
         let (tx, rx) = channel();
         for pipe in [
             child
@@ -119,6 +202,20 @@ mod tests {
     use crate::config::AccountList;
     use crate::store::Slot;
     use serde_json::json;
+
+    #[test]
+    fn the_sign_in_address_is_taken_from_what_claude_code_hands_over() {
+        let one = |a: &str| url_from_args(&[a.to_string()]);
+        let url = "https://claude.com/cai/oauth/authorize?code=true&client_id=x&state=y";
+        assert_eq!(one(url).as_deref(), Some(url));
+        // Windows may quote it.
+        assert_eq!(one(&format!("\"{url}\"")).as_deref(), Some(url));
+        assert_eq!(one("http://localhost:1/callback"), None);
+        assert_eq!(one("--service"), None);
+        assert_eq!(one("https://a b"), None);
+        assert_eq!(url_from_args(&[]), None);
+        assert_eq!(url_from_args(&[url.into(), url.into()]), None);
+    }
 
     #[test]
     fn a_sign_in_counts_only_when_it_leaves_a_new_usable_one() {

@@ -175,6 +175,11 @@ pub struct WebHub {
     /// shown in the window, nothing is asked.
     pub cic_pending: Option<crate::cic::Pending>,
     pub cic_hold: Option<String>,
+    /// A Claude Code sign-in renewal running or just ended (`renew.rs`), the renewals owed (by
+    /// account), and why each one does not run now (`renew::Decision::Hold`).
+    pub renew_flow: Option<crate::renew::Flow>,
+    pub renew_pending: std::collections::BTreeMap<String, crate::cic::Pending>,
+    pub renew_hold: std::collections::BTreeMap<String, String>,
 }
 
 /// Moving Claude in Chrome to `to`: claude.ai carries `to`'s session while the user signs the

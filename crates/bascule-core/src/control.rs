@@ -1,7 +1,7 @@
 //! The daemon's local socket for the mini-app and the CLI: `<state>/bascule.sock` (0600).
 //! One JSON object per line: `{id, method, params}` → `{id, ok, result|error}`.
 //! Methods: state, switch, reread, limit.report, resume.add, resume.send, resume.dismiss, settings.get,
-//! settings.set, login.start, login.code, login.cancel, accounts.add, accounts.remove,
+//! settings.set, renew.start, login.start, login.code, login.cancel, accounts.add, accounts.remove,
 //! accounts.export, accounts.import; the browser's (`BROWSER_METHODS`) and its popup's
 //! (`POPUP_METHODS`); the Claude Code mod's mod.* (its sessions' reports and polls; install,
 //! remove, status).
@@ -340,6 +340,20 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             log(&ctx.paths, "settings.set", serde_json::to_value(&s)?);
             Ok(serde_json::to_value(s)?)
         }
+        // Sign an account in again on the user's request: unattended when a way is there
+        // ({"mode": "auto"}), else by hand ({"mode": "manual"}: the app runs login.start).
+        "renew.start" => {
+            let account = p
+                .get("account")
+                .and_then(Value::as_str)
+                .context("renew.start needs 'account'")?
+                .to_string();
+            ask(
+                ctx,
+                |reply| Cmd::Renew { account, reply },
+                Duration::from_secs(10),
+            )
+        }
         "login.start" => login_start(
             ctx,
             p.get("account")
@@ -646,8 +660,10 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                         },
                     )?;
                     if hub.account.as_deref() != Some(name.as_str()) {
-                        // During a Claude in Chrome move, claude.ai changes account for the move.
-                        let cic_move = hub.cic_flow.as_ref().is_some_and(crate::web::moving);
+                        // During a Claude in Chrome move or a sign-in renewal, claude.ai changes
+                        // account for it.
+                        let cic_move = hub.cic_flow.as_ref().is_some_and(crate::web::moving)
+                            || hub.renew_flow.as_ref().is_some_and(crate::renew::running);
                         hub.notes.push_back((
                             "web.account".into(),
                             json!({"account": name, "cic_move": cic_move}),

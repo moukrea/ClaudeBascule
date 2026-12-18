@@ -6,6 +6,8 @@
 #   python3 -I - bus            -> {"chrome": bool}: a browser is on the bus (its application only,
 #                                  never its tree)
 #   python3 -I - resign <email> [login-seconds] -> {"stage": ...} lines, then {"ok": bool, "error": str|null}
+#   python3 -I - authorize <email> -> {"ok": bool, "error": str|null}: Claude Code's consent page (a
+#                                  sign-in renewal, opened by Claude Bascule) approved for <email>
 # The same steps as a11y_flow.rs (Windows, macOS). Tests point the pages at fixtures with
 # BASCULE_A11Y_OPTIONS and BASCULE_A11Y_CLAUDE, and keep to their browser with BASCULE_A11Y_PIDS
 # and BASCULE_BROWSER_ARGS.
@@ -19,6 +21,7 @@ except Exception as e:  # no GLib bindings for Python on this system
 
 CIC = "fcoeoabgfenejglbffodgkkbkcdhcgfn"
 CIC_CLIENT = "dae2cad8-15c5-43d2-9046-fcaecc135fa4"
+CC_CLIENT = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"  # Claude Code's (claude auth login, 2.1.352)
 LOGOUT = {"Abmelden", "Cerrar sesión", "Esci", "Keluar", "Log out", "Sair", "Se déconnecter", "लॉग आउट करें", "ログアウト", "로그아웃"}
 SIGNIN = {"Accedi", "Anmelden", "Fazer login", "Iniciar sesión", "Log in", "Masuk", "Se connecter", "लॉग इन करें", "ログイン", "로그인"}
 APPROVE = {"Autoriser", "Authorize", "Allow", "Autorisieren", "Zulassen", "Autorizar", "Permitir", "Autorizza", "Consenti", "Izinkan", "許可", "허용", "अनुमति दें"}
@@ -169,6 +172,11 @@ def is_options(u):
 def is_consent(u):
     # Claude in Chrome's sign-in page on claude.ai (its client id is in the address).
     return u.startswith(CLAUDE + "/oauth/authorize") and (CIC_CLIENT in u or "client_id" not in u)
+
+
+def is_code_consent(u):
+    # Claude Code's consent page on claude.ai, for a sign-in renewal.
+    return u.startswith(CLAUDE + "/oauth/authorize") and CC_CLIENT in u
 
 
 def scan(doc, labels, email=None, roles=BUTTONS):
@@ -393,6 +401,48 @@ def approve(email, login_secs):
     return "claude.ai's consent was not accepted"
 
 
+def authorize(email):
+    # The same steps as Flow::authorize (a11y_flow.rs): Authorize only on a page that names the
+    # account; claude.ai's sign-in page there means the saved session expired (nobody waited for).
+    email = email.lower()
+    if not wait(browsers, 15):
+        return "Chrome is not on the desktop's accessibility bus"
+    wake()
+    start, wrong_since = time.time(), None
+    while True:
+        now = time.time()
+        if now - start >= 40:
+            return "Claude Code's sign-in page did not open"
+        docs = documents()
+        consent = [d for d, u in docs if is_code_consent(u)]
+        if consent:
+            button, named = scan(consent[0], APPROVE, email)
+            if button and named:
+                break
+            if button:
+                wrong_since = wrong_since or now
+                if now - wrong_since > 10:
+                    return "claude.ai is not signed in with %s in this browser" % email
+        elif any(is_login(u) and ("oauth" in u or now - start > 8) for d, u in docs):
+            return "claude.ai is signed out in this browser: %s's saved session has expired" % email
+        time.sleep(0.5)
+    time.sleep(1.0)
+    for _ in range(6):
+        b, named = None, False
+        for doc in page(is_code_consent):
+            b, named = scan(doc, APPROVE, email)
+            if b:
+                break
+        if not b:
+            return None
+        if not named:
+            return "claude.ai is not signed in with %s in this browser" % email
+        press(b)
+        if wait(lambda: not find(is_code_consent, APPROVE), 5):
+            return None
+    return "claude.ai's consent was not accepted"
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "probe"
     try:
@@ -402,6 +452,9 @@ if __name__ == "__main__":
             print(json.dumps({"chrome": bool(browsers())}))
         elif cmd == "resign":
             err = resign(sys.argv[2], float(sys.argv[3]) if len(sys.argv) > 3 else 600)
+            print(json.dumps({"ok": err is None, "error": err}))
+        elif cmd == "authorize":
+            err = authorize(sys.argv[2])
             print(json.dumps({"ok": err is None, "error": err}))
     except Exception as e:
         print(json.dumps({"chrome": False, "content": False, "ok": False, "error": "accessibility: %s" % e}))

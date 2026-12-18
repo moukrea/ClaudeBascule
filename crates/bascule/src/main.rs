@@ -141,6 +141,11 @@ enum ModCmd {
 }
 
 fn main() {
+    // Started by Claude Code as `$BROWSER <address>` during a sign-in renewal: hand the address
+    // over (login::take_url) and open nothing.
+    if bascule_core::login::take_url() {
+        return;
+    }
     // Started by a browser as its native messaging host: `bascule chrome-extension://<id>/ ...`.
     if std::env::args()
         .nth(1)

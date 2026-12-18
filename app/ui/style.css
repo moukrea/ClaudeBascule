@@ -203,6 +203,8 @@ main { flex: 1; overflow: auto; }
 .notice { display: grid; justify-items: start; gap: 10px; margin-top: -12px; font-size: 12.5px; line-height: 1.45; color: var(--caution); }
 .notice .btn { height: 32px; padding: 0 14px; font-size: 13px; }
 .notice .btn svg { width: 14px; height: 14px; }
+.notice .renew-state { display: inline-flex; align-items: center; gap: 8px; color: var(--ink-2); }
+.notice .renew-state .spinner { width: 12px; height: 12px; border-width: 2px; }
 
 /* Lists (sessions, log) */
 .stack { display: grid; gap: 10px; }

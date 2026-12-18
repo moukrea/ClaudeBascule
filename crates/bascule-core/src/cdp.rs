@@ -14,6 +14,8 @@ use tungstenite::{Message, WebSocket};
 
 pub const CIC_ID: &str = "fcoeoabgfenejglbffodgkkbkcdhcgfn";
 pub const CIC_CLIENT: &str = "dae2cad8-15c5-43d2-9046-fcaecc135fa4";
+/// Claude Code's client on claude.ai's consent page (`claude auth login`, Claude Code 2.1.352).
+pub const CC_CLIENT: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 
 /// Claude in Chrome's buttons in its own languages (its i18n ids PlBReUqqzW and odXlk858Gb).
 pub(crate) const LOGOUT: &[&str] = &[
@@ -925,6 +927,70 @@ impl Cdp {
             Ok(())
         })();
         self.close(&otid);
+        result
+    }
+
+    // ---- Claude Code ----
+
+    /// Open Claude Code's sign-in page `url` (from `claude auth login`) in a background tab and
+    /// press its consent's Authorize only when the page names `email`; the tab is closed after.
+    /// claude.ai's sign-in page in its place means the session set for the account expired.
+    pub fn authorize_claude_code_at(
+        &mut self,
+        pages: &crate::a11y::Pages,
+        url: &str,
+        email: &str,
+    ) -> Result<()> {
+        let (tid, sid) = self.open(url)?;
+        let lower = email.to_lowercase();
+        let result = (|| -> Result<()> {
+            let url_of = |c: &mut Self| {
+                c.pages()
+                    .ok()
+                    .and_then(|p| {
+                        p.into_iter()
+                            .find(|t| t["targetId"] == tid.as_str())
+                            .and_then(|t| t["url"].as_str().map(str::to_string))
+                    })
+                    .unwrap_or_default()
+            };
+            let start = Instant::now();
+            loop {
+                let u = url_of(self);
+                if pages.is_code_consent(&u) && self.find(&sid, APPROVE).is_some() {
+                    break;
+                }
+                if pages.is_login(&u) {
+                    bail!("claude.ai is signed out in this browser: {email}'s saved session has expired");
+                }
+                if start.elapsed() > Duration::from_secs(30) {
+                    let shown = self.buttons(&sid);
+                    bail!("Claude Code's sign-in page did not open (its page shows {shown})");
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            // The page names the account a moment after its buttons show.
+            if !self.until(Duration::from_secs(10), |c| {
+                c.text(&sid).to_lowercase().contains(&lower)
+            }) {
+                bail!("claude.ai is not signed in with {email} in this browser");
+            }
+            let _ = self.call("Page.bringToFront", json!({}), Some(&sid));
+            for _ in 0..2 {
+                self.click(&sid, APPROVE, Duration::from_secs(10))?;
+                // Done once the page leaves the consent (for Claude Code's own address, which
+                // finishes the sign-in, then its success page).
+                if self.until(Duration::from_secs(15), |c| {
+                    let u = url_of(c);
+                    !u.is_empty() && !pages.is_code_consent(&u)
+                }) {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    return Ok(());
+                }
+            }
+            bail!("claude.ai's consent was not accepted")
+        })();
+        self.close(&tid);
         result
     }
 
