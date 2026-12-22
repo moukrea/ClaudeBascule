@@ -22,7 +22,7 @@ pub use moves::{
 pub use refresh::{due, fresh_access, refresh, refresh_within, renew_refused};
 pub use whose::{account_object, active_account, kept_account, misnamed, not_theirs};
 
-use crate::config::AccountList;
+use crate::config::{Account, AccountList};
 use crate::credman;
 use crate::paths::Paths;
 use crate::store::{email_of, fp, login_key, sign_in_ended, unreadable, Slot, TokenInfo};
@@ -70,6 +70,15 @@ pub fn renew_by(state: &AccountState, now_ms: i64, days: u64) -> Option<i64> {
 
 /// Where each listed account stands. What cannot be read is out by itself: the others go on.
 pub fn states(paths: &Paths, list: &AccountList) -> Result<Vec<AccountState>> {
+    look(paths, list, None)
+}
+
+/// Where one account stands, the others' sign-ins left alone: on a Mac, reading one runs a program.
+pub fn state_of(paths: &Paths, list: &AccountList, name: &str) -> Result<Option<AccountState>> {
+    Ok(look(paths, list, Some(name))?.pop())
+}
+
+fn look(paths: &Paths, list: &AccountList, only: Option<&str>) -> Result<Vec<AccountState>> {
     let mut main = Some(paths.main.oauth());
     let mark = match &main {
         Some(Ok(o)) => o.as_ref().map(whose::Mark::of),
@@ -78,7 +87,8 @@ pub fn states(paths: &Paths, list: &AccountList) -> Result<Vec<AccountState>> {
     let active = whose::owner(paths, list, mark.as_ref()).map(|a| a.name.clone());
     let now = chrono::Utc::now().timestamp_millis();
     let mut out = vec![];
-    for a in &list.accounts {
+    let asked = |a: &&Account| only.is_none_or(|n| n == a.name);
+    for a in list.accounts.iter().filter(asked) {
         let in_place = Some(&a.name) == active.as_ref() && !matches!(main, Some(Ok(None)));
         let (oauth, place) = match main.take_if(|_| in_place) {
             Some(oauth) => (oauth, Where::Active),
@@ -302,6 +312,62 @@ mod tests {
         .unwrap();
         let e = switch(&p, &list, "b").unwrap_err().to_string();
         assert!(e.contains("not in accounts.toml"), "{e}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn one_account_is_looked_at_without_reading_the_others() {
+        use crate::store::{sim, Step};
+        use std::{cell::RefCell, rc::Rc};
+        let (p, mut list, root) = setup("one");
+        list.add("c@x.io").unwrap();
+        // Sign-ins that say whose they are, as Claude Code makes them, good for a while.
+        let later = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        for (n, place) in [("a", &p.main), ("b", &p.account_slot("b"))] {
+            let ids = json!({"emailAddress": format!("{n}@x.io"), "accountUuid": n, "organizationUuid": n});
+            p.account_slot(n).set_account(Some(&ids)).unwrap();
+            let oauth = json!({"accessToken": n, "refreshToken": n, "expiresAt": later,
+                "accountUuid": n, "organizationUuid": n});
+            place.set_oauth(Some(&oauth)).unwrap();
+        }
+        for st in states(&p, &list).unwrap() {
+            let reads = Rc::new(RefCell::new(vec![]));
+            let into = reads.clone();
+            let hook = move |s: Step| {
+                if let Step::Read(f) = s {
+                    if f.ends_with(".credentials.json") {
+                        let folder = f.parent().and_then(|d| d.file_name()).unwrap();
+                        into.borrow_mut()
+                            .push(folder.to_string_lossy().into_owned());
+                    }
+                }
+                Ok(())
+            };
+            let place = if st.name == "a" {
+                p.main.clone()
+            } else {
+                p.account_slot(&st.name)
+            };
+            let one = sim::run(hook, || {
+                let one = state_of(&p, &list, &st.name).unwrap().unwrap();
+                // What a quota read then asks for.
+                (one, fresh_access(&place, st.name == "a", 600_000).unwrap())
+            });
+            let Ok((one, token)) = one else {
+                unreachable!()
+            };
+            assert_eq!((&one.place, &one.token), (&st.place, &st.token));
+            assert_eq!(
+                token.as_deref(),
+                (st.name != "c").then_some(st.name.as_str())
+            );
+            let want: &[&str] = match st.name.as_str() {
+                "a" => &["main", "main"],
+                n => &["main", n, n],
+            };
+            assert_eq!(*reads.borrow(), want);
+        }
+        assert!(state_of(&p, &list, "nobody").unwrap().is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -19,8 +19,7 @@ impl Daemon {
     // ---- accounts -------------------------------------------------------------------------
 
     pub(super) fn read_account(&mut self, name: &str) {
-        let states = vault::states(&self.paths, &self.list).unwrap_or_default();
-        let Some(st) = states.into_iter().find(|s| s.name == name) else {
+        let Ok(Some(st)) = vault::state_of(&self.paths, &self.list, name) else {
             return;
         };
         if let Some(e) = &st.error {
@@ -36,6 +35,7 @@ impl Daemon {
             self.read_at.insert(name.to_string(), Instant::now());
             return;
         }
+        let mut renewed = false;
         let (usage, usage_error) = match st.place {
             Where::SignedOut => (None, Some("signed out".to_string())),
             ref place => {
@@ -47,7 +47,9 @@ impl Daemon {
                 };
                 // A token to renew first: Claude Code sends the refresh token, which serves no more
                 // from then on. Never where the answer may not come back.
-                let token = match vault::due(&slot, REFRESH_MARGIN_MS) {
+                let due = vault::due(&slot, REFRESH_MARGIN_MS);
+                renewed = due.as_ref().is_ok_and(|d| *d);
+                let token = match due {
                     Ok(true) if !crate::net::answers() => {
                         Err(anyhow::anyhow!("network: Anthropic does not answer"))
                     }
@@ -94,10 +96,9 @@ impl Daemon {
                 json!({"account": name, "retry_after_s": wait}),
             );
         }
-        let state = vault::states(&self.paths, &self.list)
-            .ok()
-            .and_then(|v| v.into_iter().find(|s| s.name == name))
-            .unwrap_or(st);
+        // Its token is another one only if it was renewed.
+        let again = renewed.then(|| vault::state_of(&self.paths, &self.list, name));
+        let state = again.and_then(Result::ok).flatten().unwrap_or(st);
         if let Some(t) = state.token.as_ref().and_then(|t| t.tier.clone()) {
             self.tiers.insert(name.to_string(), t);
         }

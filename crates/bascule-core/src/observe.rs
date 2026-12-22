@@ -104,10 +104,7 @@ pub fn read_accounts(
             }
         };
         // Token info may have changed with a refresh: read it again.
-        let state = vault::states(paths, list)?
-            .into_iter()
-            .find(|s| s.name == st.name)
-            .unwrap_or(st);
+        let state = vault::state_of(paths, list, &st.name)?.unwrap_or(st);
         out.push(AccountView {
             state,
             usage,

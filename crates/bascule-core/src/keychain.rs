@@ -161,6 +161,110 @@ fn security(args: &[&str], input: &str) -> Result<Output> {
     })
 }
 
+/// When the item was last written, to the second (`20261222184419Z`); None when there is none, or on
+/// the other systems. The system says it to any program, in a tenth of a millisecond: reading the item
+/// to know whether it changed runs a program each time.
+pub fn keychain_stamp(service: &str, account: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        use core_foundation::base::{CFRelease, CFTypeRef};
+        use std::ffi::c_void;
+        use std::ptr::{null, null_mut};
+        #[repr(C)]
+        struct Asked {
+            count: u32,
+            tags: *const u32,
+            formats: *const u32,
+        }
+        #[repr(C)]
+        struct Attribute {
+            tag: u32,
+            len: u32,
+            data: *const u8,
+        }
+        #[repr(C)]
+        struct Attributes {
+            count: u32,
+            all: *const Attribute,
+        }
+        #[link(name = "Security", kind = "framework")]
+        extern "C" {
+            fn SecKeychainFindGenericPassword(
+                keychain: CFTypeRef,
+                service_len: u32,
+                service: *const u8,
+                account_len: u32,
+                account: *const u8,
+                data_len: *mut u32,
+                data: *mut *mut c_void,
+                item: *mut CFTypeRef,
+            ) -> i32;
+            fn SecKeychainItemCopyAttributesAndData(
+                item: CFTypeRef,
+                asked: *const Asked,
+                class: *mut u32,
+                found: *mut *const Attributes,
+                data_len: *mut u32,
+                data: *mut *mut c_void,
+            ) -> i32;
+            fn SecKeychainItemFreeAttributesAndData(
+                found: *const Attributes,
+                data: *mut c_void,
+            ) -> i32;
+        }
+        let written = u32::from_be_bytes(*b"mdat");
+        let asked = Asked {
+            count: 1,
+            tags: &written,
+            formats: null(),
+        };
+        let (mut item, mut found) = (null(), null());
+        unsafe {
+            let (s, a) = (service.as_bytes(), account.as_bytes());
+            let r = SecKeychainFindGenericPassword(
+                null(),
+                s.len() as u32,
+                s.as_ptr(),
+                a.len() as u32,
+                a.as_ptr(),
+                null_mut(),
+                null_mut(),
+                &mut item,
+            );
+            if r != 0 {
+                return None;
+            }
+            let r = SecKeychainItemCopyAttributesAndData(
+                item,
+                &asked,
+                null_mut(),
+                &mut found,
+                null_mut(),
+                null_mut(),
+            );
+            CFRelease(item);
+            if r != 0 || found.is_null() {
+                return None;
+            }
+            let one = (*found).all;
+            let known = (*found).count == 1 && !one.is_null() && !(*one).data.is_null();
+            let text = known.then(|| std::slice::from_raw_parts((*one).data, (*one).len as usize));
+            let text = text.map(|t| {
+                String::from_utf8_lossy(t)
+                    .trim_end_matches('\0')
+                    .to_string()
+            });
+            SecKeychainItemFreeAttributesAndData(found, null_mut());
+            text.filter(|t| !t.is_empty())
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (service, account);
+        None
+    }
+}
+
 /// Whether the login keychain is there and locked, asked of the system in this program: `security`
 /// would have macOS ask the person for its password.
 #[cfg(target_os = "macos")]
@@ -247,15 +351,26 @@ mod tests {
         let long = format!("{{\"claudeAiOauth\":\"{}\"}}", "x".repeat(20_000));
         let r = (|| -> Result<String> {
             anyhow::ensure!(keychain_read(&service, &user)?.is_none(), "not there yet");
+            anyhow::ensure!(keychain_stamp(&service, &user).is_none(), "not there yet");
             for text in [&short, &full, &short] {
                 keychain_write(&service, &user, text)?;
                 anyhow::ensure!(keychain_read(&service, &user)?.as_ref() == Some(text));
             }
             let said = std::fs::read_to_string(&said)?;
+            // It says when it was written: that second, and another one later.
+            let stamp = || keychain_stamp(&service, &user).unwrap_or_default();
+            let (first, now) = (
+                stamp(),
+                chrono::Utc::now().format("%Y%m%d%H%M%SZ").to_string(),
+            );
+            anyhow::ensure!(first.len() == now.len() && first <= now, "{first} {now}");
+            std::thread::sleep(Duration::from_millis(1100));
+            anyhow::ensure!(stamp() == first);
             // The logins of many MCP servers: `security` still makes the item, which it can read.
             for text in [&long, &short, &long] {
                 keychain_write(&service, &user, text)?;
                 anyhow::ensure!(keychain_read(&service, &user)?.as_ref() == Some(text));
+                anyhow::ensure!(stamp() > first);
             }
             Ok(said)
         })();

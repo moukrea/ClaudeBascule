@@ -45,7 +45,11 @@ fn left(oauth: &Value) -> i64 {
 /// renew it. Not without a usable sign-in: only a new one helps.
 pub fn due(slot: &Slot, margin_ms: i64) -> Result<bool> {
     let oauth = slot.oauth()?.filter(usable);
-    Ok(oauth.is_some_and(|o| left(&o) < margin_ms.min(EARLY_MS)))
+    Ok(oauth.is_some_and(|o| ends_within(&o, margin_ms)))
+}
+
+fn ends_within(oauth: &Value, margin_ms: i64) -> bool {
+    left(oauth) < margin_ms.min(EARLY_MS)
 }
 
 /// Have Claude Code renew the slot's access token when it ends within `margin_ms`, and check that it
@@ -111,8 +115,12 @@ fn renew(
 /// The slot's access token, renewed first when it ends within `margin_ms`; None without a usable
 /// sign-in.
 pub fn fresh_access(slot: &Slot, is_main: bool, margin_ms: i64) -> Result<Option<String>> {
-    refresh(slot, is_main, margin_ms)?;
-    let oauth = slot.oauth()?.filter(usable);
+    let read = || Ok::<_, anyhow::Error>(slot.oauth()?.filter(usable));
+    let mut oauth = read()?;
+    if oauth.as_ref().is_some_and(|o| ends_within(o, margin_ms)) {
+        refresh(slot, is_main, margin_ms)?;
+        oauth = read()?;
+    }
     Ok(oauth.as_ref().and_then(access_token).map(str::to_string))
 }
 

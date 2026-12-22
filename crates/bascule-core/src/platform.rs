@@ -3,7 +3,8 @@
 //! keychain is in `keychain.rs`).
 
 pub use crate::keychain::{
-    keychain_account, keychain_delete, keychain_read, keychain_service, keychain_write,
+    keychain_account, keychain_delete, keychain_read, keychain_service, keychain_stamp,
+    keychain_write,
 };
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
