@@ -6,12 +6,14 @@ It runs in namespaces of its own (lab.py starts them; `isolate` finishes them): 
 folder is /mnt there.
 """
 
+import contextlib
 import ctypes
 import fcntl
 import json
 import os
 import re
 import shlex
+import signal
 import socket
 import struct
 import subprocess
@@ -108,6 +110,20 @@ class Session:
         self.type(text)
         self.world.wait(f"« {text} » is refused on {account}",
                         lambda: self.world.api.prompts(text, account, ok=False) and self.shows("limit"), 30)
+
+    @contextlib.contextmanager
+    def stopped(self):
+        """The computer does not run it meanwhile, as when it sleeps or has no memory left."""
+        # tmux too: it sets a program of its own that is stopped going again.
+        of = lambda *target: int(self.world.tmux("display-message", "-p", *target).strip())
+        pids = of("#{pid}"), of("-t", f"lab:{self.name}", "#{pane_pid}")
+        for pid in pids:
+            os.kill(pid, signal.SIGSTOP)
+        self.world.say("lab", f"{self.name} no longer runs")
+        yield
+        for pid in pids:
+            os.kill(pid, signal.SIGCONT)
+        self.world.say("lab", f"{self.name} runs again")
 
     def rests(self):
         """Its turn is over and nothing waits for the person."""

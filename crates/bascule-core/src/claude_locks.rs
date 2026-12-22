@@ -11,6 +11,7 @@ use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -67,20 +68,57 @@ pub fn busy(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Busy>().is_some()
 }
 
-/// The part of a second in the times Claude Bascule gives to the folders it makes: Claude Code
-/// writes whole milliseconds, so a folder with this one was made here. Left by a program that was
-/// killed, it is taken over at once instead of blocking every session for a minute.
+/// The part of a second in the times Claude Bascule gives to the folders it makes: a folder with this
+/// one was made here. Left by a program that was killed, it is taken over within seconds instead of
+/// blocking every session for a minute.
 const OURS: u32 = 777_123_400;
 /// A lock of ours is touched every `TOUCH`; untouched for `LEFT`, its program is gone.
 const TOUCH: Duration = Duration::from_secs(2);
 const LEFT: Duration = Duration::from_secs(10);
 
-/// Whether the folder may be one of ours: it has our mark, or the very time it was made at. Claude
-/// Code gives it one in whole milliseconds as soon as it has made it; a program killed in between
-/// (ours or not) left it.
 fn is_ours(t: SystemTime) -> bool {
     t.duration_since(UNIX_EPOCH)
-        .is_ok_and(|d| d.subsec_nanos() == OURS || d.subsec_nanos() % 1_000_000 != 0)
+        .is_ok_and(|d| d.subsec_nanos() == OURS)
+}
+
+/// Make the folder `dir`, with our mark in its time from the first instant: made in its place and marked
+/// after, it would look like one of Claude Code's when its program is killed in between. An error of
+/// the kind `AlreadyExists` when there is one.
+fn make(dir: &Path) -> std::io::Result<SystemTime> {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if dir.symlink_metadata().is_ok() {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    let (Some(up), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(ErrorKind::InvalidInput.into());
+    };
+    let aside = up.join(format!(
+        ".{}.bascule.{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id(),
+        COUNT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir(&aside);
+    std::fs::create_dir(&aside)?;
+    let marked = touch(&aside, Duration::ZERO);
+    let refused = match (step(Step::Lock(dir)), marked) {
+        (Err(e), _) => Some(e),
+        (Ok(()), Ok(t)) => match crate::platform::rename_new(&aside, dir) {
+            Ok(()) => return Ok(t),
+            Err(e) => Some(e).filter(|e| e.kind() == ErrorKind::AlreadyExists),
+        },
+        (Ok(()), Err(_)) => None,
+    };
+    if !crate::store::stopped() {
+        let _ = std::fs::remove_dir(&aside);
+    }
+    if let Some(e) = refused {
+        return Err(e);
+    }
+    // A disk that keeps no such time or has no such rename (some network folders), a program that has
+    // the folder open for an instant (Windows): made in its place, and marked after.
+    std::fs::create_dir(dir)?;
+    touch(dir, Duration::ZERO).or_else(|_| std::fs::metadata(dir)?.modified())
 }
 
 /// Give the folder a time of ours, now or `ago`; returns the time the disk kept.
@@ -151,14 +189,8 @@ fn abandoned(dir: &Path, guards: Guards) -> std::io::Result<bool> {
 fn try_one(dir: &Path, guards: Guards) -> Result<Option<SystemTime>> {
     for first in [true, false] {
         step(Step::Lock(dir))?;
-        match std::fs::create_dir(dir) {
-            // The time only says whose it is: a disk that cannot keep it changes nothing.
-            Ok(()) => {
-                let t = step(Step::Lock(dir))
-                    .and_then(|()| touch(dir, Duration::ZERO))
-                    .or_else(|_| std::fs::metadata(dir).and_then(|m| m.modified()));
-                return Ok(Some(t.context("the lock's folder vanished")?));
-            }
+        match make(dir) {
+            Ok(t) => return Ok(Some(t)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             // Windows, while the folder is being removed.
             Err(e) if cfg!(windows) && e.kind() == ErrorKind::PermissionDenied => return Ok(None),
@@ -377,6 +409,18 @@ mod tests {
         std::fs::remove_dir_all(d).unwrap();
     }
 
+    fn set(dir: &Path, t: SystemTime) {
+        let mut opts = std::fs::OpenOptions::new();
+        #[cfg(not(windows))]
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.access_mode(0x0100).custom_flags(0x0200_0000);
+        }
+        opts.open(dir).unwrap().set_modified(t).unwrap();
+    }
+
     /// Give the folder a time `ago`, as a program that stopped touching it leaves it.
     fn age(dir: &Path, ago: u64, ours: bool) {
         if ours {
@@ -384,18 +428,7 @@ mod tests {
         } else {
             let t = SystemTime::now() - Duration::from_secs(ago);
             let ms = t.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
-            let mut opts = std::fs::OpenOptions::new();
-            #[cfg(not(windows))]
-            opts.read(true);
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt;
-                opts.access_mode(0x0100).custom_flags(0x0200_0000);
-            }
-            opts.open(dir)
-                .unwrap()
-                .set_modified(UNIX_EPOCH + Duration::from_millis(ms))
-                .unwrap();
+            set(dir, UNIX_EPOCH + Duration::from_millis(ms));
         }
     }
 
@@ -432,13 +465,41 @@ mod tests {
         age(&lock, 11, false);
         assert!(free_left(&lock));
         assert!(lock.exists());
-        // One that has the time it was made at: its maker was killed before it gave it another.
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Every lock of a Claude Code but its first has the time `mkdir` gave it, until it touches it. It
+    /// is not one of ours for all that: its holder has its full minute.
+    #[test]
+    fn a_lock_nobody_touched_yet_is_claude_codes_as_long_as_the_others() {
+        let d = tmp("untouched");
+        let lock = d.join(".oauth_refresh.lock");
+        let made = |ago: u64| {
+            let _ = std::fs::remove_dir(&lock);
+            std::fs::create_dir(&lock).unwrap();
+            age(&lock, ago, false);
+            let t = std::fs::metadata(&lock).unwrap().modified().unwrap();
+            set(&lock, t + Duration::from_nanos(123_400));
+        };
+        let wanted = [(lock.clone(), Guards::Renewal)];
+        made(14);
+        assert!(busy(&Held::take(&wanted, SOON).err().unwrap()));
+        assert!(free_left(&lock) && lock.exists(), "at the service's start");
+        // The computer wakes up: its holder touches it at its next interval.
+        made(7200);
+        let theirs = lock.clone();
+        let session = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(225));
+            age(&theirs, 0, false);
+        });
+        assert!(busy(&Held::take(&wanted, SOON).err().unwrap()));
+        session.join().unwrap();
+        // Ours has our mark whenever it is looked at, and nothing else is left next to it.
         std::fs::remove_dir(&lock).unwrap();
-        std::fs::create_dir(&lock).unwrap();
-        let made = std::fs::metadata(&lock).unwrap().modified().unwrap();
-        if is_ours(made) {
-            assert!(!free_left(&lock), "it has just been made");
-        }
+        let ours = make(&lock).unwrap();
+        assert!(is_ours(ours) && ours == std::fs::metadata(&lock).unwrap().modified().unwrap());
+        assert_eq!(make(&lock).unwrap_err().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         std::fs::remove_dir_all(d).unwrap();
     }
 

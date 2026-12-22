@@ -259,6 +259,45 @@ pub fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Rename a file or a folder to a name nobody has: an error of the kind `AlreadyExists` when it is taken,
+/// even by an empty folder. Some disks have no such rename: another error.
+pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let text = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+        let (from, to) = (text(from)?, text(to)?);
+        let (from, to) = (from.as_ptr(), to.as_ptr());
+        // SAFETY: two strings that end with a zero, only read.
+        #[cfg(target_os = "linux")]
+        let r = unsafe {
+            let (here, new) = (libc::AT_FDCWD, libc::RENAME_NOREPLACE);
+            libc::syscall(libc::SYS_renameat2, here, from, here, to, new)
+        };
+        #[cfg(target_os = "macos")]
+        let r = unsafe { libc::renamex_np(from, to, libc::RENAME_EXCL) };
+        if r == 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+    }
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+        let (from, to) = (HSTRING::from(from), HSTRING::from(to));
+        // SAFETY: both strings live for the call. No flag: it never replaces anything.
+        unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }
+            // The code Windows gave, within the one of its components.
+            .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (from, to);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// The mini-app's executable next to ours (all binaries are installed together).
 pub fn app_path() -> Option<PathBuf> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();

@@ -186,6 +186,27 @@ def switch_in_a_refresh(w):
     each_in_its_place(w, w.two)
 
 
+@scenario("The computer does not run a session for 16 s in the middle of its renewal: a switch leaves it its lock")
+def stalled_in_a_refresh(w):
+    s = w.ready()
+    w.set(auto_switch=False, active_poll_seconds=3600)
+    # Twice: the time a Claude Code gives its first lock is not like the others'.
+    for prompt in ("Do the next step.", "And the one after."):
+        w.token_ends(f"{HOME}/.claude")
+        before, w.one.slow = w.one.serial, 2
+        s.type(prompt)
+        w.wait("Claude Code asks for new tokens", lambda: w.one.serial > before, 30)
+        if prompt.startswith("Do"):
+            w.wait("the prompt is answered", lambda: w.api.prompts(prompt, ok=True), 40)
+            s.rests()
+    with s.stopped():
+        switch = w.start("bascule", "switch", "two", "--yes")
+        time.sleep(16)
+    switch.wait(60)
+    w.wait("the prompt is answered", lambda: w.api.prompts(prompt, ok=True), 40)
+    each_in_its_place(w, w.two)
+
+
 @scenario("Switches 100 ms apart under a session at work, five times: every sign-in in its place, the session on the last")
 def switches_under_a_session(w):
     s, active = w.ready(), w.one

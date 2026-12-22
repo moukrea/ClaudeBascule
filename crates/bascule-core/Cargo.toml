@@ -22,6 +22,7 @@ tungstenite = { version = "0.24", default-features = false, features = ["handsha
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
   "Win32_Foundation",
+  "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_Ole",
   "Win32_System_Threading",
