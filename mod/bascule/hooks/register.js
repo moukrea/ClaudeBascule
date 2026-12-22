@@ -3,102 +3,139 @@
 // - Registers the session with the Claude Bascule service (`bascule mod report`) and keeps it
 //   registered: a `bascule mod link` child polls the service for the session's life and prints
 //   the service's commands, one JSON object per line.
-// - Reports a turn stopped by a usage limit (`bascule mod report`), which the service handles as
-//   any limit report: it switches accounts, or marks the account exhausted.
+// - Says that a usage limit stopped the session. The service handles it as any limit report: it
+//   switches accounts, or marks the account exhausted. The stop is kept here until a turn starts,
+//   and every report carries it: a service that restarted, or missed a report, learns it again.
 // - Resumes the session when the service asks: the resume message is submitted as the user's own,
-//   only while the session is idle, and once per request.
+//   once per stop, only while the session is idle, never over a dialog, a turn or a prompt being
+//   typed. A request that cannot go yet is held here until it can.
 // - Keeps Claude Code's usage-limit menu out of the way when the service takes the session on:
 //   after a limit, Claude Code may run /rate-limit-options by itself, and a menu then holds the
-//   session until someone answers it. When the service switched accounts (or will resume the
-//   session when an account comes back), the mod answers that command in its place, with the
-//   service's message. A menu that is open anyway (opened by hand, or before the service answered)
-//   is never answered for the person: the resume waits for it to close, then goes.
+//   session until someone answers it. The mod answers that command in its place, with the
+//   service's message. A menu that is open anyway (opened by hand, or with the service gone) is
+//   never answered for the person: the resume waits for it to close, then goes.
 //
-// It never reads credentials: the service and `bascule` own them, and no token passes here.
+// It never reads credentials: the service and `bascule` own them, and no token passes here. The
+// prompt box is read only to see whether its text changes (someone is typing); the text is not
+// sent anywhere.
 import { BASCULE, STATE, VERSION } from './where.js'
 
+/** What the reports say (docs/internals.md): since 2, each one says where the session stands. */
+const PROTOCOL = 2
 /** How long to wait before the link starts again after it ended (service gone, update). */
 const RESTART_MS = 10000
+/**
+ * Where its processes start. Not in the session's folder, their default: a worktree removed while
+ * the session goes on would stop every report.
+ */
+const FOLDER = '/'
 /** A report that takes longer than this is dropped. */
 const REPORT_MS = 15000
+/** What the service did not hear is said again after this, then less and less often. */
+const AGAIN_MS = 10000
+const AGAIN_MAX_MS = 300000
+/** A start that failed is tried again after this. */
+const START_AGAIN_MS = 10000
+/** The session does not wait longer than this for the mod's start. */
+const START_WAIT_MS = 3000
 /** The command Claude Code runs by itself after a usage limit to open its menu. */
 const LIMIT_MENU = 'rate-limit-options'
 /** How long the usage-limit menu waits for the service's answer to the limit before it opens. */
-const MENU_WAIT_MS = 10000
+const MENU_WAIT_MS = 8000
+/** /rate-limit-options run this soon after a turn of the main loop is Claude Code's own. */
+const OWN_MENU_MS = 2000
 /** A submit still pending after this is held behind a dialog: the service is told. */
 const SLOW_SUBMIT_MS = 3000
 /** How long the session stays idle after a dialog closed before a held resume goes. */
 const RELEASE_MS = 1500
+/** How often a held resume looks again (it is woken when the session turns idle). */
+const HELD_MS = 5000
+/** The prompt box counts as being typed in this long after its text last changed. */
+const TYPING_MS = 20000
+const TYPING_LOOK_MS = 2000
 /** A submit Claude Code refused is tried again this many times, this far apart. */
 const SUBMIT_TRIES = 3
 const RETRY_MS = 10000
 
-/** The session as the service shows it; set at session.start. */
+/** Where the session stands, as every report says it; null until the mod started. */
 let me = null
+/** What `session.start` said: what a start tried again needs. */
+let origin = null
+let starting = false
+/** Resolves once the mod started. */
+let started = null
+const ready = new Promise((resolve) => (started = resolve))
+/** The usage limit that stopped the last main-loop turn, until a turn starts. */
+let stop = null
+/** The last resume request and what became of it, as every report says it. */
+let request = null
 /**
- * The main loop's current turn: whether its limit was reported, the check under way, the service's
- * answer to it, and whether Claude Code's usage-limit menu was already met after it.
+ * The main loop's current turn: when it began and ended, the error Claude Code named, whether its
+ * limit was reported, the check under way, the service's answer to it, and whether Claude Code's
+ * usage-limit menu was already met after it.
  */
 let turn = newTurn(null)
-/** Main-loop turns started: a turn after a resume was held means the session went on by itself. */
+/** A turn of the main loop runs. The session is `busy` with a command or a background agent too. */
+let running = false
+/** The last limit a subagent met: the service's answer to it (`{ answered }`). */
+let aside = null
+/** Main-loop turns started: a turn after a resume was asked means the session went on by itself. */
 let turns = 0
 /** Claude Code's usage-limit menu is open (its command runs). */
 let menuOpen = false
-/** The resume request being sent or waiting for the session to be idle: `{ id, text, turns }`. */
+/** The resume request being sent or held. */
 let current = null
-/** Whether `current` waits for the session to be idle (a dialog or the limit menu is open). */
-let held = false
-/** Resume requests already taken, by id: never sent twice. */
-const submitted = new Set()
+/** The request whose submit Claude Code has not answered yet: another one would be a second message. */
+let landing = null
+/** Resume requests already taken, by id. */
+const taken = new Set()
+/** What the service does with a limit, from its last answer: `{ menu, away }`; null: nothing. */
+let standing = null
 /** Reports go one at a time, in the order of the events. */
 let reports = Promise.resolve(null)
+/** The service did not hear the last report; whether the loop that says it again runs. */
+let unheard = false
+let sayingAgain = false
+/** Ends the wait of a held resume early. */
+let wakeHeld = null
 
 export function register(on) {
   on('session.start', async ($, e, next) => {
-    const started = await next(e)
-    await begin($, e)
-    return started
+    const result = await next(e)
+    origin = { cwd: e.cwd, interactive: e.isInteractive === true }
+    await within($, start($), START_WAIT_MS)
+    return result
   })
 
   on('session.state', async ($, e, next) => {
     const result = await next(e)
-    if (me) {
-      const at = await $.clock.now()
-      if (e.status === 'busy') me.busy_at_ms = at
-      me.status = e.status
-      me.waiting_for = e.waitingFor ?? null
-      report($, { kind: 'state', status: e.status, waiting_for: me.waiting_for, at_ms: at })
-    }
-    // The dialog a held resume waited for is closed.
-    if (e.status === 'idle' && held) void release($)
+    await quietly(() => stateChanged($, e))
     return result
   })
 
   on('prompt.submit', async ($, e, next) => {
     const result = await next(e)
-    // The first prompt the person (or the SDK host, `claude -p`) gave names the session.
-    const kind = e.origin && e.origin.kind
-    const typed = kind === 'composer' || kind === 'bridge' || kind === 'sdk'
-    if (me && !me.titled && typed && !e.command && result && typeof result.drop !== 'string') {
-      me.titled = true
-      me.title = titleOf(e.text, me.cwd)
-      report($, { kind: 'title', title: me.title })
-    }
+    await quietly(() => prompted($, e, result))
     return result
   })
 
+  // A turn of the main loop is what ends a limit: a command (/usage, Claude Code's own
+  // /rate-limit-options) or a background agent makes the session busy too.
   on('turn.start', ($, e, next) => {
-    if (e.agentId === undefined) {
-      turn = newTurn(e.turnId)
-      turns += 1
-    }
+    if (e.agentId === undefined) turnStarted($, e)
     return next(e)
   })
 
   // Where settings hooks run, Claude Code says why the turn stopped. The check starts at once, so
   // that the usage-limit menu Claude Code may open next finds it under way.
   on('classic.StopFailure', async ($, e, next) => {
-    const check = e.error === 'rate_limit' ? limitHit($, 'stop_failure', false) : null
+    let check = null
+    if (e.agent_id !== undefined) {
+      if (e.error === 'rate_limit') check = agentLimit($)
+    } else {
+      turn.error = e.error
+      if (e.error === 'rate_limit') check = limitHit($, 'stop_failure', e.last_assistant_message)
+    }
     const result = await next(e)
     await check
     return result
@@ -107,8 +144,7 @@ export function register(on) {
   // Everywhere else (an organization's built-in guard skips settings hooks in a person's mods): a
   // main-loop turn that ended in an error while a usage window is full stopped on that limit.
   on('turn.complete', async ($, e, next) => {
-    const limit = e.agentId === undefined && e.reason === 'error' && !e.isAborted
-    const check = limit ? limitHit($, 'turn_error', true) : null
+    const check = e.agentId === undefined ? turnEnded($, e) : null
     const result = await next(e)
     await check
     return result
@@ -122,67 +158,524 @@ export function register(on) {
   // the session stays idle for the resume. Any other run opens the menu as usual.
   on('command.run', async ($, e, next) => {
     if (e.command !== LIMIT_MENU) return next(e)
-    const t = turn
-    if (!t.menu && t.check && e.origin && e.origin.kind === 'composer') {
-      t.menu = true
-      await within($, t.check, MENU_WAIT_MS)
-      const text = t.limited && t.answer && t.answer.menu
-      if (typeof text === 'string' && text) return { text, isTextDisplayOnly: true }
-    }
+    const text = await maybe(() => menuAnswer($, e), null)
+    if (text) return { text, isTextDisplayOnly: true }
     menuOpen = true
     try {
       return await next(e)
     } finally {
       menuOpen = false
-      if (held) void release($)
+      wake()
     }
   })
 }
 
 function newTurn(id) {
-  return { id, limited: false, check: null, answer: null, menu: false }
+  return { id, began: null, ended: null, awaited: false, error: null, limited: false, check: null, answer: null, menu: false }
 }
 
-/** Wait for `promise`, at most `ms`. */
-function within($, promise, ms) {
-  return Promise.race([Promise.resolve(promise).catch(() => null), $.clock.sleep(ms)])
-}
+// ---- small helpers --------------------------------------------------------------------------
 
-/** Register the session and start the link for its life. */
-async function begin($, e) {
-  const info = await $.session.info()
-  const at = await $.clock.now()
-  let pid = null
+/** What `f` resolves, or `fallback` when it fails (a call this build of Claude Code lacks). */
+async function maybe(f, fallback) {
   try {
-    const env = await $.process.hookEnv()
-    pid = Number(env.CLAUDE_PID) || null
+    const v = await f()
+    return v === undefined ? fallback : v
   } catch {
+    return fallback
+  }
+}
+
+/** Run the mod's own part of a hook: whatever happens in it, the event goes on. */
+async function quietly(f) {
+  try {
+    await f()
+  } catch {
+    // Nothing of the session depends on it.
+  }
+}
+
+function now($) {
+  return maybe(() => $.clock.now(), Date.now())
+}
+
+/** Wait for `promise`, at most `ms`: what it resolves, or undefined when it failed or is late. */
+function within($, promise, ms) {
+  return Promise.race([Promise.resolve(promise).catch(() => undefined), $.clock.sleep(ms)])
+}
+
+// ---- the session ----------------------------------------------------------------------------
+
+/**
+ * Register the session and start the link for its life. Only the conversation's id is needed; a
+ * start that fails is tried again later, and at the next prompt or turn.
+ */
+async function start($) {
+  if (me || starting || !origin) return
+  starting = true
+  try {
+    const conversation = await $.session.id()
+    const at = await now($)
+    const info = await maybe(() => $.session.info(), null)
+    const env = await maybe(() => $.process.hookEnv(), {})
+    const version = await maybe(() => $.session.version(), null)
+    const state = (info && info.state) || {}
     // Without its pid, the link stops with its parent process on Linux and macOS only.
+    const pid = Number(env.CLAUDE_PID) || null
+    me = {
+      protocol: PROTOCOL,
+      // The session's own name: two processes can show the same conversation.
+      session: pid ? `${conversation}.${pid}` : conversation,
+      conversation,
+      cwd: origin.cwd,
+      title: titleOf('', origin.cwd),
+      titled: false,
+      interactive: origin.interactive,
+      status: state.status || 'idle',
+      waiting_for: state.waitingFor || null,
+      busy_at_ms: null,
+      turn_at_ms: null,
+      turn_end: null,
+      started_ms: at,
+      pid,
+      claude_version: version && version.version ? version.version : null,
+      mod_version: VERSION,
+    }
+    stop = await stoppedBefore($, at)
+  } catch {
+    void $.clock.sleep(START_AGAIN_MS).then(
+      () => start($),
+      () => {},
+    )
+    return
+  } finally {
+    starting = false
   }
-  me = {
-    session: await $.session.id(),
-    cwd: e.cwd,
-    title: titleOf('', e.cwd),
-    titled: false,
-    interactive: e.isInteractive === true,
-    status: (info.state && info.state.status) || 'idle',
-    waiting_for: (info.state && info.state.waitingFor) || null,
-    busy_at_ms: null,
-    started_ms: at,
-    pid,
-    claude_version: (await $.session.version()).version,
-    mod_version: VERSION,
-  }
-  void report($, hello())
+  // Told as any limit: Claude Code may open its menu for it again as the conversation opens.
+  if (stop) turn.check = tellStop($, turn)
+  else void report($, hello())
+  started()
   void link($).catch(() => {})
 }
+
+/**
+ * The conversation this process starts with (`--resume`, the agents view moving it to the
+ * background, a reload of this mod) may have stopped on a limit in another one: its last answer
+ * says so. Claude Code does not continue it by itself any more.
+ */
+async function stoppedBefore($, at) {
+  const rows = await maybe(() => $.session.messages({ last: 5 }), [])
+  const answers = (Array.isArray(rows) ? rows : []).filter((m) => m && m.role === 'assistant' && m.text !== 'No response requested.')
+  const text = String((answers.length && answers[answers.length - 1].text) || '')
+  if (!text.startsWith("You've hit your ")) return null
+  return { at_ms: at, how: 'start', claim: null, resets_at_ms: null, message: text.slice(0, 200), menu: true }
+}
+
+async function stateChanged($, e) {
+  if (!me) return
+  const at = await now($)
+  if (e.status === 'busy') me.busy_at_ms = at
+  me.status = e.status
+  me.waiting_for = e.waitingFor ?? null
+  if (e.status === 'idle') running = false
+  await follow($)
+  void report($, { kind: 'state', at_ms: at })
+  // The dialog a held resume waited for is closed.
+  if (e.status === 'idle') wake()
+}
+
+async function prompted($, e, result) {
+  if (!me) return void start($)
+  await follow($)
+  // The first prompt the person (or the SDK host, `claude -p`) gave names the conversation.
+  const kind = e.origin && e.origin.kind
+  const typed = kind === 'composer' || kind === 'bridge' || kind === 'sdk'
+  if (!me.titled && typed && !e.command && result && typeof result.drop !== 'string') {
+    me.titled = true
+    me.title = titleOf(e.text, me.cwd)
+    void report($, { kind: 'title' })
+  }
+}
+
+/** A turn of the main loop: the limit before it is over, and a resume still held is not needed. */
+function turnStarted($, e) {
+  const t = (turn = newTurn(e.turnId))
+  // The service waits for this turn; it learns any other with the next change of state.
+  t.awaited = stop !== null || current !== null
+  turns += 1
+  running = true
+  stop = null
+  aside = null
+  wake()
+  t.began = now($).then((at) => {
+    if (me) {
+      me.turn_at_ms = at
+      me.turn_end = null
+    }
+    if (t.awaited) void report($, { kind: 'turn', at_ms: at })
+    return at
+  })
+  if (!me) void start($)
+}
+
+/** Its end: an answer, an interruption, or an error, which may be a limit (told on its own). */
+async function turnEnded($, e) {
+  const t = turn
+  running = false
+  t.ended = e.isAborted ? 'aborted' : e.reason
+  await t.began
+  if (me) me.turn_end = t.ended
+  if (t.ended === 'error') await limitHit($, 'turn_error')
+  t.endedAt = await now($)
+  if (t.awaited && !t.limited) void report($, { kind: 'turn', at_ms: t.endedAt })
+}
+
+/**
+ * The conversation the session shows now: /clear and /resume change it in the same process, with
+ * no `session.start`. What a limit stopped in the one before is not there to be resumed.
+ */
+async function follow($) {
+  const id = await maybe(() => $.session.id(), null)
+  if (!me || !id || id === me.conversation) return
+  me.conversation = id
+  me.titled = false
+  me.title = titleOf('', me.cwd)
+  stop = null
+  wake()
+}
+
+/** What the service shows of the session; `titled: false` keeps the title the service knows (a reload). */
+function hello() {
+  return { kind: 'hello' }
+}
+
+/** A short title: the first line of the first prompt, cut between two characters, else the folder's name. */
+function titleOf(text, cwd) {
+  const first = String(text || '').trim().split('\n')[0].trim()
+  const letters = Array.from(first)
+  if (first) return letters.length > 60 ? letters.slice(0, 59).join('') + '…' : first
+  const parts = String(cwd || '').split(/[\\/]/).filter(Boolean)
+  return parts.length ? parts[parts.length - 1] : 'Claude Code'
+}
+
+// ---- a usage limit --------------------------------------------------------------------------
+
+/**
+ * A usage limit may have stopped the turn: report it once per turn, with the full window when the
+ * session's rate limits show one. The StopFailure hook and turn.complete can both get here at
+ * once: one check runs at a time.
+ */
+function limitHit($, how, message) {
+  const t = turn
+  t.check = (t.check || Promise.resolve()).then(() => limitCheck($, t, how, message)).catch(() => {})
+  return t.check
+}
+
+async function limitCheck($, t, how, message) {
+  if (t.limited) return
+  const began = await t.began
+  const at = await now($)
+  const full = await fullWindow($, at)
+  // `rateLimits` show the last answer that carried them, not this error's cause (an overloaded
+  // API, the previous account's full week): Claude Code's own word decides when there is one.
+  if (how === 'turn_error' && (!full || (t.error && t.error !== 'rate_limit'))) return
+  // A turn already started since.
+  if (t.limited || turn !== t) return
+  stop = {
+    at_ms: Math.max(at, (began || 0) + 1),
+    how,
+    ...windowOf(full),
+    // Claude Code's words (« You've hit your weekly limit · resets … »).
+    message: message ? String(message).slice(0, 200) : null,
+    menu: false,
+  }
+  await tellStop($, t)
+}
+
+/** Tell the service of the stop; its answer is what Claude Code's menu gets (`menuAnswer`). */
+async function tellStop($, t) {
+  const { how, claim, resets_at_ms, at_ms } = stop
+  t.limited = true
+  t.answer = await report($, { kind: 'limit', how, claim, resets_at_ms, at_ms })
+  if (t.answer && typeof t.answer.message === 'string' && t.answer.message) $.ui.toast(t.answer.message)
+}
+
+/**
+ * A subagent met the limit: the account is handled, and the main loop is left alone. It works on,
+ * or stops by itself.
+ */
+async function agentLimit($) {
+  const at = await now($)
+  const full = await fullWindow($, at)
+  const answered = report($, { kind: 'limit', how: 'agent', agent: true, ...windowOf(full), at_ms: at })
+  aside = { answered }
+  await answered
+}
+
+/**
+ * The session's full window (100 % used) that resets last, among those not reset yet; null when
+ * none is full, or when Claude Code does not say (the service then reads the account).
+ */
+async function fullWindow($, at) {
+  const usage = await maybe(() => $.session.usage(), null)
+  let best = null
+  for (const w of usage && Array.isArray(usage.rateLimits) ? usage.rateLimits : []) {
+    if (!w || !(w.percentUsed >= 100)) continue
+    if (w.resetsAt && Date.parse(w.resetsAt) <= at) continue
+    if (!best || (w.resetsAt || '') > (best.resetsAt || '')) best = w
+  }
+  return best
+}
+
+function windowOf(full) {
+  return { claim: full ? full.kind : null, resets_at_ms: full && full.resetsAt ? Date.parse(full.resetsAt) || null : null }
+}
+
+/** What answers Claude Code's usage-limit menu in its place; null lets it open. */
+async function menuAnswer($, e) {
+  // A stopped conversation opens (`--resume`): its menu comes with it, before the mod started.
+  if (!me) await within($, ready, MENU_WAIT_MS)
+  const t = turn
+  if (t.menu || !e.origin || e.origin.kind !== 'composer') return null
+  const own = t.ended !== null && (t.endedAt === undefined || (await now($)) - t.endedAt < OWN_MENU_MS)
+  // A subagent met the limit, and the main loop is done: Claude Code opens its menu then too.
+  if (!t.check && aside && own) {
+    t.menu = true
+    const r = await within($, aside.answered, MENU_WAIT_MS)
+    return menuOf(r)
+  }
+  if (!t.check) return null
+  t.menu = true
+  await within($, t.check, MENU_WAIT_MS)
+  // Claude Code runs it on a limit only: a limit neither hook could name (a model's weekly limit
+  // is not in the session's rate limits, where settings hooks are skipped).
+  if (!t.limited && own && t.ended === 'error' && (!t.error || t.error === 'rate_limit')) {
+    await within($, limitHit($, 'menu'), MENU_WAIT_MS)
+  }
+  if (!t.limited || turn !== t) return null
+  // Its menu ran: Claude Code does not continue the session by itself at the reset.
+  if (stop) stop.menu = true
+  return menuOf(t.answer)
+}
+
+/** A service that is silent for a moment (it restarts) goes on doing what it said it does. */
+function menuOf(answer) {
+  const menu = answer ? answer.menu : standing && standing.menu
+  return typeof menu === 'string' && menu ? menu : null
+}
+
+// ---- the resume -----------------------------------------------------------------------------
+
+/**
+ * Take a resume request: `{ id, text, at_ms, conversation }`, `at_ms` naming the stop it is for.
+ * Resolves once its first outcome is known; the request itself may be held much longer.
+ */
+async function resume($, c) {
+  // Asked again while the first request is held or on its way: it is one message all the same.
+  if (current) {
+    current.id = c.id
+    current.at = typeof c.at_ms === 'number' ? c.at_ms : current.at
+    if (!current.submitted) current.text = c.text
+    taken.add(c.id)
+    if (current.outcome) await answer($, current, current.outcome, current.note)
+    return
+  }
+  if (taken.has(c.id)) return report($, { kind: 'resume', id: c.id, outcome: 'duplicate', note: null })
+  taken.add(c.id)
+  const req = {
+    id: c.id,
+    text: c.text,
+    at: typeof c.at_ms === 'number' ? c.at_ms : null,
+    conversation: c.conversation || null,
+    turns,
+    submitted: false,
+    draft: '',
+    draftAt: 0,
+    outcome: null,
+    note: null,
+    known: null,
+  }
+  current = req
+  const known = new Promise((resolve) => (req.known = resolve))
+  const delivered = deliver($, req)
+    .catch(() => {})
+    .then(() => {
+      if (current === req) current = null
+    })
+  await Promise.race([known, delivered])
+}
+
+/** Send a request once nothing holds the session, or say why it is not needed any more. */
+async function deliver($, req) {
+  let steady = true
+  for (let tries = 0; ; ) {
+    await follow($)
+    if (current !== req) return
+    if (req.conversation && req.conversation !== me.conversation) return answer($, req, 'gone', null)
+    if (wentOn(req)) return answer($, req, 'busy', null)
+    const held = await holds($, req)
+    if (current !== req) return
+    if (held) {
+      // A command makes the session busy for a moment: not worth a word.
+      if (held.note !== 'busy' || !steady) await say($, req, held.outcome, held.note)
+      steady = false
+      await nap($, held.note === 'typing' ? TYPING_LOOK_MS : HELD_MS)
+      continue
+    }
+    // What held it is gone: the session must stay idle for a moment.
+    if (!steady) {
+      steady = true
+      await $.clock.sleep(RELEASE_MS)
+      continue
+    }
+    tries += 1
+    req.submitted = true
+    const drop = await submit($, req)
+    // The conversation went on in another process, whose mod says what stopped it.
+    if (drop && drop.includes('no session is bound')) return answer($, req, 'gone', null)
+    // Withdrawn while Claude Code held it: what became of it concerns nobody any more.
+    if (current !== req) return
+    if (drop === null) return answer($, req, 'sent', null)
+    req.submitted = false
+    if (tries >= SUBMIT_TRIES) return answer($, req, 'refused', drop)
+    await $.clock.sleep(RETRY_MS)
+  }
+}
+
+/** The session went on by itself since the stop the request is for. */
+function wentOn(req) {
+  return turns !== req.turns || (req.at !== null && me.turn_at_ms !== null && me.turn_at_ms > req.at)
+}
+
+/** What a request waits for: `{ outcome, note }`; null when it can go. */
+async function holds($, req) {
+  const info = await maybe(() => $.session.info(), null)
+  const state = (info && info.state) || { status: 'idle' }
+  // Claude Code's usage-limit menu, another dialog, or a question: never answered for the person.
+  if (menuOpen) return { outcome: 'needs_you', note: 'limit_menu' }
+  if (state.status === 'waiting') return { outcome: 'needs_you', note: state.waitingFor || null }
+  // Busy with a background agent, the main loop is free; Claude Code waits for a command to end.
+  if (running || (landing && landing !== req)) return { outcome: 'held', note: 'busy' }
+  const box = await maybe(() => $.prompt.read(), null)
+  const draft = (box && box.text) || ''
+  const at = await now($)
+  if (draft !== req.draft) {
+    req.draft = draft
+    req.draftAt = at
+  }
+  return draft && at - req.draftAt < TYPING_MS ? { outcome: 'held', note: 'typing' } : null
+}
+
+/**
+ * Submit the resume message as the user's own: null once Claude Code took it, else its reason. A
+ * submit Claude Code keeps pending (a dialog opened meanwhile) is reported.
+ */
+async function submit($, req) {
+  const pending = $.prompt.submit({ text: req.text, asUser: true }).then(
+    (r) => ({ drop: r && typeof r.drop === 'string' ? r.drop : null }),
+    (err) => ({ drop: String((err && err.message) || err || 'error') }),
+  )
+  landing = req
+  void pending.then(() => {
+    landing = null
+    wake()
+  })
+  let r = await within($, pending, SLOW_SUBMIT_MS)
+  if (!r) {
+    const held = await holds($, req)
+    // A dialog, or a hook of the person's that takes its time.
+    if (held && held.outcome === 'needs_you') await say($, req, held.outcome, held.note)
+    else await say($, req, 'held', 'busy')
+    r = await pending
+  }
+  return r.drop
+}
+
+/** Tell the service what became of a request; every later report says it too. */
+function answer($, req, outcome, note) {
+  req.outcome = outcome
+  req.note = note
+  request = { id: req.id, outcome, note }
+  const said = report($, { kind: 'resume', id: req.id, outcome, note })
+  if (req.known) said.then(req.known, req.known)
+  return said
+}
+
+/** The same, once per change. */
+function say($, req, outcome, note) {
+  if (req.outcome === outcome && req.note === note) return
+  return answer($, req, outcome, note)
+}
+
+/** Sleep `ms`, or until `wake()`. */
+function nap($, ms) {
+  return Promise.race([$.clock.sleep(ms), new Promise((resolve) => (wakeHeld = resolve))])
+}
+
+function wake() {
+  if (wakeHeld) wakeHeld()
+  wakeHeld = null
+}
+
+// ---- the service's commands -----------------------------------------------------------------
+
+/** One command from the service. */
+async function order($, line) {
+  let c = null
+  try {
+    c = JSON.parse(line)
+  } catch {
+    return
+  }
+  if (!c || typeof c !== 'object') return
+  switch (c.type) {
+    // The service does not know the session (it started again): introduce it again.
+    case 'hello':
+      await follow($)
+      return report($, hello())
+    // Its first outcome is reported before the next command is read.
+    case 'resume':
+      if (typeof c.text !== 'string' || !c.text.trim() || !c.id) return
+      return within($, resume($, c), SLOW_SUBMIT_MS + 1000)
+    // The service withdraws a request; with `at_ms`, the stop too (dismissed in the app).
+    case 'cancel':
+      if (current && (!c.id || current.id === c.id)) {
+        current = null
+        wake()
+      }
+      if (stop && c.at_ms === stop.at_ms) stop = null
+      return
+    case 'reload':
+      return void reload($).catch(() => {})
+    // From the link: the service has not answered for a while.
+    case 'service':
+      return serviceGone($)
+  }
+}
+
+/** The mod's files are those of a newer version: Claude Code reads them again. */
+async function reload($) {
+  if (!me || !me.interactive || current || stop) return
+  const info = await maybe(() => $.session.info(), null)
+  if (!info || !info.state || info.state.status !== 'idle') return
+  await $.command.run({ command: 'reload-plugins' })
+}
+
+/** What the service promised does not stand any more, and the person is told. */
+function serviceGone($) {
+  const away = standing && standing.away
+  standing = null
+  if (stop && away) $.ui.toast(away)
+}
+
+// ---- the processes --------------------------------------------------------------------------
 
 /** The link: one `bascule mod link` child at a time, started again when it ends. */
 async function link($) {
   for (;;) {
     let pending = ''
     try {
-      const child = $.process.spawn({ argv: command('link'), env: environment(), input: introduction() + '\n' })
+      const child = $.process.spawn({ argv: command('link'), cwd: FOLDER, env: environment(), input: introduction() + '\n' })
       for await (const piece of child) {
         if (piece.stream !== 'stdout') continue
         pending += piece.text
@@ -190,7 +683,7 @@ async function link($) {
         while (end >= 0) {
           const line = pending.slice(0, end).trim()
           pending = pending.slice(end + 1)
-          if (line) await order($, line)
+          if (line) await quietly(() => order($, line))
           end = pending.indexOf('\n')
         }
       }
@@ -201,181 +694,52 @@ async function link($) {
   }
 }
 
-/** One command from the service. */
-async function order($, line) {
-  let c = null
-  try {
-    c = JSON.parse(line)
-  } catch {
-    return
-  }
-  if (!c) return
-  // The service does not know the session (it started again): introduce it again.
-  if (c.type === 'hello') return report($, hello())
-  // The service forgot a request (dismissed in the app): a held one is not sent.
-  if (c.type === 'cancel') {
-    if (current && current.id === c.id) {
-      current = null
-      held = false
-    }
-    return
-  }
-  if (c.type !== 'resume' || typeof c.text !== 'string' || !c.text.trim() || !c.id) return
-  if (submitted.has(c.id)) return answer($, c.id, 'duplicate', null)
-  submitted.add(c.id)
-  const req = { id: c.id, text: c.text, turns, releasing: false }
-  const state = await stateNow($)
-  // Claude Code's usage-limit menu, or another dialog between turns, holds the session: never
-  // answer it for the person. The request waits, and goes once the session is idle again.
-  if (menuOpen || (state.status === 'waiting' && state.waitingFor === 'dialog open')) {
-    current = req
-    held = true
-    return answer($, c.id, 'needs_you', menuOpen ? 'limit_menu' : state.waitingFor)
-  }
-  // The session went on by itself: nothing to send.
-  if (state.status === 'busy') return answer($, c.id, 'busy', null)
-  // A prompt waits on the person inside a turn (a permission, a question): theirs to answer.
-  if (state.status === 'waiting') return answer($, c.id, 'needs_you', state.waitingFor || null)
-  current = req
-  held = false
-  // Its outcome is reported before the next command is read, unless Claude Code holds it.
-  await within($, send($, req), SLOW_SUBMIT_MS + 1000)
-}
-
-async function stateNow($) {
-  const info = await $.session.info()
-  return (info && info.state) || { status: 'idle' }
-}
-
 /**
- * A held request, once the dialog closed: send it if the session is still idle a moment later and
- * did not go on by itself (a menu choice that continues, a prompt the person typed).
+ * Send one report to the service, after the ones before it, with where the session stands then;
+ * resolves its answer, or null when it did not hear it.
  */
-async function release($) {
-  const req = current
-  if (!req || !held || menuOpen || req.releasing) return
-  req.releasing = true
-  try {
-    await $.clock.sleep(RELEASE_MS)
-    if (current !== req || !held || menuOpen) return
-    if (turns !== req.turns) {
-      current = null
-      held = false
-      return answer($, req.id, 'busy', null)
-    }
-    // Still behind a dialog: the next idle tries again.
-    if ((await stateNow($)).status !== 'idle' || current !== req || !held || menuOpen) return
-    held = false
-  } finally {
-    req.releasing = false
-  }
-  return send($, req)
-}
-
-/**
- * Submit the resume message as the user's own. A refusal is tried again a few times while the
- * session stays idle; a submit Claude Code keeps pending (a dialog opened meanwhile) is reported,
- * and its outcome too once it lands.
- */
-async function send($, req) {
-  for (let i = 1; ; i++) {
-    let settled = false
-    const pending = $.prompt.submit({ text: req.text, asUser: true }).then(
-      (r) => ((settled = true), r),
-      (err) => ((settled = true), { drop: String((err && err.message) || err || 'error') }),
-    )
-    await within($, pending, SLOW_SUBMIT_MS)
-    if (!settled) answer($, req.id, 'needs_you', menuOpen ? 'limit_menu' : 'dialog open')
-    const r = await pending
-    if (!(r && typeof r.drop === 'string')) {
-      if (current === req) current = null
-      return answer($, req.id, 'sent', null)
-    }
-    if (current !== req) return
-    if (i >= SUBMIT_TRIES) {
-      current = null
-      return answer($, req.id, 'refused', r.drop)
-    }
-    await $.clock.sleep(RETRY_MS)
-    if (current !== req) return
-    const state = await stateNow($)
-    if (turns !== req.turns || state.status === 'busy') {
-      current = null
-      return answer($, req.id, 'busy', null)
-    }
-    if (menuOpen || state.status === 'waiting') {
-      held = true
-      return answer($, req.id, 'needs_you', menuOpen ? 'limit_menu' : state.waitingFor || null)
-    }
-  }
-}
-
-function answer($, id, outcome, note) {
-  return report($, { kind: 'resume', id, outcome, note })
-}
-
-/**
- * A usage limit stopped the turn: report it once per turn, with the full window when the
- * session's rate limits show one. `needFull`: report only when a window is full. The StopFailure
- * hook and turn.complete can both get here at once: one check runs at a time.
- */
-function limitHit($, how, needFull) {
-  const t = turn
-  t.check = (t.check || Promise.resolve()).then(() => limitCheck($, t, how, needFull))
-  return t.check
-}
-
-async function limitCheck($, t, how, needFull) {
-  if (t.limited) return
-  const usage = await $.session.usage()
-  const full = fullest(usage.rateLimits || [])
-  if (needFull && !full) return
-  t.limited = true
-  const at = await $.clock.now()
-  const r = await report($, {
-    kind: 'limit',
-    how,
-    claim: full ? full.kind : null,
-    resets_at_ms: full && full.resetsAt ? Date.parse(full.resetsAt) || null : null,
-    at_ms: at,
-  })
-  t.answer = r
-  if (r && typeof r.message === 'string' && r.message) $.ui.toast(r.message)
-}
-
-/** The full window (100 % used) that resets last; null when none is full. */
-function fullest(windows) {
-  let best = null
-  for (const w of windows) {
-    if (!(w.percentUsed >= 100)) continue
-    if (!best || (w.resetsAt || '') > (best.resetsAt || '')) best = w
-  }
-  return best
-}
-
-/** Send one report to the service, after the ones before it; resolves the service's answer or null. */
 function report($, body) {
   if (!me) return Promise.resolve(null)
-  const line = JSON.stringify({ ...body, session: me.session })
-  reports = reports
-    .then(() => $.process.run(command('report'), { stdin: line + '\n', env: environment(), timeoutMs: REPORT_MS }))
-    .then(
-      (r) => {
-        if (!r || r.exitCode !== 0) return null
-        try {
-          return JSON.parse(r.stdout)
-        } catch {
-          return null
-        }
-      },
-      () => null,
-    )
+  reports = reports.then(() => tell($, body)).catch(() => null)
   return reports
 }
 
-/** What the service shows of the session; `titled: false` keeps the title the service knows (a reload). */
-function hello() {
-  return { ...me, kind: 'hello' }
+async function tell($, body) {
+  let answered = null
+  try {
+    const line = JSON.stringify({ ...me, stop, request, ...body }, whole) + '\n'
+    const r = await $.process.run(command('report'), { stdin: line, cwd: FOLDER, env: environment(), timeoutMs: REPORT_MS })
+    if (r && r.exitCode === 0) answered = JSON.parse(r.stdout)
+  } catch {
+    answered = null
+  }
+  if (!answered || typeof answered !== 'object') {
+    unheard = true
+    void sayAgain($).catch(() => {})
+    return null
+  }
+  unheard = false
+  if ('standing' in answered) standing = answered.standing || null
+  return answered
+}
+
+/** Half a character (a text cut inside an emoji) would make the whole report unreadable. */
+function whole(key, value) {
+  return typeof value === 'string' ? value.replace(/\p{Surrogate}/gu, '\ufffd') : value
+}
+
+/** The service did not hear a report: a hello, which says everything, goes until it does. */
+async function sayAgain($) {
+  if (sayingAgain) return
+  sayingAgain = true
+  try {
+    for (let wait = AGAIN_MS; unheard; wait = Math.min(wait * 2, AGAIN_MAX_MS)) {
+      await $.clock.sleep(wait)
+      if (unheard) await report($, hello())
+    }
+  } finally {
+    sayingAgain = false
+  }
 }
 
 /** What the link needs: the session to poll for, and the process it lives for. */
@@ -390,12 +754,4 @@ function command(verb) {
 /** The service's state folder when it was installed by one run with BASCULE_STATE (tests). */
 function environment() {
   return STATE ? { BASCULE_STATE: STATE } : undefined
-}
-
-/** A short title: the first line of the first prompt, else the folder's name. */
-function titleOf(text, cwd) {
-  const first = String(text || '').trim().split('\n')[0].trim()
-  if (first) return first.length > 60 ? first.slice(0, 59) + '…' : first
-  const parts = String(cwd || '').split(/[\\/]/).filter(Boolean)
-  return parts.length ? parts[parts.length - 1] : 'Claude Code'
 }

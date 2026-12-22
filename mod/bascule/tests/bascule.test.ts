@@ -15,6 +15,20 @@ type Opts = {
   submits?: (() => any)[]
   /** Holds the service's answer to a limit report until it settles. */
   slowLimit?: Promise<void>
+  /** The service is away: `bascule mod report` exits 1. */
+  down?: () => boolean
+  /** What `$.session.id()` answers, in place of `conv-1`; it may throw. */
+  id?: () => string
+  /** `$.session.version()` fails. */
+  noVersion?: boolean
+  /** What `bascule mod report` answers to anything but a limit. */
+  says?: string
+  /** What `$.session.messages()` answers. */
+  rows?: { role: string; text: string }[]
+  /** What stands in the prompt box. */
+  draft?: () => string
+  /** Claude Code takes a submitted prompt without starting a turn. */
+  noTurn?: boolean
 }
 
 /** A promise the test settles. */
@@ -32,8 +46,11 @@ const typed = (command: string) => ({
   presentation: { isFullscreen: false, columns: 120 },
 })
 
-/** Stub every call the mod makes; returns what it sent and showed. */
-function stubs(on: any, o: Opts = {}) {
+/**
+ * Stub every call the mod makes; returns what it sent and showed. With `engine` (the test's `$`), a
+ * submitted prompt starts its turn, as in Claude Code.
+ */
+function stubs(on: any, o: Opts = {}, engine: any = null) {
   const clock = mock.clock(on, { now: 1000 })
   const reports: any[] = []
   const runs: any[] = []
@@ -41,21 +58,27 @@ function stubs(on: any, o: Opts = {}) {
   const prompts: any[] = []
   const toasts: string[] = []
   let state = o.state ?? { status: 'idle' }
+  let turn = 0
   on('session.start', () => ({ cwd: '/work/project' }))
   on('session.state', ($: any, e: any) => ({ status: e.status }))
   on('turn.start', ($: any, e: any) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
   on('classic.StopFailure', () => ({}))
-  on('session.id', () => ({ value: 'conv-1' }))
+  on('session.id', () => ({ value: o.id ? o.id() : 'conv-1' }))
   on('session.info', () => ({ value: { transcriptPath: '/t.jsonl', state } }))
-  on('session.version', () => ({ value: { version: '2.1.337', base: '2.1.337' } }))
+  on('session.version', () => {
+    if (o.noVersion) throw new Error('no such call')
+    return { value: { version: '2.1.337', base: '2.1.337' } }
+  })
   on('session.usage', () => ({ value: { startedAt: 0, context: {}, rateLimits: o.limits ?? [] } }))
+  on('session.messages', () => ({ value: o.rows ?? [] }))
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: '4242' } }))
   on('process.run', async ($: any, e: any) => {
     runs.push(e)
     const body = JSON.parse(e.init.stdin)
+    if (o.down && o.down()) return { value: { exitCode: 1, stdout: '', stderr: 'bascule: the Claude Bascule service is not running' } }
     reports.push(body)
-    const out = body.kind === 'limit' ? (o.answer ?? '{"switched":true,"message":"Switched to the next account."}') : '{"ok":true}'
+    const out = body.kind === 'limit' ? (o.answer ?? '{"switched":true,"message":"Switched to the next account."}') : (o.says ?? '{"ok":true}')
     if (body.kind === 'limit' && o.slowLimit) await o.slowLimit
     return { value: { exitCode: 0, stdout: out + '\n', stderr: '' } }
   })
@@ -65,11 +88,15 @@ function stubs(on: any, o: Opts = {}) {
     for (const line of lines ?? []) yield { stream: 'stdout', text: line + '\n' }
     return { value: { code: 0, signal: null } }
   })
-  on('prompt.submit', ($: any, e: any) => {
+  on('prompt.read', () => ({ value: { text: o.draft ? o.draft() : '', cursor: 0 } }))
+  on('prompt.submit', async ($: any, e: any) => {
     prompts.push(e)
     const all = o.submits ?? []
     const next = all[Math.min(prompts.length, all.length) - 1]
-    return next ? next() : { text: e.text }
+    const r = await (next ? next() : { text: e.text })
+    // Claude Code starts the turn of a prompt it takes, then answers the submit.
+    if (typeof r.drop !== 'string' && !o.noTurn && engine) await engine.turn.start({ text: e.text, turnId: `p${++turn}` })
+    return r
   })
   // Claude Code's own commands: the usage-limit menu stays open until the test closes it.
   const commands: any[] = []
@@ -114,20 +141,41 @@ async function limited($: any, clock: any, turnId = 't1') {
   await clock.settle()
 }
 
-const resumeLine = (id: string) => JSON.stringify({ type: 'resume', id, text: 'Continue.' })
-const outcomes = (s: any) => s.reports.filter((r: any) => r.kind === 'resume').map((r: any) => [r.outcome, r.note])
+const WEEK = [{ kind: 'seven_day', percentUsed: 100, resetsAt: '2026-12-21T09:30:00.000Z' }]
+const TAKEN =
+  '{"switched":true,"to":"max","message":"Switched to max.","menu":"Usage limit: Claude Bascule switched to max. This session resumes on its own."}'
+/** What the service says with every answer while it takes limits on. */
+const STANDING = '{"ok":true,"standing":{"menu":"Claude Bascule takes this session on.","away":"Claude Bascule is not running."}}'
 
-async function start($: any, clock: any) {
-  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work/project' })
+const line = (type: string, more: object = {}) => JSON.stringify({ type, ...more })
+const resumeLine = (id: string, more: object = {}) => line('resume', { id, text: 'Continue.', ...more })
+const outcomes = (s: any) => s.reports.filter((r: any) => r.kind === 'resume').map((r: any) => [r.outcome, r.note])
+const kinds = (s: any) => s.reports.map((r: any) => r.kind)
+const last = (s: any) => s.reports.at(-1)
+
+async function start($: any, clock: any, isInteractive = true) {
+  await $.session.start({ surface: isInteractive ? 'terminal' : null, isInteractive, cwd: '/work/project' })
   await clock.settle()
 }
+
+/** The person's own prompt, as Claude Code raises it: busy, the prompt, its turn. */
+async function asks($: any, clock: any, text: string, turnId: string) {
+  await $.session.state({ status: 'busy' })
+  await $.turn.start({ text, turnId })
+  await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
+  await clock.settle()
+}
+
+// ---- the session ----------------------------------------------------------------------------
 
 test('registers the session and starts the link', async ($, on) => {
   const s = stubs(on)
   await start($, s.clock)
   expect(s.reports[0]).toEqual({
     kind: 'hello',
-    session: 'conv-1',
+    protocol: 2,
+    session: 'conv-1.4242',
+    conversation: 'conv-1',
     cwd: '/work/project',
     title: 'project',
     titled: false,
@@ -135,14 +183,24 @@ test('registers the session and starts the link', async ($, on) => {
     status: 'idle',
     waiting_for: null,
     busy_at_ms: null,
+    turn_at_ms: null,
+    turn_end: null,
     started_ms: 1000,
     pid: 4242,
     claude_version: '2.1.337',
     mod_version: '0.0.0',
+    stop: null,
+    request: null,
   })
   expect(s.runs[0].argv).toEqual(['bascule', 'mod', 'report'])
   expect(s.spawns[0].argv).toEqual(['bascule', 'mod', 'link'])
-  expect(JSON.parse(s.spawns[0].input)).toEqual({ session: 'conv-1', pid: 4242 })
+  expect(JSON.parse(s.spawns[0].input)).toEqual({ session: 'conv-1.4242', pid: 4242 })
+})
+
+test('a run with nobody at the prompt says so', async ($, on) => {
+  const s = stubs(on)
+  await start($, s.clock, false)
+  expect(s.reports[0].interactive).toBe(false)
 })
 
 test('the link starts again after it ended', async ($, on) => {
@@ -157,13 +215,121 @@ test('reports state changes and the first prompt as the title', async ($, on) =>
   const s = stubs(on)
   await start($, s.clock)
   await $.prompt.submit({ text: 'Fix the login page\nand its tests', wait: false, origin: { kind: 'composer' } })
+  await s.clock.settle()
   await $.session.state({ status: 'busy' })
   await s.clock.settle()
-  const kinds = s.reports.map((r) => r.kind)
-  expect(kinds).toEqual(['hello', 'title', 'state'])
+  expect(kinds(s)).toEqual(['hello', 'title', 'state'])
   expect(s.reports[1].title).toBe('Fix the login page')
-  expect(s.reports[2]).toEqual({ kind: 'state', status: 'busy', waiting_for: null, at_ms: 1000, session: 'conv-1' })
+  expect(s.reports[2].status).toBe('busy')
+  expect(s.reports[2].busy_at_ms).toBe(1000)
+  expect(s.reports[2].at_ms).toBe(1000)
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await s.clock.settle()
+  expect([last(s).status, last(s).waiting_for]).toEqual(['waiting', 'permission prompt'])
 })
+
+test('a title is never cut inside a character, nor a report lost to half of one', async ($, on) => {
+  const s = stubs(on, { link: [line('hello')] })
+  await start($, s.clock)
+  await $.prompt.submit({ text: 'x'.repeat(58) + '🚀 and more words to say it all', wait: false, origin: { kind: 'composer' } })
+  await s.clock.settle()
+  expect(last(s).title).toBe('x'.repeat(58) + '🚀…')
+  // Another text may be cut elsewhere: half a character is replaced.
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog \ud83d' })
+  await s.clock.settle()
+  expect(last(s).waiting_for).toBe('dialog \ufffd')
+})
+
+test('introduces the session again when the service asks', async ($, on) => {
+  const s = stubs(on, { link: [line('hello'), 'not json', 'null', line('other')] })
+  await start($, s.clock)
+  expect(kinds(s)).toEqual(['hello', 'hello'])
+})
+
+test('after /clear the reports name the conversation that goes on', async ($, on) => {
+  let id = 'conv-1'
+  const s = stubs(on, { id: () => id })
+  await start($, s.clock)
+  await $.prompt.submit({ text: 'First subject', wait: false, origin: { kind: 'composer' } })
+  await s.clock.settle()
+  // /clear: the process goes on under a new conversation, with no session.start.
+  id = 'conv-2'
+  await $.session.state({ status: 'idle' })
+  await s.clock.settle()
+  expect([last(s).conversation, last(s).title, last(s).titled]).toEqual(['conv-2', 'project', false])
+  await $.prompt.submit({ text: 'Second subject', wait: false, origin: { kind: 'composer' } })
+  await s.clock.settle()
+  expect([last(s).conversation, last(s).title]).toEqual(['conv-2', 'Second subject'])
+  // The process is still the same session for the service.
+  expect(s.reports.every((r) => r.session === 'conv-1.4242')).toBe(true)
+})
+
+test('its processes do not start in the folder of the session, which can be gone', async ($, on) => {
+  const s = stubs(on)
+  await start($, s.clock)
+  expect(s.runs[0].init.cwd).toBe('/')
+  expect(s.spawns[0].cwd).toBe('/')
+})
+
+test('a call that fails at the start does not lose the session', async ($, on) => {
+  const s = stubs(on, { noVersion: true })
+  await start($, s.clock)
+  expect(s.reports[0].claude_version).toBe(null)
+  expect(s.spawns).toHaveLength(1)
+})
+
+test('a start that fails is tried again', async ($, on) => {
+  let ready = false
+  const s = stubs(on, {
+    id: () => {
+      if (!ready) throw new Error('not yet')
+      return 'conv-1'
+    },
+  })
+  await start($, s.clock)
+  expect(s.reports).toEqual([])
+  ready = true
+  await s.clock.advance(10000)
+  expect(kinds(s)).toEqual(['hello'])
+  expect(s.spawns).toHaveLength(1)
+})
+
+test('a start that fails is tried again at the next prompt', async ($, on) => {
+  let ready = false
+  const s = stubs(on, {
+    id: () => {
+      if (!ready) throw new Error('not yet')
+      return 'conv-1'
+    },
+  })
+  await start($, s.clock)
+  ready = true
+  await asks($, s.clock, 'Fix it', 't1')
+  expect(kinds(s)).toEqual(['hello'])
+  await s.clock.advance(60000)
+  expect(s.reports.filter((r) => r.kind === 'hello')).toHaveLength(1)
+})
+
+test('what the service does not hear is said again, whole, until it does', async ($, on) => {
+  let down = true
+  const s = stubs(on, { down: () => down })
+  await start($, s.clock)
+  const tries = () => s.runs.length
+  expect(tries()).toBe(1)
+  await s.clock.advance(10000)
+  expect(tries()).toBe(2)
+  await s.clock.advance(10000)
+  expect(tries()).toBe(2)
+  down = false
+  await s.clock.advance(10000)
+  expect(tries()).toBe(3)
+  expect(kinds(s)).toEqual(['hello'])
+  // Heard: nothing more to say.
+  await s.clock.advance(600000)
+  expect(tries()).toBe(3)
+})
+
+// ---- a usage limit --------------------------------------------------------------------------
 
 test('a usage limit from StopFailure is reported once, with the full window', async ($, on) => {
   const s = stubs(on, {
@@ -173,19 +339,24 @@ test('a usage limit from StopFailure is reported once, with the full window', as
     ],
   })
   await start($, s.clock)
-  await $.turn.start({ text: 'go', turnId: 't1' })
-  await $.classic.StopFailure({ error: 'rate_limit', last_assistant_message: "You've hit your limit" })
-  await $.turn.complete({ turnId: 't1', reason: 'error', answer: '', durationMs: 5, isAborted: false })
-  await s.clock.settle()
+  await limited($, s.clock)
   const limits = s.reports.filter((r) => r.kind === 'limit')
-  expect(limits).toEqual([
-    { kind: 'limit', how: 'stop_failure', claim: 'five_hour', resets_at_ms: Date.parse('2026-12-05T20:00:00.000Z'), at_ms: 1000, session: 'conv-1' },
-  ])
+  expect(limits).toHaveLength(1)
+  const resets_at_ms = Date.parse('2026-12-05T20:00:00.000Z')
+  expect(limits[0]).toMatchObject({ how: 'stop_failure', claim: 'five_hour', resets_at_ms, at_ms: 1001, session: 'conv-1.4242' })
+  expect(limits[0].stop).toEqual({
+    at_ms: 1001,
+    how: 'stop_failure',
+    claim: 'five_hour',
+    resets_at_ms,
+    message: "You've hit your weekly limit",
+    menu: false,
+  })
   expect(s.toasts).toEqual(['Switched to the next account.'])
 })
 
 test('a turn ending in an error while a window is full is a limit (settings hooks skipped)', async ($, on) => {
-  const s = stubs(on, { limits: [{ kind: 'seven_day', percentUsed: 100, resetsAt: '2026-12-09T08:00:00.000Z' }] })
+  const s = stubs(on, { limits: WEEK })
   await start($, s.clock)
   await $.turn.start({ text: 'go', turnId: 't1' })
   await $.turn.complete({ turnId: 't1', reason: 'error', answer: '', durationMs: 5, isAborted: false })
@@ -197,7 +368,7 @@ test('a turn ending in an error while a window is full is a limit (settings hook
 })
 
 test('StopFailure and turn.complete arriving together report the limit once', async ($, on) => {
-  const s = stubs(on, { limits: [{ kind: 'five_hour', percentUsed: 100, resetsAt: '2026-12-05T20:00:00.000Z' }] })
+  const s = stubs(on, { limits: WEEK })
   await start($, s.clock)
   await $.turn.start({ text: 'go', turnId: 't1' })
   await Promise.all([
@@ -216,14 +387,58 @@ test('StopFailure and turn.complete arriving together report the limit once', as
 })
 
 test('an error with no full window, a subagent or an interrupted turn is no limit', async ($, on) => {
-  const s = stubs(on, { limits: [{ kind: 'five_hour', percentUsed: 80 }] })
+  let limits: any = [{ kind: 'five_hour', percentUsed: 80 }]
+  const s = stubs(on, {
+    get limits() {
+      return limits
+    },
+  } as any)
   await start($, s.clock)
   await $.turn.start({ text: 'go', turnId: 't1' })
   await $.turn.complete({ turnId: 't1', reason: 'error', answer: '', durationMs: 5, isAborted: false })
-  await $.turn.complete({ turnId: 't2', reason: 'error', answer: '', durationMs: 5, isAborted: false, agentId: 'a1' })
-  await $.turn.complete({ turnId: 't1', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+  limits = WEEK
+  await $.turn.start({ text: 'go', turnId: 't2' })
+  await $.classic.StopFailure({ error: 'rate_limit', agent_id: 'a1' })
+  await $.turn.complete({ turnId: 'a', reason: 'error', answer: '', durationMs: 5, isAborted: false, agentId: 'a1' })
+  await $.turn.complete({ turnId: 't2', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+  await s.clock.settle()
+  // The subagent's is the account's business, not a stop of the session.
+  expect(s.reports.filter((r) => r.kind === 'limit' && !r.agent)).toEqual([])
+  expect(last(s).stop).toBe(null)
+})
+
+test('an API error that is no usage limit is not reported as one', async ($, on) => {
+  // After a switch the session still shows the full week of the account it left.
+  const s = stubs(on, { limits: WEEK })
+  await start($, s.clock)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.classic.StopFailure({ error: 'server_error', last_assistant_message: 'API Error: 529 Overloaded.' })
+  await $.turn.complete({ turnId: 't1', reason: 'error', answer: '', durationMs: 5, isAborted: false })
   await s.clock.settle()
   expect(s.reports.filter((r) => r.kind === 'limit')).toEqual([])
+  expect(last(s).stop).toBe(null)
+})
+
+test('a full window whose reset has passed is no limit, and names none', async ($, on) => {
+  const passed = [{ kind: 'five_hour', percentUsed: 100, resetsAt: '1970-01-01T00:00:00.500Z' }]
+  const s = stubs(on, { limits: passed })
+  await start($, s.clock)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.turn.complete({ turnId: 't1', reason: 'error', answer: '', durationMs: 5, isAborted: false })
+  await s.clock.settle()
+  expect(s.reports.filter((r) => r.kind === 'limit')).toEqual([])
+  await $.turn.start({ text: 'go', turnId: 't2' })
+  await $.classic.StopFailure({ error: 'rate_limit' })
+  await s.clock.settle()
+  expect(last(s).stop.claim).toBe(null)
+})
+
+test('of two full windows, the one that resets last is named', async ($, on) => {
+  const five = { kind: 'five_hour', percentUsed: 100, resetsAt: '2026-12-05T20:00:00.000Z' }
+  const s = stubs(on, { limits: [WEEK[0], five] })
+  await start($, s.clock)
+  await limited($, s.clock)
+  expect(last(s).stop.claim).toBe('seven_day')
 })
 
 test('a rate limit with no full window is still reported from StopFailure, without a claim', async ($, on) => {
@@ -239,48 +454,123 @@ test('a rate limit with no full window is still reported from StopFailure, witho
   expect(s.toasts).toEqual([])
 })
 
-test('resumes an idle session as the user, once per request', async ($, on) => {
-  const resume = JSON.stringify({ type: 'resume', id: 'r1', text: 'Continue.' })
-  const s = stubs(on, { link: [resume, resume] })
+test('every report says the stop until a turn of the main loop starts', async ($, on) => {
+  const s = stubs(on, { limits: WEEK })
   await start($, s.clock)
-  expect(s.prompts).toHaveLength(1)
-  expect(s.prompts[0].text).toBe('Continue.')
-  expect(s.prompts[0].origin).toEqual({ kind: 'plugin', name: 'bascule', asUser: true })
-  const answers = s.reports.filter((r) => r.kind === 'resume').map((r) => r.outcome)
-  expect(answers).toEqual(['sent', 'duplicate'])
+  await limited($, s.clock)
+  // A command (/usage, Claude Code's own /rate-limit-options) and a background agent make the
+  // session busy: the session is still stopped.
+  await $.session.state({ status: 'busy' })
+  await $.turn.start({ text: 'look', turnId: 'a', agentId: 'a1' })
+  await $.session.state({ status: 'idle' })
+  await s.clock.settle()
+  expect(last(s).kind).toBe('state')
+  expect(last(s).stop.at_ms).toBe(1001)
+  await s.clock.advance(5000)
+  await $.turn.start({ text: 'go on', turnId: 't2' })
+  await s.clock.settle()
+  // Said at once, and how it ends: the service waits for it.
+  expect(last(s)).toMatchObject({ kind: 'turn', at_ms: 6000, turn_at_ms: 6000, turn_end: null, stop: null })
+  await $.turn.complete({ turnId: 't2', reason: 'answer', answer: 'Done.', durationMs: 5, isAborted: false })
+  await s.clock.settle()
+  expect(last(s)).toMatchObject({ kind: 'turn', turn_at_ms: 6000, turn_end: 'answer' })
+  await $.turn.start({ text: 'and on', turnId: 't3' })
+  await s.clock.settle()
+  expect(s.reports.filter((r) => r.kind === 'turn')).toHaveLength(2)
 })
 
-test('never sends to a busy session or over a prompt waiting on the person', async ($, on) => {
+test('a limit the service did not hear is told once it is back', async ($, on) => {
+  let down = false
+  const s = stubs(on, { limits: WEEK, answer: TAKEN, down: () => down, later: [line('hello')] })
+  await start($, s.clock)
+  // The service restarts (an update) while the limit stops the turn.
+  down = true
+  await limited($, s.clock)
+  down = false
+  // It is back, does not know the session and asks it to introduce itself.
+  await s.clock.advance(10000)
+  expect(last(s).kind).toBe('hello')
+  expect(last(s).stop.claim).toBe('seven_day')
+})
+
+test('a limit Claude Code names is reported even when the usage cannot be read', async ($, on) => {
+  let shape: any = null
   const s = stubs(on, {
-    state: { status: 'waiting', waitingFor: 'permission prompt' },
-    link: [JSON.stringify({ type: 'resume', id: 'r1', text: 'Continue.' })],
-  })
+    get limits() {
+      if (!shape) throw new Error('no usage in this session')
+      return shape
+    },
+  } as any)
   await start($, s.clock)
-  expect(s.prompts).toEqual([])
-  const r = s.reports.find((x) => x.kind === 'resume')
-  expect(r.outcome).toBe('needs_you')
-  expect(r.note).toBe('permission prompt')
+  await limited($, s.clock)
+  // A release of Claude Code that says it another way.
+  shape = { five_hour: { percentUsed: 100 } }
+  await limited($, s.clock, 't2')
+  const all = s.reports.filter((r) => r.kind === 'limit')
+  expect(all.map((r) => [r.how, r.claim, r.resets_at_ms])).toEqual([
+    ['stop_failure', null, null],
+    ['stop_failure', null, null],
+  ])
 })
 
-test('introduces the session again when the service asks', async ($, on) => {
-  const s = stubs(on, { link: [JSON.stringify({ type: 'hello' }), 'not json', JSON.stringify({ type: 'other' })] })
+test('a limit a subagent met is told apart, and does not hide the main loop\'s own', async ($, on) => {
+  const s = stubs(on, { limits: WEEK, answer: TAKEN })
   await start($, s.clock)
-  expect(s.reports.map((r) => r.kind)).toEqual(['hello', 'hello'])
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.classic.StopFailure({ error: 'rate_limit', agent_id: 'a1', agent_type: 'general-purpose' })
+  await s.clock.settle()
+  expect(last(s)).toMatchObject({ kind: 'limit', agent: true, claim: 'seven_day', stop: null })
+  // The switch went by, the main loop worked on, and meets the next account's limit.
+  await $.classic.StopFailure({ error: 'rate_limit' })
+  await $.turn.complete({ turnId: 't1', reason: 'error', answer: '', durationMs: 5, isAborted: false })
+  await s.clock.settle()
+  const limits = s.reports.filter((r) => r.kind === 'limit')
+  expect(limits.map((r) => r.agent)).toEqual([true, undefined])
+  expect(last(s).stop.claim).toBe('seven_day')
 })
 
-const WEEK = [{ kind: 'seven_day', percentUsed: 100, resetsAt: '2026-12-21T09:30:00.000Z' }]
-const TAKEN =
-  '{"switched":true,"to":"max","message":"Switched to max.","menu":"Usage limit: Claude Bascule switched to max. This session resumes on its own."}'
+// The agents view (left arrow at an empty prompt) and `--resume` start a stopped conversation in
+// another process: what Claude Code 2.1.352 answers there, the limit's row, then one of its own.
+const STOPPED = [
+  { role: 'user', text: 'Do it' },
+  { role: 'assistant', text: "You've hit your 5-hour limit \u00b7 resets 3:43pm (UTC)" },
+  { role: 'assistant', text: 'No response requested.' },
+]
+
+test('a process that starts in a stopped conversation says so, and answers the menu opened for it', async ($, on) => {
+  const s = stubs(on, { rows: STOPPED, answer: '{"menu":"Claude Bascule takes this session on."}' })
+  // Claude Code runs it again as `--resume` opens the conversation, before the mod started.
+  const run = $.command.run(typed('rate-limit-options'))
+  await start($, s.clock)
+  expect(s.reports[0]).toMatchObject({ kind: 'limit', how: 'start', interactive: true })
+  expect(s.reports[0].stop).toEqual({ at_ms: 1000, how: 'start', claim: null, resets_at_ms: null, message: STOPPED[1].text, menu: true })
+  expect((await run).text).toBe('Claude Bascule takes this session on.')
+  expect(s.commands).toEqual([])
+})
+
+test('a conversation that went on since is not stopped', async ($, on) => {
+  const s = stubs(on, { rows: [...STOPPED, { role: 'user', text: 'Continue.' }, { role: 'assistant', text: 'Done.' }] })
+  await start($, s.clock)
+  expect(s.reports[0].stop).toBe(null)
+})
+
+// ---- the usage-limit menu -------------------------------------------------------------------
 
 test('answers the usage-limit menu Claude Code opens after a limit the service takes on', async ($, on) => {
   const s = stubs(on, { limits: WEEK, answer: TAKEN })
   await start($, s.clock)
   await limited($, s.clock)
+  // An agent that starts meanwhile changes nothing.
+  await $.turn.start({ text: 'look', turnId: 'a', agentId: 'a1' })
   const r = await $.command.run(typed('rate-limit-options'))
   expect(r.text).toBe('Usage limit: Claude Bascule switched to max. This session resumes on its own.')
   expect(r.isTextDisplayOnly).toBe(true)
-  // No menu opened: Claude Code's own command did not run.
+  // No menu opened: Claude Code's own command did not run. The service learns that Claude Code
+  // will not continue the session by itself.
   expect(s.commands).toEqual([])
+  await $.session.state({ status: 'idle' })
+  await s.clock.settle()
+  expect(last(s).stop.menu).toBe(true)
   // Only the first run after the limit is answered: typed again, the menu opens.
   const again = $.command.run(typed('rate-limit-options'))
   await s.clock.settle()
@@ -290,7 +580,7 @@ test('answers the usage-limit menu Claude Code opens after a limit the service t
 })
 
 test('lets the menu open when the service does not take the session on', async ($, on) => {
-  const s = stubs(on, { limits: WEEK, answer: '{"switched":false,"reason":"auto_off"}' })
+  const s = stubs(on, { limits: WEEK, answer: '{"switched":false,"reason":"auto_off"}', says: STANDING })
   await start($, s.clock)
   await limited($, s.clock)
   const run = $.command.run(typed('rate-limit-options'))
@@ -301,7 +591,7 @@ test('lets the menu open when the service does not take the session on', async (
 })
 
 test('leaves other commands, and the menu with no limit before it, alone', async ($, on) => {
-  const s = stubs(on, { answer: TAKEN })
+  const s = stubs(on, { answer: TAKEN, says: STANDING })
   await start($, s.clock)
   await $.command.run(typed('status'))
   const run = $.command.run(typed('rate-limit-options'))
@@ -309,14 +599,44 @@ test('leaves other commands, and the menu with no limit before it, alone', async
   expect(s.commands.map((c) => c.command)).toEqual(['status', 'rate-limit-options'])
   s.closeMenu()
   await run
-  // An error with no full window is no limit: the menu after it is Claude Code's.
+  // An error with no full window is no limit: a menu opened later is the person's.
   await $.turn.start({ text: 'go', turnId: 't1' })
   await $.turn.complete({ turnId: 't1', reason: 'error', answer: '', durationMs: 5, isAborted: false })
+  await s.clock.advance(3000)
   const after = $.command.run(typed('rate-limit-options'))
   await s.clock.settle()
   expect(s.commands).toHaveLength(3)
   s.closeMenu()
   await after
+})
+
+test("Claude Code's own menu right after a failed turn says it was a limit", async ($, on) => {
+  // A model's weekly limit is in no rate limit of the session, and settings hooks are skipped.
+  const s = stubs(on, { answer: TAKEN })
+  await start($, s.clock)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.turn.complete({ turnId: 't1', reason: 'error', answer: '', durationMs: 5, isAborted: false })
+  await s.clock.settle()
+  expect(s.reports.filter((r) => r.kind === 'limit')).toEqual([])
+  const r = await $.command.run(typed('rate-limit-options'))
+  expect(r.text).toContain('Claude Bascule switched to max')
+  expect(s.commands).toEqual([])
+  expect(s.reports.filter((r) => r.kind === 'limit')).toHaveLength(1)
+  expect(last(s).stop).toMatchObject({ how: 'menu', claim: null })
+})
+
+test("the menu Claude Code opens after a subagent's limit is answered too", async ($, on) => {
+  const s = stubs(on, { limits: WEEK, answer: TAKEN })
+  await start($, s.clock)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.classic.StopFailure({ error: 'rate_limit', agent_id: 'a1', agent_type: 'general-purpose' })
+  await $.turn.complete({ turnId: 't1', reason: 'answer', answer: 'Done.', durationMs: 5, isAborted: false })
+  await s.clock.settle()
+  const r = await $.command.run(typed('rate-limit-options'))
+  expect(r.text).toContain('Claude Bascule switched to max')
+  expect(s.commands).toEqual([])
+  // The session itself is not stopped.
+  expect(last(s).stop).toBe(null)
 })
 
 test('the menu opens when the service does not answer in time', async ($, on) => {
@@ -325,21 +645,194 @@ test('the menu opens when the service does not answer in time', async ($, on) =>
   await start($, s.clock)
   await $.turn.start({ text: 'go', turnId: 't1' })
   // The limit report is still under way when Claude Code opens its menu.
-  const stop = $.classic.StopFailure({ error: 'rate_limit' })
+  const stopped = $.classic.StopFailure({ error: 'rate_limit' })
   await s.clock.settle()
   const run = $.command.run(typed('rate-limit-options'))
   await s.clock.settle()
   expect(s.commands).toHaveLength(0)
-  await s.clock.advance(10000)
+  await s.clock.advance(8000)
   expect(s.commands).toHaveLength(1)
   slow.resolve()
-  await stop
+  await stopped
   s.closeMenu()
   await run
 })
 
+test('a service that restarts at that moment still takes the session on', async ($, on) => {
+  let down = false
+  const s = stubs(on, { limits: WEEK, says: STANDING, down: () => down })
+  await start($, s.clock)
+  down = true
+  await limited($, s.clock)
+  const r = await $.command.run(typed('rate-limit-options'))
+  expect(r.text).toBe('Claude Bascule takes this session on.')
+  expect(s.commands).toEqual([])
+  // Back within seconds, it hears the stop.
+  down = false
+  await s.clock.advance(10000)
+  expect(last(s)).toMatchObject({ kind: 'hello', stop: { claim: 'seven_day', menu: true } })
+})
+
+test('with the service gone for good the menu opens, and a session it took on is told', async ($, on) => {
+  let down = false
+  const s = stubs(on, { limits: WEEK, says: STANDING, answer: STANDING, down: () => down, later: [line('service', { up: false })] })
+  await start($, s.clock)
+  await limited($, s.clock)
+  expect(s.toasts).toEqual([])
+  down = true
+  await s.clock.advance(10000)
+  expect(s.toasts).toEqual(['Claude Bascule is not running.'])
+  await limited($, s.clock, 't2')
+  const run = $.command.run(typed('rate-limit-options'))
+  await s.clock.settle()
+  expect(s.commands).toHaveLength(1)
+  s.closeMenu()
+  await run
+})
+
+// ---- the resume -----------------------------------------------------------------------------
+
+test('resumes an idle session as the user, once per request', async ($, on) => {
+  const s = stubs(on, { link: [resumeLine('r1'), resumeLine('r1')] }, $)
+  await start($, s.clock)
+  expect(s.prompts).toHaveLength(1)
+  expect(s.prompts[0].text).toBe('Continue.')
+  expect(s.prompts[0].origin).toEqual({ kind: 'plugin', name: 'bascule', asUser: true })
+  expect(outcomes(s).map((o) => o[0])).toEqual(['sent', 'duplicate'])
+  // What became of the request stays in every report.
+  expect(last(s).request).toEqual({ id: 'r1', outcome: 'sent', note: null })
+})
+
+test('resumes a session a limit stopped, and says that its turn started', async ($, on) => {
+  const s = stubs(on, { limits: WEEK, answer: TAKEN, later: [resumeLine('r1', { at_ms: 1001, conversation: 'conv-1' })] }, $)
+  await start($, s.clock)
+  await limited($, s.clock)
+  await s.clock.advance(10000)
+  expect(s.prompts.map((p) => p.text)).toEqual(['Continue.'])
+  expect(outcomes(s)).toEqual([['sent', null]])
+  expect(s.reports.filter((r) => r.kind === 'turn')).toHaveLength(1)
+  expect(last(s)).toMatchObject({ stop: null, turn_at_ms: 11000 })
+})
+
+test('never sends over a prompt waiting on the person', async ($, on) => {
+  const s = stubs(on, { state: { status: 'waiting', waitingFor: 'permission prompt' }, link: [resumeLine('r1')] })
+  await start($, s.clock)
+  await s.clock.advance(60000)
+  expect(s.prompts).toEqual([])
+  expect(outcomes(s)).toEqual([['needs_you', 'permission prompt']])
+})
+
+test('a background agent at work does not keep the stopped main loop from its resume', async ($, on) => {
+  const s = stubs(on, { limits: WEEK, answer: TAKEN, later: [resumeLine('r1')] }, $)
+  await start($, s.clock)
+  await limited($, s.clock)
+  // `busy` is « a turn or a background agent »: the main loop stopped, its agent goes on.
+  s.setState({ status: 'busy' })
+  await s.clock.advance(10000)
+  expect(outcomes(s)).toEqual([['sent', null]])
+  expect(s.prompts.map((p) => p.text)).toEqual(['Continue.'])
+})
+
+test('waits while a turn runs, then goes', async ($, on) => {
+  const s = stubs(on, { later: [resumeLine('r1')] }, $)
+  await start($, s.clock)
+  // Put on the list by hand while it works.
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  s.setState({ status: 'busy' })
+  await s.clock.advance(60000)
+  expect(s.prompts).toEqual([])
+  expect(outcomes(s)).toEqual([['held', 'busy']])
+  await $.turn.complete({ turnId: 't1', reason: 'answer', answer: 'Done.', durationMs: 5, isAborted: false })
+  s.setState({ status: 'idle' })
+  await $.session.state({ status: 'idle' })
+  await s.clock.advance(1500)
+  expect(s.prompts).toHaveLength(1)
+  expect(outcomes(s).at(-1)).toEqual(['sent', null])
+})
+
+test('waits while the person is typing, and goes once the text stands still', async ($, on) => {
+  let draft = 'and al'
+  const s = stubs(on, { draft: () => draft, link: [resumeLine('r1')] }, $)
+  await start($, s.clock)
+  expect(outcomes(s)).toEqual([['held', 'typing']])
+  for (const more of ['and also', 'and also the', 'and also the tests']) {
+    draft = more
+    await s.clock.advance(12000)
+  }
+  expect(s.prompts).toEqual([])
+  await s.clock.advance(24000)
+  expect(s.prompts.map((p) => p.text)).toEqual(['Continue.'])
+})
+
+test('sends nothing when the person sends what they were typing', async ($, on) => {
+  let draft = 'and al'
+  const s = stubs(on, { draft: () => draft, link: [resumeLine('r1')] })
+  await start($, s.clock)
+  draft = ''
+  await asks($, s.clock, 'and also the tests', 't1')
+  await s.clock.advance(60000)
+  expect(s.prompts.map((p) => p.text)).toEqual(['and also the tests'])
+  expect(outcomes(s)).toEqual([
+    ['held', 'typing'],
+    ['busy', null],
+  ])
+})
+
+test('sends nothing for a stop that a turn already ended', async ($, on) => {
+  const s = stubs(on, { limits: WEEK, answer: TAKEN, later: [resumeLine('r1', { at_ms: 1001 })] })
+  await start($, s.clock)
+  await limited($, s.clock)
+  await s.clock.advance(5000)
+  await asks($, s.clock, 'go on', 't2')
+  await s.clock.advance(5000)
+  expect(s.prompts.map((p) => p.text)).toEqual(['go on'])
+  expect(outcomes(s)).toEqual([['busy', null]])
+})
+
+test('asked again while a request is held, it is one message, under the last name', async ($, on) => {
+  const s = stubs(on, { state: { status: 'waiting', waitingFor: 'dialog open' }, link: [resumeLine('r1'), resumeLine('r2'), resumeLine('r2')] }, $)
+  await start($, s.clock)
+  expect(s.reports.filter((r) => r.kind === 'resume').map((r) => r.id)).toEqual(['r1', 'r2', 'r2'])
+  s.setState({ status: 'idle' })
+  await $.session.state({ status: 'idle' })
+  await s.clock.advance(1500)
+  expect(s.prompts).toHaveLength(1)
+  expect(last(s).request).toEqual({ id: 'r2', outcome: 'sent', note: null })
+})
+
+test('a message Claude Code took without starting a turn can be asked for again', async ($, on) => {
+  const s = stubs(on, { noTurn: true, link: [resumeLine('r1')], later: [resumeLine('r2')] }, $)
+  await start($, s.clock)
+  await s.clock.advance(10000)
+  expect(outcomes(s)).toEqual([
+    ['sent', null],
+    ['sent', null],
+  ])
+  expect(s.prompts).toHaveLength(2)
+})
+
+test('the conversation a limit stopped is not resumed in another one', async ($, on) => {
+  let id = 'conv-1'
+  const s = stubs(on, { id: () => id, limits: WEEK, answer: TAKEN, later: [resumeLine('r1', { at_ms: 1001, conversation: 'conv-1' })] })
+  await start($, s.clock)
+  await limited($, s.clock)
+  id = 'conv-2'
+  await s.clock.advance(10000)
+  expect(s.prompts).toEqual([])
+  expect(outcomes(s)).toEqual([['gone', null]])
+  expect(last(s).stop).toBe(null)
+})
+
+test('a conversation that moved to another process is not refused there', async ($, on) => {
+  const moved = () => ({ drop: '$.prompt.submit is not available in this mode: no session is bound in this process' })
+  const s = stubs(on, { link: [resumeLine('r1')], submits: [moved] })
+  await start($, s.clock)
+  await s.clock.advance(30000)
+  expect(outcomes(s)).toEqual([['gone', null]])
+})
+
 test('a resume waits while the usage-limit menu is open, then goes once it closes', async ($, on) => {
-  const s = stubs(on, { limits: WEEK, answer: '{"switched":false,"reason":"auto_off"}', later: [resumeLine('r1')] })
+  const s = stubs(on, { limits: WEEK, answer: '{"switched":false,"reason":"auto_off"}', later: [resumeLine('r1')] }, $)
   await start($, s.clock)
   await limited($, s.clock)
   const run = $.command.run(typed('rate-limit-options'))
@@ -361,11 +854,7 @@ test('a resume waits while the usage-limit menu is open, then goes once it close
 })
 
 test('a held resume is not sent once the session went on by itself', async ($, on) => {
-  const s = stubs(on, {
-    limits: WEEK,
-    answer: '{"switched":false,"reason":"auto_off"}',
-    later: [resumeLine('r1')],
-  })
+  const s = stubs(on, { limits: WEEK, answer: '{"switched":false,"reason":"auto_off"}', later: [resumeLine('r1')] })
   await start($, s.clock)
   await limited($, s.clock)
   const run = $.command.run(typed('rate-limit-options'))
@@ -384,11 +873,28 @@ test('a held resume is not sent once the session went on by itself', async ($, o
   ])
 })
 
+test('a held resume does not go into another dialog', async ($, on) => {
+  const s = stubs(on, { state: { status: 'waiting', waitingFor: 'dialog open' }, link: [resumeLine('r1')] }, $)
+  await start($, s.clock)
+  // One dialog closes and another opens within the second.
+  await $.session.state({ status: 'idle' })
+  await s.clock.advance(1500)
+  expect(s.prompts).toEqual([])
+  s.setState({ status: 'idle' })
+  await $.session.state({ status: 'idle' })
+  await s.clock.advance(1500)
+  expect(s.prompts).toHaveLength(1)
+  expect(outcomes(s)).toEqual([
+    ['needs_you', 'dialog open'],
+    ['sent', null],
+  ])
+})
+
 test('a cancelled request is not sent when the menu closes', async ($, on) => {
   const s = stubs(on, {
     limits: WEEK,
     answer: '{"switched":false,"reason":"auto_off"}',
-    later: [resumeLine('r1'), JSON.stringify({ type: 'cancel', id: 'r1' })],
+    later: [resumeLine('r1'), line('cancel', { id: 'r1' })],
   })
   await start($, s.clock)
   await limited($, s.clock)
@@ -401,17 +907,16 @@ test('a cancelled request is not sent when the menu closes', async ($, on) => {
   await s.clock.advance(1500)
   expect(s.prompts).toEqual([])
   expect(outcomes(s)).toEqual([['needs_you', 'limit_menu']])
+  // Withdrawn, not dismissed: the session is still stopped.
+  expect(last(s).stop.at_ms).toBe(1001)
 })
 
-test('a resume waits behind another dialog between turns too', async ($, on) => {
-  const s = stubs(on, { state: { status: 'waiting', waitingFor: 'dialog open' }, link: [resumeLine('r1')] })
+test('a stop dismissed in the app is not told again', async ($, on) => {
+  const s = stubs(on, { limits: WEEK, answer: TAKEN, later: [line('cancel', { id: 'r0', at_ms: 1001 }), line('hello')] })
   await start($, s.clock)
-  expect(outcomes(s)).toEqual([['needs_you', 'dialog open']])
-  s.setState({ status: 'idle' })
-  await $.session.state({ status: 'idle' })
-  await s.clock.advance(1500)
-  expect(s.prompts).toHaveLength(1)
-  expect(outcomes(s).at(-1)).toEqual(['sent', null])
+  await limited($, s.clock)
+  await s.clock.advance(10000)
+  expect(last(s)).toMatchObject({ kind: 'hello', stop: null })
 })
 
 test('a refused submit is tried again, then reported', async ($, on) => {
@@ -428,17 +933,32 @@ test('a refused submit is tried again, then reported', async ($, on) => {
 })
 
 test('a submit that lands on a second try is sent', async ($, on) => {
-  const s = stubs(on, { link: [resumeLine('r1')], submits: [() => ({ drop: 'busy' }), () => ({ text: 'Continue.' })] })
+  const s = stubs(on, { link: [resumeLine('r1')], submits: [() => ({ drop: 'busy' }), () => ({ text: 'Continue.' })] }, $)
   await start($, s.clock)
   await s.clock.advance(10000)
   expect(s.prompts).toHaveLength(2)
   expect(outcomes(s)).toEqual([['sent', null]])
 })
 
+test('a submit slowed by a hook of the person is no dialog', async ($, on) => {
+  const gate = deferred<any>()
+  const s = stubs(on, { link: [resumeLine('r1')], submits: [() => gate.promise] }, $)
+  await start($, s.clock)
+  await s.clock.advance(4000)
+  gate.resolve({ text: 'Continue.' })
+  await s.clock.settle()
+  expect(outcomes(s)).toEqual([
+    ['held', 'busy'],
+    ['sent', null],
+  ])
+})
+
 test('a submit Claude Code holds behind a dialog is reported, then sent when it lands', async ($, on) => {
   const gate = deferred<any>()
-  const s = stubs(on, { link: [resumeLine('r1')], submits: [() => gate.promise] })
+  const s = stubs(on, { link: [resumeLine('r1')], submits: [() => gate.promise] }, $)
   await start($, s.clock)
+  // A dialog opened as the message went.
+  s.setState({ status: 'waiting', waitingFor: 'dialog open' })
   await s.clock.advance(3000)
   expect(outcomes(s)).toEqual([['needs_you', 'dialog open']])
   gate.resolve({ text: 'Continue.' })
@@ -447,4 +967,46 @@ test('a submit Claude Code holds behind a dialog is reported, then sent when it 
     ['needs_you', 'dialog open'],
     ['sent', null],
   ])
+})
+
+test('while Claude Code holds one message, a second one is not submitted', async ($, on) => {
+  const gate = deferred<any>()
+  const s = stubs(on, { link: [resumeLine('r1')], later: [line('cancel', { id: 'r1' }), resumeLine('r2')], submits: [() => gate.promise] }, $)
+  await start($, s.clock)
+  s.setState({ status: 'waiting', waitingFor: 'dialog open' })
+  // Its answer came after 3 s: the link ends then, and starts again 10 s later.
+  await s.clock.advance(13000)
+  expect(outcomes(s)).toEqual([
+    ['needs_you', 'dialog open'],
+    ['needs_you', 'dialog open'],
+  ])
+  s.setState({ status: 'idle' })
+  expect(s.prompts).toHaveLength(1)
+  // The first one lands after all: its turn is the one the second asked for.
+  gate.resolve({ text: 'Continue.' })
+  await s.clock.advance(20000)
+  expect(s.prompts).toHaveLength(1)
+  expect(last(s).request).toEqual({ id: 'r2', outcome: 'busy', note: null })
+})
+
+// ---- the service's other commands -----------------------------------------------------------
+
+test('takes a newer mod while the session is idle', async ($, on) => {
+  const s = stubs(on, { link: [line('reload')] })
+  await start($, s.clock)
+  expect(s.commands.map((c) => c.command)).toEqual(['reload-plugins'])
+})
+
+test('does not reload over a stop, a turn or a held resume', async ($, on) => {
+  const s = stubs(on, { limits: WEEK, answer: TAKEN, later: [line('reload')] })
+  await start($, s.clock)
+  await limited($, s.clock)
+  await s.clock.advance(10000)
+  expect(s.commands).toEqual([])
+})
+
+test('does not reload a busy session', async ($, on) => {
+  const s = stubs(on, { state: { status: 'busy' }, link: [line('reload')] })
+  await start($, s.clock)
+  expect(s.commands).toEqual([])
 })
