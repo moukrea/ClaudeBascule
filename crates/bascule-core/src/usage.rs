@@ -5,11 +5,16 @@
 //! call returns the account's reset grants, but only to a request that presents itself as
 //! Claude Code (its User-Agent). Read only: Bascule never claims a reset.
 
+use crate::sync::Mutex;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::{Duration, Instant};
 
 const URL: &str = "https://api.anthropic.com/api/oauth/usage";
+
+/// How the error of a read that got no answer at all begins (no network, a dead address).
+pub const NO_ANSWER: &str = "usage: request failed";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Window {
@@ -113,31 +118,31 @@ fn parse_resets(v: &Value) -> Option<Resets> {
 }
 
 /// The installed Claude Code version: `~/.local/bin/claude` points at `.../versions/<version>`,
-/// else `claude --version`.
+/// else `claude --version`, asked once (again an hour later when it did not answer).
 pub fn claude_version() -> Option<String> {
-    static V: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    V.get_or_init(|| {
-        let looks = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.');
-        let home = crate::paths::home_dir();
-        if let Ok(target) = std::fs::canonicalize(home.join(".local/bin/claude")) {
-            if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
-                if looks(name) {
-                    return Some(name.to_string());
-                }
-            }
+    static KNOWN: Mutex<Option<(Option<String>, Instant)>> = Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap();
+    if let Some((v, at)) = known.as_ref() {
+        if v.is_some() || at.elapsed() < Duration::from_secs(3600) {
+            return v.clone();
         }
-        let out = crate::platform::claude()
-            .arg("--version")
-            .env("DISABLE_AUTOUPDATER", "1")
-            .output()
-            .ok()?;
-        let first = String::from_utf8_lossy(&out.stdout)
-            .split_whitespace()
-            .next()?
-            .to_string();
-        looks(&first).then_some(first)
-    })
-    .clone()
+    }
+    let looks = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.');
+    let link = crate::paths::home_dir().join(".local/bin/claude");
+    let linked = std::fs::canonicalize(link)
+        .ok()
+        .and_then(|t| Some(t.file_name()?.to_str()?.to_string()))
+        .filter(|n| looks(n));
+    let v = linked.or_else(|| {
+        let mut c = crate::platform::claude();
+        c.arg("--version").env("DISABLE_AUTOUPDATER", "1");
+        let out = crate::platform::output_within(&mut c, Duration::from_secs(20)).ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let first = text.split_whitespace().next()?;
+        looks(first).then(|| first.to_string())
+    });
+    *known = Some((v.clone(), Instant::now()));
+    v
 }
 
 impl Usage {
@@ -255,12 +260,12 @@ pub fn fetch(access_token: &str, with_resets: bool) -> Result<Usage> {
         None => (URL.to_string(), "bascule".to_string()),
     };
     let resp = crate::net::agent()
-        .get(&url)
+        .get(&crate::net::address(&url))
         .set("Authorization", &format!("Bearer {access_token}"))
         .set("anthropic-beta", "oauth-2025-04-20")
         .set("Accept", "application/json")
         .set("User-Agent", &ua)
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(Duration::from_secs(20))
         .call();
     let body: Value = match resp {
         Ok(r) => r.into_json().context("usage: bad JSON")?,
@@ -274,7 +279,7 @@ pub fn fetch(access_token: &str, with_resets: bool) -> Result<Usage> {
             anyhow::bail!("usage: HTTP 429, retry after {wait}s")
         }
         Err(ureq::Error::Status(code, _)) => anyhow::bail!("usage: HTTP {code}"),
-        Err(e) => return Err(e).context("usage: request failed"),
+        Err(e) => return Err(e).context(NO_ANSWER),
     };
     Ok(parse(&body, chrono::Utc::now().timestamp_millis()))
 }

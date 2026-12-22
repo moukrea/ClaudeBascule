@@ -2,9 +2,10 @@
 
 use super::strings::tr;
 use super::{Cmd, Daemon};
+use crate::alive;
 use crate::observe::now_ms;
+use crate::sync::Raised;
 use serde_json::{json, Value};
-use std::sync::atomic::Ordering;
 
 impl Daemon {
     /// After Claude Code switched: claude.ai in the browser follows, when the Connector is there,
@@ -51,9 +52,12 @@ impl Daemon {
     /// user's own launcher overrides; Chrome is never restarted).
     pub(super) fn a11y_tick(&mut self) {
         let now = now_ms();
-        if now - self.a11y_checked_ms < 30_000 || self.a11y_busy.swap(true, Ordering::SeqCst) {
+        if now - self.a11y_checked_ms < 30_000 {
             return;
         }
+        let Some(busy) = Raised::take(&self.a11y_busy) else {
+            return;
+        };
         self.a11y_checked_ms = now;
         let (_, cic) = self
             .follow_override
@@ -68,8 +72,9 @@ impl Daemon {
                 && crate::cdp::cic_installed() != Some(false)
         };
         self.access_prepared |= prepare;
-        let (web, paths, busy) = (self.web.clone(), self.paths.clone(), self.a11y_busy.clone());
-        std::thread::spawn(move || {
+        let (web, paths) = (self.web.clone(), self.paths.clone());
+        let _ = alive::spawn("look at chrome", move || {
+            let _busy = busy;
             if prepare {
                 let r = crate::a11y::prepare();
                 let mut hub = web.lock().unwrap();
@@ -95,7 +100,6 @@ impl Daemon {
                     p.nudge(now);
                 }
             }
-            busy.store(false, Ordering::SeqCst);
         });
     }
 
@@ -122,10 +126,19 @@ impl Daemon {
         }
     }
 
+    /// An update is being installed: the service restarts in a moment, and nothing starts that it
+    /// would cut halfway.
+    pub(super) fn updating(&self) -> bool {
+        self.updates.lock().unwrap().installing.is_some()
+    }
+
     /// claude.ai signed out in the browser (a dead session, a browser just restarted) gets the
     /// active account's saved session, once per 30 minutes or per new sign-in; then Claude in
     /// Chrome follows Claude Code (`cic_drive`).
     pub(super) fn cic_reconcile(&mut self) {
+        if self.updating() {
+            return;
+        }
         let (web, _) = self
             .follow_override
             .unwrap_or((self.settings.web_follow, self.settings.cic_follow));
@@ -161,6 +174,10 @@ impl Daemon {
     /// accessibility back). Only what needs the user is asked, once: the Accessibility permission
     /// on macOS here, claude.ai's sign-in when a move meets it (`cic.sign_in`, `cic.failed`).
     fn cic_drive(&mut self) {
+        // What it owes stays owed: the service that starts after the update goes on with it.
+        if self.updating() {
+            return;
+        }
         let (web, follow) = self
             .follow_override
             .unwrap_or((self.settings.web_follow, self.settings.cic_follow));
@@ -242,7 +259,7 @@ impl Daemon {
                         &tr(&lang, "cic_permission_body"),
                         true,
                     );
-                    std::thread::spawn(|| {
+                    let _ = alive::spawn("permission", || {
                         let _ = crate::a11y::prepare();
                     });
                 }

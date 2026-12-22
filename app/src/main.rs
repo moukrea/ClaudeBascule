@@ -1,19 +1,30 @@
 //! Claude Bascule's mini-app: one window over the service's local endpoint (bascule-core::control).
-//! `bascule-app --service` runs the service itself, without a window (used at login on Windows,
-//! where a console program would show a terminal).
+//! `bascule-app --service` keeps the service running, without a window (used at login on Windows,
+//! where a console program would show a terminal): it starts `bascule-app --service-run`, the
+//! service itself, and starts it again when it ends. `--start-service` starts that parent and ends.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use bascule_core::config::{AccountList, Settings};
+use bascule_core::alive;
 use bascule_core::control;
 use bascule_core::paths::Paths;
 use bascule_core::platform;
+use bascule_core::revive;
 use serde_json::Value;
+use std::time::Duration;
 
-/// Any service method (state, switch, resume.*, settings.*, login.*, accounts.*, update.*), off the main thread.
+/// Any service method (state, switch, resume.*, settings.*, login.*, accounts.*, update.*), off the
+/// main thread. A service that is gone is started again: the window asks for its state all the time,
+/// and finds it back a moment later.
 #[tauri::command]
 async fn call(method: String, params: Value) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        control::call(&Paths::from_env(), &method, params).map_err(|e| format!("{e:#}"))
+        let paths = Paths::from_env();
+        control::call(&paths, &method, params).map_err(|e| {
+            if e.is::<control::NotThere>() {
+                revive::missed_for(&paths, "window", Duration::from_secs(5));
+            }
+            format!("{e:#}")
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -72,11 +83,24 @@ fn apply_update(version: Option<String>) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-fn service() -> anyhow::Result<()> {
+/// The service itself, in this process. Its exit code: 0 when it was asked to end.
+fn service() -> i32 {
+    bascule_core::daemon::run_service(Paths::from_env(), false).unwrap_or_else(|e| {
+        eprintln!("claude-bascule: {e:#}");
+        1
+    })
+}
+
+/// The service in a process of its own, started again each time it ends: Windows starts it with the
+/// session, and nothing else there would.
+fn keep_service() -> anyhow::Result<()> {
     let paths = Paths::from_env();
-    let list = AccountList::load(&paths.accounts_file())?;
-    let settings = Settings::load(&paths.settings_file())?;
-    bascule_core::daemon::run_service(paths, list, settings, false)
+    let me = std::env::current_exe()?;
+    let start = || {
+        let mut c = std::process::Command::new(&me);
+        platform::detach(c.arg("--service-run")).spawn()
+    };
+    alive::keep(&paths, start)
 }
 
 fn main() {
@@ -85,8 +109,19 @@ fn main() {
     if bascule_core::login::take_url() {
         return;
     }
-    if std::env::args().any(|a| a == "--service") {
-        if let Err(e) = service() {
+    let asked = |what: &str| std::env::args().any(|a| a == what);
+    if asked("--service-run") {
+        std::process::exit(service());
+    }
+    // The parent of the service, started for a program that may end with all it started (`revive`):
+    // this one ends at once, and nothing leads from one to the other any more.
+    if asked("--start-service") {
+        let started = std::env::current_exe()
+            .and_then(|me| platform::start_apart(std::process::Command::new(me).arg("--service")));
+        std::process::exit(i32::from(started.is_err()));
+    }
+    if asked("--service") {
+        if let Err(e) = keep_service() {
             eprintln!("claude-bascule: {e:#}");
             std::process::exit(1);
         }

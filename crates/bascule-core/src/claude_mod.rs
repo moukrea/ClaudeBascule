@@ -70,11 +70,9 @@ fn files(paths: &Paths, version: &str, cli: Option<&Path>) -> Vec<(String, Strin
         })
         .collect();
     let lit = |v: Option<String>| v.map(|s| json!(s).to_string()).unwrap_or("null".into());
-    // The mod reaches the service that installed it: its state folder only when it was given one
-    // (BASCULE_STATE, tests); otherwise `bascule` finds the default.
-    let state = std::env::var_os("BASCULE_STATE")
-        .filter(|v| !v.is_empty())
-        .map(|_| paths.state.display().to_string());
+    // The mod reaches the service that installed it, whatever folders the session's shell names
+    // (XDG_STATE_HOME).
+    let state = Some(paths.state.display().to_string());
     out.push((
         "bascule/hooks/where.js".into(),
         format!(
@@ -489,6 +487,12 @@ mod tests {
         let w = get("bascule/hooks/where.js");
         assert!(w.contains("export const BASCULE = \"/opt/bascule/bascule\"\n"));
         assert!(w.contains("export const VERSION = \"1.2.3\"\n"));
+        // Always the service's own folder: a session's shell may name another one.
+        let state = json!(p.state.display().to_string());
+        assert!(
+            w.contains(&format!("export const STATE = {state}\n")),
+            "{w}"
+        );
         // The tests and the repository's own where.js are not shipped.
         assert!(!f.iter().any(|(k, _)| k.contains("test")));
         assert_eq!(f.iter().filter(|(k, _)| k.ends_with("where.js")).count(), 1);

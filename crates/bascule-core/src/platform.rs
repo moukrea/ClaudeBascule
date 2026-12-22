@@ -24,12 +24,29 @@ impl Stream {
         })
     }
     pub fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
-        match self {
+        or_closed(match self {
             #[cfg(unix)]
             Stream::Unix(s) => s.set_read_timeout(d),
             Stream::Tcp(s) => s.set_read_timeout(d),
-        }
+        })
     }
+    pub fn set_write_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+        or_closed(match self {
+            #[cfg(unix)]
+            Stream::Unix(s) => s.set_write_timeout(d),
+            Stream::Tcp(s) => s.set_write_timeout(d),
+        })
+    }
+}
+
+/// macOS refuses an option (EINVAL) on a connection the other end has closed. What that end sent
+/// before is still there to be read, then its end: there is no wait left to bound.
+fn or_closed(set: std::io::Result<()>) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if matches!(&set, Err(e) if e.raw_os_error() == Some(libc::EINVAL)) {
+        return Ok(());
+    }
+    set
 }
 
 impl Read for Stream {
@@ -84,7 +101,10 @@ pub fn connect(socket: &Path, json_file: &Path) -> Result<Endpoint> {
     let v: Value = serde_json::from_str(&text)?;
     let port = v.get("port").and_then(Value::as_u64).context("no port")? as u16;
     let key = v.get("key").and_then(Value::as_str).map(str::to_string);
-    let s = std::net::TcpStream::connect(("127.0.0.1", port)).context("connect 127.0.0.1")?;
+    // Windows takes two seconds to say that nobody listens: a service that does answers at once.
+    let at = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let s = std::net::TcpStream::connect_timeout(&at, Duration::from_secs(1))
+        .context("connect 127.0.0.1")?;
     Ok(Endpoint {
         stream: Stream::Tcp(s),
         key,
@@ -117,6 +137,97 @@ pub fn detach(cmd: &mut Command) -> &mut Command {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+}
+
+/// Whether a variable is of one session of Claude Code, or of whoever runs this program: which
+/// session, which sign-in, which folders. The service is of none.
+fn of_a_session(variable: &std::ffi::OsStr) -> bool {
+    let name = variable.to_string_lossy().to_ascii_uppercase();
+    // Where Git Bash is on Windows (Claude Code needs it wherever it runs), and the tests' server.
+    let not = ["CLAUDE_CODE_GIT_BASH_PATH", "BASCULE_TEST_"];
+    ["CLAUDE", "ANTHROPIC_", "BASCULE_", "AI_AGENT"]
+        .iter()
+        .any(|p| name.starts_with(p))
+        && !not.iter().any(|p| name.starts_with(p))
+}
+
+/// Start a program that goes on after this one ends, and after the terminal or the session it runs in.
+///
+/// It holds nothing of theirs. A child keeps what its parent was given: whoever reads this program's
+/// output, or waits for a lock it was handed, would wait for as long as that other one lives; a
+/// service started from a session would keep its folder, and run every `claude` with its variables.
+///
+/// On Unix it is nobody's child either: when a session ends, Claude Code ends what its programs
+/// started, from parent to child. (Windows has no such way: `revive` goes through a program that
+/// ends at once.)
+pub fn start_apart(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    for (k, _) in std::env::vars_os().filter(|(k, _)| of_a_session(k)) {
+        cmd.env_remove(k);
+    }
+    detach(cmd);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.current_dir("/");
+        // SAFETY: only calls a child of a program with threads may make.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                match libc::fork() {
+                    0 => {}
+                    -1 => return Err(std::io::Error::last_os_error()),
+                    // The child this program knows ends here: the other one has no parent left.
+                    _ => libc::_exit(0),
+                }
+                // All but the three `detach` sets, closed as the program starts (Linux 5.11).
+                #[cfg(target_os = "linux")]
+                libc::syscall(
+                    libc::SYS_close_range,
+                    3 as libc::c_uint,
+                    libc::c_uint::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                );
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn()?;
+        child.wait()?;
+        Ok(child)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::Foundation::{
+            SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT,
+        };
+        // Those this program was given are marked to be handed on. One given on purpose
+        // (`Stdio::inherit`) is a copy, marked when it is given.
+        for h in [
+            std::io::stdin().as_raw_handle(),
+            std::io::stdout().as_raw_handle(),
+            std::io::stderr().as_raw_handle(),
+        ] {
+            if !h.is_null() {
+                unsafe {
+                    let _ = SetHandleInformation(HANDLE(h), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+                }
+            }
+        }
+        // A folder a program stands in can be neither renamed nor removed.
+        let home = crate::paths::home_dir();
+        if home.is_dir() {
+            cmd.current_dir(home);
+        }
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let flags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+        // A session's job ends all it holds when the session ends: out of it when it may.
+        cmd.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB)
+            .spawn()
+            .or_else(|_| cmd.creation_flags(flags).spawn())
+    }
 }
 
 /// Hide the console window of a short-lived child on Windows.
@@ -233,29 +344,166 @@ pub fn which(file: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Whether a process with this pid is alive.
+/// Whether a process with this pid is alive. No process is started to know it: a session's link
+/// asks all day long.
 pub fn pid_alive(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        Path::new(&format!("/proc/{pid}")).exists()
+    Process::open(pid).alive()
+}
+
+/// A process followed until it ends. On Windows it is held open: its number, given to another
+/// program since, is not taken for it.
+pub struct Process {
+    #[cfg(not(windows))]
+    pid: u32,
+    /// None: it had already ended.
+    #[cfg(windows)]
+    handle: Option<windows::Win32::Foundation::HANDLE>,
+    /// It exists, and is not ours to open (it runs as an administrator).
+    #[cfg(windows)]
+    closed_to_us: bool,
+}
+
+impl Process {
+    pub fn open(pid: u32) -> Process {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::E_ACCESSDENIED;
+            use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+            let r = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) };
+            Process {
+                closed_to_us: r.as_ref().is_err_and(|e| e.code() == E_ACCESSDENIED),
+                handle: r.ok(),
+            }
+        }
+        #[cfg(not(windows))]
+        Process { pid }
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+
+    pub fn alive(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            Path::new(&format!("/proc/{}", self.pid)).exists()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // Signal 0 only asks; a process of another user answers EPERM.
+            let r = unsafe { libc::kill(self.pid as libc::pid_t, 0) };
+            r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::WAIT_TIMEOUT;
+            use windows::Win32::System::Threading::WaitForSingleObject;
+            match self.handle {
+                Some(h) => unsafe { WaitForSingleObject(h, 0) == WAIT_TIMEOUT },
+                None => self.closed_to_us,
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        true
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Process {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
+        }
+    }
+}
+
+/// A program that did not end in time, and was stopped (`output_within`).
+#[derive(Clone, Copy, Debug)]
+pub struct TooLong(Duration);
+
+impl std::fmt::Display for TooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no answer after {} s", self.0.as_secs())
+    }
+}
+
+impl std::error::Error for TooLong {}
+
+/// Run `cmd` and return what it printed. One that does not end within `limit` is stopped, and is
+/// an error: a command that waits for the network, a keychain or an answer holds nothing for ever.
+pub fn output_within(cmd: &mut Command, limit: Duration) -> Result<std::process::Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let out = child.stdout.take().map(collect);
+    let err = child.stderr.take().map(collect);
+    let until = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(TooLong(limit).into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // A program it left behind may keep the pipes open: what was printed is there all the same.
+    let text = |r: Option<Printed>| {
+        r.map(|(done, text)| {
+            let _ = done.recv_timeout(Duration::from_secs(2));
+            let text = text.lock().map(|t| t.clone());
+            text.unwrap_or_default()
+        })
+        .unwrap_or_default()
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: text(out),
+        stderr: text(err),
+    })
+}
+
+/// What a child prints, read in its own thread: the end, and the text so far.
+type Printed = (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+);
+
+fn collect(mut from: impl Read + Send + 'static) -> Printed {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let text = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let into = text.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = from.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if let Ok(mut t) = into.lock() {
+                t.extend_from_slice(&buf[..n]);
+            }
+        }
+        let _ = tx.send(());
+    });
+    (rx, text)
+}
+
+/// End a process at once: one that is stuck hears nothing else.
+pub fn end_process(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
     }
     #[cfg(windows)]
     {
-        let mut c = Command::new("tasklist");
-        c.args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"]);
-        quiet(&mut c);
-        c.output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")))
-            .unwrap_or(false)
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                let _ = TerminateProcess(h, 1);
+                let _ = CloseHandle(h);
+            }
+        }
     }
 }
 
@@ -351,15 +599,13 @@ pub fn launch_app() {
             std::process::id() as u64 * 1000
                 + (chrono::Utc::now().timestamp_millis() % 1000) as u64
         );
-        let ok = detach(
-            Command::new("systemd-run")
-                .args(["--user", "--collect", "--quiet", "--unit", &unit])
-                .arg(&app),
-        )
-        .spawn()
-        .is_ok();
-        if !ok {
-            let _ = detach(&mut Command::new(app)).spawn();
+        // Its answer says whether there is a systemd session to start it (not on every machine that
+        // has the program: a container, WSL).
+        let mut c = Command::new("systemd-run");
+        c.args(["--user", "--collect", "--quiet", "--unit", &unit]);
+        let ok = output_within(c.arg(&app), Duration::from_secs(20));
+        if !ok.is_ok_and(|o| o.status.success()) {
+            let _ = with_desktop(detach(&mut Command::new(app))).spawn();
         }
     }
     #[cfg(windows)]
@@ -418,13 +664,127 @@ $id = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.
     false
 }
 
+/// `program`, in a process that has nothing to do with this one's life. The service's systemd unit, and
+/// the window's, end with everything they started: a browser opened from there would close with
+/// all its tabs at the next update. In a scope of its own it stays (not a unit: that one would end
+/// with the opener, which only hands the page over); elsewhere, in a process group of its own.
+pub fn apart(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg(target_os = "linux")]
+    let mut c = {
+        let unit = std::env::var_os("INVOCATION_ID").is_some() && scopes();
+        apart_from(program.as_ref(), unit)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut c = Command::new(program);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    #[cfg(windows)]
+    let _ = &mut c;
+    c
+}
+
+#[cfg(target_os = "linux")]
+fn apart_from(program: &std::ffi::OsStr, unit: bool) -> Command {
+    if !unit {
+        return Command::new(program);
+    }
+    let mut c = Command::new("systemd-run");
+    c.args(["--user", "--scope", "--quiet", "--collect", "--"])
+        .arg(program);
+    c
+}
+
+/// `claude`, for a command that opens a page: the browser it starts is the person's (`apart`).
+pub fn claude_that_opens() -> Command {
+    #[cfg(windows)]
+    return claude();
+    #[cfg(not(windows))]
+    return apart("claude");
+}
+
+/// The variables that say where the desktop is.
+#[cfg(target_os = "linux")]
+const DESKTOP: [&str; 9] = [
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE",
+    "XDG_SESSION_DESKTOP",
+    "DESKTOP_SESSION",
+    "XDG_DATA_DIRS",
+    "DBUS_SESSION_BUS_ADDRESS",
+];
+
+/// Where the desktop is now (Linux): systemd starts the service with the user's session, before the
+/// desktop says where it is, and the service then keeps the environment of that moment. The
+/// session's own is asked each time something is to open there. Empty elsewhere, or without
+/// systemd: the service's own environment is all there is.
+pub fn desktop_env() -> Vec<(String, String)> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut c = Command::new("systemctl");
+        c.args(["--user", "show-environment"]);
+        let out = output_within(&mut c, Duration::from_secs(5));
+        let text = out.ok().filter(|o| o.status.success());
+        let text = text.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        shell_vars(&text.unwrap_or_default())
+            .into_iter()
+            .filter(|(k, _)| DESKTOP.contains(&k.as_str()))
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    vec![]
+}
+
+/// `cmd` with the desktop's variables of now (`desktop_env`).
+pub fn with_desktop(cmd: &mut Command) -> &mut Command {
+    cmd.envs(desktop_env())
+}
+
+/// `KEY=value` lines as `systemctl show-environment` prints them: a value with anything special in
+/// it comes as `$'...'`, with C's escapes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn shell_vars(text: &str) -> Vec<(String, String)> {
+    let value = |v: &str| -> Option<String> {
+        let Some(inner) = v.strip_prefix("$'").and_then(|v| v.strip_suffix('\'')) else {
+            return Some(v.to_string());
+        };
+        let (mut out, mut chars) = (vec![], inner.chars().peekable());
+        let mut put = |c: char| out.extend_from_slice(c.to_string().as_bytes());
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                put(c);
+                continue;
+            }
+            match chars.next()? {
+                'n' => put('\n'),
+                't' => put('\t'),
+                'r' => put('\r'),
+                'e' => put('\u{1b}'),
+                // Anything it cannot print (a form this does not know loses its variable only).
+                'x' | '0'..='7' | 'u' | 'U' => return None,
+                other => put(other),
+            }
+        }
+        String::from_utf8(out).ok()
+    };
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .filter_map(|(k, v)| Some((k.to_string(), value(v)?)))
+        .collect()
+}
+
 /// Open a URL in the default browser.
 pub fn open_url(url: &str) -> Result<()> {
     if !url.starts_with("https://") {
         bail!("only https links");
     }
     #[cfg(target_os = "linux")]
-    let mut c = Command::new("xdg-open");
+    let mut c = apart("xdg-open");
     #[cfg(target_os = "macos")]
     let mut c = Command::new("open");
     #[cfg(windows)]
@@ -433,7 +793,7 @@ pub fn open_url(url: &str) -> Result<()> {
         c.arg("url.dll,FileProtocolHandler");
         c
     };
-    detach(c.arg(url))
+    with_desktop(detach(c.arg(url)))
         .spawn()
         .map(|_| ())
         .context("open the browser")
@@ -461,12 +821,48 @@ pub fn keychain_account() -> String {
         .unwrap_or_else(|_| "claude".into())
 }
 
+/// macOS's keychain waits for its password (it locks itself after some time, or when the computer
+/// sleeps): nothing was read nor written, and the same thing can be tried again later.
+#[derive(Clone, Copy, Debug)]
+pub struct KeychainLocked;
+
+impl std::fmt::Display for KeychainLocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the keychain is locked")
+    }
+}
+
+impl std::error::Error for KeychainLocked {}
+
+static LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the keychain was locked at its last use.
+pub fn keychain_locked() -> bool {
+    LOCKED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Run macOS's keychain program. On a locked keychain it asks for the password on the screen and
+/// waits for whoever is there: it is ended after `limit` (Claude Code gives it two seconds). That
+/// is `KeychainLocked`, as when it says that nobody may be asked (code 36).
+fn keychain_tool(args: &[&str], limit: Duration) -> Result<std::process::Output> {
+    let out = output_within(Command::new("security").args(args), limit);
+    let locked = match &out {
+        Ok(o) => o.status.code() == Some(36),
+        Err(e) => e.is::<TooLong>(),
+    };
+    LOCKED.store(locked, std::sync::atomic::Ordering::SeqCst);
+    if locked {
+        return Err(KeychainLocked.into());
+    }
+    out.context("run security")
+}
+
 /// The keychain item's text, None when there is none.
 pub fn keychain_read(service: &str, account: &str) -> Result<Option<String>> {
-    let out = Command::new("security")
-        .args(["find-generic-password", "-a", account, "-s", service, "-w"])
-        .output()
-        .context("run security")?;
+    let out = keychain_tool(
+        &["find-generic-password", "-a", account, "-s", service, "-w"],
+        Duration::from_secs(5),
+    )?;
     if out.status.code() == Some(44) {
         return Ok(None);
     }
@@ -491,8 +887,8 @@ fn from_hex(text: &str) -> String {
 
 pub fn keychain_write(service: &str, account: &str, text: &str) -> Result<()> {
     let hex: String = text.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
-    let st = Command::new("security")
-        .args([
+    let out = keychain_tool(
+        &[
             "add-generic-password",
             "-U",
             "-a",
@@ -501,19 +897,20 @@ pub fn keychain_write(service: &str, account: &str, text: &str) -> Result<()> {
             service,
             "-X",
             &hex,
-        ])
-        .status()
-        .context("run security")?;
-    if !st.success() {
-        bail!("security add-generic-password failed ({st})");
+        ],
+        Duration::from_secs(15),
+    )?;
+    if !out.status.success() {
+        bail!("security add-generic-password failed ({})", out.status);
     }
     Ok(())
 }
 
 pub fn keychain_delete(service: &str, account: &str) {
-    let _ = Command::new("security")
-        .args(["delete-generic-password", "-a", account, "-s", service])
-        .output();
+    let _ = keychain_tool(
+        &["delete-generic-password", "-a", account, "-s", service],
+        Duration::from_secs(5),
+    );
 }
 
 /// A JSON line with the endpoint's key added (Windows).
@@ -555,12 +952,12 @@ pub fn extension_dir() -> Option<PathBuf> {
 /// Open a folder in the file manager.
 pub fn open_folder(path: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
-    let mut c = Command::new("xdg-open");
+    let mut c = apart("xdg-open");
     #[cfg(target_os = "macos")]
     let mut c = Command::new("open");
     #[cfg(windows)]
     let mut c = Command::new("explorer");
-    detach(c.arg(path))
+    with_desktop(detach(c.arg(path)))
         .spawn()
         .map(|_| ())
         .context("open the folder")
@@ -587,10 +984,16 @@ fn machine_id() -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let out = Command::new("ioreg")
-            .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-            .output()
-            .ok()?;
+        // Not on the PATH the installer gives the service (its folder is /usr/sbin).
+        let ioreg = Path::new("/usr/sbin/ioreg");
+        let out = Command::new(if ioreg.is_file() {
+            ioreg
+        } else {
+            Path::new("ioreg")
+        })
+        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+        .output()
+        .ok()?;
         String::from_utf8_lossy(&out.stdout)
             .lines()
             .find(|l| l.contains("IOPlatformUUID"))
@@ -882,8 +1285,8 @@ pub fn open_in_browser(id: &str, url: &str) -> Result<()> {
     } else {
         url.to_string()
     };
-    let mut c = Command::new(&b.exe);
-    detach(c.arg(url))
+    let mut c = apart(&b.exe);
+    with_desktop(detach(c.arg(url)))
         .spawn()
         .map(|_| ())
         .context("start the browser")
@@ -914,5 +1317,92 @@ mod tests {
         for text in ["{}", "{\"a\":1}", "", "abc", "7b2", "+1", "deadbeef"] {
             assert_eq!(from_hex(text), text);
         }
+    }
+
+    /// What the user browses in does not end with the service, nor with the window.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_browser_opened_from_a_unit_has_a_scope_of_its_own() {
+        let words = |unit: bool| -> Vec<String> {
+            let mut c = apart_from("google-chrome".as_ref(), unit);
+            c.arg("https://claude.ai/login");
+            std::iter::once(c.get_program())
+                .chain(c.get_args())
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(words(false), ["google-chrome", "https://claude.ai/login"]);
+        let all = words(true);
+        assert_eq!(all[0], "systemd-run");
+        assert!(all.contains(&"--scope".to_string()));
+        assert_eq!(
+            all[all.len() - 3..],
+            ["--", "google-chrome", "https://claude.ai/login"]
+        );
+    }
+
+    #[test]
+    fn the_desktops_variables_are_read_as_systemd_prints_them() {
+        let text = "DISPLAY=:1\nXAUTHORITY=/run/user/1000/.mutter-Xwaylandauth.AB\n\
+                    XDG_DATA_DIRS=$'/opt/it\\'s here:/usr/share'\nODD=$'\\x41'\nPS1=$'a\\tb'\nEMPTY=\nnothing\n";
+        let v = shell_vars(text);
+        let get = |k: &str| v.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("DISPLAY"), Some(":1"));
+        assert_eq!(get("XDG_DATA_DIRS"), Some("/opt/it's here:/usr/share"));
+        assert_eq!(get("PS1"), Some("a\tb"));
+        assert_eq!(get("EMPTY"), Some(""));
+        assert_eq!((get("ODD"), get("nothing")), (None, None));
+    }
+
+    /// Whatever the PATH: the service has the one the installer wrote, a terminal another, and a
+    /// backup made by one must know its own computer when the other imports it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_service_knows_its_own_mac() {
+        assert!(Path::new("/usr/sbin/ioreg").is_file());
+        assert!(!machine_key(Path::new("/Users/u")).is_empty());
+    }
+
+    /// A program that prints a line then lasts, in this system's shell.
+    fn prints_then_waits(secs: u32) -> Command {
+        #[cfg(windows)]
+        {
+            let mut c = Command::new("cmd");
+            c.args([
+                "/C",
+                &format!("echo here& ping -n {} 127.0.0.1 >nul", secs + 1),
+            ]);
+            c
+        }
+        #[cfg(not(windows))]
+        {
+            let mut c = Command::new("sh");
+            c.args(["-c", &format!("echo here; sleep {secs}")]);
+            c
+        }
+    }
+
+    #[test]
+    fn a_command_that_never_ends_is_an_error_in_time() {
+        let start = std::time::Instant::now();
+        let r = output_within(&mut prints_then_waits(30), Duration::from_millis(500));
+        let e = r.unwrap_err();
+        assert!(e.is::<TooLong>() && e.to_string().contains("no answer"));
+        assert!(start.elapsed() < Duration::from_secs(20));
+        let out = output_within(&mut prints_then_waits(0), Duration::from_secs(30)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "here");
+    }
+
+    #[test]
+    fn a_process_is_followed_until_it_ends() {
+        let mut child = prints_then_waits(30).stdout(Stdio::null()).spawn().unwrap();
+        let p = Process::open(child.id());
+        assert!(p.alive());
+        assert!(pid_alive(child.id()));
+        assert!(pid_alive(std::process::id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!p.alive());
     }
 }

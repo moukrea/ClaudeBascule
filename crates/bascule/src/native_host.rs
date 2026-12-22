@@ -6,10 +6,14 @@
 
 use bascule_core::control;
 use bascule_core::paths::Paths;
+use bascule_core::revive;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How long the service may not answer before the extension is told: longer than an update takes.
+const AWAY: Duration = Duration::from_secs(120);
 
 /// What the extension may ask the service: the browser's methods (the same list a Flatpak
 /// browser's socket answers, `control::browser_may`), except `web.next`, which this host polls.
@@ -46,6 +50,15 @@ impl Service {
             Service::Socket(sock) => control::call_socket(sock, method, params),
         }
     }
+
+    /// The service did not answer: once that lasts, it is started again. A sandbox cannot.
+    fn missed(&self) {
+        match self {
+            Service::Usual(paths) => revive::missed(paths, "browser"),
+            #[cfg(unix)]
+            Service::Socket(_) => {}
+        }
+    }
 }
 
 fn read_msg(r: &mut impl Read) -> Option<Value> {
@@ -73,11 +86,33 @@ pub fn run() {
     let out = Arc::new(Mutex::new(std::io::stdout()));
     {
         let (out, service) = (out.clone(), service.clone());
-        std::thread::spawn(move || loop {
-            match service.call("web.next", json!({"timeout_ms": 20000})) {
-                Ok(Value::Null) => {}
-                Ok(cmd) => write_msg(&out, &json!({"push": cmd})),
-                Err(_) => std::thread::sleep(Duration::from_secs(3)),
+        std::thread::spawn(move || {
+            // The extension's icon says that Claude Bascule is gone once that lasts (`AWAY`), and no
+            // more when it is back.
+            let (mut silent, mut away) = (None, false);
+            let mut say = |up: bool| {
+                if away == up {
+                    away = !up;
+                    write_msg(&out, &json!({"push": {"type": "service", "up": up}}));
+                }
+            };
+            loop {
+                match service.call("web.next", json!({"timeout_ms": 20000})) {
+                    Ok(cmd) => {
+                        silent = None;
+                        say(true);
+                        if !cmd.is_null() {
+                            write_msg(&out, &json!({"push": cmd}));
+                        }
+                    }
+                    Err(_) => {
+                        service.missed();
+                        if silent.get_or_insert_with(Instant::now).elapsed() > AWAY {
+                            say(false);
+                        }
+                        std::thread::sleep(Duration::from_secs(3));
+                    }
+                }
             }
         });
     }

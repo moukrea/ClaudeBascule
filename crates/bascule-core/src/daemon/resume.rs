@@ -85,13 +85,15 @@ impl Daemon {
         self.handled_limits.retain(|k, _| all.contains_key(k));
         self.resume.retain(|k, _| all.contains_key(k));
         self.sessions = all;
-        if self.models_read.elapsed() >= Duration::from_secs(10) {
-            self.models_read = Instant::now();
+        let read = self.models_read.map(|t| t.elapsed());
+        if read.is_none_or(|t| t >= Duration::from_secs(10)) {
+            self.models_read = Some(Instant::now());
             let convs: Vec<String> = self.sessions.keys().cloned().collect();
             for c in &convs {
                 self.session_model(c);
             }
             self.models.retain(|k, _| convs.contains(k));
+            self.transcripts.retain(|k, _| convs.contains(k));
         }
         for a in answers {
             self.resume_answer(&a);

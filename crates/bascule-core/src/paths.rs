@@ -6,7 +6,7 @@
 //! | settings, accounts | `~/.config/bascule` | same as state | `%APPDATA%\ClaudeBascule` |
 
 use crate::store::Slot;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct Paths {
@@ -35,6 +35,61 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// The state and config folders of this user's service, whatever `BASCULE_*` says.
+///
+/// Linux: a shell's `XDG_STATE_HOME` and `XDG_CONFIG_HOME` (as many dotfiles set) are not those
+/// systemd starts the service with. When nothing of Claude Bascule is in the folders they name, and
+/// it is in the usual ones, those are used: the sessions and the command line then meet the service.
+pub fn default_folders(home: &Path) -> (PathBuf, PathBuf) {
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if cfg!(windows) {
+        let local = env("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"));
+        let roaming = env("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
+        (local.join("ClaudeBascule"), roaming.join("ClaudeBascule"))
+    } else if cfg!(target_os = "macos") {
+        let d = home
+            .join("Library")
+            .join("Application Support")
+            .join("ClaudeBascule");
+        (d.clone(), d)
+    } else {
+        let usual = (
+            home.join(".local").join("state").join("bascule"),
+            home.join(".config").join("bascule"),
+        );
+        let named = (
+            env("XDG_STATE_HOME").map_or(usual.0.clone(), |d| d.join("bascule")),
+            env("XDG_CONFIG_HOME").map_or(usual.1.clone(), |d| d.join("bascule")),
+        );
+        used_folders(named, usual, |f| f.exists())
+    }
+}
+
+/// The folders the variables name, unless only the usual ones hold an account list or a service.
+fn used_folders(
+    named: (PathBuf, PathBuf),
+    usual: (PathBuf, PathBuf),
+    exists: impl Fn(&Path) -> bool,
+) -> (PathBuf, PathBuf) {
+    // A shell may move one of the two only: a list both pairs share says nothing of either.
+    let shared = named.1 == usual.1;
+    let used = |(state, config): &(PathBuf, PathBuf)| {
+        (!shared && exists(&config.join("accounts.toml")))
+            || ["service.lock", "bascule.sock"]
+                .iter()
+                .any(|f| exists(&state.join(f)))
+    };
+    if named != usual && !used(&named) && used(&usual) {
+        usual
+    } else {
+        named
+    }
+}
+
 impl Paths {
     /// Defaults, with test overrides: `BASCULE_STATE`, `BASCULE_VAULT`, `BASCULE_CONFIG`, `BASCULE_CLAUDE_DIR`
     /// (a `CLAUDE_CONFIG_DIR`-style directory used instead of `~/.claude`, files only).
@@ -45,26 +100,7 @@ impl Paths {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
         };
-        let (state_default, config_default) = if cfg!(windows) {
-            let local = env("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"));
-            let roaming = env("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
-            (local.join("ClaudeBascule"), roaming.join("ClaudeBascule"))
-        } else if cfg!(target_os = "macos") {
-            let d = home
-                .join("Library")
-                .join("Application Support")
-                .join("ClaudeBascule");
-            (d.clone(), d)
-        } else {
-            (
-                env("XDG_STATE_HOME")
-                    .unwrap_or_else(|| home.join(".local").join("state"))
-                    .join("bascule"),
-                env("XDG_CONFIG_HOME")
-                    .unwrap_or_else(|| home.join(".config"))
-                    .join("bascule"),
-            )
-        };
+        let (state_default, config_default) = default_folders(&home);
         let state = env("BASCULE_STATE").unwrap_or(state_default);
         let config_dir = env("BASCULE_CONFIG").unwrap_or(config_default);
         let claude_config = env("BASCULE_CLAUDE_DIR");
@@ -111,5 +147,46 @@ impl Paths {
 
     pub fn snapshot_file(&self) -> PathBuf {
         self.state.join("snapshot.json")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shells_own_folders_do_not_cut_it_from_the_service() {
+        let at = |s: &str, c: &str| (PathBuf::from(s), PathBuf::from(c));
+        let named = at("/x/state/bascule", "/x/config/bascule");
+        let usual = at("/h/.local/state/bascule", "/h/.config/bascule");
+        let go = |there: &[&str]| {
+            used_folders(named.clone(), usual.clone(), |f| {
+                there.iter().any(|t| Path::new(t) == f)
+            })
+        };
+        // The service runs in the usual folders (systemd does not know the shell's variables).
+        assert_eq!(go(&["/h/.config/bascule/accounts.toml"]), usual);
+        assert_eq!(go(&["/h/.local/state/bascule/service.lock"]), usual);
+        // Installed with the variables, or never installed: where they say.
+        assert_eq!(go(&[]), named);
+        assert_eq!(go(&["/x/config/bascule/accounts.toml"]), named);
+        assert_eq!(
+            go(&[
+                "/x/state/bascule/bascule.sock",
+                "/h/.config/bascule/accounts.toml"
+            ]),
+            named
+        );
+        // The state's folder alone: the list is in the one both share.
+        let named = (named.0, usual.1.clone());
+        let go = |there: &[&str]| {
+            used_folders(named.clone(), usual.clone(), |f| {
+                there.iter().any(|t| Path::new(t) == f)
+            })
+        };
+        let list = "/h/.config/bascule/accounts.toml";
+        assert_eq!(go(&[list, "/h/.local/state/bascule/service.lock"]), usual);
+        assert_eq!(go(&[list, "/x/state/bascule/service.lock"]), named);
+        assert_eq!(go(&[list]), named);
     }
 }

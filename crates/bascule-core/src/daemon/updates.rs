@@ -1,15 +1,29 @@
 //! Updates: release checks, automatic installs, and the Claude Code mod kept at this version.
 
 use super::{app_running, Daemon, EntryState, UPDATE_HOLD_MS};
+use crate::alive;
 use crate::observe::{log, now_ms};
+use crate::sync::{Mutex, Raised};
+use crate::update::UpdateState;
 use serde_json::json;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+/// The installer's thread ended by a panic: what waited for the update goes on.
+struct InstallEnds(Arc<Mutex<UpdateState>>);
+
+impl Drop for InstallEnds {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.lock().unwrap().installing = None;
+        }
+    }
+}
 
 impl Daemon {
     /// Releases: checked at start, then every hour of wall-clock time (a laptop that slept all
     /// night checks as soon as it wakes), in the background.
     pub(super) fn update_tick(&mut self) {
-        if !self.settings.check_updates || self.update_busy.load(Ordering::SeqCst) {
+        if !self.settings.check_updates {
             return;
         }
         let now = now_ms();
@@ -17,13 +31,15 @@ impl Daemon {
         if now - last.max(self.update_tried_ms) < 3_600_000 {
             return;
         }
+        let Some(busy) = Raised::take(&self.update_busy) else {
+            return;
+        };
         self.update_tried_ms = now;
-        self.update_busy.store(true, Ordering::SeqCst);
-        let (updates, busy) = (self.updates.clone(), self.update_busy.clone());
-        std::thread::spawn(move || {
+        let updates = self.updates.clone();
+        let _ = alive::spawn("release check", move || {
+            let _busy = busy;
             let st = crate::update::check(env!("CARGO_PKG_VERSION"));
             updates.lock().unwrap().refresh(st);
-            busy.store(false, Ordering::SeqCst);
         });
     }
 
@@ -129,7 +145,16 @@ impl Daemon {
         // The window shows it before the installer closes it.
         self.publish();
         let (paths, open_window) = (self.paths.clone(), app_running(&self.paths));
-        std::thread::spawn(move || update::install(&paths, &a.to, open_window));
+        // Not started, or stopped by a panic: nothing is installing, and the version is due again
+        // once the attempt counts as failed (`update::outcome`).
+        let ends = InstallEnds(self.updates.clone());
+        let started = alive::spawn("update", move || {
+            let _ends = ends;
+            update::install(&paths, &a.to, open_window);
+        });
+        if started.is_err() {
+            self.updates.lock().unwrap().installing = None;
+        }
     }
 
     /// What an automatic update waits for. Installing stops the service and the window, and with
@@ -193,7 +218,7 @@ impl Daemon {
     pub(super) fn mod_start(&self) {
         let paths = self.paths.clone();
         let mods = self.mods.clone();
-        std::thread::spawn(move || {
+        let _ = alive::spawn("mod status", move || {
             mods.lock().unwrap().working = true;
             let st = crate::claude_mod::sync(&paths);
             log(&paths, "claude_mod.status", json!(st));
@@ -201,5 +226,27 @@ impl Daemon {
             hub.status = Some(st);
             hub.working = false;
         });
+    }
+}
+
+#[cfg(test)]
+mod guards {
+    use super::*;
+
+    /// A panic in the installer's thread: nothing is being installed any more, and what waited for it
+    /// goes on. One that ends well leaves the word to the version it installed.
+    #[test]
+    fn an_install_that_stops_on_an_error_holds_nothing_back() {
+        for (fails, left) in [(true, None), (false, Some("9.9.9".to_string()))] {
+            let updates = Arc::new(Mutex::new(UpdateState::default()));
+            updates.lock().unwrap().installing = Some("9.9.9".into());
+            let ends = InstallEnds(updates.clone());
+            let thread = std::thread::spawn(move || {
+                let _ends = ends;
+                assert!(!fails, "a bug");
+            });
+            assert_eq!(thread.join().is_err(), fails);
+            assert_eq!(updates.lock().unwrap().installing, left);
+        }
     }
 }

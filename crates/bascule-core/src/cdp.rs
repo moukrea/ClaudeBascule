@@ -5,6 +5,7 @@
 //! Chrome asks the user to allow each new connection: one connection is kept open while the
 //! browser runs. Cookies only pass through and are never logged.
 
+use crate::sync::Mutex;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::net::TcpStream;
@@ -195,39 +196,40 @@ pub fn run_keeper(paths: &crate::paths::Paths) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Chrome refused the connection: {e}"))?;
     ws.get_ref()
         .set_read_timeout(Some(Duration::from_secs(60)))?;
-    let ws = std::sync::Arc::new(std::sync::Mutex::new((ws, 0u64)));
+    let ws = std::sync::Arc::new(Mutex::new((ws, 0u64)));
     // Chrome answered: we are allowed.
     relay(&ws, json!({"method": "Browser.getVersion", "params": {}}))?;
     let (sock, json_file) = keeper_paths(paths);
     crate::store::private_dir(&paths.state)?;
-    let handle =
-        |stream: crate::platform::Stream,
-         key: Option<String>,
-         ws: std::sync::Arc<std::sync::Mutex<(WebSocket<TcpStream>, u64)>>| {
-            std::thread::spawn(move || {
-                use std::io::{BufRead, BufReader, Write};
-                let Ok(mut w) = stream.try_clone() else {
-                    return;
+    let serve = {
+        let ws = ws.clone();
+        move |stream: crate::platform::Stream, key: Option<&str>| {
+            use std::io::{BufReader, Write};
+            let Ok(mut w) = stream.try_clone() else {
+                return;
+            };
+            let _ = w.set_write_timeout(Some(Duration::from_secs(30)));
+            let mut r = BufReader::new(stream);
+            // The service keeps its connection open between two moves.
+            while let Ok(Some(line)) = crate::control::read_line(&mut r, 16 << 20, OPEN) {
+                let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                    continue;
                 };
-                for line in BufReader::new(stream).lines() {
-                    let Ok(line) = line else { break };
-                    let Ok(req) = serde_json::from_str::<Value>(&line) else {
-                        continue;
-                    };
-                    if key.is_some() && req.get("key").and_then(Value::as_str) != key.as_deref() {
-                        let _ = writeln!(w, "{}", json!({"id": req.get("id"), "error": "bad key"}));
-                        continue;
-                    }
-                    let out = match relay(&ws, req.clone()) {
-                        Ok(v) => json!({"id": req.get("id"), "result": v}),
-                        Err(e) => json!({"id": req.get("id"), "error": format!("{e:#}")}),
-                    };
-                    if writeln!(w, "{out}").is_err() {
-                        break;
-                    }
+                if key.is_some() && req.get("key").and_then(Value::as_str) != key {
+                    let _ = writeln!(w, "{}", json!({"id": req.get("id"), "error": "bad key"}));
+                    continue;
                 }
-            });
-        };
+                let out = match relay(&ws, req.clone()) {
+                    Ok(v) => json!({"id": req.get("id"), "result": v}),
+                    Err(e) => json!({"id": req.get("id"), "error": format!("{e:#}")}),
+                };
+                if writeln!(w, "{out}").is_err() {
+                    break;
+                }
+            }
+        }
+    };
+    let quiet = |_: &str| {};
     #[cfg(unix)]
     {
         let _ = std::fs::remove_file(&sock);
@@ -235,11 +237,8 @@ pub fn run_keeper(paths: &crate::paths::Paths) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
         crate::store::atomic_write(&json_file, &json!({"pid": std::process::id()}))?;
-        let ws2 = ws.clone();
-        std::thread::spawn(move || watch_browser(ws2));
-        for s in listener.incoming().flatten() {
-            handle(crate::platform::Stream::Unix(s), None, ws.clone());
-        }
+        let accept = move || Ok(crate::platform::Stream::Unix(listener.accept()?.0));
+        crate::control::listen("keeper", 32, accept, move |s| serve(s, None), quiet)?;
     }
     #[cfg(not(unix))]
     {
@@ -250,21 +249,17 @@ pub fn run_keeper(paths: &crate::paths::Paths) -> Result<()> {
             &json_file,
             &json!({"port": listener.local_addr()?.port(), "key": key, "pid": std::process::id()}),
         )?;
-        let ws2 = ws.clone();
-        std::thread::spawn(move || watch_browser(ws2));
-        for s in listener.incoming().flatten() {
-            handle(
-                crate::platform::Stream::Tcp(s),
-                Some(key.clone()),
-                ws.clone(),
-            );
-        }
+        let accept = move || Ok(crate::platform::Stream::Tcp(listener.accept()?.0));
+        crate::control::listen("keeper", 32, accept, move |s| serve(s, Some(&key)), quiet)?;
     }
-    Ok(())
+    watch_browser(ws)
 }
 
+/// How long a connection of the service's may stay open with nothing asked.
+const OPEN: Duration = Duration::from_secs(24 * 3600);
+
 /// The keeper ends with the browser: checked every 20 s.
-fn watch_browser(ws: std::sync::Arc<std::sync::Mutex<(WebSocket<TcpStream>, u64)>>) {
+fn watch_browser(ws: std::sync::Arc<Mutex<(WebSocket<TcpStream>, u64)>>) -> ! {
     loop {
         std::thread::sleep(Duration::from_secs(20));
         if relay(&ws, json!({"method": "Browser.getVersion", "params": {}})).is_err() {
@@ -273,7 +268,7 @@ fn watch_browser(ws: std::sync::Arc<std::sync::Mutex<(WebSocket<TcpStream>, u64)
     }
 }
 
-fn relay(ws: &std::sync::Mutex<(WebSocket<TcpStream>, u64)>, req: Value) -> Result<Value> {
+fn relay(ws: &Mutex<(WebSocket<TcpStream>, u64)>, req: Value) -> Result<Value> {
     let mut g = ws.lock().unwrap();
     g.1 += 1;
     let id = g.1;
@@ -351,7 +346,7 @@ enum Link {
         reader: std::io::BufReader<crate::platform::Stream>,
         key: Option<String>,
     },
-    Direct(Box<std::sync::Mutex<(WebSocket<TcpStream>, u64)>>),
+    Direct(Box<Mutex<(WebSocket<TcpStream>, u64)>>),
 }
 
 /// Where a scripted search looks: a button, a menu item, or the `n`th button that opens a menu.
@@ -437,7 +432,7 @@ impl Cdp {
         ws.get_ref()
             .set_read_timeout(Some(Duration::from_secs(60)))?;
         let mut c = Cdp {
-            link: Link::Direct(Box::new(std::sync::Mutex::new((ws, 0)))),
+            link: Link::Direct(Box::new(Mutex::new((ws, 0)))),
             next: 0,
         };
         c.call("Browser.getVersion", json!({}), None)?;

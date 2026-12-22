@@ -93,9 +93,9 @@ pub struct Release {
 /// Published releases (no drafts, no pre-releases), newest version first.
 fn releases() -> Result<Vec<Release>> {
     let resp = crate::net::agent()
-        .get(&format!(
+        .get(&crate::net::address(&format!(
             "https://api.github.com/repos/{REPO}/releases?per_page=30"
-        ))
+        )))
         .set("Accept", "application/vnd.github+json")
         .set(
             "User-Agent",
@@ -213,8 +213,7 @@ pub fn log_file(paths: &Paths) -> PathBuf {
 }
 
 pub fn load_attempt(paths: &Paths) -> Option<Attempt> {
-    let text = std::fs::read_to_string(attempt_file(paths)).ok()?;
-    serde_json::from_str(&text).ok()
+    crate::kept::read(paths, &attempt_file(paths))
 }
 
 pub fn save_attempt(paths: &Paths, a: &Attempt) -> Result<()> {
@@ -332,7 +331,7 @@ pub fn checksum_ok(sums: &str, name: &str, data: &[u8]) -> bool {
 fn download(url: &str, cap: u64) -> Result<Vec<u8>> {
     use std::io::Read;
     let resp = crate::net::agent()
-        .get(url)
+        .get(&crate::net::address(url))
         .set(
             "User-Agent",
             &format!("claude-bascule/{}", env!("CARGO_PKG_VERSION")),

@@ -1446,7 +1446,8 @@ function render(force, pageChanged) {
   if (langChanged) { lastLang = lang; renderWindowButtons(); if (settingsRepaint) settingsRepaint(); }
   renderBar();
   if (langChanged) { moveTabIndicator(false); document.getElementById("legal").textContent = tr("disclaimer"); }
-  if (S.observe_only) banner(tr("b_observe"));
+  if (S.busy_ms > 60000) banner(tr("b_busy", { t: fmtTime(Date.now() - S.busy_ms) }), true);
+  else if (S.observe_only) banner(tr("b_observe"));
   else if (S.waiting_return) banner(tr("b_all_out", { a: lab(S.waiting_return[0]), t: fmtWhen(S.waiting_return[1]) }), true);
   else banner("");
   const main = document.getElementById("page");
@@ -1499,7 +1500,8 @@ async function refresh() {
     if (st.settings.check_updates !== false && (!up.checked_at || Date.now() - up.checked_at > 600000)) call("update.check").catch(() => {});
   }
   S = st;
-  const j = JSON.stringify({ ...st, at: 0 });
+  // Its age is not a change, until it is one worth saying.
+  const j = JSON.stringify({ ...st, at: 0, step: 0, busy_ms: st.busy_ms > 60000 });
   if (j !== lastJson) {
     lastJson = j;
     try { render(); } catch (e) { console.error(e); }
