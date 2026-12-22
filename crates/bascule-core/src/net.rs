@@ -4,6 +4,15 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+/// Whether Anthropic answers now (whatever it says; no token is sent).
+pub fn answers() -> bool {
+    let r = agent()
+        .head("https://api.anthropic.com/api/hello")
+        .timeout(Duration::from_secs(5))
+        .call();
+    matches!(r, Ok(_) | Err(ureq::Error::Status(..)))
+}
+
 pub fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {

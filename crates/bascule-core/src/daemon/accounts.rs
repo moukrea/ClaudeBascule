@@ -10,6 +10,9 @@ use crate::vault::{self, Where};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
+/// A token that ends within this is renewed before the account's quotas are read.
+const REFRESH_MARGIN_MS: i64 = 10 * 60 * 1000;
+
 impl Daemon {
     // ---- accounts -------------------------------------------------------------------------
 
@@ -21,6 +24,7 @@ impl Daemon {
                     "error",
                     json!({"where": "states", "error": format!("{e:#}")}),
                 );
+                self.read_at.insert(name.to_string(), Instant::now());
                 return;
             }
         };
@@ -36,12 +40,18 @@ impl Daemon {
                 } else {
                     self.paths.account_slot(name)
                 };
-                match vault::fresh_access(&slot, is_main, 10 * 60 * 1000).and_then(
-                    |tok| match tok {
-                        Some(tok) => usage::fetch(&tok, self.settings.read_resets),
-                        None => anyhow::bail!("no token"),
-                    },
-                ) {
+                // A token to renew first: Claude Code sends the refresh token, which serves no more
+                // from then on. Never where the answer may not come back.
+                let token = match vault::due(&slot, REFRESH_MARGIN_MS) {
+                    Ok(true) if !crate::net::answers() => {
+                        Err(anyhow::anyhow!("network: Anthropic does not answer"))
+                    }
+                    _ => vault::fresh_access(&slot, is_main, REFRESH_MARGIN_MS),
+                };
+                match token.and_then(|tok| match tok {
+                    Some(tok) => usage::fetch(&tok, self.settings.read_resets),
+                    None => anyhow::bail!("no token"),
+                }) {
                     Ok(u) => (Some(u), None),
                     Err(e) => (None, Some(format!("{e:#}"))),
                 }
@@ -441,7 +451,7 @@ impl Daemon {
         let from = self.active();
         // Before the sign-in changes: no session is held by "belongs to another account".
         self.approve_moves(true);
-        match vault::switch(&self.paths, &self.list, to) {
+        match vault::switch_within(&self.paths, &self.list, to, self.switch_patience()) {
             Ok(report) => {
                 let now = now_ms();
                 if manual {
@@ -455,14 +465,17 @@ impl Daemon {
                     manual,
                 });
                 self.waiting_return = None;
+                // Those of an older switch are about an account Claude Code has left.
+                self.rechecks.clear();
                 self.rechecks
                     .push((Instant::now() + Duration::from_secs(3), to.to_string()));
                 self.rechecks
                     .push((Instant::now() + Duration::from_secs(10), to.to_string()));
-                self.event(
-                    "switch",
-                    json!({"from": from, "to": to, "reason": reason, "manual": manual}),
-                );
+                let mut said = json!({"from": from, "to": to, "reason": reason, "manual": manual});
+                if let Some(e) = &report.name_error {
+                    said["name_error"] = json!(e);
+                }
+                self.event("switch", said);
                 self.web_follow(to);
                 if self.settings.republish_artifacts && from.as_deref() != Some(to) {
                     self.queue_artifacts(from.clone(), to);
@@ -495,7 +508,19 @@ impl Daemon {
                         e.ready_at_ms = ready_at;
                     }
                 }
-                Ok(serde_json::to_value(report)?)
+                let report = serde_json::to_value(report)?;
+                let asked = self.switching_to().is_none_or(|n| n == to);
+                self.end_held_switch(if asked {
+                    Ok(report.clone())
+                } else {
+                    Err("another switch was made".into())
+                });
+                Ok(report)
+            }
+            // Nothing changed: it goes on as soon as Claude Code has finished.
+            Err(e) if crate::claude_locks::busy(&e) => {
+                self.hold_switch(to, reason, manual, &format!("{e:#}"));
+                Err(e)
             }
             Err(e) => {
                 self.event(

@@ -1,0 +1,160 @@
+//! The sign-ins in their places: a switch that waits for Claude Code, two in a row, a restart in the
+//! middle, a new sign-in that nobody moved in.
+
+use super::*;
+
+fn token(slot: &crate::store::Slot) -> String {
+    let o = slot.oauth().unwrap();
+    o.and_then(|o| o["refreshToken"].as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// Claude Code's place, then the vault entries of perso and pro.
+fn places(d: &Daemon) -> [String; 3] {
+    [
+        token(&d.paths.main),
+        token(&d.paths.account_slot("perso")),
+        token(&d.paths.account_slot("pro")),
+    ]
+}
+
+/// The service started again on the same folders, with nothing kept in memory.
+fn restarted(old: &Daemon) -> Daemon {
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut d = Daemon::new(
+        old.paths.clone(),
+        old.list.clone(),
+        old.settings.clone(),
+        false,
+        Arc::new(Mutex::new(json!({}))),
+        rx,
+    );
+    d.custody_tick();
+    d.handle(Cmd::Restate);
+    d
+}
+
+fn named(d: &Daemon, email: &str) {
+    let object = json!({"emailAddress": email});
+    d.paths.main.set_account(Some(&object)).unwrap();
+}
+
+#[test]
+fn a_switch_claude_code_holds_up_goes_on_by_itself_and_answers_then() {
+    let (mut d, _t) = daemon("held", false);
+    d.held_switch = None;
+    // Claude Code is renewing the active account's token.
+    let lock = d.paths.main.dir.join(".oauth_refresh.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // As after the first try, which waits longer.
+    d.hold_switch("pro", "manual", true, "test");
+    d.handle(Cmd::Switch {
+        to: "pro".into(),
+        follow: None,
+        reply: tx,
+    });
+    assert!(rx.try_recv().is_err(), "no answer yet");
+    d.held_switch_tick();
+    assert!(rx.try_recv().is_err());
+    assert_eq!(places(&d), ["RT-perso", "", "RT-pro"], "nothing moved");
+    assert_eq!(events_of(&d, "switch.waits").len(), 1, "said once");
+    assert!(events_of(&d, "switch.failed").is_empty());
+    std::fs::remove_dir(&lock).unwrap();
+    d.held_switch_tick();
+    assert_eq!(rx.recv().unwrap().unwrap()["to"], "pro");
+    assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
+    assert!(d.held_switch.is_none());
+}
+
+#[test]
+fn another_switch_takes_the_place_of_one_that_waits() {
+    let (mut d, _t) = daemon("held2", false);
+    d.hold_switch("pro", "limit: five_hour", false, "test");
+    d.do_switch("pro", "manual", true).unwrap();
+    d.hold_switch("perso", "limit: five_hour", false, "test");
+    // Claude Code changed account by itself (a `/login`): what was asked is about the past.
+    d.hold_switch("perso", "limit: five_hour", false, "test");
+    d.paths.main.set_oauth(Some(&oauth("RT-perso-9"))).unwrap();
+    named(&d, "perso@example.com");
+    d.held_switch_tick();
+    assert!(d.held_switch.is_none());
+    assert_eq!(d.last_switch.as_ref().unwrap().to, "pro");
+}
+
+#[test]
+fn a_newer_switch_cancels_the_rechecks_of_the_older_one() {
+    let (mut d, _t) = daemon("recheck2", false);
+    d.do_switch("pro", "wall: five_hour", false).unwrap();
+    d.do_switch("perso", "manual", true).unwrap();
+    assert!(d.rechecks.iter().all(|(_, n)| n == "perso"));
+    // One of them already on its way changes nothing either.
+    assert!(!vault::recheck_account(&d.paths, &d.list, "pro").unwrap());
+    assert_eq!(d.active().as_deref(), Some("perso"));
+}
+
+#[test]
+fn a_name_a_session_puts_back_never_counts_and_is_put_right() {
+    let (mut d, _t) = daemon("name", false);
+    d.do_switch("pro", "manual", true).unwrap();
+    // The service restarts; later than any recheck a session writes the older name.
+    let mut d = restarted(&d);
+    named(&d, "perso@example.com");
+    assert_eq!(d.active().as_deref(), Some("pro"));
+    d.custody_tick();
+    let still = d.paths.main.email();
+    assert_eq!(
+        still.as_deref(),
+        Some("perso@example.com"),
+        "a /login may be under way"
+    );
+    d.misnamed_at = Some(Instant::now() - Duration::from_secs(6));
+    d.custody_tick();
+    assert_eq!(d.paths.main.email().as_deref(), Some("pro@example.com"));
+    assert_eq!(events_of(&d, "switch.account_rewritten").len(), 1);
+    assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
+}
+
+#[test]
+fn a_switch_cut_halfway_is_put_right_at_the_next_start() {
+    // An older version, stopped between the credentials and `.claude.json`.
+    let (d, _t) = daemon("halfway", false);
+    let perso = d.paths.account_slot("perso");
+    perso.set_oauth(Some(&oauth("RT-perso"))).unwrap();
+    d.paths.main.set_oauth(Some(&oauth("RT-pro"))).unwrap();
+    let mut d = restarted(&d);
+    assert_eq!(d.active().as_deref(), Some("pro"));
+    assert_eq!(d.paths.main.email().as_deref(), Some("pro@example.com"));
+    assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
+    assert_eq!(events_of(&d, "heal").len(), 1);
+    d.do_switch("perso", "manual", true).unwrap();
+    assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
+}
+
+#[test]
+fn a_sign_in_nobody_moved_in_reaches_claude_code() {
+    // `bascule login` while the service runs, or a service stopped before it moved it.
+    let (mut d, _t) = daemon("left", false);
+    d.paths.main.set_oauth(Some(&ended())).unwrap();
+    let entry = d.paths.account_slot("perso");
+    entry.set_oauth(Some(&oauth("RT-perso-2"))).unwrap();
+    named(&d, "perso@example.com");
+    let object = json!({"emailAddress": "perso@example.com"});
+    entry.set_account(Some(&object)).unwrap();
+    d.custody_tick();
+    assert_eq!(places(&d), ["RT-perso-2", "", "RT-pro"]);
+    assert_eq!(d.accounts["perso"].state.place, Where::Active);
+}
+
+#[test]
+fn one_unreadable_entry_leaves_the_others_working() {
+    let (mut d, _t) = daemon("unreadable", false);
+    std::fs::write(&d.paths.account_slot("pro").creds, "{\"claudeAiOauth\": {").unwrap();
+    d.handle(Cmd::Restate);
+    d.read_at.clear();
+    d.read_account("pro");
+    assert!(d.read_at.contains_key("pro"), "not read again at each turn");
+    assert!(events_of(&d, "error").is_empty());
+    assert_eq!(d.accounts["perso"].state.place, Where::Active);
+    assert_eq!(published(&d, "pro")["ended"], "unreadable");
+}

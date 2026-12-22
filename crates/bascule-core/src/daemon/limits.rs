@@ -76,6 +76,10 @@ impl Daemon {
         if switched {
             return json!({"switched": true, "from": active, "to": now_active, "active": now_active});
         }
+        // Claude Code holds the switch up for a moment: it goes on by itself (`held_switch_tick`).
+        if let Some(to) = self.switching_to() {
+            return json!({"switched": false, "reason": "switching", "active": active, "to": to});
+        }
         let back = self
             .waiting_return
             .as_ref()
@@ -88,7 +92,7 @@ impl Daemon {
     fn limit_message(&self, answer: &Value) -> Option<String> {
         let lang = self.lang();
         // A straggler of the account Claude Bascule just left: the session is on the new one.
-        let to = if answer["switched"] == true {
+        let to = if answer["switched"] == true || answer["reason"] == "switching" {
             answer["to"].as_str()
         } else if answer["reason"] == "already_switched" {
             answer["active"].as_str()
@@ -195,6 +199,7 @@ impl Daemon {
             && self.resume.contains_key(&s.session)
             && (answer["switched"] == true
                 || answer["reason"] == "already_switched"
+                || answer["reason"] == "switching"
                 || answer["reason"] == "none_available");
         answer["menu"] = match (&message, takes_on) {
             (Some(m), true) => json!(format!("{m} {}", tr(&self.lang(), "limit_menu_hint"))),

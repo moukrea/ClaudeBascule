@@ -3,15 +3,29 @@
 //! One live copy of each refresh token (docs/internals.md): the active account's tokens live in the
 //! main slot (`~/.claude`), where Claude Code refreshes them; its vault entry holds no token
 //! ("checked out"). A switch checks the outgoing tokens in, then writes the incoming ones.
+//!
+//! `whose` tells whose tokens a place holds, `moves` moves them, `refresh` has Claude Code renew the
+//! resting ones.
 
-use crate::config::{Account, AccountList};
+mod moves;
+mod refresh;
+#[cfg(test)]
+mod sim;
+mod whose;
+
+pub use moves::{
+    clean, heal, place, recheck_account, switch, switch_within, waiting, Cut, Healed, Placed,
+    SwitchReport, PATIENCE,
+};
+pub use refresh::{due, fresh_access, refresh};
+pub use whose::{account_object, active_account, kept_account, misnamed, not_theirs};
+
+use crate::config::AccountList;
 use crate::paths::Paths;
-use crate::store::{fp, login_key, private_dir, sign_in_ended, Slot, TokenInfo};
-use anyhow::{bail, Context, Result};
+use crate::store::{email_of, fp, login_key, sign_in_ended, Slot, TokenInfo};
+use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
-use std::process::Stdio;
-use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -31,8 +45,9 @@ pub struct AccountState {
     pub place: Where,
     pub token: Option<TokenInfo>,
     /// Why its sign-in ended (`store::sign_in_ended`: `time_limit` after Claude Code's 30 days),
-    /// when the block Claude Code left is no usable sign-in. The place is then `SignedOut`, the
-    /// active account's included: Claude Code is signed out.
+    /// when the block Claude Code left is no usable sign-in, or `unreadable` when what is there
+    /// cannot be read. The place is then `SignedOut`, the active account's included: Claude Code is
+    /// signed out.
     pub ended: Option<String>,
 }
 
@@ -46,22 +61,33 @@ pub fn renew_by(state: &AccountState, now_ms: i64, days: u64) -> Option<i64> {
     (at - now_ms < days as i64 * 86_400_000).then_some(at)
 }
 
-/// The account whose email is in the main slot's `oauthAccount`.
-pub fn active_account<'a>(paths: &Paths, list: &'a AccountList) -> Option<&'a Account> {
-    paths.main.email().and_then(|e| list.by_email(&e))
-}
-
+/// Where each listed account stands. What cannot be read is out by itself: the others go on.
 pub fn states(paths: &Paths, list: &AccountList) -> Result<Vec<AccountState>> {
-    let active = active_account(paths, list).map(|a| a.name.clone());
-    let main_oauth = paths.main.oauth()?;
+    let main = paths.main.oauth();
+    let there = main.as_ref().ok().and_then(Option::as_ref);
+    let mark = there.map(whose::Mark::of);
+    let active = whose::owner(paths, list, mark.as_ref()).map(|a| a.name.clone());
     let now = chrono::Utc::now().timestamp_millis();
     let mut out = vec![];
     for a in &list.accounts {
-        let (oauth, place) = match &main_oauth {
-            Some(o) if Some(&a.name) == active.as_ref() => (Some(o.clone()), Where::Active),
-            _ => (paths.account_slot(&a.name).oauth()?, Where::Resting),
+        let (oauth, place) = match &main {
+            Ok(Some(o)) if Some(&a.name) == active.as_ref() => (Ok(Some(o.clone())), Where::Active),
+            Err(_) if Some(&a.name) == active.as_ref() => (Err(()), Where::Active),
+            _ => {
+                // Another account's sign-in is not this one's (`heal` puts it back in its own).
+                let own = |o: &Value| {
+                    whose::by_ids(paths, list, &whose::Mark::of(o)).is_none_or(|w| w.name == a.name)
+                };
+                let oauth = paths.account_slot(&a.name).oauth();
+                (oauth.map(|o| o.filter(own)).map_err(drop), Where::Resting)
+            }
         };
-        let ended = oauth.as_ref().and_then(|o| sign_in_ended(o, now));
+        let unreadable = oauth.is_err();
+        let oauth = oauth.unwrap_or_default();
+        let ended = match &oauth {
+            _ if unreadable => Some("unreadable".to_string()),
+            o => o.as_ref().and_then(|o| sign_in_ended(o, now)),
+        };
         let place = match (&oauth, &ended) {
             (Some(_), None) => place,
             _ => Where::SignedOut,
@@ -98,258 +124,18 @@ pub fn approve_moves(paths: &Paths, list: &AccountList) -> Result<usize> {
     let main = paths.main.account()?;
     let main_listed = main
         .as_ref()
-        .and_then(|a| a.get("emailAddress"))
-        .and_then(Value::as_str)
-        .is_some_and(|e| list.by_email(e).is_some());
+        .and_then(email_of)
+        .is_some_and(|e| list.by_email(&e).is_some());
     if main_listed {
         add(main);
     }
     for a in &list.accounts {
-        let acct = paths.account_slot(&a.name).account().ok().flatten();
-        let same = acct
-            .as_ref()
-            .and_then(|v| v.get("emailAddress"))
-            .and_then(Value::as_str)
-            .is_some_and(|e| e.eq_ignore_ascii_case(&a.email));
-        if same {
-            add(acct);
-        }
+        add(kept_account(paths, a));
     }
     if logins.len() < 2 {
         return Ok(0);
     }
     paths.main.approve_moves(&logins)
-}
-
-/// Remove a vault copy of the live tokens (left by an interrupted switch): one live copy.
-pub fn heal(paths: &Paths, list: &AccountList) -> Result<Vec<String>> {
-    let mut fixed = vec![];
-    let Some(main) = paths.main.oauth()? else {
-        return Ok(fixed);
-    };
-    // A block without a refresh token holds nothing live (and its "-" would match every other one).
-    if main
-        .get("refreshToken")
-        .and_then(Value::as_str)
-        .is_none_or(str::is_empty)
-    {
-        return Ok(fixed);
-    }
-    let live = TokenInfo::of(&main).refresh;
-    for a in &list.accounts {
-        let slot = paths.account_slot(&a.name);
-        if let Some(o) = slot.oauth()? {
-            if TokenInfo::of(&o).refresh == live {
-                slot.set_oauth(None)?;
-                fixed.push(a.name.clone());
-            }
-        }
-    }
-    Ok(fixed)
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct SwitchReport {
-    pub from: Option<String>,
-    pub to: String,
-    pub checked_in: Option<String>,
-    pub now_live: String,
-    pub account_written: bool,
-}
-
-/// Switch the main slot to `to`. Order: check the outgoing tokens in, write the incoming ones
-/// (credentials, then `oauthAccount`), empty the incoming vault entry, verify.
-pub fn switch(paths: &Paths, list: &AccountList, to: &str) -> Result<SwitchReport> {
-    let target = list
-        .by_name(to)
-        .with_context(|| format!("unknown account '{to}' (accounts.toml)"))?;
-    let from = active_account(paths, list).map(|a| a.name.clone());
-    let outgoing = paths.main.oauth()?;
-    if from.is_none() && outgoing.is_some() {
-        bail!(
-            "the account signed in to Claude Code ({}) is not in accounts.toml: add it before switching, or its tokens would be lost",
-            paths.main.email().unwrap_or_else(|| "unknown".into())
-        );
-    }
-    if from.as_deref() == Some(to) {
-        bail!("{to} is already the active account");
-    }
-    let to_slot = paths.account_slot(to);
-    let incoming = to_slot.oauth()?.with_context(|| {
-        format!("{to} has no tokens in the vault: sign in first (bascule login {to})")
-    })?;
-    // A block Claude Code emptied would sign Claude Code out.
-    if let Some(why) = sign_in_ended(&incoming, chrono::Utc::now().timestamp_millis()) {
-        bail!("{to}'s Claude Code sign-in ended ({why}): sign in again first (bascule login {to})");
-    }
-    let incoming_account = to_slot.account()?;
-    if let Some(email) = incoming_account
-        .as_ref()
-        .and_then(|a| a.get("emailAddress"))
-        .and_then(Value::as_str)
-    {
-        if !email.eq_ignore_ascii_case(&target.email) {
-            bail!(
-                "the vault entry '{to}' is signed in as {email}, not {}",
-                target.email
-            );
-        }
-    }
-
-    let mut checked_in = None;
-    if let (Some(name), Some(out)) = (&from, &outgoing) {
-        let slot = paths.account_slot(name);
-        private_dir(&slot.dir)?;
-        // A new sign-in that landed in the vault entry and was not yet moved into Claude Code's
-        // place (a renewal, `daemon::Cmd::AdoptLogin`) stays there: an ended block, or an older
-        // sign-in (it ends first), never replaces it.
-        let now = chrono::Utc::now().timestamp_millis();
-        let kept = slot.oauth()?.filter(|o| sign_in_ended(o, now).is_none());
-        let ends = |o: &Value| TokenInfo::of(o).refresh_expires_at.unwrap_or(0);
-        let newer = kept.as_ref().filter(|k| ends(k) > ends(out));
-        let usable = sign_in_ended(out, now).is_none();
-        if kept.is_none() || (usable && newer.is_none()) {
-            slot.set_oauth(Some(out))?;
-            checked_in = Some(TokenInfo::of(out).refresh);
-        } else {
-            checked_in = kept.as_ref().map(|k| TokenInfo::of(k).refresh);
-        }
-        if let Some(acct) = paths.main.account()? {
-            slot.set_account(Some(&acct))?;
-        }
-    }
-    paths.main.set_oauth(Some(&incoming))?;
-    let account_written = match &incoming_account {
-        Some(a) => {
-            paths.main.set_account(Some(a))?;
-            true
-        }
-        None => false,
-    };
-    to_slot.set_oauth(None)?;
-
-    let live = paths
-        .main
-        .oauth()?
-        .context("main slot empty after the switch")?;
-    let want = TokenInfo::of(&incoming).refresh;
-    if TokenInfo::of(&live).refresh != want {
-        bail!("verification failed: the main slot holds another token than the one written (Claude Code wrote meanwhile?)");
-    }
-    Ok(SwitchReport {
-        from,
-        to: to.to_string(),
-        checked_in,
-        now_live: want,
-        account_written,
-    })
-}
-
-/// After a switch, sessions rewrite `.claude.json` often: put `oauthAccount` back if it was reverted.
-pub fn recheck_account(paths: &Paths, list: &AccountList, to: &str) -> Result<bool> {
-    let target = list.by_name(to).context("unknown account")?;
-    if paths
-        .main
-        .email()
-        .map(|e| e.eq_ignore_ascii_case(&target.email))
-        .unwrap_or(false)
-    {
-        return Ok(false);
-    }
-    // The vault entry keeps the account object (only its tokens are checked out).
-    let acct = paths
-        .account_slot(to)
-        .account()?
-        .context("no oauthAccount kept for this account")?;
-    paths.main.set_account(Some(&acct))?;
-    Ok(true)
-}
-
-/// When the slot's access token expires (Unix ms; 0 without tokens).
-fn expires_at(slot: &Slot) -> Result<i64> {
-    Ok(slot
-        .oauth()?
-        .and_then(|o| o.get("expiresAt").and_then(Value::as_i64))
-        .unwrap_or(0))
-}
-
-/// Run `claude <args>` on the slot (its directory as `CLAUDE_CONFIG_DIR` and working directory;
-/// for the main slot no `CLAUDE_CONFIG_DIR` is set unless it is a test dir), output discarded.
-fn run_claude(slot: &Slot, is_main: bool, args: &[&str], secs: u64) -> Result<()> {
-    let mut cmd = crate::platform::claude();
-    cmd.args(args)
-        .env("DISABLE_AUTOUPDATER", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if !is_main || std::env::var_os("BASCULE_CLAUDE_DIR").is_some() {
-        cmd.env("CLAUDE_CONFIG_DIR", &slot.dir)
-            .current_dir(&slot.dir);
-    } else {
-        cmd.env_remove("CLAUDE_CONFIG_DIR");
-    }
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("run claude {}", args.join(" ")))?;
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    loop {
-        if child.try_wait()?.is_some() {
-            return Ok(());
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            bail!("claude {} did not finish in {secs} s", args.join(" "));
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-/// Have Claude Code refresh the slot's access token when it expires within `margin_ms`, and check
-/// that it did (docs/internals.md). `claude auth status` refreshed an expired token until Claude
-/// Code 2.1.33x; `claude mcp list` still does, as it lists the account's claude.ai connectors
-/// first. That one runs in vault entries only: in the main slot it would start the user's own MCP
-/// servers, and Claude Code refreshes the active account's token itself while its sessions run.
-/// An error starts with `refresh:` when the token stayed expired.
-pub fn refresh(slot: &Slot, is_main: bool, margin_ms: i64) -> Result<()> {
-    let left =
-        |s: &Slot| -> Result<i64> { Ok(expires_at(s)? - chrono::Utc::now().timestamp_millis()) };
-    // Nothing to refresh: no sign-in, or one that ended (only a new sign-in helps).
-    match slot.oauth()? {
-        None => return Ok(()),
-        Some(o) if sign_in_ended(&o, chrono::Utc::now().timestamp_millis()).is_some() => {
-            return Ok(())
-        }
-        Some(_) if left(slot)? >= margin_ms => return Ok(()),
-        Some(_) => {}
-    }
-    let mut tries: Vec<(&[&str], u64)> = vec![(&["auth", "status"], 60)];
-    if !is_main || std::env::var_os("BASCULE_CLAUDE_DIR").is_some() {
-        tries.push((&["mcp", "list"], 120));
-    }
-    for (args, secs) in tries {
-        run_claude(slot, is_main, args, secs)?;
-        if left(slot)? >= margin_ms {
-            return Ok(());
-        }
-    }
-    // Claude Code refreshes only shortly before expiry: a token still valid for a minute is used.
-    if left(slot)? > 60_000 {
-        return Ok(());
-    }
-    bail!("refresh: Claude Code did not refresh the token")
-}
-
-/// The slot's access token, refreshed first when it expires within `margin_ms`; None without a
-/// usable sign-in.
-pub fn fresh_access(slot: &Slot, is_main: bool, margin_ms: i64) -> Result<Option<String>> {
-    refresh(slot, is_main, margin_ms)?;
-    let now = chrono::Utc::now().timestamp_millis();
-    Ok(slot
-        .oauth()?
-        .filter(|o| sign_in_ended(o, now).is_none())
-        .as_ref()
-        .and_then(crate::store::access_token)
-        .map(str::to_string))
 }
 
 /// Debug helper: a fingerprint line for a slot.
@@ -504,7 +290,7 @@ mod tests {
         let a = p.account_slot("a");
         a.set_oauth(Some(&json!({"accessToken": "A1", "refreshToken": "AR"})))
             .unwrap();
-        assert_eq!(heal(&p, &list).unwrap(), vec!["a".to_string()]);
+        assert_eq!(heal(&p, &list).unwrap().removed_copies, ["a"]);
         assert!(a.oauth().unwrap().is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -669,5 +455,410 @@ mod tests {
         let none = p.account_slot("nobody");
         assert!(refresh(&none, false, 600_000).is_ok());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    // ---- each fault that lost or mixed up a sign-in, by itself (`sim` tries them all together) ----
+
+    /// The refresh token a slot holds ("" for none).
+    fn rt(s: &Slot) -> String {
+        s.oauth()
+            .unwrap()
+            .and_then(|o| o["refreshToken"].as_str().map(str::to_string))
+            .unwrap_or_default()
+    }
+
+    /// Claude Code's place, the account named there, and the vault entries of a and b.
+    fn custody(p: &Paths) -> [String; 4] {
+        [
+            rt(&p.main),
+            p.main.email().unwrap_or_default(),
+            rt(&p.account_slot("a")),
+            rt(&p.account_slot("b")),
+        ]
+    }
+
+    /// Sign-ins that say whose they are, as Claude Code makes them since December 2026.
+    fn with_ids(p: &Paths) {
+        for (slot, n) in [(&p.main, "a"), (&p.account_slot("b"), "b")] {
+            let id = |k: &str| json!(format!("{k}-{n}"));
+            let mut o = slot.oauth().unwrap().unwrap();
+            o["accountUuid"] = id("u");
+            o["organizationUuid"] = id("o");
+            slot.set_oauth(Some(&o)).unwrap();
+            slot.set_account(Some(&json!({"emailAddress": format!("{n}@x.io"),
+                "accountUuid": id("u"), "organizationUuid": id("o")})))
+                .unwrap();
+        }
+    }
+
+    fn also_c(p: &Paths, list: &mut AccountList) {
+        list.add("c@x.io").unwrap();
+        let c = p.account_slot("c");
+        c.set_oauth(Some(&json!({"accessToken": "C1", "refreshToken": "CR"})))
+            .unwrap();
+        c.set_account(Some(&json!({"emailAddress": "c@x.io"})))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_switch_waits_for_claude_codes_renewal() {
+        // Claude Code holds its lock from its request to its save.
+        let (p, list, root) = setup("renewing");
+        let lock = p.main.dir.join(".oauth_refresh.lock");
+        std::fs::create_dir(&lock).unwrap();
+        let main = p.main.clone();
+        let session = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            if rt(&main) == "AR" {
+                let new = json!({"accessToken": "A2", "refreshToken": "AR2"});
+                main.set_oauth(Some(&new)).unwrap();
+            }
+            std::fs::remove_dir(&lock).unwrap();
+        });
+        switch(&p, &list, "b").unwrap();
+        session.join().unwrap();
+        assert_eq!(custody(&p), ["BR", "b@x.io", "AR2", ""]);
+        // One that lasts: nothing changes, and the error says that it can be tried again.
+        let lock = p.account_slot("a").dir.join(".oauth_refresh.lock");
+        std::fs::create_dir(&lock).unwrap();
+        let e = switch_within(&p, &list, "a", std::time::Duration::from_millis(100)).unwrap_err();
+        assert!(crate::claude_locks::busy(&e), "{e:#}");
+        assert_eq!(custody(&p), ["BR", "b@x.io", "AR2", ""]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn no_change_of_claude_json_is_lost() {
+        let (p, list, root) = setup("conf");
+        let lock = p.main.conf_lock().0;
+        std::fs::create_dir(&lock).unwrap();
+        let mut conf: Value =
+            serde_json::from_slice(&std::fs::read(&p.main.conf).unwrap()).unwrap();
+        conf["projects"] = json!({"/w": {"hasTrustDialogAccepted": true}});
+        let main = p.main.clone();
+        let session = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            atomic_write(&main.conf, &conf).unwrap();
+            std::fs::remove_dir(&lock).unwrap();
+        });
+        switch(&p, &list, "b").unwrap();
+        session.join().unwrap();
+        let conf: Value = serde_json::from_slice(&std::fs::read(&p.main.conf).unwrap()).unwrap();
+        assert_eq!(conf["oauthAccount"]["emailAddress"], "b@x.io");
+        assert_eq!(conf["projects"]["/w"]["hasTrustDialogAccepted"], true);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn two_switches_in_a_row_under_a_session_that_puts_the_older_name_back() {
+        for ids in [true, false] {
+            let (p, mut list, root) = setup(&format!("row-{ids}"));
+            also_c(&p, &mut list);
+            if ids {
+                with_ids(&p);
+            }
+            let older = std::fs::read(&p.main.conf).unwrap();
+            switch(&p, &list, "b").unwrap();
+            // The session writes the whole file from its copy: "a" again, over b's tokens.
+            std::fs::write(&p.main.conf, &older).unwrap();
+            assert_eq!(p.main.email().as_deref(), Some("a@x.io"));
+            assert_eq!(active_account(&p, &list).unwrap().name, "b");
+            let s = states(&p, &list).unwrap();
+            assert_eq!(
+                (&s[0].place, &s[1].place),
+                (&Where::Resting, &Where::Active)
+            );
+            let r = switch(&p, &list, "c").unwrap();
+            assert_eq!(r.from.as_deref(), Some("b"));
+            assert_eq!(custody(&p), ["CR", "c@x.io", "AR", "BR"]);
+            assert_eq!(rt(&p.account_slot("c")), "");
+            // Each entry kept its own account's name.
+            for n in ["a", "b", "c"] {
+                let named = p.account_slot(n).email();
+                assert_eq!(named, Some(format!("{n}@x.io")));
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_older_recheck_leaves_a_newer_switch_alone() {
+        let (p, mut list, root) = setup("recheck2");
+        also_c(&p, &mut list);
+        switch(&p, &list, "b").unwrap();
+        switch(&p, &list, "c").unwrap();
+        assert!(!recheck_account(&p, &list, "b").unwrap());
+        assert_eq!(p.main.email().as_deref(), Some("c@x.io"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `.claude.json` cannot be written: a link (dotfiles in a repository), a file held or mounted.
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_json_that_cannot_be_written_loses_no_sign_in() {
+        let (p, mut list, root) = setup("link");
+        also_c(&p, &mut list);
+        let real = root.join("dotfiles.json");
+        std::fs::rename(&p.main.conf, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &p.main.conf).unwrap();
+        // The sessions go by the tokens: they move, and the name waits.
+        let r = switch(&p, &list, "b").unwrap();
+        assert!(!r.account_written && r.name_error.unwrap().contains("symlink"));
+        assert_eq!(custody(&p), ["BR", "a@x.io", "AR", ""]);
+        assert_eq!(active_account(&p, &list).unwrap().name, "b");
+        let r = switch(&p, &list, "c").unwrap();
+        assert_eq!(r.from.as_deref(), Some("b"));
+        assert_eq!(custody(&p), ["CR", "a@x.io", "AR", "BR"]);
+        // Once it can be written, it names the account in place.
+        assert!(misnamed(&p, &list));
+        std::fs::remove_file(&p.main.conf).unwrap();
+        std::fs::rename(&real, &p.main.conf).unwrap();
+        assert_eq!(heal(&p, &list).unwrap().renamed.as_deref(), Some("c"));
+        assert_eq!(p.main.email().as_deref(), Some("c@x.io"));
+        assert!(!misnamed(&p, &list));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_switch_of_an_older_version_cut_halfway_is_finished_not_mislabelled() {
+        // 0.18.1, stopped between the credentials and `.claude.json`: b's tokens under a's name.
+        let (p, list, root) = setup("older");
+        p.account_slot("a")
+            .set_oauth(Some(&json!({"accessToken": "A1", "refreshToken": "AR"})))
+            .unwrap();
+        p.main
+            .set_oauth(Some(&json!({"accessToken": "B1", "refreshToken": "BR"})))
+            .unwrap();
+        let healed = heal(&p, &list).unwrap();
+        assert_eq!(healed.removed_copies, ["b"]);
+        assert_eq!(healed.renamed.as_deref(), Some("b"));
+        assert_eq!(custody(&p), ["BR", "b@x.io", "AR", ""]);
+        assert!(heal(&p, &list).unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_sign_in_filed_under_another_account_goes_back_to_its_own() {
+        // What 0.18.1 left once it had mixed them up: b's tokens in a's entry, c in use.
+        let (p, mut list, root) = setup("refile");
+        with_ids(&p);
+        also_c(&p, &mut list);
+        switch(&p, &list, "c").unwrap();
+        let (a, b) = (p.account_slot("a"), p.account_slot("b"));
+        let theirs = b.oauth().unwrap();
+        a.set_oauth(theirs.as_ref()).unwrap();
+        b.set_oauth(None).unwrap();
+        let s = states(&p, &list).unwrap();
+        assert_eq!(s[0].place, Where::SignedOut, "b's sign-in is not a's");
+        let e = switch(&p, &list, "a").unwrap_err().to_string();
+        assert!(e.contains("holds the sign-in of 'b'"), "{e}");
+        let healed = heal(&p, &list).unwrap();
+        assert_eq!(healed.refiled, [("a".to_string(), "b".to_string())]);
+        assert_eq!(custody(&p), ["CR", "c@x.io", "", "BR"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_entry_without_its_account_object_gets_one_from_its_tokens() {
+        // Claude Code killed at the end of a sign-in leaves the tokens and no `oauthAccount`.
+        let (p, list, root) = setup("noname");
+        with_ids(&p);
+        p.account_slot("b").set_account(None).unwrap();
+        let r = switch(&p, &list, "b").unwrap();
+        assert!(r.account_written);
+        let named = p.main.account().unwrap().unwrap();
+        assert_eq!(named["emailAddress"], "b@x.io");
+        assert_eq!(named["accountUuid"], "u-b");
+        assert_eq!(named["organizationUuid"], "o-b");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn never_switches_to_an_entry_signed_in_as_someone_else() {
+        let (p, list, root) = setup("someone-else");
+        p.account_slot("b")
+            .set_account(Some(&json!({"emailAddress": "z@x.io"})))
+            .unwrap();
+        let e = switch(&p, &list, "b").unwrap_err().to_string();
+        assert!(e.contains("signed in as z@x.io"), "{e}");
+        assert_eq!(custody(&p), ["AR", "a@x.io", "", "BR"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn one_unreadable_entry_leaves_the_others_as_they_are() {
+        let (p, mut list, root) = setup("unreadable");
+        also_c(&p, &mut list);
+        let b = p.account_slot("b");
+        for cut in ["{\"claudeAiOauth\": {", "", "\0\0\0"] {
+            std::fs::write(&b.creds, cut).unwrap();
+            let s = states(&p, &list).unwrap();
+            assert_eq!(s[0].place, Where::Active);
+            assert_eq!(s[1].place, Where::SignedOut);
+            assert_eq!(s[1].ended.as_deref(), Some("unreadable"), "{cut:?}");
+            assert_eq!(s[2].place, Where::Resting);
+        }
+        switch(&p, &list, "c").unwrap();
+        switch(&p, &list, "a").unwrap();
+        // A new sign-in goes over it.
+        b.set_oauth(Some(&json!({"accessToken": "B2", "refreshToken": "BR2"})))
+            .unwrap();
+        switch(&p, &list, "b").unwrap();
+        assert_eq!(custody(&p), ["BR2", "b@x.io", "AR", ""]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_empty_claude_json_is_left_to_claude_code() {
+        let (p, list, root) = setup("empty");
+        with_ids(&p);
+        // The service's start: from then on a's sign-in is known without that file.
+        assert!(heal(&p, &list).unwrap().is_empty());
+        std::fs::write(&p.main.conf, "").unwrap();
+        assert_eq!(active_account(&p, &list).unwrap().name, "a");
+        assert!(approve_moves(&p, &list).is_err());
+        let r = switch(&p, &list, "b").unwrap();
+        assert!(!r.account_written);
+        assert_eq!(
+            std::fs::read(&p.main.conf).unwrap(),
+            b"",
+            "not ours to start"
+        );
+        assert_eq!(rt(&p.main), "BR");
+        // Claude Code put its backup back.
+        std::fs::write(
+            &p.main.conf,
+            r#"{"oauthAccount": {"emailAddress": "a@x.io"}, "mcpServers": {"x": 1}}"#,
+        )
+        .unwrap();
+        assert_eq!(heal(&p, &list).unwrap().renamed.as_deref(), Some("b"));
+        let conf: Value = serde_json::from_slice(&std::fs::read(&p.main.conf).unwrap()).unwrap();
+        assert_eq!(conf["mcpServers"]["x"], 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_new_sign_in_of_the_active_account_is_found_in_its_entry_and_moved_in() {
+        let (p, list, root) = setup("waiting");
+        with_ids(&p);
+        let ends = |at: i64, o: &Value| {
+            let mut o = o.clone();
+            o["refreshTokenExpiresAt"] = json!(at);
+            o
+        };
+        let now = p.main.oauth().unwrap().unwrap();
+        p.main
+            .set_oauth(Some(&ends(4_000_000_000_000, &now)))
+            .unwrap();
+        assert_eq!(waiting(&p, &list), None);
+        let a = p.account_slot("a");
+        let mut new = ends(4_002_000_000_000, &now);
+        new["refreshToken"] = json!("AR2");
+        a.set_oauth(Some(&new)).unwrap();
+        a.set_account(p.main.account().unwrap().as_ref()).unwrap();
+        // It is no second copy, and heal leaves it.
+        assert!(heal(&p, &list).unwrap().is_empty());
+        assert_eq!(waiting(&p, &list).as_deref(), Some("a"));
+        let placed = place(&p, &list, "a", &a, PATIENCE).unwrap();
+        assert!(placed.active);
+        assert_eq!(custody(&p), ["AR2", "a@x.io", "", "BR"]);
+        assert_eq!(waiting(&p, &list), None);
+        // Another account's never takes its place.
+        let mut other = p.account_slot("b").oauth().unwrap().unwrap();
+        other["refreshToken"] = json!("ZR");
+        other["accountUuid"] = json!("u-z");
+        let aside = p.account_slot(".aside");
+        aside.set_oauth(Some(&other)).unwrap();
+        aside
+            .set_account(Some(
+                &json!({"emailAddress": "z@x.io", "accountUuid": "u-z",
+                "organizationUuid": "o-b"}),
+            ))
+            .unwrap();
+        let e = place(&p, &list, "a", &aside, PATIENCE).unwrap_err();
+        assert!(e.to_string().contains("signed in as z@x.io"), "{e:#}");
+        assert_eq!(custody(&p), ["AR2", "a@x.io", "", "BR"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_start_removes_what_a_killed_program_left() {
+        let (p, _, root) = setup("left");
+        let age = |path: &std::path::Path| {
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+            let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            f.set_modified(old).unwrap();
+        };
+        let b = p.account_slot("b");
+        let left = [
+            p.main.dir.join("..credentials.json.bascule.4242.tmp"),
+            b.dir.join("..credentials.json.bascule.4242.7.tmp"),
+        ];
+        for f in &left {
+            std::fs::write(f, "{\"claudeAiOauth\": {\"refreshToken\": \"AR\"}}").unwrap();
+            age(f);
+        }
+        let fresh = b.dir.join("..credentials.json.bascule.4243.8.tmp");
+        std::fs::write(&fresh, "").unwrap();
+        assert!(clean(&p));
+        assert!(left.iter().all(|f| !f.exists()));
+        assert!(fresh.exists(), "another program may be writing it");
+        assert_eq!(custody(&p), ["AR", "a@x.io", "", "BR"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The same moves with the sign-ins in the login keychain, where Claude Code keeps them on a Mac.
+    /// It adds and removes items there (their names come from the temporary folders): for a runner
+    /// (`cargo test -p bascule-core --lib on_a_mac -- --ignored`).
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn on_a_mac_sign_ins_move_between_keychain_items() {
+        use crate::platform::{keychain_delete, keychain_read, keychain_write};
+        let (mut p, list, root) = setup("keychain");
+        p.files_only = false;
+        p.main = Slot::config_dir(root.join("main"));
+        for n in ["a", "b"] {
+            std::fs::remove_file(p.account_slot(n).creds).ok();
+        }
+        std::fs::remove_file(&p.main.creds).unwrap();
+        let item = |s: &Slot| s.keychain.clone().unwrap();
+        let slots = [p.main.clone(), p.account_slot("a"), p.account_slot("b")];
+        let (service, user) = item(&p.main);
+        // As Claude Code writes it: the accent of an MCP server's name escaped.
+        let text = r#"{"mcpOAuth":{"Caf\u00e9":{"x":1}},"claudeAiOauth":{"accessToken":"A1","refreshToken":"AR"}}"#;
+        keychain_write(&service, &user, text).unwrap();
+        p.account_slot("b")
+            .set_oauth(Some(&json!({"accessToken": "B1", "refreshToken": "BR"})))
+            .unwrap();
+        let run = || -> Result<()> {
+            switch(&p, &list, "b")?;
+            assert_eq!(custody(&p), ["BR", "b@x.io", "AR", ""]);
+            let now = keychain_read(&service, &user)?.unwrap();
+            assert!(now.contains(r"Caf\u00e9") && now.is_ascii(), "{now}");
+            assert!(
+                slots.iter().all(|s| !s.creds.exists()),
+                "no token in a file"
+            );
+            switch(&p, &list, "a")?;
+            assert_eq!(custody(&p), ["AR", "a@x.io", "", "BR"]);
+            // An item 0.18.1 wrote with the letter itself: `security` prints it in hexadecimal.
+            keychain_write(&service, &user, &text.replace("\\u00e9", "\u{e9}"))?;
+            assert_eq!(rt(&p.main), "AR");
+            switch(&p, &list, "b")?;
+            assert_eq!(custody(&p), ["BR", "b@x.io", "AR", ""]);
+            assert!(keychain_read(&service, &user)?
+                .unwrap()
+                .contains(r"Caf\u00e9"));
+            assert!(heal(&p, &list)?.is_empty());
+            Ok(())
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        for s in &slots {
+            let (service, user) = item(s);
+            keychain_delete(&service, &user);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        r.unwrap().unwrap();
     }
 }

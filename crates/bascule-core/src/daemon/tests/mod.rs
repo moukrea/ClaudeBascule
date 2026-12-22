@@ -1,6 +1,7 @@
 //! The service's tests, by subject; here, the two throwaway accounts and the helpers they share.
 
 mod accounts;
+mod custody;
 mod limits;
 mod renewal;
 mod resume;

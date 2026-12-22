@@ -1,0 +1,309 @@
+//! Whose sign-in a place holds: the tokens say it themselves.
+//!
+//! Claude Code writes the person and the organization in the token block at each sign-in, and keeps
+//! them at each refresh. `.claude.json` names an account too, but any session can write an older one
+//! back there: the name only counts when the tokens say nothing.
+
+use super::moves;
+use crate::config::{Account, AccountList};
+use crate::paths::Paths;
+use crate::store::{email_of, fp, sign_in_ended, Slot, TokenInfo};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// The person and the organization, under the names Claude Code gives them in the token block and
+/// in `oauthAccount` alike. Hashed: they are only ever compared.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Who {
+    person: String,
+    org: Option<String>,
+}
+
+impl Who {
+    pub fn of(v: &Value) -> Option<Who> {
+        let id = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(fp)
+        };
+        Some(Who {
+            person: id("accountUuid")?,
+            org: id("organizationUuid"),
+        })
+    }
+
+    /// The same person, in the same organization as far as both say one.
+    pub fn is(&self, other: &Who) -> bool {
+        self.person == other.person
+            && match (&self.org, &other.org) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
+
+    pub fn same_person(&self, other: &Who) -> bool {
+        self.person == other.person
+    }
+}
+
+const NEAR_MS: i64 = 5_000;
+
+/// A sign-in told by what it is, without its tokens: this can be kept in a file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Mark {
+    /// The refresh token's fingerprint ("-": none).
+    pub refresh: String,
+    /// When the sign-in ends (ms): each refresh keeps it.
+    pub ends: Option<i64>,
+    /// When its access token ends (ms): each refresh moves it on.
+    pub expires: Option<i64>,
+    pub who: Option<Who>,
+}
+
+impl Mark {
+    pub fn of(oauth: &Value) -> Mark {
+        let t = TokenInfo::of(oauth);
+        Mark {
+            refresh: t.refresh,
+            ends: t.refresh_expires_at,
+            expires: t.expires_at,
+            who: Who::of(oauth),
+        }
+    }
+
+    /// Whether it has a refresh token at all.
+    pub fn live(&self) -> bool {
+        self.refresh != "-"
+    }
+
+    /// Whether both are one sign-in, refreshed in between or not. None when they do not say.
+    pub fn same_sign_in(&self, other: &Mark) -> Option<bool> {
+        if self.live() && self.refresh == other.refresh {
+            return Some(true);
+        }
+        let known = match (&self.who, &other.who) {
+            (Some(a), Some(b)) if !a.is(b) => return Some(false),
+            (Some(_), Some(_)) => true,
+            _ => false,
+        };
+        // A refresh keeps the end, give or take the time its answer took; the same account is not
+        // signed in twice within two minutes, nor two accounts within the same few seconds.
+        Some((self.ends? - other.ends?).abs() <= if known { 120_000 } else { NEAR_MS })
+    }
+
+    /// Whether both end at the same time, or nearly: when they do not say whose they are, that time
+    /// does not tell them apart.
+    pub fn ends_with(&self, other: &Mark) -> bool {
+        self.ends
+            .zip(other.ends)
+            .is_none_or(|(a, b)| (a - b).abs() <= 2 * NEAR_MS)
+    }
+
+    /// Whether this one is to be kept rather than `other`, both of one account: the sign-in that ends
+    /// later, then the last refreshed.
+    pub fn outlives(&self, other: &Mark) -> bool {
+        if self.same_sign_in(other) == Some(true) {
+            return self.expires > other.expires;
+        }
+        (self.live(), self.ends) > (other.live(), other.ends)
+    }
+}
+
+/// The sign-in a folder holds.
+pub(super) fn mark(slot: &Slot) -> Result<Option<Mark>> {
+    Ok(slot.oauth()?.as_ref().map(Mark::of))
+}
+
+pub(super) fn usable(oauth: &Value) -> bool {
+    sign_in_ended(oauth, chrono::Utc::now().timestamp_millis()).is_none()
+}
+
+/// The account object kept in an account's vault entry, when it is that account's.
+pub fn kept_account(paths: &Paths, account: &Account) -> Option<Value> {
+    let kept = paths.account_slot(&account.name).account_seen();
+    kept.ok().flatten().filter(|v| addressed(v, account))
+}
+
+fn addressed(object: &Value, account: &Account) -> bool {
+    email_of(object).is_some_and(|e| e.eq_ignore_ascii_case(&account.email))
+}
+
+/// Who a listed account is, as its vault entry remembers it.
+pub(super) fn known(paths: &Paths, account: &Account) -> Option<Who> {
+    kept_account(paths, account).as_ref().and_then(Who::of)
+}
+
+/// The listed account a sign-in belongs to by its own ids.
+pub(super) fn by_ids<'a>(paths: &Paths, list: &'a AccountList, m: &Mark) -> Option<&'a Account> {
+    let who = m.who.as_ref()?;
+    list.accounts
+        .iter()
+        .find(|a| known(paths, a).is_some_and(|k| k.is(who)))
+}
+
+/// The listed account whose sign-in `m` is, in Claude Code's place.
+pub(super) fn owner<'a>(
+    paths: &Paths,
+    list: &'a AccountList,
+    m: Option<&Mark>,
+) -> Option<&'a Account> {
+    if let Some(m) = m {
+        if let Some(a) = by_ids(paths, list, m) {
+            return Some(a);
+        }
+        // The tokens do not say (an older sign-in): what Claude Bascule put there last does.
+        if let Some(a) = moves::put_there(paths, m).and_then(|n| list.by_name(&n)) {
+            return Some(a);
+        }
+        // Neither does it: a switch of an older version, cut halfway, left them in their own
+        // entry as well.
+        if m.live() {
+            let twin = |a: &&Account| {
+                mark(&paths.account_slot(&a.name))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|k| k.refresh == m.refresh)
+            };
+            if let Some(a) = list.accounts.iter().find(twin) {
+                return Some(a);
+            }
+        }
+    }
+    let object = paths.main.account_seen().ok().flatten()?;
+    let named = list.by_email(&email_of(&object)?)?;
+    if let Some(who) = m.and_then(|m| m.who.as_ref()) {
+        // An older name, over somebody else's tokens.
+        if Who::of(&object).is_some_and(|n| !n.is(who)) {
+            return None;
+        }
+        // The address of a listed account, in another organization, while that account has a sign-in
+        // of its own in the vault: not the same account.
+        let other = known(paths, named).is_some_and(|k| !k.is(who));
+        if other && has_own(paths, named) {
+            return None;
+        }
+    }
+    Some(named)
+}
+
+fn has_own(paths: &Paths, a: &Account) -> bool {
+    let kept = paths.account_slot(&a.name).oauth().ok().flatten();
+    kept.as_ref().is_some_and(usable)
+}
+
+/// The account Claude Code uses: the one whose tokens are in its place, whatever `.claude.json`
+/// says; the one it names when there are none.
+pub fn active_account<'a>(paths: &Paths, list: &'a AccountList) -> Option<&'a Account> {
+    owner(paths, list, main_mark(&paths.main).as_ref())
+}
+
+type Seen = (String, Instant, Option<Mark>);
+static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+
+/// The sign-in in Claude Code's place. This is asked at each turn of the service: in the keychain,
+/// which another program reads (`security`), what it said counts for a few seconds.
+fn main_mark(main: &Slot) -> Option<Mark> {
+    let Some((service, _)) = &main.keychain else {
+        return mark(main).ok().flatten();
+    };
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((s, at, m)) = seen.as_ref() {
+        if s == service && at.elapsed() < Duration::from_secs(10) {
+            return m.clone();
+        }
+    }
+    let m = mark(main).ok().flatten();
+    *seen = Some((service.clone(), Instant::now(), m.clone()));
+    m
+}
+
+/// Claude Code's place was just changed here.
+pub(super) fn look_again() {
+    *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The account object to go with these tokens of `account`: the one Claude Code wrote last when it is
+/// this account's, else the one its vault entry keeps, else what the tokens say (Claude Code
+/// completes it).
+pub fn account_object(paths: &Paths, account: &Account, tokens: &Value) -> Value {
+    let who = Who::of(tokens);
+    let theirs = |v: &Value| {
+        let same = who.as_ref().zip(Who::of(v)).is_none_or(|(a, b)| a.is(&b));
+        same && addressed(v, account)
+    };
+    let main = paths.main.account_seen().ok().flatten().filter(theirs);
+    if let Some(v) = main.or_else(|| kept_account(paths, account).filter(theirs)) {
+        return v;
+    }
+    let mut v = json!({"emailAddress": account.email});
+    for k in ["accountUuid", "organizationUuid"] {
+        if let Some(id) = tokens.get(k).filter(|id| id.is_string()) {
+            v[k] = id.clone();
+        }
+    }
+    v
+}
+
+/// Whether `.claude.json` names the account these tokens belong to.
+pub(super) fn named_right(paths: &Paths, account: &Account, tokens: &Mark) -> bool {
+    let Ok(object) = paths.main.account_seen() else {
+        // It cannot be read: Claude Code mends it, or says so.
+        return true;
+    };
+    let Some(object) = object else { return false };
+    match (Who::of(&object), &tokens.who) {
+        (Some(a), Some(b)) => a.is(b),
+        _ => addressed(&object, account),
+    }
+}
+
+/// Whether `.claude.json` names another account than the one whose tokens Claude Code has: a session
+/// wrote an older copy back, or a `/login` is under way (it writes the name first).
+pub fn misnamed(paths: &Paths, list: &AccountList) -> bool {
+    main_mark(&paths.main)
+        .filter(Mark::live)
+        .is_some_and(|m| owner(paths, list, Some(&m)).is_some_and(|a| !named_right(paths, a, &m)))
+}
+
+/// What is wrong with a sign-in just made for `account`, found in `slot` (its tokens and its account
+/// object); None when it is that account's.
+pub fn not_theirs(paths: &Paths, account: &Account, slot: &Slot) -> Option<String> {
+    let object = slot.account().ok().flatten();
+    let tokens = slot.oauth().ok().flatten();
+    let who = [&tokens, &object]
+        .into_iter()
+        .find_map(|v| v.as_ref().and_then(Who::of));
+    let email = object.as_ref().and_then(email_of);
+    match (known(paths, account), who) {
+        // The same one, even when its address changed at Anthropic.
+        (Some(k), Some(w)) if k.is(&w) => return None,
+        // The same person in another organization: another plan, and other people who may read what
+        // its sessions send.
+        (Some(k), Some(w)) if k.same_person(&w) => {
+            let name = object
+                .as_ref()
+                .and_then(|o| o.get("organizationName"))
+                .and_then(Value::as_str)
+                .map_or_else(String::new, |n| format!(" ({n})"));
+            return Some(format!(
+                "signed in to another organization{name} than the one {} uses here (to use it instead, remove the account and add it again)",
+                account.email
+            ));
+        }
+        _ => {}
+    }
+    let same = email
+        .as_deref()
+        .is_some_and(|e| e.eq_ignore_ascii_case(&account.email));
+    (!same).then(|| {
+        format!(
+            "signed in as {} instead of {}",
+            email.unwrap_or_else(|| "an unknown account".into()),
+            account.email
+        )
+    })
+}
