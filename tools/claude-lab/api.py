@@ -1,0 +1,235 @@
+"""The stand-in for Anthropic's servers: it answers what Claude Code and Claude Bascule's service ask for, for
+the lab's made-up accounts, and writes it down.
+
+It answers under the servers' own names (sandbox.py points them to this computer and has both programs trust
+its certificate), so they run as they are, with their real addresses.
+"""
+
+import gzip
+import json
+import ssl
+import threading
+import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HOSTS = ["api.anthropic.com", "platform.claude.com", "console.anthropic.com", "mcp-proxy.anthropic.com",
+         "claude.ai", "claude.com", "downloads.claude.ai"]
+HOUR, DAY = 3600, 86400
+
+
+class Account:
+    """A made-up account: who it is, its current tokens (a refresh or a sign-in gives new ones and ends the
+    old ones) and how much of its usage windows it used."""
+
+    def __init__(self, name, digit, used):
+        self.name, self.email, self.serial = name, f"{name}@example.com", 1
+        self.over, self.slow = False, 0  # its sign-in is over; the seconds its new tokens take to arrive
+        self.uuid = f"{digit * 8}-{digit * 4}-4{digit * 3}-8{digit * 3}-{digit * 12}"
+        self.org = f"{digit * 8}-{digit * 4}-4{digit * 3}-9{digit * 3}-{digit * 12}"
+        self.used = {"five_hour": used, "seven_day": used}
+        self.resets = {"five_hour": time.time() + 3 * HOUR, "seven_day": time.time() + 4 * DAY}
+
+    def access(self):
+        return f"lab-access-{self.name}-{self.serial}"
+
+    def refresh(self):
+        return f"lab-refresh-{self.name}-{self.serial}"
+
+    def limit(self, window, resets_in):
+        """The account reached this window's limit; the window resets in so many seconds."""
+        self.used[window], self.resets[window] = 100, time.time() + resets_in
+
+    def comes_back(self):
+        """Its windows reset now: it has room again."""
+        self.resets = dict.fromkeys(self.resets, 0)
+
+    def full(self):
+        """The window that refuses requests now, if any (one whose reset passed is empty again)."""
+        now = time.time()
+        for w, at in self.resets.items():
+            if at <= now:
+                self.used[w], self.resets[w] = 0, now + (5 * HOUR if w == "five_hour" else 7 * DAY)
+        return max((w for w in self.used if self.used[w] >= 100), key=self.resets.get, default=None)
+
+    def headers(self):
+        full, p = self.full(), "anthropic-ratelimit-unified-"
+        claim = full or "five_hour"
+        h = {p + "status": "rejected" if full else "allowed", p + "representative-claim": claim,
+             p + "reset": int(self.resets[claim]), p + "overage-status": "rejected",
+             p + "overage-disabled-reason": "org_level_disabled"}
+        for w, short in (("five_hour", "5h"), ("seven_day", "7d")):
+            h |= {f"{p}{short}-utilization": self.used[w] / 100, f"{p}{short}-reset": int(self.resets[w]),
+                  f"{p}{short}-status": "rejected" if self.used[w] >= 100 else "allowed"}
+        return h
+
+    def usage(self):
+        self.full()
+        return {w: {"utilization": float(self.used[w]),
+                    "resets_at": datetime.fromtimestamp(self.resets[w], timezone.utc).isoformat()} for w in self.used}
+
+    def profile(self):
+        return {"account": {"uuid": self.uuid, "email": self.email, "display_name": self.name, "full_name": self.name,
+                            "has_claude_max": True, "has_claude_pro": False, "created_at": "2026-01-01T00:00:00Z"},
+                "organization": {"uuid": self.org, "name": self.name, "organization_type": "claude_max",
+                                 "rate_limit_tier": "default_claude_max_20x", "has_extra_usage_enabled": False,
+                                 "billing_type": "stripe_subscription", "subscription_status": "active"}}
+
+
+class Api:
+    """The server, on this computer's port 443. `calls` keeps every request; `say` takes a line for each that
+    a reader of the trace needs. `flags` are the server's flags for Claude Code."""
+
+    def __init__(self, accounts, flags, cert, key, say):
+        self.accounts, self.flags, self.say = accounts, flags, say
+        self.calls, self.lock = [], threading.Lock()
+        api = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            log_message = lambda *a: None
+            do_GET = do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = lambda self: api.answer(self)
+
+        http = ThreadingHTTPServer(("127.0.0.1", 443), Handler)
+        http.daemon_threads, http.handle_error = True, lambda *a: None
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        http.socket = tls.wrap_socket(http.socket, server_side=True, do_handshake_on_connect=False)
+        threading.Thread(target=http.serve_forever, daemon=True).start()
+
+    def prompts(self, text, account=None, ok=None):
+        """The requests of a session's own work whose new message holds `text`."""
+        with self.lock:
+            return [c for c in self.calls if c["kind"] == "prompt" and text in c["text"]
+                    and account in (None, c["account"]) and ok in (None, c["status"] == 200)]
+
+    # ---- requests ----------------------------------------------------------------------------------
+
+    def answer(self, h):
+        raw = h.rfile.read(int(h.headers.get("content-length") or 0))
+        try:
+            body = json.loads(gzip.decompress(raw) if h.headers.get("content-encoding") == "gzip" else raw or b"{}")
+        except (ValueError, OSError):
+            body = {}
+        host, path = (h.headers.get("host") or "").split(":")[0], h.path.split("?")[0]
+        token = (h.headers.get("authorization") or "").removeprefix("Bearer ")
+        account = next((a for a in self.accounts if a.access() == token and not a.over), None)
+        call = {"at": time.time(), "kind": "other", "method": h.command, "host": host, "path": path,
+                "account": account and account.name, "status": 0, "text": ""}
+        with self.lock:
+            self.calls.append(call)
+        try:
+            self.route(h, call, body, account)
+        except OSError:
+            pass  # the program hung up
+
+    def route(self, h, call, body, account):
+        path = call["path"] if call["host"] in ("api.anthropic.com", "platform.claude.com") else None
+        if path == "/v1/messages":
+            return self.messages(h, call, body, account)
+        if path == "/v1/oauth/token":
+            return self.token(h, call, body)
+        if path and path.startswith("/api/eval"):
+            # The server's flags: Claude Code asks for them as it starts and keeps them in its global config.
+            return self.send(h, call, 200, {"features": {k: {"defaultValue": v} for k, v in self.flags.items()}})
+        if path in ("/api/oauth/usage", "/api/oauth/profile"):
+            if not account:
+                return self.send(h, call, 401, error("authentication_error", "invalid bearer token"))
+            return self.send(h, call, 200, account.usage() if path.endswith("usage") else account.profile())
+        fixed = {"/api/hello": {}, "/api/claude_cli/bootstrap": {}, "/api/event_logging/v2/batch": {},
+                 "/v1/mcp_servers": {"data": [], "has_more": False}, "/v1/messages/count_tokens": {"input_tokens": 9}}
+        if path in fixed:
+            return self.send(h, call, 200, fixed[path])
+        self.send(h, call, 404, error("not_found_error", "the lab does not know this address"))
+
+    def send(self, h, call, code, value, headers=None):
+        call["status"] = code
+        data = json.dumps(value).encode()
+        h.send_response(code)
+        for k, v in {"content-type": "application/json", "content-length": len(data), **(headers or {})}.items():
+            h.send_header(k, str(v))
+        h.end_headers()
+        if h.command != "HEAD":
+            h.wfile.write(data)
+
+    def messages(self, h, call, body, account):
+        """The Messages API: a short answer that names the account, or the refusal of one at its limit."""
+        call["text"] = said(body.get("messages") or [])
+        # A session's own work goes out with its tools; a title or a probe of the quota has none.
+        call["kind"] = "prompt" if body.get("tools") else "aside"
+        say = lambda what: call["kind"] == "prompt" and self.say(f"« {short(call['text'])} » → {what}")
+        if not account:
+            say("401, no valid sign-in")
+            return self.send(h, call, 401, error("authentication_error", "invalid bearer token"))
+        full = account.full()
+        if full:
+            say(f"429, {account.name} is out ({full})")
+            refusal = error("rate_limit_error", "This request would exceed your account's rate limit.")
+            return self.send(h, call, 429, refusal,
+                             {**account.headers(), "retry-after": 3600, "x-should-retry": "false"})
+        say(f"answered on {account.name}")
+        text = call["answer"] = f"Answer {len(self.calls)}, on account {account.name}."
+        message = {"id": f"msg_{time.time_ns()}", "type": "message", "role": "assistant", "model": body.get("model"),
+                   "content": [], "stop_reason": None, "stop_sequence": None,
+                   "usage": {"input_tokens": 10, "output_tokens": 1}}
+        if not body.get("stream"):
+            done = {**message, "content": [{"type": "text", "text": text}], "stop_reason": "end_turn"}
+            return self.send(h, call, 200, done, account.headers())
+        h.send_response(200)
+        for k, v in {"content-type": "text/event-stream", "connection": "close", **account.headers()}.items():
+            h.send_header(k, str(v))
+        h.end_headers()
+        for kind, data in [
+            ("message_start", {"message": message}),
+            ("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}),
+            ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": text}}),
+            ("content_block_stop", {"index": 0}),
+            ("message_delta", {"delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 3}}),
+            ("message_stop", {}),
+        ]:
+            h.wfile.write(f"event: {kind}\ndata: {json.dumps({**data, 'type': kind})}\n\n".encode())
+        h.close_connection = True
+        call["status"] = 200
+
+    def token(self, h, call, body):
+        """OAuth: a sign-in (the code names its account, browser.py) or a refresh, each with new tokens. A
+        sign-in that is over is refused."""
+        grant = body.get("grant_type")
+        if grant == "authorization_code":
+            account = next((a for a in self.accounts if body.get("code") == f"lab-code-{a.name}"), None)
+        else:
+            account = next((a for a in self.accounts if body.get("refresh_token") == a.refresh() and not a.over), None)
+        if not account:
+            self.say(f"a sign-in is refused ({grant})")
+            return self.send(h, call, 400, {"error": "invalid_grant", "error_description": "Refresh token expired"})
+        account.serial, account.over = account.serial + 1, False
+        self.say(f"new tokens for {account.name} ({grant})")
+        time.sleep(account.slow)
+        self.send(h, call, 200, {
+            "token_type": "Bearer", "access_token": account.access(), "refresh_token": account.refresh(),
+            "expires_in": 8 * HOUR, "refresh_token_expires_in": 30 * DAY,
+            "scope": "user:inference user:profile user:sessions:claude_code",
+            "account": {"uuid": account.uuid, "email_address": account.email},
+            "organization": {"uuid": account.org, "name": account.name}})
+
+
+def said(messages):
+    """What the user said since the model last answered, without the reminders Claude Code adds."""
+    new = []
+    for m in messages:
+        new = [] if m.get("role") == "assistant" else [*new, m]
+    parts = []
+    for m in (m for m in new if m.get("role") == "user"):
+        content = m.get("content")
+        blocks = [{"text": content}] if isinstance(content, str) else content or []
+        parts += [b.get("text") or "" for b in blocks if isinstance(b, dict)]
+    return "\n".join(p for p in parts if p and not p.startswith("<system-reminder>"))
+
+
+def short(text):
+    text = " / ".join(text.split("\n"))
+    return text if len(text) <= 90 else "…" + text[-89:]  # the newest is last
+
+
+def error(kind, message):
+    return {"type": "error", "error": {"type": kind, "message": message}, "request_id": "req_lab"}
