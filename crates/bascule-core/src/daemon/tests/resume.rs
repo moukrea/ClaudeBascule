@@ -1,7 +1,9 @@
-//! The resume of the sessions a limit stopped.
+//! The resume of the conversations a limit stopped.
 
 use super::*;
-use crate::resume::OWN_CONTINUE_WAIT_MS;
+use crate::resume::{DAY_MS, OWN_CONTINUE_WAIT_MS};
+
+const HOUR: i64 = 3_600_000;
 
 fn dismiss(d: &mut Daemon, id: &str) {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -30,14 +32,14 @@ fn answers(d: &mut Daemon, id: &str, request: &Value, outcome: &str, note: Optio
     d.mod_tick();
 }
 
-/// The delay before the entry goes, from now.
-fn wait(d: &Daemon, id: &str) -> i64 {
-    d.resume[id].ready_at_ms - now_ms()
+/// The delay before the conversation goes, from now.
+fn wait(d: &mut Daemon, id: &str) -> i64 {
+    listed(d, id).ready_at_ms - now_ms()
 }
 
 /// The time comes for the next try.
 fn due(d: &mut Daemon, id: &str) {
-    d.resume.get_mut(id).unwrap().ready_at_ms = 0;
+    listed(d, id).ready_at_ms = 0;
     d.process_resume();
 }
 
@@ -47,20 +49,57 @@ fn back(d: &mut Daemon) {
     d.waiting_return = None;
 }
 
-/// The states of a session whose mod is up to 0.18.1.
-fn old_busy(d: &Daemon, from: i64, to: i64, then: &str, on: Option<&str>) {
-    for (status, at, on) in [("busy", from, None), (then, to, on)] {
-        let r = json!({"kind": "state", "session": "s1", "status": status, "waiting_for": on, "at_ms": at});
-        report(d, r);
-    }
+/// The transcript is read at the next turn.
+fn look_again(d: &mut Daemon) {
+    d.resume.values_mut().for_each(|e| e.looked_ms = 0);
+    turn(d);
 }
 
+/// The sessions the window shows on the list.
 fn shown(d: &Daemon) -> Vec<String> {
     d.publish();
     let v = d.shared.lock().unwrap().clone();
     let all = v["resume"].as_array().unwrap().iter();
     all.map(|e| e["session"].as_str().unwrap().to_string())
         .collect()
+}
+
+/// What the session's mod was asked, all of it.
+fn requests(d: &Daemon, id: &str) -> usize {
+    let all = std::iter::from_fn(|| next(d, id));
+    all.filter(|c| c["type"] == "resume").count()
+}
+
+/// s1 stopped on a weekly limit with no account left, an hour ago.
+fn waits(tag: &str) -> (Daemon, Tmp, i64) {
+    let (mut d, t) = daemon(tag, true);
+    all_out(&mut d);
+    let at = now_ms() - HOUR;
+    writes(&d, "c-s1", &[prompt("human", at - 100), refusal(at)]);
+    stands(&d, "s1", json!({"stop": week(at)}));
+    turn(&mut d);
+    assert_eq!(state(&mut d, "s1"), EntryState::Waiting);
+    told(&d);
+    (d, t, at)
+}
+
+/// A mod starts in a process that shows a stopped conversation: `--resume`, a move to the
+/// background, a reload.
+fn opens(d: &Daemon, id: &str, conversation: &str, more: Value) {
+    let stop = json!({"at_ms": now_ms(), "how": "start", "claim": null, "resets_at_ms": null,
+        "message": "You've hit your weekly limit", "menu": true});
+    let mut hello = json!({"kind": "hello", "conversation": conversation, "turn_at_ms": null,
+        "turn_end": null, "started_ms": now_ms(), "stop": stop});
+    for (k, v) in more.as_object().unwrap() {
+        hello[k] = v.clone();
+    }
+    stands(d, id, hello);
+}
+
+fn closes(d: &Daemon, id: &str) {
+    let mut hub = d.mods.lock().unwrap();
+    hub.sessions.remove(id);
+    hub.queue.remove(id);
 }
 
 // ---- what ends a stop -----------------------------------------------------------------------
@@ -73,39 +112,41 @@ fn the_usage_limit_menu_after_a_limit_is_no_new_turn() {
     hello(&d, "s1", true);
     d.mod_tick();
     let at = now_ms();
+    writes(&d, "s1", &[prompt("human", at - 100), refusal(at)]);
     let r = limit(&mut d, "s1", at);
     assert_eq!(r["switched"], true, "{r}");
-    old_busy(&d, at + 181, at + 1000, "idle", None);
-    for _ in 0..3 {
-        turn(&mut d);
+    for (status, ms) in [("busy", 181), ("idle", 1_000)] {
+        report(
+            &d,
+            json!({"kind": "state", "session": "s1", "status": status, "at_ms": at + ms}),
+        );
     }
-    assert_eq!(state(&d, "s1"), EntryState::Sending);
+    turn(&mut d);
+    assert_eq!(state(&mut d, "s1"), EntryState::Sending);
     assert_eq!(asked(&d, "s1")["type"], "resume");
 }
 
 #[test]
 fn an_answer_ends_a_stop() {
-    let (mut d, _t) = daemon("answer-ends", true);
-    all_out(&mut d);
-    let at = now_ms() - 10_000;
-    stands(&d, "s1", json!({"kind": "limit", "stop": week(at)}));
-    turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Waiting);
+    let (mut d, _t, at) = waits("answer-ends");
     // /usage, a background agent: busy, for as long as they like.
     let busy = json!({"status": "busy", "busy_at_ms": now_ms() - 5_000, "stop": week(at)});
     stands(&d, "s1", busy);
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Waiting);
-    // The person tries again, and the API refuses at once: still the same stop.
-    for i in 1..=3 {
+    assert_eq!(state(&mut d, "s1"), EntryState::Waiting);
+    // The person tries again, and the API refuses at once: the same limit still.
+    for i in 1..=8 {
         let t = at + i * 1_000;
+        writes(&d, "c-s1", &[prompt("human", t), refusal(t + 80)]);
         stands(&d, "s1", json!({"turn_at_ms": t, "turn_end": null}));
         turn(&mut d);
-        let again = json!({"turn_at_ms": t, "stop": {"at_ms": t + 80, "claim": "seven_day", "resets_at_ms": week(at)["resets_at_ms"]}});
-        stands(&d, "s1", again);
+        let mut again = week(at);
+        again["at_ms"] = json!(t + 80);
+        stands(&d, "s1", json!({"turn_at_ms": t, "stop": again}));
         turn(&mut d);
-        assert_eq!(state(&d, "s1"), EntryState::Waiting);
-        assert_eq!(d.resume["s1"].tries, i as u32);
+        assert_eq!(state(&mut d, "s1"), EntryState::Waiting);
+        // No failure of ours.
+        assert_eq!(listed(&mut d, "s1").tries, 0);
     }
     assert_eq!(events_of(&d, "session.limit").len(), 1);
     assert!(events_of(&d, "resume.resumed").is_empty());
@@ -121,45 +162,102 @@ fn an_answer_ends_a_stop() {
     assert_eq!(ev.len(), 1);
     assert_eq!(ev[0]["data"]["by"], "itself");
     // Shown for a minute, then forgotten.
-    d.resume.get_mut("s1").unwrap().updated_ms -= 60_000;
-    turn(&mut d);
+    listed(&mut d, "s1").updated_ms -= 60_000;
     turn(&mut d);
     assert!(d.resume.is_empty());
 }
 
+/// The account comes back after the person tried in vain: the first real failure is the first.
 #[test]
-fn an_older_mods_long_busy_is_a_turn_and_a_short_one_is_not() {
-    let (mut d, _t) = daemon("old-busy", true);
-    all_out(&mut d);
-    hello(&d, "s1", true);
-    d.mod_tick();
-    let at = now_ms() - 60_000;
-    limit(&mut d, "s1", at);
-    // /usage: a moment, then its panel, then idle.
-    let panel = Some("dialog open");
-    old_busy(&d, at + 10_000, at + 10_300, "waiting", panel);
-    old_busy(&d, at + 20_000, at + 20_300, "idle", None);
+fn tries_made_with_no_account_left_are_no_failures() {
+    let (mut d, _t, at) = waits("tries");
+    // A message of ours met the limit too, twice.
+    listed(&mut d, "s1").tries = 6;
+    back(&mut d);
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Waiting);
-    // A turn that asks for a permission at once; the same with one that lasts.
-    let asks = Some("permission prompt");
-    old_busy(&d, at + 30_000, at + 31_000, "waiting", asks);
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Resumed);
-    limit(&mut d, "s1", at + 40_000);
+    let id = asked(&d, "s1")["id"].clone();
+    answers(&mut d, "s1", &id, "refused", Some("blocked by a hook"));
+    assert_eq!(state(&mut d, "s1"), EntryState::Pending);
+    assert!((10_000..=15_000).contains(&wait(&mut d, "s1")));
+    // The same after a switch.
+    let (mut d2, _t2, _) = waits("tries-switch");
+    listed(&mut d2, "s1").tries = 6;
+    d2.do_switch("pro", "manual", true).unwrap();
+    assert_eq!(listed(&mut d2, "s1").tries, 0);
+    let _ = at;
+}
+
+/// A resumed turn Claude Code tries again by itself for minutes, then gives up: an outage.
+#[test]
+fn an_outage_keeps_the_stop_until_claude_answers() {
+    let (mut d, _t) = daemon("outage", true);
+    let at = now_ms() - 10_000;
+    writes(&d, "c-s1", &[prompt("human", at - 100), refusal(at)]);
+    stands(&d, "s1", json!({"stop": week(at)}));
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Waiting);
-    old_busy(&d, at + 45_000, at + 49_000, "idle", None);
+    let id = asked(&d, "s1")["id"].clone();
+    let t = now_ms();
+    writes(&d, "c-s1", &[prompt("plugin", t)]);
+    let sent = json!({"id": id, "outcome": "sent", "note": null});
+    let runs = json!({"status": "busy", "turn_at_ms": t, "turn_end": null, "request": sent});
+    stands(&d, "s1", runs);
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Resumed);
+    // Three minutes, or an hour: no answer, nothing certain.
+    listed(&mut d, "s1").updated_ms -= HOUR;
+    look_again(&mut d);
+    assert_eq!(state(&mut d, "s1"), EntryState::Sent);
+    assert!(events_of(&d, "resume.resumed").is_empty());
+    // It is kept across a restart too.
+    assert!(crate::resume::load(&d.paths, 0).contains_key("c-s1"));
+    let t2 = later();
+    writes(&d, "c-s1", &[api_error(t2, "server_error")]);
+    let failed = json!({"turn_at_ms": t, "turn_end": "error", "request": sent});
+    stands(&d, "s1", failed);
+    look_again(&mut d);
+    assert_eq!(state(&mut d, "s1"), EntryState::Pending);
+    assert_eq!(events_of(&d, "resume.retry").len(), 1);
+    // The failure is not counted again, and the next message gets an answer.
+    look_again(&mut d);
+    assert_eq!(listed(&mut d, "s1").tries, 1);
+    due(&mut d, "s1");
+    let id = asked(&d, "s1")["id"].clone();
+    let t = later();
+    writes(&d, "c-s1", &[prompt("plugin", t), answer(t + 500)]);
+    let sent = json!({"id": id, "outcome": "sent", "note": null});
+    stands(
+        &d,
+        "s1",
+        json!({"turn_at_ms": t, "turn_end": null, "request": sent}),
+    );
+    turn(&mut d);
+    look_again(&mut d);
+    assert_eq!(state(&mut d, "s1"), EntryState::Resumed);
+    assert_eq!(events_of(&d, "resume.resumed")[0]["data"]["by"], "message");
+}
+
+#[test]
+fn an_error_no_try_can_cure_is_told_at_once() {
+    let (mut d, _t) = daemon("too-long", true);
+    let at = now_ms() - 10_000;
+    writes(&d, "c-s1", &[refusal(at)]);
+    stands(&d, "s1", json!({"stop": week(at)}));
+    turn(&mut d);
+    let t = now_ms();
+    let rows = [prompt("plugin", t), api_error(t + 100, "invalid_request")];
+    writes(&d, "c-s1", &rows);
+    stands(&d, "s1", json!({"turn_at_ms": t, "turn_end": "error"}));
+    look_again(&mut d);
+    turn(&mut d);
+    assert_eq!(state(&mut d, "s1"), EntryState::Failed);
+    let said = told(&d).pop().unwrap();
+    assert!(said.contains("Fix the login"), "{said}");
+    assert!(said.contains(&tr(&d.lang(), "cannot_go_on")), "{said}");
 }
 
 #[test]
 fn another_conversation_ends_it_too() {
-    let (mut d, _t) = daemon("clear", true);
-    all_out(&mut d);
-    stands(&d, "s1", json!({"stop": week(now_ms() - 10_000)}));
-    turn(&mut d);
+    let (mut d, _t, _) = waits("clear");
     // /clear: the mod names the conversation that goes on.
     let cleared = json!({"conversation": "c-other", "title": "w", "titled": false});
     stands(&d, "s1", cleared);
@@ -169,36 +267,161 @@ fn another_conversation_ends_it_too() {
     assert_eq!(ev[0]["data"]["why"], "another conversation");
 }
 
+// ---- the person's hand ----------------------------------------------------------------------
+
+/// They went on, from this session or another, or stopped what did: nothing goes, then or when the
+/// conversation opens again.
+#[test]
+fn the_persons_hand_ends_a_stop_for_good() {
+    let escape = |at| {
+        let mut r = prompt("human", at);
+        (r["origin"], r["rowSource"]) = (Value::Null, json!("harness"));
+        r["message"]["content"] =
+            json!([{"type": "text", "text": "[Request interrupted by user]"}]);
+        r
+    };
+    let since: [(&str, Vec<Value>); 3] = [
+        ("prompt", vec![prompt("human", now_ms() - 2_000)]),
+        (
+            "escape",
+            vec![prompt("plugin", now_ms() - 2_000), escape(now_ms() - 1_000)],
+        ),
+        (
+            "answered",
+            vec![prompt("human", now_ms() - 2_000), answer(now_ms() - 1_000)],
+        ),
+    ];
+    for (what, rows) in since {
+        let (mut d, _t, _) = waits(&format!("hand-{what}"));
+        writes(&d, "c-s1", &rows);
+        back(&mut d);
+        turn(&mut d);
+        turn(&mut d);
+        assert_eq!(requests(&d, "s1"), 0, "{what}");
+        assert!(
+            d.resume.values().all(|e| e.state == EntryState::Resumed),
+            "{what}"
+        );
+        d.resume.clear();
+        // `--resume`, to read it.
+        closes(&d, "s1");
+        opens(&d, "s2", "c-s1", json!({}));
+        turn(&mut d);
+        turn(&mut d);
+        assert!(d.resume.is_empty(), "{what}");
+        assert_eq!(requests(&d, "s2"), 0, "{what}");
+    }
+    // Escape as the mod says it, before the transcript was read.
+    let (mut d, _t) = daemon("hand-aborted", true);
+    let at = now_ms() - 10_000;
+    stands(&d, "s1", json!({"stop": week(at)}));
+    turn(&mut d);
+    stands(
+        &d,
+        "s1",
+        json!({"turn_at_ms": now_ms(), "turn_end": "aborted"}),
+    );
+    turn(&mut d);
+    assert!(d.resume.is_empty());
+    let why = &events_of(&d, "resume.dropped")[0]["data"]["why"];
+    assert_eq!(why, "the person went on");
+}
+
+/// Escape on « set to continue automatically · esc to cancel »: they do not want it to go on.
+#[test]
+fn a_cancelled_continue_is_shown_and_sent_on_their_word_only() {
+    let (mut d, _t, at) = waits("cancelled");
+    let cancel = "Automatic continue cancelled · /rate-limit-options to wait again";
+    let notice = json!({"subtype": "informational", "content": cancel});
+    writes(&d, "c-s1", &[row("system", at + 5_000, notice)]);
+    back(&mut d);
+    turn(&mut d);
+    due(&mut d, "s1");
+    due(&mut d, "s1");
+    assert_eq!(state(&mut d, "s1"), EntryState::Ready);
+    assert_eq!(requests(&d, "s1"), 0);
+    let note = tr(&d.lang(), "shown_cancelled");
+    assert_eq!(listed(&mut d, "s1").note.as_ref(), Some(&note));
+    assert_eq!(told(&d).len(), 1);
+    send(&mut d, "s1", None);
+    assert_eq!(asked(&d, "s1")["type"], "resume");
+}
+
+#[test]
+fn a_dismissed_stop_never_comes_back() {
+    let (mut d, _t, at) = waits("dismissed");
+    dismiss(&mut d, "s1");
+    // The mod takes back the message it may hold, and forgets the stop.
+    let cancel = json!({"type": "cancel", "id": null, "at_ms": at});
+    assert_eq!(next(&d, "s1"), Some(cancel));
+    assert!(shown(&d).is_empty());
+    let quiet = |d: &mut Daemon, id: &str, what: &str| {
+        back(d);
+        for _ in 0..3 {
+            turn(d);
+        }
+        assert_eq!(requests(d, id), 0, "{what}");
+        assert!(shown(d).is_empty(), "{what}");
+    };
+    // A report that crossed it still has the stop.
+    stands(&d, "s1", json!({"stop": week(at)}));
+    quiet(&mut d, "s1", "a late report");
+    // An update: the service starts again, then has the session load the new mod, whose first look
+    // finds the limit as the last answer.
+    let mut d = restarted(d);
+    stands(&d, "s1", json!({"kind": "hello", "code": "older"}));
+    quiet(&mut d, "s1", "after a restart");
+    opens(&d, "s1", "c-s1", json!({}));
+    quiet(&mut d, "s1", "the mod loaded again");
+    // The conversation closed, and opened again days later.
+    closes(&d, "s1");
+    let mut d = restarted(d);
+    opens(&d, "s2", "c-s1", json!({}));
+    quiet(&mut d, "s2", "opened again");
+    // The next limit is another stop.
+    let t = now_ms() + 5_000;
+    writes(&d, "c-s1", &[prompt("human", t), refusal(t + 80)]);
+    let later = json!({"conversation": "c-s1", "turn_at_ms": t, "stop": week(t + 80)});
+    stands(&d, "s2", later);
+    turn(&mut d);
+    assert_eq!(shown(&d), ["s2"]);
+}
+
 // ---- waiting for an account -----------------------------------------------------------------
 
 #[test]
 fn claude_codes_own_continue_comes_first_when_it_has_one() {
     let (mut d, _t) = daemon("own", true);
     all_out(&mut d);
-    hello(&d, "s1", true);
-    d.mod_tick();
-    let r = limit(&mut d, "s1", now_ms());
-    assert_eq!(r["reason"], "none_available", "{r}");
-    // Resumed when an account comes back: the menu does not hold the session meanwhile.
-    assert!(r["menu"].as_str().is_some(), "{r}");
+    let at = now_ms();
+    let stop = json!({"at_ms": at, "claim": "five_hour", "resets_at_ms": at + HOUR, "menu": false});
+    stands(&d, "s1", json!({"stop": stop}));
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Waiting);
+    assert_eq!(state(&mut d, "s1"), EntryState::Waiting);
     // Its five hours are over: Claude Code continues it by itself.
     back(&mut d);
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Pending);
-    assert!(wait(&d, "s1") > OWN_CONTINUE_WAIT_MS - 5_000);
+    assert_eq!(state(&mut d, "s1"), EntryState::Pending);
+    assert!(wait(&mut d, "s1") > OWN_CONTINUE_WAIT_MS - 5_000);
+    // It does: nothing more is said.
+    let t = later();
+    writes(
+        &d,
+        "c-s1",
+        &[prompt("auto-continuation", t), answer(t + 50)],
+    );
+    due(&mut d, "s1");
+    assert_eq!(state(&mut d, "s1"), EntryState::Resumed);
+    assert_eq!(requests(&d, "s1"), 0);
     // After a weekly limit it never does.
-    let (mut d, _t2) = daemon("own-week", true);
-    all_out(&mut d);
-    let mut stop = week(now_ms() - 10_000);
+    let (mut d, _t2, at) = waits("own-week");
+    let mut stop = week(at);
     stop["menu"] = json!(false);
     stands(&d, "s1", json!({"stop": stop}));
-    turn(&mut d);
     back(&mut d);
     turn(&mut d);
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Sending);
+    assert_eq!(state(&mut d, "s1"), EntryState::Sending);
 }
 
 #[test]
@@ -209,16 +432,13 @@ fn nothing_goes_on_an_account_that_is_out_again() {
     let first = asked(&d, "s1");
     // A dialog holds the message; meanwhile the new account reaches its limit too.
     answers(&mut d, "s1", &first["id"], "needs_you", Some("dialog open"));
-    let until = now_ms() + 3_600_000;
-    d.mark_exhausted("pro", vec!["seven_day".into()], until);
+    d.mark_exhausted("pro", vec!["seven_day".into()], now_ms() + HOUR);
     d.process_resume();
-    assert_eq!(state(&d, "s1"), EntryState::Waiting);
+    assert_eq!(state(&mut d, "s1"), EntryState::Waiting);
     // The request is taken back; the stop is not.
     let cancel = next(&d, "s1").unwrap();
-    assert_eq!(
-        cancel,
-        json!({"type": "cancel", "id": first["id"], "at_ms": null})
-    );
+    let its = json!({"type": "cancel", "id": first["id"], "at_ms": null});
+    assert_eq!(cancel, its);
     d.exhausted.clear();
     turn(&mut d);
     turn(&mut d);
@@ -237,27 +457,37 @@ fn a_limit_on_an_account_that_is_not_listed_does_not_loop() {
     for _ in 0..3 {
         turn(&mut d);
     }
-    assert_eq!(state(&d, "s1"), EntryState::Waiting);
+    assert_eq!(state(&mut d, "s1"), EntryState::Waiting);
     // It goes once that limit is over.
-    d.resume.get_mut("s1").unwrap().resets_at_ms = Some(at - 3_600_000);
+    listed(&mut d, "s1").resets_at_ms = Some(at - HOUR);
     turn(&mut d);
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Sending);
+    assert_eq!(state(&mut d, "s1"), EntryState::Sending);
 }
 
 #[test]
 fn an_account_changed_by_hand_frees_the_waiting_sessions() {
-    let (mut d, _t) = daemon("login", true);
-    all_out(&mut d);
-    stands(&d, "s1", json!({"stop": week(now_ms() - 10_000)}));
-    turn(&mut d);
+    let (mut d, _t, _) = waits("login");
     assert!(d.waiting_return.is_some());
     // /login in a session, to another listed account.
     let pro = json!({"emailAddress": "pro@example.com"});
     d.paths.main.set_account(Some(&pro)).unwrap();
     turn(&mut d);
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Sending);
+    assert_eq!(state(&mut d, "s1"), EntryState::Sending);
+}
+
+/// Where Claude Code keeps its sign-in in the keychain, an open session goes on with the previous
+/// one for 30 seconds.
+#[test]
+fn a_message_waits_until_claude_code_has_the_new_sign_in() {
+    let (mut d, _t, _) = waits("keychain");
+    d.paths.main.keychain = Some(("service".into(), "account".into()));
+    d.collect_after_switch(now_ms());
+    assert!((30_000..=31_000).contains(&wait(&mut d, "s1")));
+    d.paths.main.keychain = None;
+    d.collect_after_switch(now_ms());
+    assert!(wait(&mut d, "s1") <= 0);
 }
 
 // ---- what outlives the service, a sleep, a process ------------------------------------------
@@ -266,11 +496,7 @@ fn an_account_changed_by_hand_frees_the_waiting_sessions() {
 /// says that a limit stopped it.
 #[test]
 fn a_session_stopped_on_a_limit_is_known_again_after_a_restart() {
-    let (mut d, _t) = daemon("restart", true);
-    all_out(&mut d);
-    let hello = json!({"kind": "hello", "stop": week(now_ms() - 30_000)});
-    stands(&d, "s1", hello.clone());
-    turn(&mut d);
+    let (mut d, _t, at) = waits("restart");
     for lost in [false, true] {
         // The mod alone is enough.
         if lost {
@@ -278,75 +504,155 @@ fn a_session_stopped_on_a_limit_is_known_again_after_a_restart() {
         }
         d = restarted(d);
         all_out(&mut d);
-        stands(&d, "s1", hello.clone());
+        stands(&d, "s1", json!({"kind": "hello", "stop": week(at)}));
         turn(&mut d);
-        assert_eq!(state(&d, "s1"), EntryState::Waiting);
-        // The account it stopped on is known to be out again.
-        assert!(d.exhausted["perso"].until_ms > now_ms() + 86_400_000);
+        assert_eq!(state(&mut d, "s1"), EntryState::Waiting);
         // Its limit is news only when the list does not have it.
         let told = events_of(&d, "session.limit").len();
         assert_eq!(told, usize::from(lost));
     }
 }
 
-/// Seen in a sandbox: perso's week comes back in two minutes, Claude Code is on pro, which is out
-/// for hours. A service that restarted waited for pro.
-/// The service dies while it reads the accounts or switches: a mod up to 0.18.1 tells its stop once.
+/// The service dies while it reads the accounts or switches: a mod up to 0.18.1 tells its stop
+/// once.
 #[test]
 fn a_stop_is_on_disk_before_anything_else_is_done_about_it() {
     let (mut d, _t) = daemon("on-disk", true);
     hello(&d, "s1", true);
     d.mod_tick();
-    limit(&mut d, "s1", now_ms());
+    let at = now_ms();
+    limit(&mut d, "s1", at);
     let mut d = restarted(d);
     assert_eq!(d.resume.keys().collect::<Vec<_>>(), ["s1"]);
+    writes(&d, "s1", &[refusal(at)]);
     hello(&d, "s1", true);
     turn(&mut d);
     due(&mut d, "s1");
     assert_eq!(asked(&d, "s1")["type"], "resume");
 }
 
+/// Seen in a sandbox: perso's week comes back in two minutes, Claude Code is on pro, which is out
+/// for hours. A service that restarted waited for pro.
 #[test]
 fn after_a_restart_the_first_account_to_come_back_is_still_known() {
-    let (mut d, _t) = daemon("restart-return", true);
-    let at = now_ms() - 10_000;
-    let soon = at + 120_000;
-    let stop = json!({"at_ms": at, "claim": "five_hour", "resets_at_ms": soon, "menu": true});
-    stands(&d, "s1", json!({"stop": stop}));
-    turn(&mut d);
-    assert_eq!(d.active().as_deref(), Some("pro"));
+    let (d, _t, _) = waits("restart-return");
     let mut d = restarted(d);
-    let pro = Some(usage(&[("five_hour", 100.0), ("seven_day", 20.0)]));
-    d.accounts.get_mut("pro").unwrap().usage = pro;
+    let reset = |ms: i64| {
+        chrono::DateTime::from_timestamp_millis(ms)
+            .unwrap()
+            .to_rfc3339()
+    };
+    let (soon, late) = (now_ms() + 120_000, now_ms() + 3 * HOUR);
+    for (name, at) in [("perso", soon), ("pro", late)] {
+        numbers(&mut d, name, &[("five_hour", 100.0)]);
+        let u = d.accounts.get_mut(name).unwrap().usage.as_mut().unwrap();
+        u.windows[0].resets_at = Some(reset(at));
+    }
+    assert!(d.exhausted.is_empty(), "marked with no read");
+    d.do_switch("pro", "manual", true).unwrap();
     d.after_active_read("pro");
     let (account, back) = d.waiting_return.clone().unwrap();
     assert_eq!(account, "perso");
     assert!(back < soon + 300_000);
 }
 
+/// An update replaces 0.18.1, which had told nobody of the sessions it stopped looking after: the
+/// transcripts say which ones a limit stopped.
 #[test]
-fn an_older_mods_session_is_known_again_from_the_list() {
-    let (mut d, _t) = daemon("restart-old", true);
-    all_out(&mut d);
+fn sessions_an_older_version_left_stopped_are_found_by_their_transcript() {
+    let (mut d, _t) = daemon("left", true);
+    d.do_switch("pro", "manual", true).unwrap();
+    told(&d);
+    let now = now_ms();
+    let hour = [prompt("human", now - HOUR - 50), refusal(now - HOUR)];
+    writes(&d, "recent", &hour);
+    writes(&d, "old", &[refusal(now - 3 * DAY_MS)]);
+    writes(
+        &d,
+        "went-on",
+        &[refusal(now - HOUR), prompt("human", now - 100)],
+    );
+    writes(
+        &d,
+        "works",
+        &[prompt("human", now - HOUR), answer(now - 100)],
+    );
+    for id in ["recent", "old", "went-on", "works", "no-file"] {
+        hello(&d, id, true);
+    }
+    for _ in 0..3 {
+        turn(&mut d);
+    }
+    assert_eq!(shown(&d), ["old", "recent"]);
+    assert_eq!(state(&mut d, "recent"), EntryState::Sending);
+    // More than a day: theirs to go on, and told once.
+    assert_eq!(state(&mut d, "old"), EntryState::Ready);
+    assert_eq!(
+        told(&d),
+        [format!("Claude Bascule: {}", tr(&d.lang(), "resume_one"))]
+    );
+    let mut d = restarted(d);
+    for id in ["recent", "old"] {
+        hello(&d, id, true);
+    }
+    turn(&mut d);
+    turn(&mut d);
+    assert_eq!(state(&mut d, "old"), EntryState::Ready);
+    assert!(told(&d).is_empty());
+}
+
+#[test]
+fn an_older_mods_session_goes_by_its_transcript() {
+    let (mut d, _t) = daemon("older", true);
+    let old = |d: &Daemon, status: &str| {
+        report(
+            d,
+            json!({"kind": "state", "session": "s1", "status": status, "at_ms": now_ms()}),
+        )
+    };
     hello(&d, "s1", true);
     d.mod_tick();
-    let at = now_ms();
+    let at = now_ms() - 1_000;
+    writes(&d, "s1", &[prompt("human", at - 100), refusal(at)]);
     limit(&mut d, "s1", at);
     turn(&mut d);
-    let mut d = restarted(d);
-    all_out(&mut d);
-    // Its mod says nothing of the limit, and names the busy of Claude Code's own menu.
-    let mut r = json!({"kind": "hello", "session": "s1", "interactive": true, "status": "idle", "busy_at_ms": at + 181});
-    report(&d, r.clone());
+    let id = asked(&d, "s1")["id"].clone();
+    report(
+        &d,
+        json!({"kind": "resume", "session": "s1", "id": id, "outcome": "sent"}),
+    );
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Waiting);
-    assert!(d.exhausted.contains_key("perso"));
-    // A busy later than that, which this service did not see: a turn.
-    let mut d = restarted(d);
-    r["busy_at_ms"] = json!(at + 60_000);
-    report(&d, r);
+    // Its turn runs for as long as it wants; the API fails it; the next message is answered.
+    let t = later();
+    writes(&d, "s1", &[prompt("plugin", t)]);
+    old(&d, "busy");
+    listed(&mut d, "s1").updated_ms -= HOUR;
+    look_again(&mut d);
+    assert_eq!(state(&mut d, "s1"), EntryState::Sent);
+    writes(&d, "s1", &[api_error(t + 200, "server_error")]);
+    old(&d, "idle");
+    look_again(&mut d);
+    assert_eq!(state(&mut d, "s1"), EntryState::Pending);
+    due(&mut d, "s1");
+    let second = asked(&d, "s1")["id"].clone();
+    assert_ne!(second, id);
+    report(
+        &d,
+        json!({"kind": "resume", "session": "s1", "id": second, "outcome": "sent"}),
+    );
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Resumed);
+    let t = later();
+    writes(&d, "s1", &[prompt("plugin", t), answer(t + 50)]);
+    look_again(&mut d);
+    assert_eq!(state(&mut d, "s1"), EntryState::Resumed);
+    // With no transcript, nobody knows what became of the stop: the person decides.
+    let (mut d, _t) = daemon("older-blind", true);
+    hello(&d, "s1", true);
+    d.mod_tick();
+    limit(&mut d, "s1", now_ms());
+    turn(&mut d);
+    assert_eq!(state(&mut d, "s1"), EntryState::Ready);
+    assert_eq!(requests(&d, "s1"), 0);
 }
 
 #[test]
@@ -358,7 +664,7 @@ fn a_request_under_way_when_the_service_stops_is_not_sent_twice() {
     let first = asked(&d, "s1");
     let mut d = restarted(d);
     // It had not reached the mod: the same request goes again.
-    d.resume.get_mut("s1").unwrap().given_ms -= 6_000;
+    listed(&mut d, "s1").given_ms -= 6_000;
     stands(&d, "s1", json!({"kind": "hello", "stop": week(at)}));
     turn(&mut d);
     assert_eq!(asked(&d, "s1")["id"], first["id"]);
@@ -368,120 +674,199 @@ fn a_request_under_way_when_the_service_stops_is_not_sent_twice() {
     let runs = json!({"kind": "hello", "status": "busy", "turn_at_ms": at + 5_000, "turn_end": null, "request": request});
     stands(&d, "s1", runs);
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Resumed);
-    assert_eq!(next(&d, "s1"), None);
+    assert_eq!(state(&mut d, "s1"), EntryState::Sent);
+    assert_eq!(requests(&d, "s1"), 0);
 }
 
 #[test]
 fn a_sleep_is_no_silence() {
-    let (mut d, _t) = daemon("sleep", true);
-    all_out(&mut d);
-    let at = now_ms() - 10_000;
-    stands(&d, "s1", json!({"stop": week(at)}));
-    turn(&mut d);
-    let hour = 3_600_000;
+    let (mut d, _t, _) = waits("sleep");
     let older = |d: &Daemon| {
         let mut hub = d.mods.lock().unwrap();
-        hub.sessions.get_mut("s1").unwrap().seen_ms -= hour;
+        hub.sessions.get_mut("s1").unwrap().seen_ms -= HOUR;
     };
     // The service's turn comes before the links poll again.
     older(&d);
-    d.ticked_ms -= hour;
+    d.ticked_ms -= HOUR;
     turn(&mut d);
     assert!(d.sessions.contains_key("s1"));
-    // Silent while the computer is awake: the session is out of sight, and not forgotten.
+    // Silent while the computer is awake: two minutes later the session is closed.
     older(&d);
     turn(&mut d);
     assert!(!d.sessions.contains_key("s1"));
-    assert_eq!(state(&d, "s1"), EntryState::Waiting);
-    d.resume.get_mut("s1").unwrap().gone_ms = Some(now_ms() - 120_000);
+    assert_eq!(state(&mut d, "s1"), EntryState::Waiting);
+    listed(&mut d, "s1").gone_ms = Some(now_ms() - 120_000);
     turn(&mut d);
-    assert!(shown(&d).is_empty());
+    assert!(d.resume.is_empty());
     assert_eq!(events_of(&d, "resume.dropped")[0]["data"]["why"], "closed");
-    stands(&d, "s1", json!({"kind": "hello", "stop": week(at)}));
-    turn(&mut d);
-    assert_eq!(shown(&d), ["s1"]);
 }
 
-/// What the mod says in a process that starts in a stopped conversation.
-fn starts_stopped(d: &Daemon, id: &str, conversation: &str, message: &str) {
-    let stop = json!({"at_ms": now_ms(), "how": "start", "claim": null, "resets_at_ms": null, "message": message, "menu": true});
-    let hello = json!({"kind": "hello", "conversation": conversation, "turn_at_ms": null, "turn_end": null, "stop": stop});
-    stands(d, id, hello);
-}
+// ---- several processes, several conversations -----------------------------------------------
 
+/// Opened again (`--resume`): it goes on there, when the limit is less than a day old.
 #[test]
-fn a_stopped_conversation_is_resumed_in_the_process_it_goes_on_in() {
-    let (mut d, _t) = daemon("moved", true);
-    all_out(&mut d);
-    let at = now_ms() - 10_000;
-    stands(&d, "s1", json!({"stop": week(at)}));
+fn a_closed_conversation_goes_on_where_it_is_opened_again() {
+    let (mut d, _t, _) = waits("opened-again");
+    closes(&d, "s1");
+    listed(&mut d, "s1").gone_ms = Some(0);
     turn(&mut d);
-    let words = week(at)["message"].as_str().unwrap().to_string();
-    // The agents view: a new process, and a new id, with the same last words.
-    starts_stopped(&d, "s2", "c-s2", &words);
-    // `--resume` of the same conversation, whose terminal was closed.
-    starts_stopped(&d, "s3", "c-s1", &words);
-    // A script that goes on from the first one (`claude -p --resume`) takes nothing.
-    starts_stopped(&d, "z1", "c-s1", &words);
-    let mut hub = d.mods.lock().unwrap();
-    hub.sessions.get_mut("z1").unwrap().interactive = false;
-    drop(hub);
-    // An old conversation, stopped by a limit nobody waits for.
-    starts_stopped(
-        &d,
-        "s4",
-        "c-s4",
-        "You've hit your 5-hour limit · resets 3am",
-    );
+    assert!(d.resume.is_empty());
+    opens(&d, "s2", "c-s1", json!({}));
+    let stop = d.mods.lock().unwrap().sessions["s2"].last_turn.clone();
+    // Claude Code opens its menu for it as it opens: Claude Bascule takes it on.
+    let r = d.mod_limit("s2", stop, false);
+    assert!(r["menu"].is_string(), "{r}");
     turn(&mut d);
-    assert_eq!(d.resume.keys().collect::<Vec<_>>(), ["s2", "s3"]);
-    assert_eq!(d.exhausted.len(), 1);
+    assert_eq!(state(&mut d, "s2"), EntryState::Waiting);
     back(&mut d);
     turn(&mut d);
     turn(&mut d);
-    for id in ["s2", "s3"] {
-        assert_eq!(
-            asked(&d, id)["conversation"],
-            format!("c-{}", if id == "s2" { "s2" } else { "s1" })
-        );
-    }
-    // The terminal the conversation left holds none any more.
-    let id = d.resume["s2"].request.clone();
-    answers(&mut d, "s2", &json!(id), "gone", None);
-    assert!(!d.resume.contains_key("s2"));
-    assert!(events_of(&d, "resume.failed").is_empty());
+    assert_eq!(asked(&d, "s2")["conversation"], "c-s1");
+    // A limit of two weeks ago: shown, whatever the list had of it, and the menu is the person's.
+    let (mut d, _t) = daemon("opened-late", true);
+    d.do_switch("pro", "manual", true).unwrap();
+    writes(&d, "c-old", &[refusal(now_ms() - 14 * DAY_MS)]);
+    opens(&d, "s3", "c-old", json!({}));
+    let stop = d.mods.lock().unwrap().sessions["s3"].last_turn.clone();
+    assert_eq!(d.mod_limit("s3", stop, false)["menu"], Value::Null);
+    turn(&mut d);
+    turn(&mut d);
+    assert_eq!(state(&mut d, "s3"), EntryState::Ready);
+    assert_eq!(requests(&d, "s3"), 0);
 }
 
-/// The mod is installed in the sessions of a computer that never had it: one of them waits.
+/// The same conversation in two terminals: one message, to the first one that says the stop.
 #[test]
-fn a_session_stopped_before_the_mod_was_there_goes_on_too() {
-    let (mut d, _t) = daemon("late-mod", true);
-    let folder = d.paths.main.dir.join("projects/-w");
-    std::fs::create_dir_all(&folder).unwrap();
-    let now = now_ms() / 1000;
-    for (id, resets) in [("c-a1", now + 86_400), ("c-b2", now - 3 * 86_400)] {
-        let row = json!({"type": "assistant", "timestamp": "2026-12-20T10:00:00.000Z", "apiError": "usage_limit_reached",
-            "apiErrorParams": {"rate_limit_info": {"rateLimitType": "seven_day", "resetsAt": resets}},
-            "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "You've hit your weekly limit"}]}});
-        std::fs::write(folder.join(format!("{id}.jsonl")), format!("{row}\n")).unwrap();
-    }
-    d.do_switch("pro", "manual", true).unwrap();
-    // s2 stopped days ago, and its limit is long over: the person's to go on, and Claude Code's
-    // menu with it.
-    for (id, conversation) in [("s1", "c-a1"), ("s2", "c-b2")] {
-        let words = format!("You've hit your weekly limit · {id}");
-        starts_stopped(&d, id, conversation, &words);
-        let stop = d.mods.lock().unwrap().sessions[id].last_turn.clone();
-        let r = d.mod_limit(id, stop, false);
-        assert_eq!(r["menu"].is_string(), id == "s1", "{id}: {r}");
-    }
+fn one_conversation_gets_one_message_however_many_sessions_show_it() {
+    let (mut d, _t, at) = waits("two-terminals");
+    opens(&d, "s2", "c-s1", json!({}));
+    opens(&d, "p1", "c-s1", json!({"interactive": false}));
+    turn(&mut d);
+    assert_eq!(shown(&d), ["s1"]);
+    // An update: both say it again, the later one first.
+    let mut d = restarted(d);
+    all_out(&mut d);
+    opens(&d, "s2", "c-s1", json!({}));
     turn(&mut d);
     turn(&mut d);
-    assert_eq!(d.resume.keys().collect::<Vec<_>>(), ["s1"]);
-    assert_eq!(state(&d, "s1"), EntryState::Sending);
-    // Whose limit it was is not known: no account is marked.
-    assert!(d.exhausted.is_empty());
+    let first = json!({"kind": "hello", "stop": week(at)});
+    stands(&d, "s1", first.clone());
+    turn(&mut d);
+    back(&mut d);
+    turn(&mut d);
+    turn(&mut d);
+    assert_eq!((requests(&d, "s1"), requests(&d, "s2")), (1, 0));
+    // The first terminal is closed: the other one goes on.
+    closes(&d, "s1");
+    turn(&mut d);
+    listed(&mut d, "c-s1").gone_ms = Some(now_ms() - 15_000);
+    turn(&mut d);
+    turn(&mut d);
+    assert_eq!(asked(&d, "s2")["conversation"], "c-s1");
+    // Claude answers there. The first one, still open and restarted with everything else, says its
+    // stop again: that conversation went on.
+    let t = later();
+    writes(&d, "c-s1", &[prompt("plugin", t), answer(t + 50)]);
+    let mut d = restarted(d);
+    std::fs::remove_file(crate::resume::file(&d.paths)).unwrap();
+    d.resume.clear();
+    stands(&d, "s1", first);
+    for _ in 0..3 {
+        turn(&mut d);
+        due_if_listed(&mut d);
+    }
+    assert_eq!(requests(&d, "s1"), 0);
+}
+
+fn due_if_listed(d: &mut Daemon) {
+    d.resume.values_mut().for_each(|e| e.ready_at_ms = 0);
+    d.process_resume();
+}
+
+/// Claude Code's agents view moves a conversation to another process, under another id, and says so
+/// in its transcript. Every session stopped by one limit has the same last words.
+#[test]
+fn a_conversation_moved_to_the_background_keeps_what_is_its_own() {
+    let (mut d, _t) = daemon("moved", true);
+    all_out(&mut d);
+    let at = now_ms() - 10_000;
+    for (i, id) in ["s0", "s1", "s2"].into_iter().enumerate() {
+        writes(&d, &format!("c-{id}"), &[refusal(at + i as i64)]);
+        let title = format!("task {i}");
+        stands(&d, id, json!({"title": title, "stop": week(at + i as i64)}));
+    }
+    turn(&mut d);
+    listed(&mut d, "s0").text = Some("Drop the old table.".into());
+    listed(&mut d, "s2").text = Some("Run the tests.".into());
+    let moved = json!({"continuedInSessionId": "c-bg"});
+    writes(&d, "c-s2", &[row("continued-in", at + 100, moved)]);
+    // The new one's transcript comes later.
+    opens(&d, "bg", "c-bg", json!({"title": "w", "titled": false}));
+    turn(&mut d);
+    assert_eq!(shown(&d), ["bg", "s0", "s1"]);
+    assert_eq!(listed(&mut d, "bg").title, "task 2");
+    back(&mut d);
+    turn(&mut d);
+    turn(&mut d);
+    assert_eq!(asked(&d, "bg")["text"], "Run the tests.");
+    assert_eq!(asked(&d, "s0")["text"], "Drop the old table.");
+    // The terminal it left is sent nothing.
+    assert_eq!(requests(&d, "s2"), 0);
+    // Dismissed, it stays so wherever it goes.
+    dismiss(&mut d, "s1");
+    let moved = json!({"continuedInSessionId": "c-bg1"});
+    writes(&d, "c-s1", &[row("continued-in", at + 100, moved)]);
+    opens(&d, "bg1", "c-bg1", json!({}));
+    for _ in 0..3 {
+        turn(&mut d);
+    }
+    assert_eq!(requests(&d, "bg1"), 0);
+    assert!(!shown(&d).contains(&"bg1".to_string()));
+}
+
+/// `--fork-session`: a copy the person opens to try something else.
+#[test]
+fn a_copy_waits_for_the_person_and_the_original_goes_on() {
+    let (mut d, _t, at) = waits("fork");
+    opens(&d, "s2", "c-copy", json!({}));
+    turn(&mut d);
+    // Its transcript is written a moment later.
+    assert_eq!(shown(&d), ["s1"]);
+    writes(&d, "c-copy", &[refusal(at)]);
+    turn(&mut d);
+    assert_eq!(shown(&d), ["s2", "s1"]);
+    back(&mut d);
+    turn(&mut d);
+    turn(&mut d);
+    assert_eq!((requests(&d, "s1"), requests(&d, "s2")), (1, 0));
+    assert_eq!(state(&mut d, "s2"), EntryState::Ready);
+    // The original closed: the only one left goes on by itself.
+    let (mut d, _t, at) = waits("fork-alone");
+    closes(&d, "s1");
+    turn(&mut d);
+    writes(&d, "c-copy", &[refusal(at)]);
+    opens(&d, "s2", "c-copy", json!({}));
+    turn(&mut d);
+    back(&mut d);
+    turn(&mut d);
+    turn(&mut d);
+    assert_eq!(requests(&d, "s2"), 1);
+}
+
+#[test]
+fn a_session_its_conversation_left_is_not_asked_again() {
+    let (mut d, _t) = daemon("gone", true);
+    stands(&d, "s1", json!({"stop": week(now_ms() - 10_000)}));
+    turn(&mut d);
+    let id = asked(&d, "s1")["id"].clone();
+    answers(&mut d, "s1", &id, "gone", None);
+    for _ in 0..3 {
+        turn(&mut d);
+    }
+    assert_eq!(requests(&d, "s1"), 0);
+    listed(&mut d, "c-s1").gone_ms = Some(0);
+    turn(&mut d);
+    assert!(d.resume.is_empty());
 }
 
 // ---- until it is certain --------------------------------------------------------------------
@@ -493,26 +878,25 @@ fn a_request_is_given_again_until_the_mod_answers() {
     turn(&mut d);
     let first = asked(&d, "s1");
     // The link died with it: the mod says nothing of it.
-    d.resume.get_mut("s1").unwrap().given_ms -= 5_000;
+    listed(&mut d, "s1").given_ms -= 5_000;
     turn(&mut d);
     assert_eq!(asked(&d, "s1")["id"], first["id"]);
     // Nothing for a minute: that try is over, and another one is due.
-    d.resume.get_mut("s1").unwrap().asked_ms -= 60_000;
+    listed(&mut d, "s1").asked_ms -= 60_000;
     turn(&mut d);
-    let note = d.resume["s1"].note.clone().unwrap();
+    let note = listed(&mut d, "s1").note.clone().unwrap();
     assert!(note.contains(&tr(&d.lang(), "no_answer")), "{note}");
-    assert!((10_000..=15_000).contains(&wait(&d, "s1")));
+    assert!((10_000..=15_000).contains(&wait(&mut d, "s1")));
     due(&mut d, "s1");
     let second = asked(&d, "s1");
     assert_ne!(second["id"], first["id"]);
     // An answer to the first one, late, changes nothing.
     answers(&mut d, "s1", &first["id"], "refused", Some("late"));
-    assert_eq!(state(&d, "s1"), EntryState::Sending);
+    assert_eq!(state(&mut d, "s1"), EntryState::Sending);
     answers(&mut d, "s1", &second["id"], "sent", None);
-    assert_eq!(state(&d, "s1"), EntryState::Sent);
-    let t = now_ms();
+    assert_eq!(state(&mut d, "s1"), EntryState::Sent);
+    let t = later();
     stands(&d, "s1", json!({"turn_at_ms": t, "turn_end": "answer"}));
-    turn(&mut d);
     turn(&mut d);
     let all = d.events.iter().map(|e| e["kind"].as_str().unwrap());
     let story: Vec<&str> = all.filter(|k| k.starts_with("resume")).collect();
@@ -535,69 +919,42 @@ fn a_message_that_comes_to_nothing_is_tried_again_then_told() {
         match round {
             0 => {
                 answers(&mut d, "s1", &id, "sent", None);
-                d.resume.get_mut("s1").unwrap().updated_ms -= 20_000;
+                listed(&mut d, "s1").updated_ms -= 20_000;
                 d.process_resume();
             }
             1 => {
                 answers(&mut d, "s1", &id, "sent", None);
-                let failed = json!({"turn_at_ms": now_ms(), "turn_end": "error"});
+                let failed = json!({"turn_at_ms": later(), "turn_end": "error"});
                 stands(&d, "s1", failed);
                 turn(&mut d);
-                d.process_resume();
             }
             _ => answers(&mut d, "s1", &id, "refused", Some("blocked by a hook")),
         }
-        assert_eq!(state(&d, "s1"), EntryState::Pending, "round {round}");
-        waits.push(wait(&d, "s1"));
+        assert_eq!(state(&mut d, "s1"), EntryState::Pending, "round {round}");
+        waits.push(wait(&mut d, "s1"));
+        assert!(told(&d).iter().all(|t| !t.contains("Fix the login")));
         due(&mut d, "s1");
     }
     assert!(waits.windows(2).all(|w| w[0] < w[1]), "{waits:?}");
     assert!(ids.windows(2).all(|w| w[0] != w[1]), "{ids:?}");
     let id = asked(&d, "s1")["id"].clone();
     answers(&mut d, "s1", &id, "refused", Some("blocked by a hook"));
-    assert_eq!(state(&d, "s1"), EntryState::Failed);
-    assert_eq!(d.resume["s1"].note.as_deref(), Some("blocked by a hook"));
+    assert_eq!(state(&mut d, "s1"), EntryState::Failed);
     // Told once, and left to the person.
-    assert!(!d.resume["s1"].told);
     d.process_resume();
-    assert!(d.resume["s1"].told);
+    d.process_resume();
+    let said = told(&d);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("blocked by a hook"), "{said:?}");
     assert_eq!(events_of(&d, "resume.failed").len(), 1);
-    assert_eq!(next(&d, "s1"), None);
+    assert_eq!(requests(&d, "s1"), 0);
     // « Send » starts over.
     send(&mut d, "s1", None);
-    assert_eq!(state(&d, "s1"), EntryState::Sending);
-    assert_eq!(d.resume["s1"].tries, 0);
+    assert_eq!(state(&mut d, "s1"), EntryState::Sending);
+    assert_eq!(listed(&mut d, "s1").tries, 0);
 }
 
-#[test]
-fn an_older_mod_is_never_sent_a_second_message_and_is_asked_again_when_busy() {
-    let (mut d, _t) = daemon("old-mod", true);
-    hello(&d, "s1", true);
-    d.mod_tick();
-    limit(&mut d, "s1", now_ms());
-    d.process_resume();
-    let first = asked(&d, "s1");
-    let says = |d: &Daemon, id: &Value, outcome: &str| {
-        let r = json!({"kind": "resume", "session": "s1", "id": id, "outcome": outcome});
-        report(d, r)
-    };
-    // A command ran at that moment: it sent nothing, and no turn shows.
-    says(&d, &first["id"], "busy");
-    turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Pending);
-    due(&mut d, "s1");
-    let second = asked(&d, "s1");
-    assert_ne!(second["id"], first["id"]);
-    says(&d, &second["id"], "sent");
-    turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Sent);
-    d.resume.get_mut("s1").unwrap().updated_ms -= 60_000;
-    turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Failed);
-    assert_eq!(next(&d, "s1"), None);
-}
-
-// ---- the person -----------------------------------------------------------------------------
+// ---- in the window --------------------------------------------------------------------------
 
 #[test]
 fn without_auto_send_the_user_resumes_it_by_hand() {
@@ -605,7 +962,8 @@ fn without_auto_send_the_user_resumes_it_by_hand() {
     let at = now_ms() - 10_000;
     stands(&d, "s1", json!({"stop": week(at)}));
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Ready);
+    assert_eq!(state(&mut d, "s1"), EntryState::Ready);
+    assert_eq!(told(&d).len(), 2, "the switch, and the session");
     turn(&mut d);
     assert_eq!(next(&d, "s1"), None);
     send(&mut d, "s1", Some("Drop the old table."));
@@ -614,21 +972,20 @@ fn without_auto_send_the_user_resumes_it_by_hand() {
     // A prompt waits on the person: the mod holds the message and says so.
     let asks = Some("permission prompt");
     answers(&mut d, "s1", &cmd["id"], "needs_you", asks);
-    assert_eq!(state(&d, "s1"), EntryState::NeedsYou);
-    assert_eq!(d.resume["s1"].note.as_deref(), asks);
+    assert_eq!(state(&mut d, "s1"), EntryState::NeedsYou);
+    assert_eq!(listed(&mut d, "s1").note.as_deref(), asks);
     // Refused after all: tried again without asking the person a second time.
     answers(&mut d, "s1", &cmd["id"], "refused", Some("stopped"));
     due(&mut d, "s1");
     let again = asked(&d, "s1");
     assert_eq!(again["text"], "Drop the old table.");
-    // It goes, and the next stop starts from the usual message.
+    // It goes, and is in the conversation: what follows an API error is the usual message.
     answers(&mut d, "s1", &again["id"], "sent", None);
-    let t = now_ms();
-    stands(&d, "s1", json!({"turn_at_ms": t, "turn_end": null}));
+    let failed = json!({"turn_at_ms": later(), "turn_end": "error"});
+    stands(&d, "s1", failed);
     turn(&mut d);
-    stands(&d, "s1", json!({"turn_at_ms": t, "stop": week(t + 90)}));
-    turn(&mut d);
-    assert_eq!(d.resume["s1"].text, None);
+    due(&mut d, "s1");
+    assert_eq!(asked(&d, "s1")["text"], d.settings.resume_text());
 }
 
 #[test]
@@ -636,12 +993,26 @@ fn turning_resume_without_asking_on_sends_what_was_ready() {
     let (mut d, _t) = daemon("turned-on", false);
     stands(&d, "s1", json!({"stop": week(now_ms() - 10_000)}));
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Ready);
+    assert_eq!(state(&mut d, "s1"), EntryState::Ready);
+    told(&d);
     // A settings file of an older version, off with nobody having chosen it.
     d.resume_by_default();
     assert!(d.settings.auto_send);
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Sending);
+    assert_eq!(state(&mut d, "s1"), EntryState::Sending);
+    // Said once the mod is there to do it, and once.
+    assert!(told(&d).is_empty());
+    d.mods.lock().unwrap().status = Some(crate::claude_mod::ModStatus {
+        installed: Some("1".into()),
+        enabled: true,
+        current: true,
+        ..Default::default()
+    });
+    turn(&mut d);
+    turn(&mut d);
+    let title = tr(&d.lang(), "auto_send_title");
+    let said = told(&d);
+    assert!(said.len() == 1 && said[0].starts_with(&title), "{said:?}");
     // Turned off by the person since: it stays off.
     let mut s = Settings::load(&d.paths.settings_file()).unwrap();
     assert!(s.auto_send && Settings::default().auto_send);
@@ -656,45 +1027,23 @@ fn a_dialog_that_stays_open_is_told_once() {
     let (mut d, _t) = daemon("menu", true);
     stands(&d, "s1", json!({"stop": week(now_ms() - 10_000)}));
     turn(&mut d);
+    told(&d);
     let id = asked(&d, "s1")["id"].clone();
     answers(&mut d, "s1", &id, "needs_you", Some("limit_menu"));
     let note = tr(&d.lang(), "limit_menu_open");
-    assert_eq!(d.resume["s1"].note.as_ref(), Some(&note));
+    assert_eq!(listed(&mut d, "s1").note.as_ref(), Some(&note));
     assert_eq!(events_of(&d, "resume.needs_you").len(), 1);
     d.process_resume();
-    assert!(!d.resume["s1"].told);
+    assert!(told(&d).is_empty());
     // Nothing times out while it waits on the person, who is told once it lasts.
-    d.resume.get_mut("s1").unwrap().updated_ms = 0;
+    listed(&mut d, "s1").updated_ms = 0;
     d.process_resume();
-    assert_eq!(state(&d, "s1"), EntryState::NeedsYou);
-    assert!(d.resume["s1"].told);
+    d.process_resume();
+    assert_eq!(state(&mut d, "s1"), EntryState::NeedsYou);
+    let said = told(&d);
+    assert!(said.len() == 1 && said[0].contains(&note), "{said:?}");
     answers(&mut d, "s1", &id, "sent", None);
-    assert_eq!(state(&d, "s1"), EntryState::Sent);
-}
-
-#[test]
-fn a_dismissed_session_does_not_come_back_for_the_same_stop() {
-    let (mut d, _t) = daemon("dismiss", true);
-    let at = now_ms() - 10_000;
-    stands(&d, "s1", json!({"stop": week(at)}));
-    turn(&mut d);
-    let id = asked(&d, "s1")["id"].clone();
-    answers(&mut d, "s1", &id, "needs_you", Some("limit_menu"));
-    dismiss(&mut d, "s1");
-    // The mod takes back the message it holds, and forgets the stop.
-    let cancel = json!({"type": "cancel", "id": id, "at_ms": at});
-    assert_eq!(next(&d, "s1"), Some(cancel));
-    // A report that crossed it still has the stop; another account changes nothing either.
-    stands(&d, "s1", json!({"stop": week(at)}));
-    turn(&mut d);
-    d.do_switch("perso", "manual", true).unwrap();
-    turn(&mut d);
-    assert!(d.resume.is_empty());
-    // The next limit is another stop.
-    let later = json!({"turn_at_ms": at + 5_000, "stop": week(at + 6_000)});
-    stands(&d, "s1", later);
-    turn(&mut d);
-    assert!(d.resume.contains_key("s1"));
+    assert_eq!(state(&mut d, "s1"), EntryState::Sent);
 }
 
 #[test]
@@ -712,10 +1061,10 @@ fn a_session_put_on_the_list_by_hand_marks_no_account() {
     let mut d = restarted(d);
     stands(&d, "s1", json!({"kind": "hello"}));
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Ready);
+    assert_eq!(state(&mut d, "s1"), EntryState::Ready);
     assert!(d.exhausted.is_empty());
     send(&mut d, "s1", None);
-    let at = json!(d.resume["s1"].blocked_at_ms);
+    let at = json!(listed(&mut d, "s1").blocked_at_ms);
     assert_eq!(asked(&d, "s1")["at_ms"], at);
 }
 
@@ -736,8 +1085,8 @@ fn sessions_stopped_together_go_at_once_or_are_offered_together() {
             if auto {
                 assert_eq!(asked(&d, id)["at_ms"], at);
             } else {
-                assert_eq!(state(&d, id), EntryState::Pending);
-                assert!((25_000..=30_000).contains(&wait(&d, id)));
+                assert_eq!(state(&mut d, id), EntryState::Pending);
+                assert!((25_000..=30_000).contains(&wait(&mut d, id)));
             }
         }
     }

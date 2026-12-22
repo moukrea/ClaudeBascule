@@ -76,8 +76,7 @@ impl Daemon {
             json!({"status": hub.status, "working": hub.working, "sessions": hub.sessions.len(),
                 "version": env!("CARGO_PKG_VERSION"), "min_claude": crate::claude_mod::MIN_CLAUDE})
         };
-        // A closed session is kept in case it is opened again, not shown.
-        let resume = self.resume.values().filter(|e| !e.closed);
+        let resume = self.resume.values().filter(|e| !e.dismissed());
         let resume: Vec<Value> = resume.map(|e| e.view()).collect();
         let v = json!({
             "at": now_ms(), "version": env!("CARGO_PKG_VERSION"), "observe_only": self.observe_only,

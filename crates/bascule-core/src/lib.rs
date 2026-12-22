@@ -20,6 +20,7 @@ pub mod popup;
 pub mod renew;
 pub mod resume;
 pub mod store;
+pub mod transcript;
 pub mod update;
 pub mod usage;
 pub mod vault;

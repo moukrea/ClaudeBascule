@@ -5,7 +5,48 @@ use super::{Daemon, EntryState};
 use crate::claude_mod::{LastTurn, Session};
 use crate::engine;
 use crate::observe::now_ms;
+use crate::usage::Usage;
 use serde_json::{json, Value};
+
+/// Numbers read this long before a refusal still say that the account is out.
+const FRESH_MS: i64 = 60_000;
+/// An account whose numbers cannot be had after a refusal is left for this long.
+const UNREAD_MARK_MS: i64 = 10 * 60_000;
+/// A limit met this soon after a switch can be the previous account's.
+const LEFT_MS: i64 = 120_000;
+
+/// What an account's own numbers say.
+enum Out {
+    /// These windows are full, until the last one resets.
+    Until(Vec<String>, i64),
+    No,
+    Unknown,
+}
+
+/// The full windows that stop a session: the five hours, the week, else its model's (any model's
+/// when it is not known).
+fn walls(u: &Usage, model: Option<&str>) -> Out {
+    let full = engine::at_wall(u);
+    let (global, models): (Vec<_>, Vec<_>) = full
+        .into_iter()
+        .partition(|(w, _)| engine::GLOBAL_WINDOWS.contains(&w.as_str()));
+    let used = model.map(|m| [m.to_string()]);
+    let its = models.into_iter().filter(|(w, _)| match &used {
+        Some(m) => engine::window_in_use(w, m),
+        None => true,
+    });
+    let full: Vec<_> = if global.is_empty() {
+        its.collect()
+    } else {
+        global
+    };
+    if full.is_empty() {
+        return Out::No;
+    }
+    let until = full.iter().filter_map(|(_, reset)| *reset).max();
+    let until = until.unwrap_or(now_ms() + 5 * 3_600_000);
+    Out::Until(full.into_iter().map(|(w, _)| w).collect(), until)
+}
 
 impl Daemon {
     /// The mod's report of a limit (`Cmd::ModLimit`), handled once per stop.
@@ -17,20 +58,22 @@ impl Daemon {
         let Some(s) = known else {
             // A session the mod did not register (it started before the service): the account is
             // handled all the same; the session is once it introduced itself.
-            return self.on_limit(&Session {
+            let unknown = Session {
                 session: session.to_string(),
                 last_turn: by,
                 ..Default::default()
-            });
+            };
+            return self.on_limit(&unknown, agent);
         };
         if agent {
             // A subagent met it: the main loop works on, or stops by itself. Claude Code opens its
             // menu for it too.
-            let mut r = self.on_limit(&Session {
+            let its = Session {
                 interactive: false,
                 last_turn: by,
                 ..s.clone()
-            });
+            };
+            let mut r = self.on_limit(&its, true);
             let message = r["message"].as_str().filter(|_| s.interactive);
             r["menu"] = json!(message.map(|m| self.menu_text(m)));
             return r;
@@ -43,10 +86,9 @@ impl Daemon {
         self.take_stop(&s)
     }
 
-    /// A limit reported by another program (`Cmd::LimitReport`, docs/internals.md): the active
-    /// account is marked exhausted on that window until its reset, and Claude Bascule switches as
-    /// for a session's limit (setting `switch_on_limit`). A report about a request sent before the
-    /// last switch changes nothing: it was the previous account's.
+    /// A limit reported by another program (`Cmd::LimitReport`, docs/internals.md), handled as a
+    /// session's. A report about a request sent before the last switch changes nothing: it was the
+    /// previous account's.
     pub(super) fn limit_report(
         &mut self,
         source: &str,
@@ -80,23 +122,62 @@ impl Daemon {
             "limit.reported",
             json!({"source": source, "account": active, "claim": claim, "resets_at": resets_at_ms}),
         );
-        let windows: Vec<String> = match claim.as_deref() {
-            Some(w @ ("five_hour" | "seven_day" | "seven_day_opus" | "seven_day_sonnet")) => {
-                vec![w.to_string()]
-            }
-            _ => vec!["seven_day".to_string()],
-        };
-        let until = resets_at_ms
-            .filter(|t| *t > now)
-            .unwrap_or(now + 5 * 3600 * 1000);
         let reason = format!(
             "limit ({source}): {}",
             claim.as_deref().unwrap_or("unknown")
         );
-        Ok(self.limit_hit(&active, windows, until, &reason))
+        Ok(self.refused(&active, claim.as_deref(), now, None, &reason))
     }
 
-    /// The active account hit a usage limit on `windows` until `until`: it is marked exhausted,
+    /// A usage limit refused a request of the account in use, and its own numbers decide. A
+    /// session's word marks nobody: a refusal can pass (« not your usage limit »), be the previous
+    /// account's, or be told late. An account that is not out is left as it is.
+    fn refused(
+        &mut self,
+        active: &str,
+        claim: Option<&str>,
+        at_ms: i64,
+        model: Option<String>,
+        reason: &str,
+    ) -> Value {
+        let (windows, until) = match self.is_out(active, at_ms, model) {
+            Out::Until(windows, until) => (windows, until),
+            Out::No => return json!({"switched": false, "reason": "room", "active": active}),
+            Out::Unknown => (
+                engine::windows_of_claim(claim, None),
+                now_ms() + UNREAD_MARK_MS,
+            ),
+        };
+        self.limit_hit(active, windows, until, reason)
+    }
+
+    /// Whether the account is out, as it says itself: by the numbers read since that moment, or a
+    /// minute before when they show it already, else by new ones.
+    fn is_out(&mut self, account: &str, since_ms: i64, model: Option<String>) -> Out {
+        let known = self.usage_of(account).cloned();
+        if let Some(u) = known.filter(|u| u.fetched_at > since_ms - FRESH_MS) {
+            match walls(&u, model.as_deref()) {
+                Out::No if u.fetched_at < since_ms => {}
+                says => return says,
+            }
+        }
+        let now = now_ms();
+        // Anthropic asked to wait before it is read again.
+        if self
+            .backoff
+            .get(account)
+            .is_some_and(|t| std::time::Instant::now() < *t)
+        {
+            return Out::Unknown;
+        }
+        self.read_account(account);
+        match self.usage_of(account).filter(|u| u.fetched_at >= now) {
+            Some(u) => walls(u, model.as_deref()),
+            None => Out::Unknown,
+        }
+    }
+
+    /// The active account is out on `windows` until `until`: it is marked exhausted,
     /// and Claude Bascule switches as the settings say (`switch_on_limit`). The answer is
     /// `limit.report`'s (docs/internals.md).
     fn limit_hit(&mut self, active: &str, windows: Vec<String>, until: i64, reason: &str) -> Value {
@@ -154,6 +235,9 @@ impl Daemon {
                 None => tr(&lang, "all_out"),
             });
         }
+        if answer["reason"] == "room" {
+            return Some(tr(&lang, "limit_with_room"));
+        }
         None
     }
 
@@ -162,25 +246,37 @@ impl Daemon {
         format!("{message} {}", tr(&self.lang(), "limit_menu_hint"))
     }
 
-    /// A usage limit stopped a session's turn (the mod's report). A terminal session joins the
-    /// resume list. Unless the turn is a straggler from before the last switch, the active
-    /// account is handled as `limit.report` does; the answer is `limit.report`'s, with the
+    /// Whether this limit is the one of the account Claude Code has left: met before the switch, or
+    /// just after it with the window and the reset that account has. A session goes on for a moment
+    /// with the sign-in it had, and a report can wait its turn behind others.
+    fn is_the_one_left(&self, by: &LastTurn) -> bool {
+        let Some(ls) = &self.last_switch else {
+            return false;
+        };
+        let at = by.ended_at_ms.unwrap_or(i64::MAX);
+        let same = || {
+            let window = self
+                .usage_of(ls.from.as_deref()?)?
+                .window(by.limit_kind.as_deref()?)?;
+            let its = window.resets_at.as_deref().and_then(engine::parse_ms)?;
+            Some((its - by.resets_at_ms?).abs() < 60_000)
+        };
+        at <= ls.at_ms || (at <= ls.at_ms + LEFT_MS && same() == Some(true))
+    }
+
+    /// A usage limit stopped a session's turn, or a request of its `agent` (the mod's report). A
+    /// terminal session joins the resume list. Unless the limit is the previous account's, the
+    /// active one is handled as `limit.report` does; the answer is `limit.report`'s, with the
     /// message the mod shows in the session.
-    pub(super) fn on_limit(&mut self, s: &Session) -> Value {
+    pub(super) fn on_limit(&mut self, s: &Session, agent: bool) -> Value {
         let now = now_ms();
-        let kind = s.last_turn.limit_kind.clone();
-        let ended = s.last_turn.ended_at_ms.unwrap_or(now);
-        let collect_ms = self.settings.collect_seconds as i64 * 1000;
-        // A turn that began after the switch stopped on the new account.
-        let straggler = self.last_switch.as_ref().is_some_and(|ls| {
-            let began_after = s.turn_at_ms.is_some_and(|t| t > ls.at_ms);
-            ended <= ls.at_ms + collect_ms && !began_after
-        });
+        let by = &s.last_turn;
         let active = self.active();
+        let of_left = self.is_the_one_left(by);
         let left = self.last_switch.as_ref().and_then(|ls| ls.from.clone());
-        let stopped_on = if straggler { left } else { active.clone() };
+        let stopped_on = if of_left { left } else { active.clone() };
         if !s.interactive || self.list_stop(s, stopped_on) {
-            let data = json!({"lastTurn": s.last_turn});
+            let data = json!({"lastTurn": by, "agent": agent});
             self.session_event("session.limit", &s.session, data);
         }
         // On disk before the reads and the switch, which can take long: a mod up to 0.18.1 does not
@@ -189,52 +285,38 @@ impl Daemon {
         let Some(active) = active else {
             return json!({"switched": false, "reason": "no_account"});
         };
-        let mut answer = if straggler {
+        let mut answer = if of_left {
             json!({"switched": false, "reason": "already_switched", "active": active})
-        } else if s.last_turn.resets_at_ms.is_some_and(|t| t <= now) {
+        } else if by.resets_at_ms.is_some_and(|t| t <= now) {
             // Told late (the service was away): that window has reset since. Claude Code may be
             // about to continue the session by itself.
-            let e = self.resume.get_mut(&s.session);
+            let e = self.resume.get_mut(s.conversation());
             if let Some(e) = e.filter(|e| e.state == EntryState::Pending) {
                 e.state = EntryState::Waiting;
             }
             json!({"switched": false, "reason": "reset", "active": active})
         } else {
-            // The session named the full window and its reset: no read needed to act on it.
-            let named = matches!(kind.as_deref(), Some("five_hour" | "seven_day"))
-                && s.last_turn.resets_at_ms.is_some_and(|t| t > now);
-            if !named {
-                self.read_account(&active);
-            }
-            let u = self.usage_of(&active).cloned();
-            let windows = engine::windows_of_claim(kind.as_deref(), u.as_ref());
-            let until = s
-                .last_turn
-                .resets_at_ms
-                .filter(|t| *t > now)
-                .or_else(|| {
-                    u.as_ref().and_then(|u| {
-                        windows
-                            .iter()
-                            .filter_map(|w| u.window(w))
-                            .filter_map(|w| w.resets_at.as_deref())
-                            .filter_map(engine::parse_ms)
-                            .max()
-                    })
-                })
-                .unwrap_or(now + 5 * 3600 * 1000);
-            let reason = format!("limit: {}", kind.as_deref().unwrap_or("unknown"));
-            self.limit_hit(&active, windows, until, &reason)
+            let kind = by.limit_kind.as_deref();
+            let model = self.session_model(s.conversation());
+            let reason = format!("limit: {}", kind.unwrap_or("unknown"));
+            self.refused(&active, kind, by.ended_at_ms.unwrap_or(now), model, &reason)
         };
+        // Refused with room, or once more with the previous sign-in: tried again, later each time.
+        let listed = self.resume.get(s.conversation()).filter(|_| s.interactive);
+        let again = match answer["reason"].as_str() {
+            Some("room") => listed.is_some(),
+            Some("already_switched") => listed.is_some_and(|e| e.tries > 0),
+            _ => false,
+        };
+        if again {
+            self.refused_with_room(s);
+        }
         let message = self.limit_message(&answer);
         // Claude Bascule takes the session on (it switched, or resumes it when an account comes
         // back): the mod answers Claude Code's usage-limit menu with this text instead of letting
         // the menu hold the session (docs/internals.md, "The usage-limit menu").
-        let takes_on = s.interactive
-            && self.resume.contains_key(&s.session)
-            && (answer["switched"] == true
-                || answer["reason"] == "already_switched"
-                || answer["reason"] == "none_available");
+        let takes_on =
+            s.interactive && self.resume.contains_key(s.conversation()) && message.is_some();
         answer["menu"] = match (&message, takes_on) {
             (Some(m), true) => json!(self.menu_text(m)),
             _ => Value::Null,

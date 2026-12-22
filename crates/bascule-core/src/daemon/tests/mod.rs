@@ -137,6 +137,10 @@ fn stands(d: &Daemon, id: &str, more: Value) {
     for (k, v) in more.as_object().unwrap() {
         r[k] = v.clone();
     }
+    // A stop ends the turn it is told of.
+    if let (Some(at), None) = (r["stop"]["at_ms"].as_i64(), more.get("turn_at_ms")) {
+        r["turn_at_ms"] = json!(at - 100);
+    }
     assert!(report(d, r));
 }
 
@@ -192,8 +196,96 @@ fn limit(d: &mut Daemon, id: &str, at: i64) -> Value {
     rx.recv().unwrap().unwrap()
 }
 
-fn state(d: &Daemon, id: &str) -> EntryState {
-    d.resume[id].state.clone()
+/// The entry of the conversation a session shows.
+fn listed<'a>(d: &'a mut Daemon, id: &str) -> &'a mut Entry {
+    let is = |e: &&mut Entry| e.session == id || e.conversation == id;
+    let e = d.resume.values_mut().find(is);
+    e.unwrap_or_else(|| panic!("{id} is not on the list"))
+}
+
+fn state(d: &mut Daemon, id: &str) -> EntryState {
+    listed(d, id).state.clone()
+}
+
+/// The numbers a read of the account brings from now on.
+fn numbers(d: &mut Daemon, name: &str, windows: &[(&str, f64)]) {
+    let mut u = usage(windows);
+    u.fetched_at = now_ms() + 3_600_000;
+    d.accounts.get_mut(name).unwrap().usage = Some(u);
+}
+
+/// Rows of a conversation's transcript, as Claude Code writes them.
+fn writes(d: &Daemon, conversation: &str, rows: &[Value]) {
+    use std::io::Write;
+    let folder = d.paths.main.dir.join("projects/-w");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join(format!("{conversation}.jsonl"));
+    let mut f = std::fs::OpenOptions::new();
+    let mut f = f.create(true).append(true).open(file).unwrap();
+    for r in rows {
+        writeln!(f, "{r}").unwrap();
+    }
+}
+
+fn row(kind: &str, at_ms: i64, more: Value) -> Value {
+    let at = chrono::DateTime::from_timestamp_millis(at_ms).unwrap();
+    let mut r = json!({"type": kind, "uuid": format!("row-{at_ms}"), "timestamp": at.to_rfc3339()});
+    for (k, v) in more.as_object().unwrap() {
+        r[k] = v.clone();
+    }
+    r
+}
+
+/// The answer of a weekly limit (`week`).
+fn refusal(at_ms: i64) -> Value {
+    let info = json!({"rateLimitType": "seven_day", "resetsAt": at_ms / 1000 + 3 * 86_400});
+    let text = json!([{"type": "text", "text": "You've hit your weekly limit"}]);
+    row(
+        "assistant",
+        at_ms,
+        json!({"error": "rate_limit", "isApiErrorMessage": true, "apiErrorParams": {"rate_limit_info": info},
+            "message": {"model": "<synthetic>", "content": text}}),
+    )
+}
+
+/// A prompt, by what gave it: `human`, `plugin` (Claude Bascule), `auto-continuation`.
+fn prompt(by: &str, at_ms: i64) -> Value {
+    let origin = json!({"kind": by});
+    row(
+        "user",
+        at_ms,
+        json!({"origin": origin, "message": {"role": "user", "content": "Go on."}}),
+    )
+}
+
+fn answer(at_ms: i64) -> Value {
+    let text = json!([{"type": "text", "text": "Done."}]);
+    row(
+        "assistant",
+        at_ms,
+        json!({"message": {"model": "claude-opus-5-5", "content": text}}),
+    )
+}
+
+fn api_error(at_ms: i64, name: &str) -> Value {
+    let text = json!([{"type": "text", "text": "API Error"}]);
+    row(
+        "assistant",
+        at_ms,
+        json!({"error": name, "isApiErrorMessage": true, "message": {"model": "<synthetic>", "content": text}}),
+    )
+}
+
+/// The time, a moment later than anything before.
+fn later() -> i64 {
+    std::thread::sleep(Duration::from_millis(3));
+    now_ms()
+}
+
+/// What the person was told, since last asked.
+fn told(d: &Daemon) -> Vec<String> {
+    let all = std::mem::take(&mut *d.told.borrow_mut());
+    all.into_iter().map(|(t, b)| format!("{t}: {b}")).collect()
 }
 
 /// What Claude Code (2.1.352) leaves once a sign-in's 30 days are over.

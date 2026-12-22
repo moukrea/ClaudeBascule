@@ -6,32 +6,42 @@ use super::Daemon;
 use crate::claude_mod::{self, Session};
 use crate::observe::{log, now_ms};
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
 
 /// A session is idle for this long before it is asked to load a newer mod.
 const RELOAD_IDLE_MS: i64 = 60_000;
 /// One that did not is asked again after this.
 const RELOAD_AGAIN_MS: i64 = 3_600_000;
 
-/// Whether an open session is asked to load the mod's files again: they are of another version
-/// than the one it runs, it does nothing, and nothing of its own waits (`entry`). `asked`: the
-/// version it was last asked for, and when.
+/// Whether an open session is asked to load the mod's files again: their code is not the one it
+/// runs, it does nothing, and nothing of its own waits (`entry`). `asked`: the code it was last
+/// asked for, and when.
 pub(super) fn should_reload(
     s: &Session,
-    version: &str,
+    code: &str,
     entry: bool,
     asked: Option<&(String, i64)>,
     now: i64,
 ) -> bool {
-    let asked = asked.is_some_and(|(v, at)| v == version && now - at < RELOAD_AGAIN_MS);
+    let asked = asked.is_some_and(|(c, at)| c == code && now - at < RELOAD_AGAIN_MS);
     s.interactive
         && !s.older_mod()
-        && s.mod_version.as_deref() != Some(version)
+        && s.code.as_deref() != Some(code)
         && s.status == "idle"
         && now - s.status_ms >= RELOAD_IDLE_MS
         && !s.hit_limit()
         && !entry
         && !asked
+}
+
+/// The file behind `claude`, and its time.
+type Claude = Option<(PathBuf, SystemTime)>;
+
+/// Whether the mod is due for a look: after another `claude` than the last time, and once a day.
+pub(super) fn look_is_due(seen: Option<&(i64, Claude)>, claude: &Claude, now: i64) -> bool {
+    let day = 24 * 3_600_000;
+    seen.is_none_or(|(at, file)| !(0..day).contains(&(now - at)) || file != claude)
 }
 
 impl Daemon {
@@ -44,9 +54,7 @@ impl Daemon {
         }
         self.claude_checked = Some(Instant::now());
         let (now, claude) = (now_ms(), crate::platform::claude_file());
-        let day = 24 * 3_600_000;
-        let seen = self.mod_looked.as_ref();
-        if seen.is_some_and(|(at, file)| (0..day).contains(&(now - at)) && *file == claude) {
+        if !look_is_due(self.mod_looked.as_ref(), &claude, now) {
             return;
         }
         let Some(working) = claude_mod::working(&self.mods, Duration::ZERO) else {
@@ -82,10 +90,9 @@ impl Daemon {
         self.event(kind, data);
     }
 
-    /// The sessions already open take the mod's files of this version once they are idle. After a
-    /// removal they let go of it the same way (`control.rs`).
+    /// The sessions already open take the mod's files once they are idle, when its code changed.
+    /// After a removal they let go of it the same way (`control.rs`).
     pub(super) fn reload_sessions(&mut self) {
-        let version = env!("CARGO_PKG_VERSION");
         let now = now_ms();
         let mut hub = self.mods.lock().unwrap();
         // Never files Claude Code would not load.
@@ -93,21 +100,30 @@ impl Daemon {
         if self.observe_only || hub.working || !hub.status.as_ref().is_some_and(good) {
             return;
         }
+        let code = claude_mod::code();
         let due: Vec<String> = self
             .sessions
             .values()
             .filter(|s| {
-                let entry = self.resume.contains_key(&s.session);
-                should_reload(s, version, entry, self.mod_asked.get(&s.session), now)
+                let entry = self.resume.get(s.conversation());
+                let entry = entry.is_some_and(|e| !e.dismissed());
+                should_reload(s, &code, entry, self.mod_asked.get(&s.session), now)
             })
             .map(|s| s.session.clone())
             .collect();
         for id in due {
             log(&self.paths, "mod.reload", json!({"session": id}));
             hub.give(&id, json!({"type": "reload"}));
-            self.mod_asked.insert(id, (version.to_string(), now));
+            self.mod_asked.insert(id, (code.clone(), now));
         }
         let all = &self.sessions;
         self.mod_asked.retain(|k, _| all.contains_key(k));
+        drop(hub);
+        // Said once it is so: with no mod, no session resumes.
+        if std::mem::take(&mut self.say_auto_send) {
+            let lang = self.lang();
+            let title = tr(&lang, "auto_send_title");
+            self.notify(&title, &tr(&lang, "auto_send_body"), true);
+        }
     }
 }

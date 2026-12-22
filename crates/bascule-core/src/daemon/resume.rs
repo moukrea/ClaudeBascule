@@ -1,19 +1,28 @@
-//! The sessions the Claude Code mod registered, and the resume of the ones a limit stopped:
-//! `crate::resume` decides, this applies it, the session's mod sends the message.
+//! The sessions the Claude Code mod registered, and the resume of the conversations a limit
+//! stopped: `crate::resume` decides, this applies it, the session's mod sends the message.
 
 use super::strings::{hhmm, limit_taken, tr};
 use super::{app_running, launch_app, Daemon, Entry, EntryState};
-use crate::claude_mod::{LastTurn, Session};
+use crate::claude_mod::Session;
 use crate::observe::{log, now_ms};
 use crate::resume::{self, Look, Step};
+use crate::transcript::{self, End, Stop};
 use serde_json::{json, Value};
-use std::io::{Read, Seek, SeekFrom};
 use std::time::{Duration, Instant};
 
 /// A dialog that holds a session is told to the person when it stays open for this long.
 const HELD_TOLD_MS: i64 = 30_000;
 /// The loop's turns are a second apart: a longer gap is a sleep of the computer (or a slow read).
 const SLEPT_MS: i64 = 30_000;
+/// How long a session has to come back to a service that restarted, before another one that shows
+/// its conversation answers in its place.
+const RETURN_MS: i64 = 15_000;
+/// How long a session's transcript is looked for once it said that its conversation had stopped.
+const WRITTEN_MS: i64 = 60_000;
+/// How often the transcript is read while an answer is waited for; and while the conversation waits,
+/// for a mod up to 0.18.1, which does not say that it went on.
+const LOOK_MS: i64 = 2_000;
+const OLDER_LOOK_MS: i64 = 30_000;
 
 impl Daemon {
     // ---- sessions ---------------------------------------------------------------------------
@@ -55,9 +64,8 @@ impl Daemon {
             }
         }
         self.seen.retain(|k, _| all.contains_key(k));
-        let listed = &self.resume;
-        self.handled_limits
-            .retain(|k, _| all.contains_key(k) || listed.contains_key(k));
+        self.handled_limits.retain(|k, _| all.contains_key(k));
+        self.looked_at.retain(|k| all.contains_key(k));
         self.sessions = all;
         self.new_stops();
         if self.models_read.elapsed() >= Duration::from_secs(10) {
@@ -80,26 +88,31 @@ impl Daemon {
         all.map(|s| s.conversation().to_string()).collect()
     }
 
-    /// The stops not handled yet in this run of the service: what the mods say, and what only the
-    /// list remembers (a mod up to 0.18.1 tells its stop once).
+    /// The end of a conversation's transcript.
+    fn end_of(&self, conversation: &str) -> Option<End> {
+        let ours = self.settings.resume_text();
+        transcript::end_of(&self.paths.main.dir, conversation, &ours)
+    }
+
+    // ---- stops ------------------------------------------------------------------------------
+
+    /// The stops not handled yet in this run of the service. A mod up to 0.18.1 told its own once,
+    /// to the service that was there then: the transcript still says it.
     fn new_stops(&mut self) {
-        let told = self.sessions.values().filter(|s| s.hit_limit());
-        let mut stops: Vec<Session> = told.cloned().collect();
-        let active = self.active();
-        for e in self.resume.values() {
-            let s = self.sessions.get(&e.session).filter(|s| !s.hit_limit());
-            let new = !self.handled_limits.contains_key(&e.session);
-            // An account left since is not looked at again.
-            if let Some(s) = s.filter(|_| new && !e.by_hand && e.account == active) {
-                let kind = e.limit_kind.clone();
-                stops.push(Session {
-                    last_turn: LastTurn::limit(kind, e.resets_at_ms, e.blocked_at_ms),
-                    ..s.clone()
-                });
+        let new = |s: &&Session| {
+            s.hit_limit()
+                || (s.older_mod() && s.interactive && !self.looked_at.contains(&s.session))
+        };
+        let new: Vec<Session> = self.sessions.values().filter(new).cloned().collect();
+        for s in new {
+            if s.hit_limit() {
+                self.take_stop(&s);
+            } else if s.status != "busy" {
+                self.looked_at.insert(s.session.clone());
+                if !self.resume.contains_key(s.conversation()) {
+                    self.opens_stopped(&s);
+                }
             }
-        }
-        for s in stops {
-            self.take_stop(&s);
         }
     }
 
@@ -109,118 +122,114 @@ impl Daemon {
         if self.handled_limits.insert(s.session.clone(), at) == Some(at) {
             return json!({"switched": false, "reason": "duplicate"});
         }
-        if s.last_turn.before {
-            // A script that goes on from the conversation (`claude -p --resume`) takes nothing.
-            let listed = s.interactive && self.stopped_before(s);
-            let menu = listed.then(|| limit_taken(&self.settings).1);
-            return json!({"switched": false, "reason": "before", "menu": menu});
+        if !s.last_turn.before {
+            return self.on_limit(s, false);
         }
-        self.on_limit(s)
+        // Claude Code opens its menu for it again, unless the session goes on by itself.
+        let goes = s.interactive && self.opens_stopped(s);
+        let menu = goes.then(|| limit_taken(&self.settings).1);
+        json!({"switched": false, "reason": "before", "menu": menu})
     }
 
-    /// A process that starts in a conversation a limit had stopped in another one: `--resume`, a
-    /// conversation Claude Code moved to the background, a mod that was reloaded. It is resumed
-    /// there when that stop is one of the list's: of the same conversation, or with the same words
-    /// (they name the window and its reset; a move to the background changes the conversation's
-    /// id). Else its transcript says which limit that was: one that runs, or ended less than a day
-    /// ago, is taken as told now (the mod was just installed in a session that waits). An older
-    /// one is left to the person who opens it. Returns whether the session is on the list.
-    fn stopped_before(&mut self, s: &Session) -> bool {
+    /// A session shows a conversation that may have stopped before: opened again (`--resume`,
+    /// `/resume`), moved to the background, or there since before this service. Its transcript says
+    /// so, and whether the person did something since. Returns whether it goes on by itself.
+    fn opens_stopped(&mut self, s: &Session) -> bool {
+        let c = s.conversation().to_string();
         let now = now_ms();
-        let same = |e: &&Entry| {
-            let conversation = e.conversation.as_deref().unwrap_or(&e.session);
-            e.session == s.session || conversation == s.conversation()
+        // Moved here: the transcript it left says so, and what the list has of it goes along.
+        let to_here = |k: &&String| {
+            self.end_of(k)
+                .is_some_and(|e| e.moved_to.as_ref() == Some(&c))
         };
-        let words = &s.last_turn.message;
-        let alike = |e: &&Entry| words.is_some() && e.message == *words;
-        let stopped = || {
-            let all = self.resume.values();
-            all.filter(|e| e.state != EntryState::Resumed && !e.by_hand)
-        };
-        let its_own = stopped().find(same).cloned();
-        let Some(from) = its_own.clone().or_else(|| stopped().find(alike).cloned()) else {
-            let row = self.transcript_end(s.conversation());
-            let row = row.and_then(|t| resume::last_stop(&t));
-            let recent = |t: &LastTurn| t.resets_at_ms.is_some_and(|r| r > now - resume::DAY_MS);
-            if let Some(stop) = row.filter(recent) {
-                let last_turn = LastTurn {
-                    limit_kind: stop.limit_kind,
-                    resets_at_ms: stop.resets_at_ms,
-                    ..s.last_turn.clone()
-                };
-                let s = Session {
-                    last_turn,
-                    ..s.clone()
-                };
-                self.list_stop(&s, None);
-                let data = json!({"lastTurn": s.last_turn, "before": true});
-                self.session_event("session.limit", &s.session, data);
+        if let Some(from) = self.resume.keys().find(to_here).cloned() {
+            let mut e = self.resume.remove(&from).unwrap();
+            e.conversation = c.clone();
+            if !e.dismissed() {
+                self.answers_for(&mut e, s);
             }
-            return self.resume.contains_key(&s.session);
-        };
-        if let Some(e) = its_own {
-            self.resume.remove(&e.session);
+            let goes = !e.dismissed() && e.shown.is_none();
+            self.resume.insert(c, e);
+            return goes;
         }
-        let state = match from.state {
-            EntryState::Waiting | EntryState::Ready => from.state.clone(),
-            _ => EntryState::Pending,
+        let Some(end) = self.end_of(&c) else {
+            // Claude Code writes a copy's transcript a moment after its session started.
+            if now - s.last_turn.ended_at_ms.unwrap_or(0) < WRITTEN_MS {
+                self.handled_limits.remove(&s.session);
+            }
+            return false;
         };
+        let Some(stop) = end.stop.filter(|_| !end.touched) else {
+            return false;
+        };
+        // The list has it, or the person dismissed it.
+        if let Some(e) = self.resume.get(&c).filter(|e| e.is(&stop)) {
+            return !e.dismissed() && e.shown.is_none();
+        }
+        let copy = self.has_a_copy(&c, &stop);
+        let shown = resume::why_only_shown(stop.at_ms, end.cancelled, copy, now);
+        let data = json!({"limit_kind": stop.limit_kind, "at_ms": stop.at_ms, "before": true, "shown": shown});
+        let opened = s.last_turn.before;
         let e = Entry {
+            conversation: c.clone(),
             session: s.session.clone(),
-            conversation: s.conversation.clone(),
+            title: s.title.clone(),
             cwd: s.cwd.clone(),
-            blocked_at_ms: s.last_turn.ended_at_ms.unwrap_or(now),
-            menu: true,
-            state,
+            blocked_at_ms: stop.at_ms,
+            stop_id: Some(stop.id),
+            limit_kind: stop.limit_kind,
+            resets_at_ms: stop.resets_at_ms,
+            message: Some(stop.message),
+            // Claude Code may still continue one that stayed open; never one it closed.
+            menu: opened,
+            account: self.active().filter(|_| !opened),
+            shown: shown.map(str::to_string),
             ready_at_ms: now + self.settings.spontaneous_restart_seconds as i64 * 1000,
-            request: None,
-            held: false,
-            gone_ms: None,
-            closed: false,
-            ..from.clone()
+            updated_ms: now,
+            ..Default::default()
         };
-        self.resume.insert(s.session.clone(), e);
-        self.session_event("resume.moved", &s.session, json!({"from": from.session}));
-        true
+        self.resume.insert(c, e);
+        self.session_event("session.limit", &s.session, data);
+        self.save_resume();
+        shown.is_none()
     }
 
-    fn transcript_end(&self, conversation: &str) -> Option<String> {
-        let id = [conversation.to_string()];
-        let files = crate::artifacts::transcripts(&self.paths.main.dir, &id);
-        let mut f = std::fs::File::open(files.first()?).ok()?;
-        let len = f.metadata().ok()?.len();
-        f.seek(SeekFrom::Start(len.saturating_sub(256 * 1024)))
-            .ok()?;
-        let mut end = vec![];
-        f.read_to_end(&mut end).ok()?;
-        Some(String::from_utf8_lossy(&end).into_owned())
+    /// Whether another conversation that is open stopped on this very answer: one is the other's
+    /// copy (`--fork-session`), and only one goes on by itself.
+    fn has_a_copy(&self, c: &str, stop: &Stop) -> bool {
+        let others = self.resume.values().filter(|e| e.conversation != c);
+        let mut open = others.filter(|e| self.sessions.contains_key(&e.session));
+        open.any(|e| {
+            let its = || Some(self.end_of(&e.conversation)?.stop?.id);
+            e.stop_id.clone().or_else(its).as_ref() == Some(&stop.id)
+        })
     }
 
-    // ---- the list ---------------------------------------------------------------------------
-
-    /// Put a stopped session on the list, or its new stop in the place of an earlier one. Returns
-    /// whether that is news: not a stop the list has, nor a try refused by the same limit.
+    /// Put a conversation a limit just stopped on the list, or its new stop in the place of an
+    /// earlier one. Returns whether that is news: not a stop the list has, nor a try the same limit
+    /// refused.
     pub(super) fn list_stop(&mut self, s: &Session, account: Option<String>) -> bool {
         let now = now_ms();
         let at = s.last_turn.ended_at_ms.unwrap_or(now);
-        let before = self.resume.get(&s.session);
-        if before.is_some_and(|e| e.blocked_at_ms == at) {
+        let c = s.conversation().to_string();
+        let before = self.resume.get(&c);
+        if before.is_some_and(|e| at <= e.blocked_at_ms || (e.dismissed() && at <= e.updated_ms)) {
             return false;
         }
         let seconds = |n: u64| n as i64 * 1000;
         // Offered to the person with the others the last switch concerns.
-        let asks = self
-            .last_switch
-            .as_ref()
-            .filter(|_| !self.settings.auto_send);
+        let asks = self.last_switch.as_ref();
+        let asks = asks.filter(|_| !self.settings.auto_send);
         let gathered = asks.map_or(0, |ls| ls.at_ms + seconds(self.settings.collect_seconds));
         // Claude Code dropped its own continue when the login changed.
-        let changed = self.last_switch.as_ref().is_some_and(|ls| ls.at_ms >= at);
-        let by_itself = seconds(self.settings.spontaneous_restart_seconds);
-        let alone = if changed { now } else { now + by_itself };
+        let changed = self.last_switch.as_ref().filter(|ls| ls.at_ms >= at);
+        let alone = match changed {
+            Some(ls) => now.max(ls.at_ms + self.paths.main.keeps_ms()),
+            None => now + seconds(self.settings.spontaneous_restart_seconds),
+        };
         let mut e = Entry {
+            conversation: c.clone(),
             session: s.session.clone(),
-            conversation: s.conversation.clone(),
             title: s.title.clone(),
             cwd: s.cwd.clone(),
             blocked_at_ms: at,
@@ -233,17 +242,38 @@ impl Daemon {
             account,
             ..Default::default()
         };
-        // The try before it, ours or the person's, got no answer: the next one waits longer.
-        let tried = before.filter(|b| !b.proven && !b.by_hand);
-        let again = tried.is_some_and(|b| b.same_limit(&e));
-        if let Some(b) = tried {
-            e.tries = b.tries + 1;
-            e.menu |= again && b.menu;
-            let delay = resume::retry_in(e.tries).unwrap_or(3_600_000);
-            e.ready_at_ms = e.ready_at_ms.max(now + delay);
+        // A try the same limit refused: ours counts, the person's own does not.
+        let open = before.filter(|b| !b.dismissed() && b.state != EntryState::Resumed);
+        let again = open.filter(|b| b.same_limit(&e));
+        if let Some(b) = again {
+            e.menu |= b.menu;
+            e.tries = b.tries + u32::from(b.taken);
         }
-        self.resume.insert(s.session.clone(), e);
-        !again
+        let news = again.is_none();
+        self.resume.insert(c, e);
+        news
+    }
+
+    /// The account in use is not out, and the session was refused all the same: it is tried again,
+    /// later each time.
+    pub(super) fn refused_with_room(&mut self, s: &Session) {
+        let Some(mut e) = self.resume.remove(s.conversation()) else {
+            return;
+        };
+        e.tries = e.tries.saturating_sub(1);
+        self.try_failed(&mut e, "limit");
+        self.resume.insert(e.conversation.clone(), e);
+    }
+
+    // ---- the person -------------------------------------------------------------------------
+
+    /// The conversation on the list the window names, by its session or by itself.
+    fn listed(&self, id: &str) -> Option<String> {
+        let shown = self.sessions.get(id).map(|s| s.conversation());
+        let is = |e: &&Entry| e.session == id || e.conversation == id;
+        let one = self.resume.get(shown.unwrap_or(id));
+        one.or_else(|| self.resume.values().find(is))
+            .map(|e| e.conversation.clone())
     }
 
     /// The person puts a session on the list themselves.
@@ -252,41 +282,53 @@ impl Daemon {
             return false;
         };
         let now = now_ms();
-        if !s.hit_limit() {
-            self.resume.remove(id);
-        }
-        self.list_stop(&s, self.active());
-        if let Some(e) = self.resume.get_mut(id) {
-            e.by_hand = !s.hit_limit();
-            if e.by_hand {
-                e.blocked_at_ms = now;
-            }
-            e.state = EntryState::Ready;
-            e.told = true;
-        }
+        let c = s.conversation().to_string();
+        let stopped = self.resume.remove(&c).filter(|e| !e.dismissed());
+        let mut e = stopped.unwrap_or_else(|| Entry {
+            conversation: c.clone(),
+            title: s.title.clone(),
+            cwd: s.cwd.clone(),
+            blocked_at_ms: now,
+            by_hand: true,
+            ..Default::default()
+        });
+        e.session = s.session;
+        e.state = EntryState::Ready;
+        e.updated_ms = now;
+        e.told = true;
+        self.resume.insert(c, e);
         true
     }
 
     /// « Send »: now, with this message, whatever the account's numbers say.
     pub(super) fn send_now(&mut self, id: &str, text: Option<String>) {
-        if let Some(e) = self.resume.get_mut(id) {
-            e.text = text.or(e.text.take());
-            e.state = EntryState::Sending;
-            e.go = true;
-            e.request = None;
-            e.tries = 0;
-            e.told = false;
-        }
+        let Some(c) = self.listed(id) else { return };
+        let e = self.resume.get_mut(&c).unwrap();
+        e.text = text.or(e.text.take());
+        e.state = EntryState::Sending;
+        e.go = true;
+        e.request = None;
+        e.tries = 0;
+        e.told = false;
     }
 
-    /// « Dismiss »: the session leaves the list, and its mod forgets the stop and the message it
-    /// may hold.
+    /// « Dismiss »: that stop is over for good. The list keeps it, unseen, whatever starts again; the
+    /// mod forgets it, and the message it may hold.
     pub(super) fn dismiss_resume(&mut self, id: &str) {
-        if let Some(e) = self.resume.get(id).cloned() {
-            self.session_event("resume.dropped", id, json!({"why": "dismissed"}));
-            self.resume.remove(id);
-            self.withdraw(&e, true);
+        let Some(c) = self.listed(id) else { return };
+        let mut e = self.resume.remove(&c).unwrap();
+        self.session_event("resume.dropped", &e.session, json!({"why": "dismissed"}));
+        self.withdraw(&e, true);
+        if e.by_hand {
+            return;
         }
+        let row = self.end_of(&c).and_then(|end| end.stop);
+        e.stop_id = row.filter(|r| e.is(r)).map(|r| r.id).or(e.stop_id);
+        e.state = EntryState::Dismissed;
+        e.request = None;
+        e.text = None;
+        e.updated_ms = now_ms();
+        self.resume.insert(c, e);
     }
 
     /// Take a request back from the session's mod; with `stop`, it forgets the stop too.
@@ -302,15 +344,18 @@ impl Daemon {
         }
     }
 
-    /// After a switch: the sessions that wait for an account go on this one at once. Offered to
-    /// the person, they are gathered first: one notification for those a limit stops together.
+    /// After a switch: the conversations that wait for an account go on this one, as soon as Claude
+    /// Code has its sign-in. Offered to the person, they are gathered first: one notification for
+    /// those a limit stops together.
     pub(super) fn collect_after_switch(&mut self, now: i64) {
         let gathered = now + self.settings.collect_seconds as i64 * 1000;
+        let ready = now + self.paths.main.keeps_ms();
         for e in self.resume.values_mut() {
             if matches!(e.state, EntryState::Waiting | EntryState::Pending) {
                 e.state = EntryState::Pending;
-                let at_once = self.settings.auto_send || e.go;
-                e.ready_at_ms = if at_once { now } else { gathered };
+                e.tries = 0;
+                let by_itself = self.settings.auto_send || e.go;
+                e.ready_at_ms = if by_itself { ready } else { gathered };
             }
         }
     }
@@ -319,24 +364,24 @@ impl Daemon {
 
     /// The mod's answer to a resume request (docs/internals.md, « The Claude Code mod »).
     fn resume_answer(&mut self, a: &Value) {
-        let session = a["session"].as_str().unwrap_or_default().to_string();
-        let note = a["note"].as_str().map(str::to_string);
-        let older = self.sessions.get(&session).is_none_or(|s| s.older_mod());
-        let Some(mut e) = self.resume.get(&session).cloned() else {
+        let id = a["id"].as_str();
+        let asked = |e: &&Entry| e.request.is_some() && e.request.as_deref() == id;
+        let Some(mut e) = self.resume.values().find(asked).cloned() else {
             return;
         };
-        if e.request.is_none() || a["id"].as_str() != e.request.as_deref() {
-            return;
-        }
+        let note = a["note"].as_str().map(str::to_string);
+        let older = self.sessions.get(&e.session).is_none_or(|s| s.older_mod());
         let now = now_ms();
         let was = (e.state.clone(), e.note.clone());
         match a["outcome"].as_str().unwrap_or_default() {
-            // Claude Code took it: the turn confirms it.
+            // Claude Code took it: Claude's answer ends the stop. What the person typed for this
+            // stop is in the conversation: it goes once.
             "sent" => {
                 if !e.taken {
-                    self.session_event("resume.sent", &session, json!({}));
+                    self.session_event("resume.sent", &e.session, json!({}));
                 }
                 e.taken = true;
+                e.text = None;
                 e.held = false;
                 if e.state != EntryState::Resumed {
                     e.state = EntryState::Sent;
@@ -345,14 +390,13 @@ impl Daemon {
                 }
             }
             _ if e.state == EntryState::Resumed => {}
-            // An older mod answers `busy` for a command or a background agent too: asked again
-            // later, unless a turn shows by then.
+            // An older mod answers `busy` for a command or a background agent too.
             "busy" if older => {
                 e.state = EntryState::Pending;
                 e.request = None;
                 e.ready_at_ms = now + 15_000;
             }
-            "busy" => self.goes_on(&session, &mut e),
+            "busy" => self.goes_on(&mut e),
             // Held by the mod, which sends it once the dialog is closed (`limit_menu`: Claude
             // Code's usage-limit menu), the turn over, or the person done typing.
             "needs_you" => {
@@ -370,13 +414,14 @@ impl Daemon {
                 e.held = true;
                 e.state = EntryState::Sending;
             }
-            "refused" => self.try_failed(&session, &mut e, note.as_deref().unwrap_or("refused")),
+            "refused" => self.try_failed(&mut e, note.as_deref().unwrap_or("refused")),
+            // The conversation went on in another process: another session shows it, or none.
             "gone" => {
-                self.leaves(&session, "another process");
-                self.resume.remove(&session);
-                return;
+                e.session.clear();
+                e.request = None;
+                e.state = EntryState::Pending;
             }
-            // An older mod had it already, and its answer was lost: a turn shows, or it is told.
+            // An older mod had it already, and its answer was lost.
             "duplicate" if e.state == EntryState::Sending => {
                 e.state = EntryState::Sent;
                 e.updated_ms = now;
@@ -386,15 +431,47 @@ impl Daemon {
         if e.state == EntryState::NeedsYou && (e.state.clone(), e.note.clone()) != was {
             e.updated_ms = now;
             e.told = false;
-            self.session_event("resume.needs_you", &session, json!({"dialog": e.note}));
+            self.session_event("resume.needs_you", &e.session, json!({"dialog": e.note}));
         }
-        self.resume.insert(session, e);
+        self.resume.insert(e.conversation.clone(), e);
     }
 
-    fn look<'a>(&self, e: &Entry, s: Option<&'a Session>, now: i64) -> Look<'a> {
-        let active = self.active();
+    /// The session that answers for a conversation: the one that told its stop, for as long as it
+    /// lives and shows it, else the oldest of those that say it too. One the service has just lost
+    /// (it restarted) has a moment to come back.
+    fn holder(&self, e: &Entry) -> Option<Session> {
+        let shows = |s: &&Session| s.interactive && s.conversation() == e.conversation;
+        let first = self.sessions.get(&e.session);
+        let lost = first.is_none() && !e.session.is_empty();
+        if lost && e.gone_ms.is_none_or(|t| now_ms() - t < RETURN_MS) {
+            return None;
+        }
+        let others = self.sessions.values().filter(shows);
+        let others = others.filter(|s| s.session != e.session && s.hit_limit());
+        let oldest = others.min_by_key(|s| s.started_ms);
+        let first = first.filter(shows);
+        first
+            .filter(|s| oldest.is_none() || s.is_alive())
+            .or(oldest)
+            .cloned()
+    }
+
+    /// This session answers for the conversation from now on.
+    fn answers_for(&mut self, e: &mut Entry, s: &Session) {
+        let from = std::mem::replace(&mut e.session, s.session.clone());
+        if e.asked() || e.state == EntryState::Sent {
+            e.state = EntryState::Pending;
+        }
+        e.request = None;
+        e.held = false;
+        e.gone_ms = None;
+        self.session_event("resume.moved", &e.session, json!({"from": from}));
+    }
+
+    fn look(&self, e: &mut Entry, s: Option<&Session>, active: &Option<String>) -> Look {
+        let now = now_ms();
         let margin = self.settings.reset_margin_seconds as i64 * 1000;
-        let out = match &active {
+        let out = match active {
             Some(a) => {
                 let marked = self.exhausted.get(a).is_some_and(|x| x.until_ms > now);
                 let back = self.waiting_return.as_ref();
@@ -410,59 +487,112 @@ impl Daemon {
             now,
             connected: s.is_some(),
             out,
-            same_account: e.account.is_some() && e.account == active,
+            same_account: e.account.is_some() && e.account == *active,
             auto_send: self.settings.auto_send && !self.observe_only,
             spontaneous_ms: self.settings.spontaneous_restart_seconds as i64 * 1000,
             confirm_ms: self.settings.confirm_seconds as i64 * 1000,
             ..Default::default()
         };
         let Some(s) = s else { return l };
-        l.older_mod = s.older_mod();
-        l.busy = s.status == "busy";
-        l.turn_end = s.turn_end.as_deref();
-        // An older mod reports no turn: a session that is busy once it took the message has one.
-        let took = l.older_mod && e.state == EntryState::Sent;
-        l.went_on = s.turn_since(e.blocked_at_ms, now)
-            || (took && s.busy_at_ms.is_some_and(|b| b >= e.asked_ms));
-        let listed = e.conversation.as_deref();
-        l.elsewhere = listed.is_some_and(|c| c != s.conversation());
+        let (older, since) = (s.older_mod(), e.since_ms());
+        if older {
+            l.busy = s.status == "busy";
+        } else if s.turn_at_ms.is_some_and(|t| t > since) {
+            l.went_on = true;
+            match s.turn_end.as_deref() {
+                Some("error") => l.error = Some("api error".into()),
+                Some("aborted") => l.touched = true,
+                Some(_) => l.answered = true,
+                None => {}
+            }
+        }
+        // Nothing goes out before the transcript was read: the person may have gone on, from another
+        // session too.
+        let goes = e.go || (l.auto_send && e.shown.is_none());
+        let due = !out
+            && match e.state {
+                EntryState::Waiting => true,
+                EntryState::Pending | EntryState::Ready => goes && now >= e.ready_at_ms,
+                _ => false,
+            };
+        let every = match e.state {
+            _ if due => 0,
+            _ if l.went_on || e.state == EntryState::Sent => LOOK_MS,
+            _ if older => OLDER_LOOK_MS,
+            _ => i64::MAX,
+        };
+        if now - e.looked_ms < every {
+            return l;
+        }
+        e.looked_ms = now;
+        let Some(end) = self.end_of(&e.conversation) else {
+            l.unsure = older;
+            return l;
+        };
+        l.answered |= end.answered_ms.is_some_and(|t| t > e.blocked_at_ms);
+        l.touched |= end.touched && !e.by_hand;
+        l.cancelled = end.cancelled;
+        l.went_on |= older && end.prompt_ms.is_some_and(|t| t > since);
+        if let Some((_, name)) = end.error.filter(|(t, _)| *t > since) {
+            l.error = Some(name);
+        }
         l
     }
 
     pub(super) fn process_resume(&mut self) {
-        let now = now_ms();
-        let keys: Vec<String> = self.resume.keys().cloned().collect();
-        for k in keys {
+        let active = self.active();
+        for k in self.resume.keys().cloned().collect::<Vec<_>>() {
             let Some(mut e) = self.resume.get(&k).cloned() else {
                 continue;
             };
-            let s = self.sessions.get(&k).cloned();
+            if e.dismissed() || e.state == EntryState::Resumed {
+                let l = Look {
+                    now: now_ms(),
+                    ..Default::default()
+                };
+                if resume::next(&e, &l) == Step::Forget {
+                    self.resume.remove(&k);
+                }
+                continue;
+            }
+            let s = self.holder(&e);
             match &s {
                 Some(s) => {
+                    if s.session != e.session {
+                        self.answers_for(&mut e, s);
+                    }
                     e.gone_ms = None;
-                    e.closed = false;
                     // Told after the limit itself: Claude Code ran its menu.
                     e.menu |= Some(e.blocked_at_ms) == s.last_turn.ended_at_ms && s.last_turn.menu;
                 }
-                None => e.gone_ms = e.gone_ms.or(Some(now)),
+                None => e.gone_ms = e.gone_ms.or(Some(now_ms())),
             }
-            let l = self.look(&e, s.as_ref(), now);
-            match resume::next(&e, &l) {
+            let l = self.look(&mut e, s.as_ref(), &active);
+            let now = l.now;
+            // Its session shows another conversation now (/clear, /resume).
+            let left = s.is_none() && self.sessions.contains_key(&e.session);
+            let step = match resume::next(&e, &l) {
+                Step::Stay if left => Step::Leaves("another conversation"),
+                step => step,
+            };
+            match step {
                 Step::Stay => {}
-                Step::WentOn => self.goes_on(&k, &mut e),
+                Step::WentOn => self.goes_on(&mut e),
                 Step::Proven => {
-                    e.proven = true;
-                    e.note = None;
                     let by = if e.taken { "message" } else { "itself" };
-                    self.session_event("resume.resumed", &k, json!({"by": by}));
+                    self.session_event("resume.resumed", &e.session, json!({"by": by}));
+                    self.withdraw(&e, false);
+                    e.state = EntryState::Resumed;
+                    e.request = None;
+                    e.held = false;
+                    e.note = None;
+                    e.updated_ms = now;
                 }
                 Step::Leaves(why) => {
-                    self.leaves(&k, why);
-                    if why != "closed" {
-                        self.resume.remove(&k);
-                        continue;
-                    }
-                    e.closed = true;
+                    self.session_event("resume.dropped", &e.session, json!({"why": why}));
+                    self.withdraw(&e, false);
+                    self.resume.remove(&k);
+                    continue;
                 }
                 Step::Wait => {
                     self.withdraw(&e, false);
@@ -472,34 +602,36 @@ impl Daemon {
                     e.note = None;
                     e.updated_ms = now;
                 }
+                // Tries made while no account had room say nothing of this one.
                 Step::At(t) => {
                     e.state = EntryState::Pending;
+                    e.tries = 0;
                     e.ready_at_ms = t;
                     e.updated_ms = now;
                 }
-                Step::Offer => {
+                Step::Offer(why) => {
                     e.state = EntryState::Ready;
+                    e.shown = why.map(str::to_string).or(e.shown);
+                    let why = e.shown.as_ref().map(|w| format!("shown_{w}"));
+                    e.note = why.map(|w| tr(&self.lang(), &w));
                     e.told = false;
                     e.updated_ms = now;
                 }
-                Step::Ask => self.ask(&k, &mut e),
+                Step::Ask => self.ask(&mut e),
                 Step::AskAgain => self.give(&mut e),
-                Step::Failed(why) => self.try_failed(&k, &mut e, why),
-                Step::GivesUp(why) => self.give_up(&k, &mut e, why),
-                Step::Forget => {
-                    self.resume.remove(&k);
-                    continue;
-                }
+                Step::Failed(why) => self.try_failed(&mut e, why),
+                Step::GivesUp(why) => self.give_up(&mut e, why),
+                Step::Forget => {}
             }
             self.resume.insert(k, e);
         }
-        self.tell_person(now);
+        self.tell_person(now_ms());
         self.save_resume();
     }
 
     /// Ask the session's mod to submit the resume message. It sends one per stop, only while the
-    /// session is idle, and answers (`resume_answer`); the turn it starts confirms it.
-    fn ask(&mut self, k: &str, e: &mut Entry) {
+    /// session is idle, and answers (`resume_answer`); Claude's answer confirms it.
+    fn ask(&mut self, e: &mut Entry) {
         let now = now_ms();
         e.request = Some(format!("{}.{}.{now:x}", e.blocked_at_ms, e.tries));
         e.state = EntryState::Sending;
@@ -509,48 +641,37 @@ impl Daemon {
         e.asked_ms = now;
         e.updated_ms = now;
         self.give(e);
-        self.session_event("resume.asked", k, json!({"try": e.tries + 1}));
+        self.session_event("resume.asked", &e.session, json!({"try": e.tries + 1}));
     }
 
     fn give(&self, e: &mut Entry) {
         e.given_ms = now_ms();
         let own = e.text.clone();
         let text = own.unwrap_or_else(|| self.settings.resume_text());
-        let c = json!({"type": "resume", "id": e.request, "text": text, "at_ms": e.blocked_at_ms,
+        let c = json!({"type": "resume", "id": e.request, "text": text, "at_ms": e.since_ms(),
             "conversation": e.conversation});
         self.mods.lock().unwrap().give(&e.session, c);
     }
 
-    /// A turn started since the stop; whether it goes anywhere shows a moment later.
-    fn goes_on(&self, k: &str, e: &mut Entry) {
-        if let Some(q) = self.mods.lock().unwrap().queue.get_mut(k) {
+    /// A turn started by itself; whether Claude answers in it shows later.
+    fn goes_on(&self, e: &mut Entry) {
+        if let Some(q) = self.mods.lock().unwrap().queue.get_mut(&e.session) {
             q.retain(|c| c["type"] != "resume");
         }
-        e.taken |= e.state == EntryState::Sent;
-        // What the person typed for this stop goes once.
-        e.text = e.text.take().filter(|_| !e.taken);
-        e.state = EntryState::Resumed;
+        e.state = EntryState::Sent;
         e.held = false;
         e.note = None;
         e.updated_ms = now_ms();
     }
 
-    fn leaves(&mut self, k: &str, why: &str) {
-        self.session_event("resume.dropped", k, json!({"why": why}));
-    }
-
     /// A try came to nothing: another one follows, later each time, then it is told.
-    fn try_failed(&mut self, k: &str, e: &mut Entry, why: &str) {
+    fn try_failed(&mut self, e: &mut Entry, why: &str) {
         let Some(delay) = resume::retry_in(e.tries + 1) else {
-            return self.give_up(k, e, why);
+            return self.give_up(e, why);
         };
         let now = now_ms();
         e.tries += 1;
-        // Another turn than the one that failed is what ends the stop now.
-        e.blocked_at_ms = match self.sessions.get(k).and_then(|s| s.turn_at_ms) {
-            Some(t) if e.state == EntryState::Resumed => t.max(e.blocked_at_ms),
-            _ => e.blocked_at_ms,
-        };
+        e.failed_ms = Some(now);
         e.state = EntryState::Pending;
         e.ready_at_ms = now + delay;
         e.request = None;
@@ -559,38 +680,39 @@ impl Daemon {
         let again = tr(&self.lang(), "again_at").replace("{t}", &hhmm(e.ready_at_ms));
         e.note = Some(format!("{}, {again}", self.in_words(why)));
         let data = json!({"why": why, "tries": e.tries, "next_ms": e.ready_at_ms});
-        self.session_event("resume.retry", k, data);
+        self.session_event("resume.retry", &e.session, data);
     }
 
-    fn give_up(&mut self, k: &str, e: &mut Entry, why: &str) {
+    fn give_up(&mut self, e: &mut Entry, why: &str) {
         e.state = EntryState::Failed;
         e.note = Some(self.in_words(why));
         e.request = None;
         e.held = false;
         e.told = false;
         e.updated_ms = now_ms();
-        self.session_event(
-            "resume.failed",
-            k,
-            json!({"why": why, "tries": e.tries + 1}),
-        );
+        e.failed_ms = Some(e.updated_ms);
+        let data = json!({"why": why, "tries": e.tries + 1});
+        self.session_event("resume.failed", &e.session, data);
     }
 
     /// A reason as the person reads it; Claude Code's own (a refusal) stays as it is.
     fn in_words(&self, why: &str) -> String {
-        match why {
-            "no answer" => tr(&self.lang(), "no_answer"),
-            "not restarted" => tr(&self.lang(), "not_restarted"),
-            "api error" => tr(&self.lang(), "api_error"),
-            other => other.to_string(),
-        }
+        let key = match why {
+            "no answer" => "no_answer",
+            "not restarted" => "not_restarted",
+            "limit" => "refused_with_room",
+            "api error" | "server_error" | "unknown" | "authentication_failed" => "api_error",
+            "invalid_request" | "billing_error" => "cannot_go_on",
+            other => return other.to_string(),
+        };
+        tr(&self.lang(), key)
     }
 
     /// Tell the person, once each: the sessions ready to be sent, those a dialog holds, those
     /// given up.
     fn tell_person(&mut self, now: i64) {
         let (mut ready, mut stuck) = (false, vec![]);
-        for e in self.resume.values_mut().filter(|e| !e.closed && !e.told) {
+        for e in self.resume.values_mut().filter(|e| !e.told) {
             let held = e.state == EntryState::NeedsYou && now - e.updated_ms >= HELD_TOLD_MS;
             ready |= e.state == EntryState::Ready;
             if held || e.state == EntryState::Failed {

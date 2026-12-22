@@ -193,22 +193,22 @@ pub fn pick_next(
         .map(|c| c.name.clone())
 }
 
-/// When nothing is available: the exhausted account that comes back first (with the margin).
+/// When nothing is available: the account that comes back first (with the margin). One is out by its
+/// mark, or by its own numbers: no session may have met its limit since the service started.
 pub fn next_return(
     settings: &Settings,
     exhausted: &ExhaustedMap,
     candidates: &[Candidate],
 ) -> Option<(String, i64)> {
-    exhausted
-        .iter()
-        .filter(|(n, _)| candidates.iter().any(|c| &c.name == *n))
-        .map(|(n, e)| {
-            (
-                n.clone(),
-                e.until_ms + settings.reset_margin_seconds as i64 * 1000,
-            )
-        })
-        .min_by_key(|(_, t)| *t)
+    let back = |c: &Candidate| {
+        let full = c.usage.iter().flat_map(at_wall);
+        let full = full.filter(|(w, _)| is_global(w));
+        let read = full.filter_map(|(_, reset)| reset).max();
+        let marked = exhausted.get(&c.name).map(|e| e.until_ms);
+        let margin = settings.reset_margin_seconds as i64 * 1000;
+        Some((c.name.clone(), marked.max(read)? + margin))
+    };
+    candidates.iter().filter_map(back).min_by_key(|(_, t)| *t)
 }
 
 /// The rotation: `settings.rotation` in its order, else every account in list order.
@@ -412,5 +412,48 @@ mod tests {
             pick_next(&s, &cands, None, &ExhaustedMap::new(), &[], &|_| 100.0, 0),
             None
         );
+    }
+
+    /// An account nobody met a limit on since the service started is out all the same, by its own
+    /// numbers.
+    #[test]
+    fn the_first_account_back_is_found_by_marks_and_numbers() {
+        let s = Settings::default();
+        let cand = |name: &str, windows: &[(&str, f64, &str)]| {
+            let mut u = usage(&windows.iter().map(|w| (w.0, w.1)).collect::<Vec<_>>());
+            for (w, (_, _, reset)) in u.windows.iter_mut().zip(windows) {
+                w.resets_at = Some(format!("2026-11-24T{reset}:00:00+00:00"));
+            }
+            Candidate {
+                name: name.into(),
+                available: true,
+                usage: Some(u),
+            }
+        };
+        let at = |hour: &str| parse_ms(&format!("2026-11-24T{hour}:00:00+00:00")).unwrap();
+        let cands = [
+            cand("a", &[("five_hour", 100.0, "09")]),
+            // Two full windows: back with the last one. A model's says nothing of the account.
+            cand(
+                "b",
+                &[("five_hour", 100.0, "05"), ("seven_day", 100.0, "08")],
+            ),
+            cand(
+                "c",
+                &[("five_hour", 10.0, "04"), ("model:Opus", 100.0, "03")],
+            ),
+        ];
+        let margin = s.reset_margin_seconds as i64 * 1000;
+        let mut ex = ExhaustedMap::new();
+        let first = |ex: &ExhaustedMap| next_return(&s, ex, &cands);
+        assert_eq!(first(&ex), Some(("b".into(), at("08") + margin)));
+        let mark = |until_ms| Exhausted {
+            windows: vec!["seven_day".into()],
+            until_ms,
+        };
+        ex.insert("c".into(), mark(at("07")));
+        assert_eq!(first(&ex), Some(("c".into(), at("07") + margin)));
+        ex.insert("c".into(), mark(at("10")));
+        assert_eq!(first(&ex), Some(("b".into(), at("08") + margin)));
     }
 }

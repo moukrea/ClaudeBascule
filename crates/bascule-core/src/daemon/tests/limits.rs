@@ -8,6 +8,7 @@ fn a_limit_switches_and_the_mod_resumes_the_session() {
     hello(&d, "s1", true);
     d.mod_tick();
     let at = now_ms();
+    writes(&d, "s1", &[prompt("human", at - 100), refusal(at)]);
     let r = limit(&mut d, "s1", at);
     assert_eq!(r["switched"], true, "{r}");
     assert_eq!(r["to"], "pro");
@@ -28,7 +29,7 @@ fn a_limit_switches_and_the_mod_resumes_the_session() {
     turn(&mut d);
     assert_eq!(events_of(&d, "session.limit").len(), 1);
     // Collected, then asked for through the mod (auto_send), once.
-    assert_eq!(state(&d, "s1"), EntryState::Sending);
+    assert_eq!(state(&mut d, "s1"), EntryState::Sending);
     let cmd = asked(&d, "s1");
     assert_eq!(cmd["text"], d.settings.resume_text());
     assert_eq!(cmd["at_ms"], at);
@@ -40,13 +41,12 @@ fn a_limit_switches_and_the_mod_resumes_the_session() {
         json!({"kind": "resume", "session": "s1", "id": cmd["id"], "outcome": "sent"}),
     );
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Sent);
-    report(
-        &d,
-        json!({"kind": "state", "session": "s1", "status": "busy", "at_ms": now_ms()}),
-    );
+    assert_eq!(state(&mut d, "s1"), EntryState::Sent);
+    let t = now_ms() + 1;
+    writes(&d, "s1", &[prompt("plugin", t), answer(t + 50)]);
+    listed(&mut d, "s1").looked_ms = 0;
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Resumed);
+    assert_eq!(state(&mut d, "s1"), EntryState::Resumed);
 }
 
 #[test]
@@ -70,7 +70,7 @@ fn headless_and_vanished_sessions_are_not_offered() {
     // told where Claude Bascule went.
     let r = limit(&mut d, "s1", before);
     assert!(d.resume.contains_key("s1"));
-    assert_eq!(d.resume["s1"].account.as_deref(), Some("perso"));
+    assert_eq!(listed(&mut d, "s1").account.as_deref(), Some("perso"));
     assert_eq!(r["reason"], "already_switched", "{r}");
     assert!(
         r["message"].as_str().unwrap().contains("pro@example.com"),
@@ -103,7 +103,7 @@ fn a_limit_told_after_its_reset_marks_nothing() {
     assert_eq!(d.active().as_deref(), Some("perso"));
     // Its account is there: Claude Code may be about to continue it.
     turn(&mut d);
-    assert_eq!(state(&d, "s1"), EntryState::Pending);
+    assert_eq!(state(&mut d, "s1"), EntryState::Pending);
 }
 
 #[test]
@@ -136,30 +136,148 @@ fn a_subagents_limit_moves_the_account_and_leaves_the_session_alone() {
     assert_eq!(next(&d, "s1"), None);
 }
 
+/// The stop of a session, with what Claude Code named and said.
+fn stopped(d: &Daemon, id: &str, at: i64, claim: Option<&str>, resets: Option<i64>, more: Value) {
+    let stop = json!({"at_ms": at, "claim": claim, "resets_at_ms": resets, "menu": true});
+    let mut r = json!({"turn_at_ms": at - 100, "stop": stop});
+    for (k, v) in more.as_object().unwrap() {
+        r[k] = v.clone();
+    }
+    stands(d, id, r);
+}
+
+/// The reset of a window, as the account's own numbers have it.
+fn resets(d: &mut Daemon, name: &str, window: &str, at_ms: i64) {
+    let at = chrono::DateTime::from_timestamp_millis(at_ms).unwrap();
+    let u = d.accounts.get_mut(name).unwrap().usage.as_mut().unwrap();
+    let w = u.windows.iter_mut().find(|w| w.name == window).unwrap();
+    w.resets_at = Some(at.to_rfc3339());
+}
+
+/// « Server is temporarily limiting requests (not your usage limit) »; the full window of another
+/// account, told late; anything a session says: only the account's own numbers mark it.
 #[test]
-fn a_turn_started_after_the_switch_stops_on_the_new_account() {
-    let (mut d, _t) = daemon("new-turn", true);
-    d.settings.collect_seconds = 30;
-    stands(&d, "s1", json!({}));
-    stands(&d, "s2", json!({}));
-    d.mod_tick();
+fn a_refusal_the_account_does_not_confirm_marks_nobody() {
+    let days = now_ms() + 3 * 86_400_000;
+    for (tag, claim, until) in [
+        ("throttle", None, None),
+        ("claims", Some("seven_day"), Some(days)),
+    ] {
+        let (mut d, _t) = daemon(tag, true);
+        numbers(&mut d, "perso", &[("five_hour", 40.0), ("seven_day", 20.0)]);
+        let mut waits = vec![];
+        for _ in 0..3 {
+            let at = now_ms() + 1;
+            stopped(&d, "s1", at, claim, until, json!({}));
+            turn(&mut d);
+            assert!(d.exhausted.is_empty(), "{tag}");
+            assert_eq!(d.active().as_deref(), Some("perso"), "{tag}");
+            // It is tried again on the same account, later each time.
+            assert_eq!(state(&mut d, "s1"), EntryState::Pending, "{tag}");
+            waits.push(listed(&mut d, "s1").ready_at_ms - now_ms());
+            listed(&mut d, "s1").ready_at_ms = 0;
+            d.process_resume();
+            let id = asked(&d, "s1")["id"].clone();
+            let request = json!({"id": id, "outcome": "sent", "note": null});
+            stands(&d, "s1", json!({"request": request}));
+            turn(&mut d);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert!((10_000..=15_000).contains(&waits[0]), "{waits:?}");
+        assert!(waits.windows(2).all(|w| w[0] < w[1]), "{waits:?}");
+    }
+}
+
+#[test]
+fn an_account_is_out_on_what_it_says_until_it_says() {
+    let (mut d, _t) = daemon("its-word", true);
+    let (soon, days) = (now_ms() + 3_600_000, now_ms() + 3 * 86_400_000);
+    numbers(
+        &mut d,
+        "perso",
+        &[("five_hour", 100.0), ("seven_day", 60.0)],
+    );
+    resets(&mut d, "perso", "five_hour", soon);
+    stopped(&d, "s1", now_ms(), Some("seven_day"), Some(days), json!({}));
+    turn(&mut d);
+    let mark = &d.exhausted["perso"];
+    assert_eq!(mark.windows, ["five_hour"]);
+    assert!((mark.until_ms - soon).abs() < 1_000);
+    // A model's week stops the sessions that work with it, not one of another model's.
+    for (used, out) in [("claude-opus-5-5", true), ("claude-sonnet-5-5", false)] {
+        let (mut d, _t) = daemon(&format!("model-{out}"), true);
+        numbers(
+            &mut d,
+            "perso",
+            &[("five_hour", 10.0), ("model:Opus", 100.0)],
+        );
+        let mut said = answer(now_ms() - 5_000);
+        said["message"]["model"] = json!(used);
+        writes(&d, "abc", &[said, refusal(now_ms() - 10)]);
+        let its = json!({"conversation": "abc"});
+        stopped(&d, "s1", now_ms(), None, None, its);
+        turn(&mut d);
+        assert_eq!(d.exhausted.contains_key("perso"), out, "{used}");
+    }
+}
+
+/// Its numbers cannot be had (the network, a refusal to read it so often): it is left for a moment
+/// only.
+#[test]
+fn an_account_nobody_can_read_is_left_for_ten_minutes() {
+    let (mut d, _t) = daemon("unread", true);
+    let old = now_ms() - 120_000;
+    let mut u = usage(&[("five_hour", 40.0), ("seven_day", 20.0)]);
+    u.fetched_at = old;
+    d.accounts.get_mut("perso").unwrap().usage = Some(u);
+    let days = now_ms() + 3 * 86_400_000;
+    stopped(&d, "s1", now_ms(), Some("seven_day"), Some(days), json!({}));
+    turn(&mut d);
+    assert_eq!(d.active().as_deref(), Some("pro"));
+    let left = d.exhausted["perso"].until_ms - now_ms();
+    assert!((590_000..=600_000).contains(&left), "{left}");
+}
+
+/// A session goes on for a moment with the sign-in it had (30 s with macOS's keychain), and a dozen
+/// agents' reports wait their turn: a limit with the window and the reset of the account Claude
+/// Code has left is that one's, whenever the turn began.
+#[test]
+fn the_limit_of_the_account_just_left_is_not_the_new_ones() {
+    let (mut d, _t) = daemon("left-behind", true);
+    let days = now_ms() + 3 * 86_400_000;
+    numbers(
+        &mut d,
+        "perso",
+        &[("five_hour", 10.0), ("seven_day", 100.0)],
+    );
+    resets(&mut d, "perso", "seven_day", days);
+    numbers(&mut d, "pro", &[("five_hour", 100.0), ("seven_day", 10.0)]);
     d.do_switch("pro", "limit: seven_day", false).unwrap();
     let switched = d.last_switch.as_ref().unwrap().at_ms;
-    let at = switched + 10;
-    // Its request left before the switch: the account Claude Bascule left.
-    stands(
-        &d,
-        "s1",
-        json!({"turn_at_ms": switched - 1_000, "stop": week(at)}),
-    );
+    let claim = Some("seven_day");
+    // Resumed at once, refused with the sign-in it had.
+    stopped(&d, "s1", switched + 700, claim, Some(days), json!({}));
+    // Met before the switch, told after it, when a new turn had begun.
+    let late = json!({"turn_at_ms": switched - 200});
+    stopped(&d, "s2", switched - 100, None, None, late);
+    turn(&mut d);
+    assert!(d.exhausted.is_empty(), "{:?}", d.exhausted);
+    assert_eq!(listed(&mut d, "s1").account.as_deref(), Some("perso"));
+    // The new account's own limit: its numbers say so.
+    stopped(&d, "s3", switched + 900, Some("five_hour"), None, json!({}));
+    turn(&mut d);
+    assert_eq!(d.exhausted.keys().collect::<Vec<_>>(), ["pro"]);
+}
+
+/// The hub knows the turn that began since: that limit is over.
+#[test]
+fn a_limit_told_after_the_next_turn_began_is_no_news() {
+    let (mut d, _t) = daemon("next-turn", true);
+    let at = now_ms() - 1_000;
+    stands(&d, "s1", json!({"turn_at_ms": at + 500, "turn_end": null}));
     d.mod_tick();
-    assert!(!d.exhausted.contains_key("pro"));
-    // This one was resumed on the new account, which is at its limit too.
-    stands(
-        &d,
-        "s2",
-        json!({"turn_at_ms": switched + 1, "stop": week(at)}),
-    );
-    d.mod_tick();
-    assert!(d.exhausted.contains_key("pro"));
+    let by = crate::claude_mod::LastTurn::limit(Some("five_hour".into()), None, at);
+    let r = d.mod_limit("s1", by, false);
+    assert_eq!(r["reason"], "duplicate", "{r}");
+    assert!(d.resume.is_empty() && d.exhausted.is_empty());
 }

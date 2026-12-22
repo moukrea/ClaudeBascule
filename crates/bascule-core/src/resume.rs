@@ -1,13 +1,13 @@
-//! The sessions a usage limit stopped, until each one goes on again: what the list keeps of each,
-//! and what it needs next (`next`). Only decisions are here: the service applies them
+//! The conversations a usage limit stopped, until each one goes on again: what the list keeps of
+//! each, and what it needs next (`next`). Only decisions are here: the service applies them
 //! (`daemon/resume.rs`), and the session's mod sends the message.
 //!
-//! A stop is named by its session and its time. It ends with an answer of Claude's, whoever asked
-//! for it. Until then the message is asked for again whenever it came to nothing: a lost request,
-//! a refusal, a prompt that started nothing, a turn that failed at once.
+//! A stop ends with an answer of Claude's, or by the person's hand: a prompt, Escape, « Dismiss ».
+//! Until then the message is asked for again whenever it came to nothing: a lost request, a
+//! refusal, a prompt that started nothing, a turn the API failed.
 
-use crate::claude_mod::LastTurn;
 use crate::paths::Paths;
+use crate::transcript::Stop;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -22,47 +22,53 @@ pub enum EntryState {
     /// came to nothing is made again).
     #[default]
     Pending,
-    /// Ready to be sent the resume message: the person confirms, unless it goes by itself.
+    /// Ready to be sent the resume message, when the person says so.
     Ready,
     /// Asked for: the session's mod has not said yet that the message went.
     Sending,
-    /// Claude Code took the message: its turn confirms it.
+    /// The message went, or a turn started by itself: Claude's answer is waited for.
     Sent,
-    /// A turn started since the stop (`proven`: it lasted, or got an answer).
+    /// Claude answered.
     Resumed,
     /// A dialog Claude Bascule must not answer holds the session.
     NeedsYou,
     /// Given up.
     Failed,
+    /// The person dismissed it: kept, and never shown, so that nothing brings that stop back.
+    Dismissed,
 }
 
-/// One stopped session.
+/// One stopped conversation.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Entry {
+    pub conversation: String,
+    /// The session that answers for it: several can show the same conversation.
     pub session: String,
-    pub conversation: Option<String>,
     pub title: String,
     pub cwd: Option<String>,
-    /// When the limit stopped it (the session's clock), and what Claude Code said of it.
+    /// The limit's answer: when, its row in the transcript, what Claude Code said of it, and the
+    /// account in use then.
     pub blocked_at_ms: i64,
+    pub stop_id: Option<String>,
     pub limit_kind: Option<String>,
     pub resets_at_ms: Option<i64>,
     pub message: Option<String>,
+    pub account: Option<String>,
     /// Claude Code does not continue it by itself (its usage-limit menu ran).
     pub menu: bool,
     pub state: EntryState,
+    /// Why it is only shown, and not sent anything by itself (`why_only_shown`).
+    pub shown: Option<String>,
     /// The person's own message for this stop, in place of the one in the settings.
     pub text: Option<String>,
+    /// The person said to send it: it goes without asking again, whatever the settings say.
+    pub go: bool,
+    /// The person put it on the list themselves: no limit stopped it.
+    pub by_hand: bool,
     pub ready_at_ms: i64,
     pub updated_ms: i64,
     pub note: Option<String>,
-    /// The account in use when the limit stopped it.
-    pub account: Option<String>,
-    /// The person put it on the list themselves: no limit stopped it.
-    pub by_hand: bool,
-    /// The person said to send it: it goes without asking again, whatever the settings say.
-    pub go: bool,
     /// The last request (the mod submits one message per stop), when it was made, and when it was
     /// last given to the session's mod.
     pub request: Option<String>,
@@ -72,16 +78,21 @@ pub struct Entry {
     pub held: bool,
     /// Claude Code took the message.
     pub taken: bool,
-    /// Tries that came to nothing, one after the other.
+    /// Tries that came to nothing while an account had room, and when the last one did: only what
+    /// comes after it counts.
     pub tries: u32,
+    pub failed_ms: Option<i64>,
     /// The person was told that it is ready, held or given up.
     pub told: bool,
-    pub proven: bool,
-    /// Since when its mod is silent; `closed` once that lasts: not shown, and kept for a day in
-    /// case its conversation is opened again.
+    /// Since when no session shows it.
     pub gone_ms: Option<i64>,
-    pub closed: bool,
+    /// When its transcript was last read.
+    #[serde(skip)]
+    pub looked_ms: i64,
 }
+
+/// A row of the transcript and the mod's word for the same stop are this close.
+const NEAR_MS: i64 = 60_000;
 
 impl Entry {
     /// What the app and the popup show of it.
@@ -93,34 +104,55 @@ impl Entry {
         })
     }
 
+    pub fn dismissed(&self) -> bool {
+        self.state == EntryState::Dismissed
+    }
+
     /// Whether a request may still be in the session's mod.
     pub fn asked(&self) -> bool {
         self.request.is_some() && matches!(self.state, EntryState::Sending | EntryState::NeedsYou)
     }
 
+    /// A turn or a failure after this is news.
+    pub fn since_ms(&self) -> i64 {
+        self.blocked_at_ms.max(self.failed_ms.unwrap_or(0))
+    }
+
     /// The same limit as another entry's: the same window, with the same reset.
     pub fn same_limit(&self, other: &Entry) -> bool {
         let near = match (self.resets_at_ms, other.resets_at_ms) {
-            (Some(a), Some(b)) => (a - b).abs() < 60_000,
+            (Some(a), Some(b)) => (a - b).abs() < NEAR_MS,
             (a, b) => a == b,
         };
         self.limit_kind == other.limit_kind && near
+    }
+
+    /// Whether the transcript's stop is the one this entry is about.
+    pub fn is(&self, stop: &Stop) -> bool {
+        match &self.stop_id {
+            Some(id) => *id == stop.id,
+            None => (self.blocked_at_ms - stop.at_ms).abs() < NEAR_MS,
+        }
     }
 }
 
 /// What the service sees around an entry.
 #[derive(Clone, Debug, Default)]
-pub struct Look<'a> {
+pub struct Look {
     pub now: i64,
+    /// A session shows the conversation.
     pub connected: bool,
-    /// A turn started since the stop, and how it ended (`answer`, `error`…; None while it runs, or
-    /// when its mod does not say).
+    /// Since the stop, or the last try that failed: a turn started; Claude answered; the person went
+    /// on, or stopped what did; the API failed the turn, and Claude Code's name for it.
     pub went_on: bool,
-    pub turn_end: Option<&'a str>,
-    /// The session shows another conversation than the one the limit stopped.
-    pub elsewhere: bool,
-    /// Its mod says less (up to 0.18.1): no turn, only `busy`.
-    pub older_mod: bool,
+    pub answered: bool,
+    pub touched: bool,
+    pub error: Option<String>,
+    /// The person cancelled Claude Code's own continue.
+    pub cancelled: bool,
+    /// Nothing says what became of it: an older mod, and a transcript that cannot be read.
+    pub unsure: bool,
+    /// An older mod (up to 0.18.1) does not tell a turn from a command: its session is busy.
     pub busy: bool,
     /// The account in use has no room.
     pub out: bool,
@@ -133,9 +165,9 @@ pub struct Look<'a> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Step {
+pub enum Step<'a> {
     Stay,
-    /// A turn started; then it is certain that the session goes on.
+    /// A turn started by itself; then Claude answered.
     WentOn,
     Proven,
     /// Out of the list, and why.
@@ -143,14 +175,14 @@ pub enum Step {
     /// No account for it: it waits for one. Then: it goes at this time.
     Wait,
     At(i64),
-    /// Offered to the person.
-    Offer,
+    /// Offered to the person, and why it does not go by itself when the settings would send it.
+    Offer(Option<&'static str>),
     /// Ask its mod for the message: a new request, or the last one again.
     Ask,
     AskAgain,
     /// This try came to nothing, and why: another one later, or none.
-    Failed(&'static str),
-    GivesUp(&'static str),
+    Failed(&'a str),
+    GivesUp(&'a str),
     Forget,
 }
 
@@ -168,11 +200,12 @@ const GIVE_AGAIN_MS: i64 = 5_000;
 const NO_ANSWER_MS: i64 = 60_000;
 /// A request the mod holds is given again now and then: a mod that was reloaded forgot it.
 const HELD_AGAIN_MS: i64 = 60_000;
-/// A turn that lasted this long with no word of its end is no refusal: those come within a second.
-const PROVEN_MS: i64 = 15_000;
+/// How long a dismissal is kept: Claude Code deletes its transcripts after a month.
+const KEPT_MS: i64 = 40 * DAY_MS;
 /// How long a session that went on stays in the list.
 const SHOWN_MS: i64 = 60_000;
-/// A session whose mod is silent for this long is closed (one that lives comes back in seconds).
+/// A conversation no session shows for this long is closed (one that lives comes back in seconds).
+/// Opened again later, its transcript says all there is to know.
 const CLOSED_MS: i64 = 120_000;
 
 /// The delay before the next try, after `tries` that came to nothing one after the other; None
@@ -183,36 +216,53 @@ pub fn retry_in(tries: u32) -> Option<i64> {
     seconds.get(i).map(|s| s * 1000)
 }
 
-/// What a stopped session needs now.
-pub fn next(e: &Entry, l: &Look) -> Step {
+/// Why a stop found in a conversation that opens is only shown: the person said no to its going on,
+/// it is another one's copy (`copy`), or it is more than a day old. None: it goes by itself.
+pub fn why_only_shown(at_ms: i64, cancelled: bool, copy: bool, now: i64) -> Option<&'static str> {
+    if cancelled {
+        Some("cancelled")
+    } else if copy {
+        Some("copy")
+    } else {
+        (now - at_ms > DAY_MS).then_some("old")
+    }
+}
+
+/// What a stopped conversation needs now.
+pub fn next<'a>(e: &Entry, l: &'a Look) -> Step<'a> {
     use EntryState::*;
     let since = |t: i64| l.now - t;
+    match e.state {
+        Dismissed if since(e.updated_ms) >= KEPT_MS => return Step::Forget,
+        Resumed if since(e.updated_ms) >= SHOWN_MS => return Step::Forget,
+        Dismissed | Resumed => return Step::Stay,
+        _ => {}
+    }
     if !l.connected {
-        // A sleep, a reload, a service that just started: its mod comes back within seconds.
         return match e.gone_ms.map_or(0, since) {
-            t if t >= DAY_MS => Step::Forget,
-            t if t >= CLOSED_MS && !e.closed => Step::Leaves("closed"),
+            t if t >= CLOSED_MS => Step::Leaves("closed"),
             _ => Step::Stay,
         };
     }
-    if e.state == Resumed {
-        return match l.turn_end {
-            _ if e.proven && since(e.updated_ms) >= SHOWN_MS => Step::Forget,
-            _ if e.proven => Step::Stay,
-            // Not a limit (that would be another stop): the network, an overloaded API.
-            Some("error") => Step::Failed("api error"),
-            None if since(e.updated_ms) < PROVEN_MS => Step::Stay,
-            _ => Step::Proven,
+    if l.answered {
+        return Step::Proven;
+    }
+    if l.touched {
+        return Step::Leaves("the person went on");
+    }
+    if l.went_on || e.state == Sent {
+        return match l.error.as_deref() {
+            // No other try can cure it.
+            Some(why @ ("invalid_request" | "billing_error")) => Step::GivesUp(why),
+            Some(why) => Step::Failed(why),
+            // Claude Code tries a failing request again by itself, for minutes.
+            None if e.state != Sent => Step::WentOn,
+            None if l.went_on || l.busy || since(e.updated_ms) < l.confirm_ms => Step::Stay,
+            None => Step::Failed("not restarted"),
         };
     }
-    if l.went_on {
-        return Step::WentOn;
-    }
-    if l.elsewhere {
-        return Step::Leaves("another conversation");
-    }
     // Never on an account that is still out, but for the person's own « Send ».
-    if l.out && (e.state == Pending || e.state == Ready || (e.asked() && !e.go)) {
+    if l.out && (matches!(e.state, Pending | Ready) || (e.asked() && !e.go)) {
         return Step::Wait;
     }
     let again = |after: i64| {
@@ -222,48 +272,28 @@ pub fn next(e: &Entry, l: &Look) -> Step {
             Step::Stay
         }
     };
+    let by_itself = l.auto_send && e.shown.is_none();
     match e.state {
         Waiting if !l.out => {
             let soon = e.resets_at_ms.is_none_or(|t| t - e.blocked_at_ms < DAY_MS);
-            let own = l.same_account && soon && !e.menu && !e.by_hand;
+            let own = l.same_account && soon && !e.menu && !e.by_hand && !l.cancelled;
             let wait = if own { OWN_CONTINUE_WAIT_MS } else { 0 };
             Step::At(l.now + wait.max(l.spontaneous_ms))
         }
-        Pending if l.now < e.ready_at_ms => Step::Stay,
-        // An older mod does not tell a turn from a command: asked once it is idle.
-        Pending if l.older_mod && l.busy => Step::Stay,
-        Pending | Ready if l.auto_send || e.go => Step::Ask,
-        Pending => Step::Offer,
+        Pending if l.now < e.ready_at_ms || l.busy => Step::Stay,
+        Pending | Ready if e.go => Step::Ask,
+        // In doubt, the person decides.
+        Pending | Ready if by_itself && l.cancelled => Step::Offer(Some("cancelled")),
+        Pending | Ready if by_itself && l.unsure => Step::Offer(Some("unsure")),
+        Pending | Ready if by_itself => Step::Ask,
+        Pending => Step::Offer(None),
         Sending if e.request.is_none() => Step::Ask,
         Sending if e.held => again(HELD_AGAIN_MS),
         Sending if since(e.asked_ms) >= NO_ANSWER_MS => Step::Failed("no answer"),
         Sending => again(GIVE_AGAIN_MS),
         NeedsYou => again(HELD_AGAIN_MS),
-        Sent if since(e.updated_ms) < l.confirm_ms => Step::Stay,
-        // Without word of its turns, a second message could follow a first one that did go.
-        Sent if l.older_mod => Step::GivesUp("not restarted"),
-        Sent => Step::Failed("not restarted"),
-        Waiting | Ready | Failed | Resumed => Step::Stay,
+        _ => Step::Stay,
     }
-}
-
-/// The limit a conversation stopped on, from the end of its transcript: its last answer, when that
-/// is one. Rows as Claude Code 2.1.341 to 2.1.352 writes them; another shape says nothing.
-pub fn last_stop(transcript: &str) -> Option<LastTurn> {
-    let rows = transcript.lines().rev();
-    let rows = rows.filter_map(|l| serde_json::from_str::<Value>(l).ok());
-    // Claude Code adds an answer of its own when it opens the conversation again.
-    let own =
-        |r: &Value| r.pointer("/message/content/0/text") == Some(&json!("No response requested."));
-    let main = |r: &Value| r["type"] == "assistant" && r["isSidechain"] != true && !own(r);
-    let row = rows.into_iter().find(main)?;
-    let info = row.pointer("/apiErrorParams/rate_limit_info")?;
-    let at = chrono::DateTime::parse_from_rfc3339(row["timestamp"].as_str()?).ok()?;
-    let kind = info["rateLimitType"].as_str();
-    let kind = kind.filter(|k| matches!(*k, "five_hour" | "seven_day"));
-    let resets = info["resetsAt"].as_i64().map(|s| s * 1000);
-    (row["apiError"] == "usage_limit_reached")
-        .then(|| LastTurn::limit(kind.map(str::to_string), resets, at.timestamp_millis()))
 }
 
 // ---- kept on disk ---------------------------------------------------------------------------
@@ -279,11 +309,11 @@ pub fn load(paths: &Paths, now: i64) -> BTreeMap<String, Entry> {
     let all: Vec<Value> = serde_json::from_slice(&text).unwrap_or_default();
     all.into_iter()
         .filter_map(|e| serde_json::from_value::<Entry>(e).ok())
-        .filter(|e| !e.session.is_empty())
+        .filter(|e| !e.conversation.is_empty())
         .map(|mut e| {
-            // Its mod is not back yet.
+            // Its session is not back yet.
             e.gone_ms = Some(now);
-            (e.session.clone(), e)
+            (e.conversation.clone(), e)
         })
         .collect()
 }
@@ -301,6 +331,7 @@ mod tests {
 
     fn entry(state: EntryState) -> Entry {
         Entry {
+            conversation: "c1".into(),
             session: "s1".into(),
             blocked_at_ms: 1_000,
             state,
@@ -319,7 +350,7 @@ mod tests {
         }
     }
 
-    fn look(now: i64) -> Look<'static> {
+    fn look(now: i64) -> Look {
         Look {
             now,
             connected: true,
@@ -329,6 +360,8 @@ mod tests {
             ..Default::default()
         }
     }
+
+    const OPEN: [EntryState; 7] = [Waiting, Pending, Ready, Sending, Sent, NeedsYou, Failed];
 
     #[test]
     fn waits_for_an_account_then_goes() {
@@ -355,7 +388,7 @@ mod tests {
         };
         let own = Step::At(20_000 + OWN_CONTINUE_WAIT_MS);
         assert_eq!(next(&entry(Waiting), &same), own);
-        // …unless its menu ran, or the reset was more than a day away.
+        // …unless its menu ran, the reset was more than a day away, or the person cancelled it.
         let menu = Entry {
             menu: true,
             ..entry(Waiting)
@@ -366,6 +399,11 @@ mod tests {
             ..entry(Waiting)
         };
         assert_eq!(next(&weekly, &same), Step::At(30_000));
+        let cancelled = Look {
+            cancelled: true,
+            ..same
+        };
+        assert_eq!(next(&entry(Waiting), &cancelled), Step::At(30_000));
     }
 
     #[test]
@@ -377,7 +415,7 @@ mod tests {
             auto_send: false,
             ..look(10_000)
         };
-        assert_eq!(next(&e, &by_hand), Step::Offer);
+        assert_eq!(next(&e, &by_hand), Step::Offer(None));
         assert_eq!(next(&entry(Ready), &by_hand), Step::Stay);
         // « Resume without asking » turned on while it waits for the click.
         assert_eq!(next(&entry(Ready), &look(10_000)), Step::Ask);
@@ -388,11 +426,45 @@ mod tests {
         };
         assert_eq!(next(&go, &by_hand), Step::Ask);
         let old = Look {
-            older_mod: true,
             busy: true,
             ..look(10_000)
         };
         assert_eq!(next(&e, &old), Step::Stay);
+    }
+
+    #[test]
+    fn in_doubt_the_person_decides() {
+        let doubt = |cancelled, unsure| Look {
+            cancelled,
+            unsure,
+            ..look(10_000)
+        };
+        for (l, why) in [
+            (doubt(true, false), "cancelled"),
+            (doubt(false, true), "unsure"),
+        ] {
+            assert_eq!(next(&entry(Pending), &l), Step::Offer(Some(why)));
+            // It is sent when they say so.
+            let go = Entry {
+                go: true,
+                ..entry(Pending)
+            };
+            assert_eq!(next(&go, &l), Step::Ask);
+        }
+        let shown = |state| Entry {
+            shown: Some("old".into()),
+            ..entry(state)
+        };
+        assert_eq!(next(&shown(Pending), &look(10_000)), Step::Offer(None));
+        assert_eq!(next(&shown(Ready), &look(10_000)), Step::Stay);
+        // Opened again: less than a day after the limit, by itself; later, a copy, or after they
+        // said no, never.
+        let now = 10 * DAY_MS;
+        assert_eq!(why_only_shown(now - DAY_MS, false, false, now), None);
+        let old = why_only_shown(now - DAY_MS - 1, false, false, now);
+        assert_eq!(old, Some("old"));
+        assert_eq!(why_only_shown(now, false, true, now), Some("copy"));
+        assert_eq!(why_only_shown(now, true, false, now), Some("cancelled"));
     }
 
     #[test]
@@ -415,64 +487,77 @@ mod tests {
     }
 
     #[test]
+    fn only_claudes_answer_or_the_persons_hand_ends_a_stop() {
+        for state in OPEN {
+            let e = asked(state.clone());
+            let l = |f: &dyn Fn(&mut Look)| {
+                let mut l = look(12_000);
+                f(&mut l);
+                l
+            };
+            assert_eq!(next(&e, &l(&|l| l.answered = true)), Step::Proven);
+            let hand = Step::Leaves("the person went on");
+            assert_eq!(next(&e, &l(&|l| l.touched = true)), hand);
+            // A turn runs: nothing is certain, for as long as it lasts.
+            let runs = if state == Sent {
+                Step::Stay
+            } else {
+                Step::WentOn
+            };
+            assert_eq!(next(&e, &l(&|l| l.went_on = true)), runs);
+            let days = Look {
+                went_on: true,
+                ..look(DAY_MS)
+            };
+            assert_eq!(next(&e, &days), runs);
+            // The API failed it: another try, unless none can help.
+            let failed = |name: &str| Look {
+                went_on: true,
+                error: Some(name.into()),
+                ..look(12_000)
+            };
+            let l = failed("server_error");
+            assert_eq!(next(&e, &l), Step::Failed("server_error"));
+            for name in ["invalid_request", "billing_error"] {
+                assert_eq!(next(&e, &failed(name)), Step::GivesUp(name));
+            }
+        }
+        assert_eq!(next(&entry(Resumed), &look(69_000)), Step::Stay);
+        assert_eq!(next(&entry(Resumed), &look(70_000)), Step::Forget);
+    }
+
+    #[test]
     fn a_message_with_no_turn_is_asked_for_again() {
         let e = asked(Sent);
         assert_eq!(next(&e, &look(29_000)), Step::Stay);
         assert_eq!(next(&e, &look(30_000)), Step::Failed("not restarted"));
-        // An older mod does not say that a turn started: never a second message then.
+        // An older mod does not say that a turn runs: its session is busy.
         let old = Look {
-            older_mod: true,
+            busy: true,
             ..look(30_000)
         };
-        assert_eq!(next(&e, &old), Step::GivesUp("not restarted"));
+        assert_eq!(next(&e, &old), Step::Stay);
     }
 
     #[test]
-    fn an_answer_ends_a_stop_a_turn_that_fails_does_not() {
-        for state in [Waiting, Pending, Ready, Sending, Sent, NeedsYou, Failed] {
-            let turn = Look {
-                went_on: true,
-                ..look(12_000)
-            };
-            assert_eq!(next(&asked(state.clone()), &turn), Step::WentOn);
-            let elsewhere = Look {
-                elsewhere: true,
-                ..look(12_000)
-            };
-            let gone = Step::Leaves("another conversation");
-            assert_eq!(next(&asked(state), &elsewhere), gone);
-        }
-        let mut e = entry(Resumed);
-        let ends = |now, turn_end| Look {
-            turn_end,
-            ..look(now)
-        };
-        assert_eq!(next(&e, &ends(11_000, None)), Step::Stay);
-        assert_eq!(next(&e, &ends(11_000, Some("answer"))), Step::Proven);
-        assert_eq!(next(&e, &ends(11_000, Some("aborted"))), Step::Proven);
-        let failed = Step::Failed("api error");
-        assert_eq!(next(&e, &ends(11_000, Some("error"))), failed);
-        assert_eq!(next(&e, &ends(25_000, None)), Step::Proven);
-        e.proven = true;
-        assert_eq!(next(&e, &ends(69_000, Some("error"))), Step::Stay);
-        assert_eq!(next(&e, &ends(70_000, None)), Step::Forget);
-    }
-
-    #[test]
-    fn a_silent_mod_loses_nothing_for_a_day() {
-        let e = Entry {
-            gone_ms: Some(0),
-            ..asked(Sending)
-        };
+    fn a_conversation_no_session_shows_is_closed_after_two_minutes() {
         let silent = |now| Look {
             connected: false,
             ..look(now)
         };
-        assert_eq!(next(&e, &silent(119_000)), Step::Stay);
-        assert_eq!(next(&e, &silent(120_000)), Step::Leaves("closed"));
-        let closed = Entry { closed: true, ..e };
-        assert_eq!(next(&closed, &silent(DAY_MS - 1)), Step::Stay);
-        assert_eq!(next(&closed, &silent(DAY_MS)), Step::Forget);
+        for state in OPEN {
+            let e = Entry {
+                gone_ms: Some(0),
+                ..asked(state)
+            };
+            assert_eq!(next(&e, &silent(119_000)), Step::Stay);
+            assert_eq!(next(&e, &silent(120_000)), Step::Leaves("closed"));
+        }
+        // What the person dismissed is kept for as long as its transcript.
+        let e = entry(Dismissed);
+        assert_eq!(next(&e, &silent(39 * DAY_MS)), Step::Stay);
+        assert_eq!(next(&e, &look(39 * DAY_MS)), Step::Stay);
+        assert_eq!(next(&e, &silent(41 * DAY_MS)), Step::Forget);
     }
 
     #[test]
@@ -483,29 +568,19 @@ mod tests {
         assert_eq!(all[6], None);
     }
 
-    /// Rows Claude Code 2.1.352 wrote in a sandbox, with fake data: a five-hour limit, a server
-    /// error, a model's weekly limit, a weekly limit, a passing refusal, an answer.
     #[test]
-    fn a_transcript_says_what_stopped_a_conversation() {
-        let rows = include_str!("../tests/fixtures/transcript-stops.jsonl");
-        let rows: Vec<&str> = rows.lines().collect();
-        let stop = |n: usize| last_stop(&rows[..n].join("\n"));
-        let five = stop(1).unwrap();
-        assert_eq!(five.limit_kind.as_deref(), Some("five_hour"));
-        assert_eq!(five.resets_at_ms, Some(1_797_947_694_000));
-        assert_eq!(five.ended_at_ms, Some(1_797_940_495_124));
-        assert_eq!(stop(2), None);
-        // A model's week is no window of the session: the service reads the account for it.
-        assert_eq!(stop(3).unwrap().limit_kind, None);
-        assert_eq!(stop(4).unwrap().limit_kind.as_deref(), Some("seven_day"));
-        assert_eq!(stop(5), None);
-        assert_eq!(stop(6), None);
-        // The rows Claude Code adds after it, and a subagent's.
-        let opened = r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"No response requested."}]}}"#;
-        let agent = r#"{"type":"assistant","isSidechain":true,"message":{"model":"claude-opus-5-5","content":[]}}"#;
-        let more = [rows[3], opened, agent, "{\"type\":\"user\"}", "cut sh"];
-        assert!(last_stop(&more.join("\n")).is_some());
-        assert_eq!(last_stop(""), None);
+    fn a_stop_is_known_by_its_row_else_by_its_time() {
+        let row = |id: &str, at_ms| Stop {
+            id: id.into(),
+            at_ms,
+            ..Default::default()
+        };
+        let mut e = entry(Waiting);
+        assert!(e.is(&row("a", 3_000)));
+        assert!(!e.is(&row("a", 90_000)));
+        e.stop_id = Some("a".into());
+        assert!(e.is(&row("a", 90_000)));
+        assert!(!e.is(&row("b", 1_000)));
     }
 
     #[test]
@@ -516,20 +591,29 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         assert!(load(&p, 5).is_empty());
         let mut list = BTreeMap::new();
-        for (id, state) in [("a", Waiting), ("b", Resumed)] {
+        for (id, state) in [
+            ("a", Waiting),
+            ("b", Resumed),
+            ("c", Dismissed),
+            ("d", Sent),
+        ] {
             let e = Entry {
-                session: id.into(),
+                conversation: id.into(),
                 ..asked(state)
             };
             list.insert(id.to_string(), e);
         }
         crate::store::atomic_write(&file(&p), &to_disk(&list)).unwrap();
         let back = load(&p, 5);
-        assert_eq!(back.keys().collect::<Vec<_>>(), ["a"]);
+        assert_eq!(back.keys().collect::<Vec<_>>(), ["a", "c", "d"]);
         assert_eq!(back["a"].gone_ms, Some(5));
         assert_eq!(back["a"].state, Waiting);
         // What cannot be read is left out, and does not stop the service.
-        for broken in ["", "{", "[{\"session\": 1}, 3, {\"session\": \"c\"}]"] {
+        for broken in [
+            "",
+            "{",
+            "[{\"conversation\": 1}, 3, {\"conversation\": \"c\"}]",
+        ] {
             std::fs::write(file(&p), broken).unwrap();
             assert!(load(&p, 5).len() <= 1);
         }

@@ -25,7 +25,7 @@ use crate::paths::Paths;
 use crate::vault::{self, Where};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -128,7 +128,10 @@ pub struct Daemon {
     /// The sessions the Claude Code mod registered, as of the last `mod_tick`.
     sessions: BTreeMap<String, Session>,
     seen: HashMap<String, String>,
+    /// The stop of each session handled last (`take_stop`), and the sessions of older mods whose
+    /// transcript was read as they came.
     handled_limits: HashMap<String, i64>,
+    looked_at: HashSet<String>,
     /// Last known plan tier per account.
     tiers: HashMap<String, String>,
     /// Model each conversation last answered with (from its transcript): (file mtime, model id).
@@ -155,7 +158,11 @@ pub struct Daemon {
     /// When the mod was last looked at (`mods.rs`), and with which `claude`.
     mod_looked: Option<(i64, Option<(PathBuf, SystemTime)>)>,
     claude_checked: Option<Instant>,
-    /// The version each open session was last asked to load, and when.
+    /// « Resume without asking » was turned on, and the person does not know yet.
+    say_auto_send: bool,
+    #[cfg(test)]
+    told: std::cell::RefCell<Vec<(String, String)>>,
+    /// The mod's code each open session was last asked to load, and when.
     mod_asked: HashMap<String, (String, i64)>,
     /// Artifacts to publish again after a switch, one run at a time.
     art: Arc<Mutex<ArtQueue>>,
@@ -199,7 +206,7 @@ impl Daemon {
             crate::resume::load(&paths, now_ms())
         };
         let last_switch = last_switch(&paths);
-        let mut d = Daemon {
+        Daemon {
             settings_mtime: std::fs::metadata(paths.settings_file())
                 .and_then(|m| m.modified())
                 .ok(),
@@ -220,6 +227,7 @@ impl Daemon {
             sessions: BTreeMap::new(),
             seen: HashMap::new(),
             handled_limits: HashMap::new(),
+            looked_at: HashSet::new(),
             tiers: HashMap::new(),
             models: HashMap::new(),
             anticipation_idle_logged: None,
@@ -237,6 +245,9 @@ impl Daemon {
             mods: Default::default(),
             mod_looked: None,
             claude_checked: None,
+            say_auto_send: false,
+            #[cfg(test)]
+            told: Default::default(),
             mod_asked: HashMap::new(),
             update_tried_ms: 0,
             update_auto_ms: 0,
@@ -255,16 +266,7 @@ impl Daemon {
                 current: env!("CARGO_PKG_VERSION").into(),
                 ..Default::default()
             })),
-        };
-        // The accounts these sessions stopped on are still out: the marks went with the last run.
-        let now = now_ms();
-        for e in d.resume.values().cloned().collect::<Vec<_>>() {
-            let until = e.resets_at_ms.filter(|t| *t > now);
-            if let (Some(account), Some(kind), Some(t)) = (e.account, e.limit_kind, until) {
-                d.mark_exhausted(&account, vec![kind], t);
-            }
         }
-        d
     }
 
     fn lang(&self) -> String {
@@ -281,7 +283,8 @@ impl Daemon {
     fn session_event(&mut self, kind: &str, session: &str, mut data: Value) {
         data["session"] = json!(session);
         log(&self.paths, kind, data.clone());
-        let listed = self.resume.get(session).map(|e| e.title.clone());
+        let mut listed = self.resume.values().filter(|e| e.session == session);
+        let listed = listed.next().map(|e| e.title.clone());
         let title = listed.or_else(|| self.sessions.get(session).map(|s| s.title.clone()));
         if let Some(t) = title {
             data["title"] = json!(t);
@@ -299,6 +302,8 @@ impl Daemon {
     }
 
     fn notify(&self, title: &str, body: &str, open_app: bool) {
+        #[cfg(test)]
+        self.told.borrow_mut().push((title.into(), body.into()));
         if !self.settings.notify {
             return;
         }
@@ -448,7 +453,7 @@ impl Daemon {
 
     /// « Resume without asking » is on unless the person turned it off. A settings file written by
     /// a version up to 0.18.1 holds every setting, this one off with nobody having chosen it: it
-    /// is turned on once, and said.
+    /// is turned on once, and said once the mod is there to do it (`mod_is_there`).
     fn resume_by_default(&mut self) {
         if self.observe_only || self.settings.auto_send || self.settings.auto_send_chosen {
             return;
@@ -456,9 +461,7 @@ impl Daemon {
         self.settings.auto_send = true;
         if self.settings.save(&self.paths.settings_file()).is_ok() {
             self.event("settings.auto_send", json!({"auto_send": true}));
-            let lang = self.lang();
-            let title = tr(&lang, "auto_send_title");
-            self.notify(&title, &tr(&lang, "auto_send_body"), true);
+            self.say_auto_send = true;
         }
     }
 
