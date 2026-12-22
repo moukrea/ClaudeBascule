@@ -1,6 +1,10 @@
 //! Everything that differs between Linux, macOS and Windows: local IPC, notifications, starting
-//! the mini-app, the macOS keychain, finding `claude` and `bascule`, detached processes.
+//! the mini-app, finding `claude` and `bascule`, detached processes (the macOS keychain
+//! is in `keychain.rs`).
 
+pub use crate::keychain::{
+    keychain_account, keychain_delete, keychain_read, keychain_service, keychain_write,
+};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -439,83 +443,6 @@ pub fn open_url(url: &str) -> Result<()> {
         .context("open the browser")
 }
 
-// ---- macOS keychain (where Claude Code keeps its credentials on a Mac) ----
-
-/// Claude Code's keychain service for a config dir: `Claude Code-credentials`, plus
-/// `-<first 8 hex of sha256(dir)>` when `CLAUDE_CONFIG_DIR` is set (read in its bundle).
-pub fn keychain_service(config_dir: Option<&Path>) -> String {
-    use sha2::{Digest, Sha256};
-    match config_dir {
-        None => "Claude Code-credentials".into(),
-        Some(d) => {
-            let h = Sha256::digest(d.to_string_lossy().as_bytes());
-            let hex: String = h.iter().take(4).map(|b| format!("{b:02x}")).collect();
-            format!("Claude Code-credentials-{hex}")
-        }
-    }
-}
-
-pub fn keychain_account() -> String {
-    std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| "claude".into())
-}
-
-/// The keychain item's text, None when there is none.
-pub fn keychain_read(service: &str, account: &str) -> Result<Option<String>> {
-    let out = Command::new("security")
-        .args(["find-generic-password", "-a", account, "-s", service, "-w"])
-        .output()
-        .context("run security")?;
-    if out.status.code() == Some(44) {
-        return Ok(None);
-    }
-    if !out.status.success() {
-        bail!("security find-generic-password failed ({})", out.status);
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    Ok(Some(from_hex(text.trim_end_matches('\n'))))
-}
-
-/// An item that holds a character outside plain ASCII is printed in hexadecimal by `security`.
-fn from_hex(text: &str) -> String {
-    let bytes: Option<Vec<u8>> = (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
-        .collect();
-    match bytes.map(String::from_utf8) {
-        Some(Ok(t)) if t.starts_with('{') => t,
-        _ => text.to_string(),
-    }
-}
-
-pub fn keychain_write(service: &str, account: &str, text: &str) -> Result<()> {
-    let hex: String = text.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
-    let st = Command::new("security")
-        .args([
-            "add-generic-password",
-            "-U",
-            "-a",
-            account,
-            "-s",
-            service,
-            "-X",
-            &hex,
-        ])
-        .status()
-        .context("run security")?;
-    if !st.success() {
-        bail!("security add-generic-password failed ({st})");
-    }
-    Ok(())
-}
-
-pub fn keychain_delete(service: &str, account: &str) {
-    let _ = Command::new("security")
-        .args(["delete-generic-password", "-a", account, "-s", service])
-        .output();
-}
-
 /// A JSON line with the endpoint's key added (Windows).
 pub fn keyed(mut v: Value, key: &Option<String>) -> Value {
     if let Some(k) = key {
@@ -906,13 +833,5 @@ mod tests {
             xdg_download_dir("XDG_DOWNLOAD_DIR=\"/data/dl\"", home),
             Some(PathBuf::from("/data/dl"))
         );
-    }
-
-    #[test]
-    fn an_item_printed_in_hexadecimal_is_read_as_the_text_it_is() {
-        assert_eq!(from_hex("7b22c3a9223a317d"), "{\"é\":1}");
-        for text in ["{}", "{\"a\":1}", "", "abc", "7b2", "+1", "deadbeef"] {
-            assert_eq!(from_hex(text), text);
-        }
     }
 }

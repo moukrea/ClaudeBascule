@@ -12,6 +12,7 @@ pub mod control;
 pub mod daemon;
 pub mod engine;
 pub mod flatpak;
+mod keychain;
 pub mod login;
 pub mod net;
 pub mod observe;
