@@ -29,7 +29,8 @@ jobs:
 
   ui:
     name: UI scripts
-    runs-on: ubuntu-latest
+    # One that Playwright has a browser for: ubuntu-latest moves on before it does.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Syntax and translations
