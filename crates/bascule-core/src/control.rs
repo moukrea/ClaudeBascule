@@ -428,14 +428,9 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 .and_then(Value::as_str)
                 .context("accounts.remove needs 'name'")?;
             let mut list = AccountList::load(&ctx.paths.accounts_file())?;
-            let account = list.by_name(name).cloned().context("unknown account")?;
-            if ctx
-                .paths
-                .main
-                .email()
-                .map(|e| e.eq_ignore_ascii_case(&account.email))
-                .unwrap_or(false)
-            {
+            list.by_name(name).context("unknown account")?;
+            // By its tokens: `.claude.json` may name another one.
+            if crate::vault::active_account(&ctx.paths, &list).is_some_and(|a| a.name == name) {
                 bail!("this account is the active one: switch to another account first");
             }
             // Its tokens on this machine go with it (Claude Code itself is not touched).

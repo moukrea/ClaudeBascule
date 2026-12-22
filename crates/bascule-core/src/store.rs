@@ -174,8 +174,20 @@ impl Slot {
         if refresh == "-" || there.as_deref() != Some(refresh) {
             return Ok(false);
         }
-        self.put_oauth(None)?;
+        // Without room for the file without it: one of ours holds nothing else, and goes whole. Two
+        // places with one token that serves once would be two programs that renew it.
+        self.put_oauth(None).or_else(|e| match self.keychain {
+            None if self.ours => self.remove_creds().map_err(|_| e),
+            _ => Err(e),
+        })?;
         Ok(true)
+    }
+
+    fn remove_creds(&self) -> Result<()> {
+        step(Step::Replace(&self.creds))?;
+        fs::remove_file(&self.creds)?;
+        self.settle();
+        Ok(())
     }
 
     fn is_empty(&self) -> Result<bool> {
@@ -228,10 +240,23 @@ impl Slot {
 
     /// `set_account`, waiting for Claude Code's lock at most `wait`.
     pub(crate) fn set_account_within(&self, account: Option<&Value>, wait: Duration) -> Result<()> {
+        self.set_account_if(account, wait, &|| Ok(true)).map(drop)
+    }
+
+    /// The same, only when `still` says so once the lock is taken. Returns whether it was written.
+    pub(crate) fn set_account_if(
+        &self,
+        account: Option<&Value>,
+        wait: Duration,
+        still: &dyn Fn() -> Result<bool>,
+    ) -> Result<bool> {
         if account.is_none() && !self.conf.exists() {
-            return Ok(());
+            return Ok(true);
         }
         let _held = Held::take(&[self.conf_lock()], wait)?;
+        if !still()? {
+            return Ok(false);
+        }
         step(Step::Read(&self.conf))?;
         let mut doc = match read_doc(&self.conf) {
             Err(e) if self.ours && unreadable(&e) => Doc::default(),
@@ -240,7 +265,8 @@ impl Slot {
             r => r?.unwrap_or_default(),
         };
         doc.set("oauthAccount", account)?;
-        Ready::file(&self.conf, &doc.text(true), 0o600)?.put()
+        Ready::file(&self.conf, &doc.text(true), 0o600)?.put()?;
+        Ok(true)
     }
 
     pub fn email(&self) -> Option<String> {
@@ -315,8 +341,8 @@ impl Slot {
     }
 }
 
-/// Remove what a write that was killed left in a folder: a temporary file (`Ready::file`), which may
-/// hold a sign-in. Not a recent one: another program may be writing it.
+/// Remove what a program that was killed left in a folder: a temporary file (`Ready::file`), which may
+/// hold a sign-in, or a lock on its way to its place. Not a recent one: another program may be at it.
 pub(crate) fn sweep(dir: &Path) {
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -326,7 +352,7 @@ pub(crate) fn sweep(dir: &Path) {
         let made = e.metadata().and_then(|m| m.modified()).ok();
         let age = made.and_then(|t| t.elapsed().ok());
         if age.is_some_and(|a| a > Duration::from_secs(120)) {
-            let _ = fs::remove_file(e.path());
+            let _ = fs::remove_file(e.path()).or_else(|_| fs::remove_dir(e.path()));
         }
     }
 }

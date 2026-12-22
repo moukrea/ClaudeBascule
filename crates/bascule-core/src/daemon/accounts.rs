@@ -1,13 +1,13 @@
 //! The accounts: their quota reads, the choice of the next one, the switch.
 
 use super::strings::{hhmm, tr};
-use super::{Daemon, EntryState, SwitchInfo};
+use super::{Cmd, Daemon, EntryState, SwitchInfo};
+use crate::claude_locks::{Busy, Guards};
 use crate::claude_mod::Session;
 use crate::engine::{self, Candidate, Exhausted};
 use crate::observe::{now_ms, AccountView};
 use crate::usage::{self, Usage};
 use crate::vault::{self, Where};
-use anyhow::Context;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -26,11 +26,15 @@ impl Daemon {
             return;
         };
         if let Some(e) = &st.error {
-            // A locked keychain, a disk error: what was known of it holds, until the next read.
+            // A locked keychain, a disk error: what was known of it holds, until the next read; but
+            // nothing goes to it meanwhile.
             self.event(
                 "error",
                 json!({"where": "states", "account": name, "error": e}),
             );
+            if let Some(v) = self.accounts.get_mut(name) {
+                v.state.error = Some(e.clone());
+            }
             self.read_at.insert(name.to_string(), Instant::now());
             return;
         }
@@ -182,7 +186,9 @@ impl Daemon {
                 let v = self.accounts.get(n);
                 Candidate {
                     name: n.clone(),
-                    available: v.map(|v| v.state.place == Where::Resting).unwrap_or(false),
+                    available: v.is_some_and(|v| {
+                        v.state.place == Where::Resting && v.state.error.is_none()
+                    }),
                     usage: v.and_then(|v| v.usage.clone()).map(|mut u| {
                         u.expire_resets(now_ms());
                         u
@@ -395,7 +401,13 @@ impl Daemon {
             now_ms(),
         );
         match pick {
-            Some(to) => self.do_switch(&to, reason, false).is_ok(),
+            Some(to) if self.do_switch(&to, reason, false).is_ok() => true,
+            Some(to) => {
+                // It turned out that this one cannot be read just now: another may do.
+                let error = |v: &AccountView| v.state.error.is_some();
+                self.accounts.get(&to).is_some_and(error)
+                    && self.switch_away(active, needed, ceiling, reason)
+            }
             None => {
                 if reason.starts_with("anticipate") {
                     return false;
@@ -452,11 +464,16 @@ impl Daemon {
         manual: bool,
     ) -> anyhow::Result<Value> {
         let from = self.active();
+        self.switch_error = None;
         // Before the sign-in changes: no session is held by "belongs to another account". Where that
-        // cannot be written (a link, an empty file), every open one would be: nothing is touched.
-        let approved = self.approve_moves(true).context(
-            "open sessions would stop on \"This session belongs to another account\": nothing was changed",
-        );
+        // cannot be written (a link), every open one would be: nothing is touched. A file that is empty
+        // or cut short is written whole again by the next session that saves anything: a moment later.
+        let approved = self.approve_moves(true).map_err(|e| {
+            if crate::store::unreadable(&e) {
+                return Busy(Guards::Config).into();
+            }
+            e.context("open sessions would stop on \"This session belongs to another account\": nothing was changed")
+        });
         let patience = self.switch_patience();
         match approved.and_then(|()| vault::switch_within(&self.paths, &self.list, to, patience)) {
             Ok(report) => {
@@ -530,10 +547,13 @@ impl Daemon {
                 Err(e)
             }
             Err(e) => {
+                let why = format!("{e:#}");
                 self.event(
                     "switch.failed",
-                    json!({"to": to, "reason": reason, "error": format!("{e:#}")}),
+                    json!({"to": to, "reason": reason, "error": why}),
                 );
+                self.switch_error = Some(why);
+                self.handle(Cmd::Restate);
                 Err(e)
             }
         }

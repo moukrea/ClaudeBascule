@@ -8,7 +8,7 @@
 //! what each place holds, and finishes the move or undoes it.
 
 use super::whose::{self, by_ids, mark, named_right, owner, usable, Mark};
-use crate::claude_locks::{free_left, Guards, Held};
+use crate::claude_locks::{busy, free_left, Guards, Held};
 use crate::config::{Account, AccountList};
 use crate::paths::Paths;
 use crate::store::{atomic_write, pause, sign_in_ended, sweep, unreadable, Ready, Slot, TokenInfo};
@@ -424,13 +424,12 @@ pub fn switch_within(
         desk.hold(&[&slot])?;
         desk.refile(name)?;
         // A new sign-in that landed in the vault entry and was not yet moved into Claude Code's
-        // place (a renewal, `place`) stays there: an ended block, or an older sign-in (it ends
-        // first), never replaces it.
+        // place (a renewal, `place`) stays there: an ended block, an older sign-in (it ends first),
+        // or the same one with a token that has served, never replaces it.
         let there = held(&slot)?.filter(usable);
-        let ends = |o: &Value| TokenInfo::of(o).refresh_expires_at.unwrap_or(0);
         let stays = there
             .as_ref()
-            .is_some_and(|k| !usable(out) || ends(k) > ends(out));
+            .is_some_and(|k| !usable(out) || Mark::of(k).outlives(&Mark::of(out)));
         if stays {
             checked_in = there.as_ref().map(|k| TokenInfo::of(k).refresh);
         } else {
@@ -469,18 +468,29 @@ pub fn switch_within(
         to: to.to_string(),
         checked_in,
         now_live: TokenInfo::of(&plan.incoming).refresh,
-        account_written: named.is_ok(),
+        account_written: matches!(named, Ok(true)),
         name_error: named.err().map(|e| format!("{e:#}")),
     })
 }
 
-/// Have `.claude.json` name the account whose tokens are in Claude Code's place.
-fn name(paths: &Paths, account: &Account, tokens: &Value, wait: Duration) -> Result<()> {
-    let object = Some(whose::account_object(paths, account, tokens));
-    if paths.main.account()? == object {
-        return Ok(());
+/// Have `.claude.json` name the account whose tokens are in Claude Code's place. Returns false, with
+/// nothing written, when somebody else signed in meanwhile.
+fn name(paths: &Paths, account: &Account, tokens: &Value, wait: Duration) -> Result<bool> {
+    let object = whose::account_object(paths, account, tokens);
+    if paths.main.account()?.as_ref() == Some(&object) {
+        return Ok(true);
     }
-    paths.main.set_account_within(object.as_ref(), wait)
+    write_name(paths, &object, tokens, wait)
+}
+
+/// Write this account object there if `tokens` are still in place, looked at under the lock a `/login`
+/// needs for its own name.
+fn write_name(paths: &Paths, object: &Value, tokens: &Value, wait: Duration) -> Result<bool> {
+    let theirs = Mark::of(tokens);
+    paths.main.set_account_if(Some(object), wait, &|| {
+        let there = held(&paths.main)?.as_ref().map(Mark::of);
+        Ok(there.is_some_and(|m| m.same_sign_in(&theirs) == Some(true)))
+    })
 }
 
 /// After a switch, sessions rewrite `.claude.json` often: put the account's name back if it was
@@ -496,8 +506,7 @@ pub fn recheck_account(paths: &Paths, list: &AccountList, to: &str) -> Result<bo
     if named_right(paths, target, &Mark::of(tokens)) {
         return Ok(false);
     }
-    name(paths, target, tokens, Duration::from_secs(3))?;
-    Ok(true)
+    name(paths, target, tokens, Duration::from_secs(3))
 }
 
 // ---- a new sign-in ----------------------------------------------------------------------------
@@ -594,8 +603,8 @@ pub fn place(
     drop(desk);
     // The entry keeps the account object of the active one too: who it is is known from it.
     let _ = entry.set_account_within(object.as_ref(), Duration::from_secs(3));
-    if active {
-        let _ = to.set_account_within(object.as_ref(), Duration::from_secs(3));
+    if let (true, Some(object)) = (active, &object) {
+        let _ = write_name(paths, object, &new, Duration::from_secs(3));
     }
     Ok(done(&incoming.refresh))
 }
@@ -631,6 +640,9 @@ pub struct Healed {
     /// `.claude.json` named another account than the one whose tokens are there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub renamed: Option<String>,
+    /// It still does, and why it could not be put right.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub misnamed: Option<String>,
 }
 
 impl Healed {
@@ -699,9 +711,9 @@ impl Desk<'_> {
 }
 
 /// Finish or undo a move that was cut short, remove second copies, put each sign-in back in its own
-/// account's place, and have `.claude.json` name the account whose tokens are there. Looks first,
-/// and takes Claude Code's locks only when there is something to do; a `Busy` error is tried again
-/// later.
+/// account's place, and have `.claude.json` name the account whose tokens are there (`misnamed` when it
+/// cannot). Looks first, and takes Claude Code's locks only when there is something to do; a `Busy`
+/// error is tried again later.
 pub fn heal(paths: &Paths, list: &AccountList) -> Result<Healed> {
     let mut healed = Healed::default();
     let main = held(&paths.main)?.as_ref().map(Mark::of);
@@ -727,21 +739,64 @@ pub fn heal(paths: &Paths, list: &AccountList) -> Result<Healed> {
         }
         let main = held(&paths.main)?.as_ref().map(Mark::of);
         if desk.book.moving.is_none() && !noted(paths, list, main.as_ref()) {
-            let whose = owner(paths, list, main.as_ref()).map(|a| a.name.clone());
+            let first = desk.book.last.is_none();
+            let older = main.as_ref().filter(|_| first);
+            let whose = older
+                .and_then(|m| put_by_an_older_version(paths, list, m))
+                .or_else(|| owner(paths, list, main.as_ref()))
+                .map(|a| a.name.clone());
             desk.settled(whose.as_deref(), main);
         }
     }
     if let Some(tokens) = held(&paths.main)? {
         let m = Mark::of(&tokens);
         if let Some(a) = owner(paths, list, Some(&m)) {
-            if !named_right(paths, a, &m) {
-                name(paths, a, &tokens, Duration::from_secs(2))?;
-                healed.renamed = Some(a.name.clone());
-            }
             remember(paths, a, &tokens);
+            if !named_right(paths, a, &m) {
+                match name(paths, a, &tokens, Duration::from_secs(2)) {
+                    Ok(true) => healed.renamed = Some(a.name.clone()),
+                    Ok(false) => {}
+                    Err(e) if busy(&e) => return Err(e),
+                    Err(e) => healed.misnamed = Some(format!("{e:#}")),
+                }
+            }
         }
     }
     Ok(healed)
+}
+
+/// A sign-in lasts 30 days, whatever the refreshes.
+const SIGN_IN_MS: i64 = 30 * 86_400_000;
+
+/// Whose the sign-in in Claude Code's place is, at the first look of a version that notes it, when its
+/// tokens do not say (made before December 2026): the older version only had `.claude.json`, where a
+/// session may have put an older name back since, or where a switch cut halfway left the former one.
+/// Its journal tells which account it put there last. None when that says nothing.
+fn put_by_an_older_version<'a>(
+    paths: &Paths,
+    list: &'a AccountList,
+    m: &Mark,
+) -> Option<&'a Account> {
+    if m.who.is_some() || !m.live() {
+        return None;
+    }
+    let (to, at) = crate::observe::last_switch(paths)?;
+    let to = list.by_name(&to)?;
+    let made = |m: &Mark| m.ends.map(|e| e - SIGN_IN_MS);
+    let kept = |a: &Account| {
+        let there = held(&paths.account_slot(&a.name)).ok().flatten();
+        there.filter(usable).as_ref().map(Mark::of)
+    };
+    // The one it put there is back in its own entry: a later switch began, which its journal does not
+    // have. The sign-in it brought left the entry of an account that has none now.
+    let back = kept(to)
+        .is_some_and(|k| k.same_sign_in(m) != Some(true) && made(&k).is_some_and(|made| made < at));
+    if back {
+        let mut without = list.accounts.iter().filter(|a| kept(a).is_none());
+        return without.next().filter(|_| without.next().is_none());
+    }
+    // Made before that switch: it is the one it brought. A later one is a `/login`'s.
+    made(m).is_some_and(|made| made < at).then_some(to)
 }
 
 /// Whether what Claude Bascule noted last says whose sign-in is in Claude Code's place.
@@ -763,10 +818,12 @@ pub fn clean(paths: &Paths) -> bool {
         .flatten()
         .flatten()
     {
-        if let Some(name) = e.file_name().to_str().filter(|n| !n.ends_with(".lock")) {
+        let other = |n: &&str| !n.ends_with(".lock") && !n.contains(".bascule.");
+        if let Some(name) = e.file_name().to_str().filter(other) {
             slots.push(paths.account_slot(name));
         }
     }
+    sweep(&paths.vault);
     sweep(&paths.state);
     sweep(&paths.config_dir);
     let mut done = true;
@@ -784,15 +841,18 @@ pub fn clean(paths: &Paths) -> bool {
 }
 
 /// The vault entry of the active account keeps its account object: who it is is known from it,
-/// whatever `.claude.json` says later.
+/// whatever `.claude.json` says later, and whoever signs in there next.
 fn remember(paths: &Paths, a: &Account, tokens: &Value) {
-    let (Some(theirs), slot) = (whose::Who::of(tokens), paths.account_slot(&a.name)) else {
-        return;
+    let slot = paths.account_slot(&a.name);
+    let object = whose::account_object(paths, a, tokens);
+    let known = whose::known(paths, a);
+    let done = match whose::Who::of(tokens) {
+        Some(theirs) => known.is_some_and(|k| k.is(&theirs)),
+        // An older sign-in does not say who it is for: the object Claude Code has for its address does.
+        None => known.is_some() || whose::Who::of(&object).is_none(),
     };
     // A sign-in that waits there came with its own.
-    let known = whose::known(paths, a).is_some_and(|k| k.is(&theirs));
-    if !known && held(&slot).is_ok_and(|o| o.is_none()) {
-        let object = whose::account_object(paths, a, tokens);
+    if !done && held(&slot).is_ok_and(|o| o.is_none()) {
         let _ = slot.set_account_within(Some(&object), Duration::from_secs(1));
     }
 }

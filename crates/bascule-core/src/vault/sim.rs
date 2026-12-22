@@ -89,7 +89,8 @@ fn time_of(lock: &Path) -> Option<SystemTime> {
 }
 
 /// Claude Code's lock library: make the folder, or take over one untouched for `stale` seconds.
-fn take(lock: &Path, stale: u64) -> Option<(PathBuf, SystemTime)> {
+/// `first`: of this process.
+fn take(lock: &Path, stale: u64, first: bool) -> Option<(PathBuf, SystemTime)> {
     if std::fs::create_dir(lock).is_err() {
         let age = SystemTime::now().duration_since(time_of(lock)?).ok()?;
         if age < Duration::from_secs(stale) {
@@ -98,15 +99,17 @@ fn take(lock: &Path, stale: u64) -> Option<(PathBuf, SystemTime)> {
         let _ = std::fs::remove_dir(lock);
         std::fs::create_dir(lock).ok()?;
     }
-    // It gives the folder a time in whole milliseconds, at once.
-    let ms = |t: SystemTime| {
-        t.duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_millis()
-    };
-    let now = Duration::from_millis(ms(SystemTime::now()) as u64);
-    set_time(lock, SystemTime::UNIX_EPOCH + now);
+    // It gives the first one a time in whole milliseconds; the others keep the disk's until it touches
+    // them.
+    if first {
+        set_time(lock, whole_now());
+    }
     Some((lock.to_path_buf(), time_of(lock)?))
+}
+
+fn whole_now() -> SystemTime {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    SystemTime::UNIX_EPOCH + Duration::from_millis(now.unwrap().as_millis() as u64)
 }
 
 // ---- the other programs ----------------------------------------------------------------------
@@ -132,6 +135,8 @@ struct Program {
     away: u32,
     tries: u32,
     held: Vec<(PathBuf, SystemTime)>,
+    /// Whether it took a lock already.
+    locked: bool,
     /// What it read: the file, the access token it had, the refresh token it sent, the answer.
     file: Value,
     access: Value,
@@ -157,6 +162,7 @@ struct Model {
     last: BTreeMap<&'static str, usize>,
     serial: i64,
     /// Whether the first sign-ins are of the time when Claude Code wrote the ids in the token blocks.
+    /// Those made here have them.
     ids: bool,
     programs: Vec<Program>,
     saved: Vec<String>,
@@ -266,6 +272,7 @@ impl Model {
             away: 0,
             tries: 0,
             held: vec![],
+            locked: false,
             file: Value::Null,
             access,
             sent: String::new(),
@@ -312,6 +319,15 @@ impl Model {
         }
     }
 
+    fn touch_held(&mut self) {
+        for (lock, time) in self.programs.iter_mut().flat_map(|p| &mut p.held) {
+            if time_of(lock) == Some(*time) {
+                set_time(lock, whole_now());
+                *time = time_of(lock).unwrap();
+            }
+        }
+    }
+
     fn give_back(&mut self, (lock, time): &(PathBuf, SystemTime)) {
         if time_of(lock) != Some(*time) || std::fs::remove_dir(lock).is_err() {
             self.wrong(format!("a lock held by Claude Code was taken: {lock:?}"));
@@ -320,7 +336,8 @@ impl Model {
 
     /// Take a lock or try again at the next turn; false: given up.
     fn lock(&mut self, p: &mut Program, lock: PathBuf, stale: u64, tries: u32) -> bool {
-        if let Some(lock) = take(&lock, stale) {
+        if let Some(lock) = take(&lock, stale, !p.locked) {
+            p.locked = true;
             p.held.push(lock);
             p.tries = 0;
             return true;
@@ -339,7 +356,7 @@ impl Model {
             2 => {
                 let mut old = dir.as_os_str().to_os_string();
                 old.push(".lock");
-                let Some(old) = take(Path::new(&old), 60) else {
+                let Some(old) = take(Path::new(&old), 60, false) else {
                     let first = p.held.pop().unwrap();
                     self.give_back(&first);
                     p.step = 0;
@@ -707,8 +724,9 @@ fn doing<T>(
     r
 }
 
-/// The service starts: what was cut short is finished or undone, in as many tries as it takes.
-fn start_again(m: &Shared) {
+/// The service starts: what was cut short is finished or undone, in as many tries as it takes. Killed
+/// again while it does, and with a full disk, at times; `calmly`: not this time.
+fn start_again(m: &Shared, calmly: bool) {
     let mut tries = 0;
     // As long as Claude Code holds something: a session can be out of the processor for minutes.
     for i in 0..500 {
@@ -717,13 +735,13 @@ fn start_again(m: &Shared) {
         }
         {
             let mut m = m.borrow_mut();
-            // Killed again while it repairs, at times; or the disk still full.
             let k = 1 + m.rng.below(60);
-            m.kill_at = (i < 2 && m.rng.chance(30)).then_some(k);
+            m.kill_at = (!calmly && i < 2 && m.rng.chance(30)).then_some(k);
             let f = 1 + m.rng.below(40);
-            m.full_from = (i < 3 && m.rng.chance(15)).then_some(f);
+            m.full_from = (!calmly && i < 3 && m.rng.chance(15)).then_some(f);
             if i > 0 {
-                // Seconds later.
+                // Seconds later: Claude Code touches the locks it holds.
+                m.touch_held();
                 for (_, s) in m.slots() {
                     let locks = s.renewal_locks().into_iter();
                     for (dir, _) in locks.chain([s.creds_lock(), s.conf_lock()]) {
@@ -780,8 +798,10 @@ fn everybody_ends(m: &Shared) {
 
 fn one(seed: u64, root: &Path) -> (Count, Vec<String>, Vec<String>) {
     let shared = world(seed, root);
-    // An update from a version that kept no note of its own: the service starts first.
-    start_again(&shared);
+    // An update from a version that kept no note of its own: the service starts first, and looks again
+    // a minute later.
+    start_again(&shared, false);
+    start_again(&shared, true);
     let ops = 2 + shared.borrow_mut().rng.below(5);
     for _ in 0..ops {
         // The others: some begin now.
@@ -872,7 +892,7 @@ fn one(seed: u64, root: &Path) -> (Count, Vec<String>, Vec<String>) {
                     match r {
                         None => {
                             killed = true;
-                            start_again(&shared);
+                            start_again(&shared, false);
                         }
                         Some(Ok(_)) => {
                             shared.borrow_mut().count.placed += 1;
@@ -894,15 +914,16 @@ fn one(seed: u64, root: &Path) -> (Count, Vec<String>, Vec<String>) {
             _ => doing(&shared, "heal", heal).is_none(),
         };
         if killed {
-            start_again(&shared);
+            start_again(&shared, false);
         }
         let mut m = shared.borrow_mut();
         m.kill_at = None;
         m.full_from = None;
     }
-    // Everybody finishes; the service looks once a minute.
+    // Everybody finishes; the service looks once a minute, and there is room again.
     everybody_ends(&shared);
-    start_again(&shared);
+    start_again(&shared, false);
+    start_again(&shared, true);
     everybody_ends(&shared);
     shared.borrow_mut().check("at the end");
     // And each account can still be used, one after the other.
@@ -990,12 +1011,15 @@ fn no_order_of_things_loses_or_mixes_up_a_sign_in() {
     println!("{} orders: {sum:?}", all.len());
     let bad: Vec<&(Count, Vec<String>, Vec<String>)> =
         all.iter().filter(|(_, b, _)| !b.is_empty()).collect();
-    if let Some((_, broken, story)) = bad.iter().min_by_key(|(_, _, s)| s.len()) {
+    if let Some((_, _, story)) = bad.iter().min_by_key(|(_, _, s)| s.len()) {
+        let each = bad
+            .iter()
+            .map(|(_, b, s)| format!("{}: {}", s[0], b.join("; ")));
         panic!(
-            "{} orders of {} went wrong; the shortest:\n{}\n\n{}",
+            "{} orders of {} went wrong:\n{}\n\nthe shortest:\n{}",
             bad.len(),
             all.len(),
-            broken.join("\n"),
+            each.collect::<Vec<_>>().join("\n"),
             story.join("\n")
         );
     }

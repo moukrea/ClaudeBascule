@@ -11,9 +11,9 @@ pub(super) struct HeldSwitch {
     to: String,
     reason: String,
     manual: bool,
-    /// What the user chose for it, and whoever waits for its end.
+    /// What the user chose for it, and all who wait for its end.
     pub(super) follow: Option<(bool, bool)>,
-    pub(super) reply: Option<Reply>,
+    pub(super) replies: Vec<Reply>,
     /// The account in use when it was asked for.
     from: Option<String>,
     since: Instant,
@@ -50,7 +50,7 @@ impl Daemon {
             reason: reason.to_string(),
             manual,
             follow: None,
-            reply: None,
+            replies: vec![],
             from: self.active(),
             since: Instant::now(),
         });
@@ -61,10 +61,10 @@ impl Daemon {
         self.held_switch.as_ref().map(|h| h.to.as_str())
     }
 
-    /// It is over, one way or the other: whoever asked for it hears it.
+    /// It is over, one way or the other: all who asked for it hear it.
     pub(super) fn end_held_switch(&mut self, answer: Result<Value, String>) {
-        if let Some(reply) = self.held_switch.take().and_then(|h| h.reply) {
-            let _ = reply.send(answer);
+        for reply in self.held_switch.take().map_or(vec![], |h| h.replies) {
+            let _ = reply.send(answer.clone());
         }
     }
 
@@ -112,26 +112,31 @@ impl Daemon {
         }
         self.misnamed_at = None;
         self.custody_clean = self.custody_clean || vault::clean(&self.paths);
-        let mut healed = match vault::heal(&self.paths, &self.list) {
-            Ok(healed) => healed,
-            Err(e) => {
-                // Held by Claude Code: in a moment. Else what is in the way is said once.
-                let busy = crate::claude_locks::busy(&e);
-                self.custody_at = Some(now + Duration::from_secs(if busy { 2 } else { 60 }));
-                let e = format!("{e:#}");
-                if !busy && self.custody_error.as_ref() != Some(&e) {
-                    self.event("error", json!({"where": "custody", "error": e}));
-                    self.custody_error = Some(e);
-                }
+        let (mut healed, error) = match vault::heal(&self.paths, &self.list) {
+            Ok(mut healed) => {
+                let misnamed = healed.misnamed.take();
+                (healed, misnamed)
+            }
+            // Held by Claude Code: in a moment.
+            Err(e) if crate::claude_locks::busy(&e) => {
+                self.custody_at = Some(now + Duration::from_secs(2));
                 return;
             }
+            Err(e) => (Default::default(), Some(format!("{e:#}"))),
         };
-        self.custody_error = None;
-        self.custody_at = Some(if self.custody_clean {
-            now + LOOK_EVERY
-        } else {
-            now + Duration::from_secs(5)
-        });
+        // What is in the way is said once, and holds nothing of what comes next.
+        if error != self.custody_error {
+            if let Some(e) = &error {
+                self.event("error", json!({"where": "custody", "error": e}));
+            }
+            self.custody_error = error;
+        }
+        let next = match &self.custody_error {
+            _ if !self.custody_clean => Duration::from_secs(5),
+            Some(_) => Duration::from_secs(60),
+            None => LOOK_EVERY,
+        };
+        self.custody_at = Some(now + next);
         if !healed.is_empty() {
             if let Some(to) = healed.renamed.take() {
                 self.event("switch.account_rewritten", json!({"to": to}));

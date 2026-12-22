@@ -151,6 +151,9 @@ pub(super) fn owner<'a>(
     list: &'a AccountList,
     m: Option<&Mark>,
 ) -> Option<&'a Account> {
+    let object = paths.main.account_seen().ok().flatten();
+    let named = object.as_ref().and_then(email_of);
+    let named = named.and_then(|e| list.by_email(&e));
     if let Some(m) = m {
         if let Some(a) = by_ids(paths, list, m) {
             return Some(a);
@@ -161,23 +164,16 @@ pub(super) fn owner<'a>(
         }
         // Neither does it: a switch of an older version, cut halfway, left them in their own
         // entry as well.
-        if m.live() {
-            let twin = |a: &&Account| {
-                mark(&paths.account_slot(&a.name))
-                    .ok()
-                    .flatten()
-                    .is_some_and(|k| k.refresh == m.refresh)
-            };
-            if let Some(a) = list.accounts.iter().find(twin) {
-                return Some(a);
-            }
+        if let Some(a) = twin(paths, list, m, named) {
+            return Some(a);
         }
     }
-    let object = paths.main.account_seen().ok().flatten()?;
-    let named = list.by_email(&email_of(&object)?)?;
+    let (object, named) = (object?, named?);
     if let Some(who) = m.and_then(|m| m.who.as_ref()) {
-        // An older name, over somebody else's tokens.
-        if Who::of(&object).is_some_and(|n| !n.is(who)) {
+        // An older name, over somebody else's tokens; or one that says nothing, when it is known here
+        // who that account is.
+        let says = Who::of(&object).or_else(|| known(paths, named));
+        if says.is_some_and(|n| !n.is(who)) {
             return None;
         }
         // The address of a listed account, in another organization, while that account has a sign-in
@@ -188,6 +184,37 @@ pub(super) fn owner<'a>(
         }
     }
     Some(named)
+}
+
+/// The account whose vault entry holds this very sign-in too. Refreshed in between, it is told by its
+/// end alone: it must be the only one, and the account `.claude.json` names must have one of its own
+/// back in its entry (that switch put it there first).
+fn twin<'a>(
+    paths: &Paths,
+    list: &'a AccountList,
+    m: &Mark,
+    named: Option<&Account>,
+) -> Option<&'a Account> {
+    if !m.live() {
+        return None;
+    }
+    let kept = |a: &Account| mark(&paths.account_slot(&a.name)).ok().flatten();
+    let kept: Vec<(&Account, Mark)> = list
+        .accounts
+        .iter()
+        .filter_map(|a| Some((a, kept(a)?)))
+        .collect();
+    if let Some((a, _)) = kept.iter().find(|(_, k)| k.refresh == m.refresh) {
+        return Some(a);
+    }
+    if named.is_some_and(|n| !kept.iter().any(|(a, _)| a.name == n.name)) {
+        return None;
+    }
+    let mut same = kept
+        .iter()
+        .filter(|(_, k)| k.live() && k.same_sign_in(m) == Some(true));
+    let first = same.next()?;
+    same.next().is_none().then_some(first.0)
 }
 
 fn has_own(paths: &Paths, a: &Account) -> bool {

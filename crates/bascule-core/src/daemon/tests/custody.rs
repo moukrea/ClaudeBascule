@@ -68,6 +68,28 @@ fn a_switch_claude_code_holds_up_goes_on_by_itself_and_answers_then() {
 }
 
 #[test]
+fn all_who_ask_for_a_switch_that_waits_hear_how_it_ends() {
+    let (mut d, _t) = daemon("held-twice", false);
+    let lock = d.paths.main.dir.join(".oauth_refresh.lock");
+    std::fs::create_dir(&lock).unwrap();
+    d.hold_switch("pro", "manual", true, "test");
+    let ask = |d: &mut Daemon| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        d.handle(Cmd::Switch {
+            to: "pro".into(),
+            follow: None,
+            reply: tx,
+        });
+        rx
+    };
+    let (first, second) = (ask(&mut d), ask(&mut d));
+    std::fs::remove_dir(&lock).unwrap();
+    d.held_switch_tick();
+    assert_eq!(first.recv().unwrap().unwrap()["to"], "pro");
+    assert_eq!(second.recv().unwrap().unwrap()["to"], "pro");
+}
+
+#[test]
 fn another_switch_takes_the_place_of_one_that_waits() {
     let (mut d, _t) = daemon("held2", false);
     d.hold_switch("pro", "limit: five_hour", false, "test");
@@ -192,6 +214,71 @@ fn a_sign_in_that_cannot_be_read_just_now_is_not_signed_out() {
     assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
 }
 
+/// The best account cannot be read (an error of the disk, of the keychain): the next one is used.
+#[cfg(unix)]
+#[test]
+fn an_account_that_cannot_be_read_leaves_its_turn_to_the_others() {
+    let (mut d, _t) = daemon("unread", false);
+    with_a_third(&mut d);
+    let creds = d.paths.account_slot("pro").creds;
+    std::fs::rename(&creds, creds.with_extension("away")).unwrap();
+    std::fs::create_dir(&creds).unwrap();
+    let limit = |d: &mut Daemon| {
+        let claim = Some("five_hour".to_string());
+        d.limit_report("test", claim, None, None).unwrap()
+    };
+    assert_eq!(limit(&mut d)["to"], "third");
+    assert_eq!(d.accounts["pro"].state.place, Where::Resting, "still known");
+    // It can be read again: it counts again.
+    std::fs::remove_dir(&creds).unwrap();
+    std::fs::rename(creds.with_extension("away"), &creds).unwrap();
+    d.handle(Cmd::Restate);
+    assert_eq!(limit(&mut d)["to"], "pro");
+}
+
+/// `~/.claude.json` cannot be written and names another account: a new sign-in of the one in use still
+/// reaches Claude Code, and what is in the way is said once.
+#[cfg(unix)]
+#[test]
+fn a_name_that_cannot_be_written_holds_nothing_else() {
+    let (mut d, _t) = daemon("unnamed", false);
+    let conf = d.paths.main.conf.clone();
+    let real = conf.with_extension("dotfiles");
+    std::fs::rename(&conf, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &conf).unwrap();
+    d.do_switch("pro", "manual", true).unwrap();
+    assert_eq!(d.paths.main.email().as_deref(), Some("perso@example.com"));
+    let mut new = oauth("RT-pro-2");
+    new["refreshTokenExpiresAt"] = json!(4102444800000_i64 + 20 * 86_400_000);
+    d.paths.account_slot("pro").set_oauth(Some(&new)).unwrap();
+    for _ in 0..2 {
+        d.custody_at = None;
+        d.custody_tick();
+    }
+    assert_eq!(places(&d), ["RT-pro-2", "RT-perso", ""]);
+    assert_eq!(d.active().as_deref(), Some("pro"));
+    let said = events_of(&d, "error");
+    assert!(said.len() == 1 && said[0]["data"]["where"] == "custody");
+}
+
+/// `~/.claude.json` is empty just now (a computer that stopped while it was written): the next session
+/// that saves anything writes it whole again, and the switch waits for that.
+#[test]
+fn a_switch_waits_for_a_config_that_is_empty_just_now() {
+    let (mut d, _t) = daemon("emptied", false);
+    d.custody_tick();
+    let conf = d.paths.main.conf.clone();
+    let text = std::fs::read(&conf).unwrap();
+    std::fs::write(&conf, "").unwrap();
+    let claim = Some("five_hour".to_string());
+    let r = d.limit_report("test", claim, None, None).unwrap();
+    assert_eq!(r["reason"], "switching");
+    assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
+    std::fs::write(&conf, text).unwrap();
+    d.held_switch_tick();
+    assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
+}
+
 /// `~/.claude.json` is a link (dotfiles in a repository): Claude Code's approvals cannot be written
 /// there, and without them a switch stops every open session on a question.
 #[cfg(unix)]
@@ -221,6 +308,10 @@ fn a_switch_that_would_stop_every_session_touches_nothing() {
     assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
     assert_eq!(events_of(&d, "switch.failed").len(), 1);
     assert_eq!(d.active().as_deref(), Some("perso"));
+    // At a limit it is not said that no account has room.
+    let claim = Some("five_hour".to_string());
+    let r = d.limit_report("test", claim, None, None).unwrap();
+    assert_eq!(r["reason"], "failed");
     // A plain file again: it works. Linked once more, with the answers in it: it goes on working.
     std::fs::rename(&real, &conf).unwrap();
     d.do_switch("pro", "manual", true).unwrap();

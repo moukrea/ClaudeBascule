@@ -83,10 +83,11 @@ fn renew(slot: &Slot, is_main: bool, done: impl Fn(&Slot) -> Result<bool>) -> Re
     let args: &[&str] = if list { &LIST } else { &ASK };
     let ran = run_claude(slot, is_main, args);
     slot.settle();
-    ran?;
+    // Even one that had to be ended may have saved it.
     if done(slot)? {
         return Ok(());
     }
+    ran?;
     if !is_main {
         TRY_LIST.store(!list, Ordering::Relaxed);
     }

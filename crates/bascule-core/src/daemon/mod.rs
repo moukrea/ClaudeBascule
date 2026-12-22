@@ -160,8 +160,9 @@ pub struct Daemon {
     exhausted: ExhaustedMap,
     last_switch: Option<SwitchInfo>,
     rechecks: Vec<(Instant, String)>,
-    /// A switch Claude Code holds up for a moment (`custody.rs`).
+    /// A switch Claude Code holds up for a moment (`custody.rs`), and why the last one failed.
     held_switch: Option<custody::HeldSwitch>,
+    switch_error: Option<String>,
     /// When every sign-in's place is looked at next, whether what a killed program left was removed,
     /// the last error (said once), and since when `.claude.json` names another account.
     custody_at: Option<Instant>,
@@ -248,6 +249,7 @@ impl Daemon {
             last_switch: None,
             rechecks: vec![],
             held_switch: None,
+            switch_error: None,
             custody_at: None,
             custody_clean: false,
             custody_error: None,
@@ -348,7 +350,7 @@ impl Daemon {
                     // Answered once Claude Code lets it go on (`held_switch_tick`).
                     (Err(e), Some(h)) if crate::claude_locks::busy(e) => {
                         h.follow = follow;
-                        h.reply = Some(reply);
+                        h.replies.push(reply);
                     }
                     _ => {
                         let _ = reply.send(r.map_err(|e| format!("{e:#}")));
@@ -362,7 +364,8 @@ impl Daemon {
                 if let Ok(states) = vault::states(&self.paths, &self.list) {
                     for st in states {
                         // It cannot be read just now: what was known of it holds.
-                        if st.error.is_some() && self.accounts.contains_key(&st.name) {
+                        if let (Some(e), Some(v)) = (&st.error, self.accounts.get_mut(&st.name)) {
+                            v.state.error = Some(e.clone());
                             continue;
                         }
                         let changed = self

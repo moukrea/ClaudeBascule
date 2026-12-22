@@ -46,14 +46,17 @@ One left untouched for its time was abandoned, and the next program removes it a
 `<dir>` is `~/.claude` or the `CLAUDE_CONFIG_DIR`; `<dir>.lock` stands next to its real path. A session
 that finds a refresh under way waits about 17 s, then its turn fails (« another Claude Code process is
 refreshing it »): an abandoned lock blocks every session for a minute. Each program reads the file
-again once it holds the lock, changes it, writes a temporary file and renames it. Claude Code gives the
-folder a time in whole milliseconds as soon as it has made it.
+again once it holds the lock, changes it, writes a temporary file and renames it. The first folder a
+Claude Code makes gets a time in whole milliseconds at once; every other one keeps the time `mkdir` gave
+it until it is touched, some five seconds later.
 
 Claude Bascule takes the same locks for each change it makes (`claude_locks.rs`), for the time of the
-move only, and never around a run of Claude Code or a request. Its own carry a mark in their time: left
-by a program of ours that was killed, they are removed at the service's next start instead of blocking
-the sessions. A lock that looks abandoned is watched for up to six seconds before it is taken over:
-when a computer wakes up every lock looks old, and its holder goes on.
+move only, and never around a run of Claude Code or a request. Its own carry a mark in their time, from
+the first instant (made aside, then renamed to the lock's name if nobody has it): left by a program of
+ours that was killed, they are removed at the service's next start instead of blocking the sessions.
+Any other is Claude Code's, whatever its time, with Claude Code's own delays. A lock that looks abandoned
+is watched for up to six seconds before it is taken over: when a computer wakes up every lock looks old,
+and its holder goes on.
 
 Without these locks, a switch during a refresh lost the outgoing account's sign-in (the answer was
 dropped), and a credentials save under way put the old account back over the new one.
@@ -86,6 +89,11 @@ An error undoes what was begun. When the service is killed in the middle, `vault
 at its next start and finishes the move or undoes it, from what each place holds. Every minute (ten on
 macOS) it also looks for a second copy of a sign-in, a sign-in filed in another account's directory
 (left by 0.18.1 and before), and one that waits in the active account's directory.
+
+0.18.1 and before kept no note, and the sign-ins of before December 2026 do not say whose they are: after
+the update, the first look asks that version's journal which account it switched to last
+(`moves::put_by_an_older_version`), before it believes `.claude.json`. `vault/older.rs` tries every state
+such a version can leave.
 
 When Claude Code holds a lock for more than three seconds (a slow refresh), nothing changes and the
 switch is tried again each second, for a minute and a half (`switch.waits` in the journal); the window
@@ -799,10 +807,11 @@ answer (one JSON line):
 ```
 
 `reason` is `already_switched`, `auto_off` (automatic switching or `switch_on_limit` is off: the
-account is still marked exhausted until its reset) or `none_available` (`back`: the first account
-to come back, and when). After a switch, every Claude Code session uses the new account from its
-next request: the proxy replays nothing and reads no credentials. A session that stopped on the
-limit is offered for resume as usual (the Claude Code mod).
+account is still marked exhausted until its reset), `none_available` (`back`: the first account to
+come back, and when), `switching` (`to`: Claude Code holds the switch up, which goes on by itself) or
+`failed` (`error`: an account has room, and could not be moved in). After a switch, every Claude Code
+session uses the new account from its next request: the proxy replays nothing and reads no
+credentials. A session that stopped on the limit is offered for resume as usual (the Claude Code mod).
 
 ## Local endpoint
 

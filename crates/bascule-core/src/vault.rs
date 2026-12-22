@@ -8,6 +8,8 @@
 //! resting ones.
 
 mod moves;
+#[cfg(test)]
+mod older;
 mod refresh;
 #[cfg(test)]
 mod sim;
@@ -508,6 +510,177 @@ mod tests {
             .unwrap();
         c.set_account(Some(&json!({"emailAddress": "c@x.io"})))
             .unwrap();
+    }
+
+    #[test]
+    fn the_token_that_serves_is_kept_when_both_places_have_the_sign_in() {
+        // The same sign-in twice, the vault entry's refreshed last: its end moved by the time an answer
+        // takes, either way.
+        for moved in [-400, 400] {
+            let (p, list, root) = setup(&format!("fresher{moved}"));
+            let now = chrono::Utc::now().timestamp_millis();
+            let block = |t: &str, expires: i64, ends: i64| {
+                json!({"accessToken": t, "refreshToken": t, "expiresAt": now + expires,
+                    "refreshTokenExpiresAt": now + 20 * 86_400_000 + ends})
+            };
+            p.main.set_oauth(Some(&block("A1", 0, 0))).unwrap();
+            let a = p.account_slot("a");
+            a.set_oauth(Some(&block("A2", 28_800_000, moved))).unwrap();
+            heal(&p, &list).unwrap();
+            assert_eq!(rt(&a), "A2", "the older one is the copy");
+            switch(&p, &list, "b").unwrap();
+            assert_eq!(custody(&p), ["BR", "b@x.io", "A2", ""]);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// Run a switch to b with this done once, right after the file `at` was replaced.
+    fn switched_while(
+        (p, list): (&Paths, &AccountList),
+        at: PathBuf,
+        does: impl Fn() + 'static,
+    ) -> Result<SwitchReport> {
+        use crate::store::Step;
+        let (mut replaced, mut done) = (false, false);
+        let hook = move |s: Step| {
+            if replaced && !done {
+                done = true;
+                does();
+            }
+            replaced |= matches!(s, Step::Replace(f) if f == at);
+            Ok(())
+        };
+        match crate::store::sim::run(hook, || switch(p, list, "b")) {
+            Ok(r) => r,
+            Err(_) => unreachable!("nothing kills it"),
+        }
+    }
+
+    #[test]
+    fn a_program_that_ignores_the_locks_loses_nobodys_sign_in() {
+        // It puts back the credentials it read before, over those just written.
+        let (p, list, root) = setup("ignores");
+        let (creds, older) = (p.main.creds.clone(), std::fs::read(&p.main.creds).unwrap());
+        switched_while((&p, &list), creds.clone(), move || {
+            std::fs::write(&creds, &older).unwrap()
+        })
+        .unwrap();
+        assert_eq!(custody(&p), ["BR", "b@x.io", "AR", ""]);
+        std::fs::remove_dir_all(root).unwrap();
+
+        // It writes in the entry where the outgoing sign-in was just kept; or takes a lock away, as
+        // after a computer that slept for long.
+        for what in ["entry", "lock"] {
+            let (p, list, root) = setup(what);
+            let kept = p.account_slot("a").creds;
+            let lock = p.main.dir.join(".oauth_refresh.lock");
+            let file = kept.clone();
+            let e = switched_while((&p, &list), kept, move || {
+                if what == "entry" {
+                    std::fs::write(&file, "{}").unwrap();
+                } else {
+                    std::fs::remove_dir(&lock).unwrap();
+                    std::fs::create_dir(&lock).unwrap();
+                }
+            });
+            let e = format!("{:#}", e.unwrap_err());
+            assert!(
+                e.contains("nothing was changed") || e.contains("undone"),
+                "{e}"
+            );
+            let c = custody(&p);
+            assert!(c[0] == "AR" && c[3] == "BR", "{what}: {c:?}, {e}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_disk_that_fills_up_in_the_middle_leaves_no_second_copy() {
+        use crate::store::Step;
+        let (p, list, root) = setup("fills");
+        let (main, mut written) = (p.main.creds.clone(), false);
+        let hook = move |s: Step| match s {
+            // Error 28 (112 on Windows): no space left on the device.
+            Step::Write(_) if written => Err(std::io::Error::from_raw_os_error(28)),
+            Step::Replace(f) => {
+                written |= f == main;
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        let r = crate::store::sim::run(hook, || switch(&p, &list, "b"));
+        assert!(matches!(r, Ok(Ok(_))));
+        assert_eq!(custody(&p)[0], "BR");
+        assert_eq!(
+            [rt(&p.account_slot("a")), rt(&p.account_slot("b"))],
+            ["AR", ""]
+        );
+        // There is room again: the name is put right.
+        heal(&p, &list).unwrap();
+        assert_eq!(custody(&p), ["BR", "b@x.io", "AR", ""]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_new_sign_in_never_goes_over_another_accounts_nor_an_older_one_over_a_newer() {
+        let (p, mut list, root) = setup("over");
+        with_ids(&p);
+        also_c(&p, &mut list);
+        // A sign-in of a, which rests nowhere, filed in the entry of c; a new one of c comes.
+        let day = 86_400_000;
+        let now = chrono::Utc::now().timestamp_millis();
+        let block = |n: &str, t: &str, days: i64| {
+            json!({"accessToken": t, "refreshToken": t, "refreshTokenExpiresAt": now + days * day,
+                "accountUuid": format!("u-{n}"), "organizationUuid": format!("o-{n}")})
+        };
+        let c = p.account_slot("c");
+        c.set_oauth(Some(&block("z", "ZR", 20))).unwrap();
+        let aside = p.account_slot(".signin-c");
+        aside.set_oauth(Some(&block("c", "CR2", 30))).unwrap();
+        aside
+            .set_account(Some(&json!({"emailAddress": "c@x.io"})))
+            .unwrap();
+        let e = place(&p, &list, "c", &aside, PATIENCE).unwrap_err();
+        assert!(e.to_string().contains("another account"), "{e:#}");
+        assert_eq!([rt(&c), rt(&aside)], ["ZR", "CR2"]);
+        // An older sign-in of the account in use, left in its entry, is not a new one that waits.
+        let a = p.account_slot("a");
+        a.set_account(p.main.account().unwrap().as_ref()).unwrap();
+        p.main.set_oauth(Some(&block("a", "AR", 20))).unwrap();
+        a.set_oauth(Some(&block("a", "AR0", 10))).unwrap();
+        assert_eq!(waiting(&p, &list), None);
+        a.set_oauth(Some(&block("a", "AR2", 30))).unwrap();
+        assert_eq!(waiting(&p, &list).as_deref(), Some("a"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_login_of_an_account_with_an_older_sign_in_is_known_for_its_own() {
+        // No ids in the tokens yet, and nothing kept of who a is but `.claude.json`.
+        let (p, list, root) = setup("older-login");
+        let who = |n: &str| {
+            json!({"emailAddress": format!("{n}@x.io"), "accountUuid": format!("u-{n}"),
+                "organizationUuid": format!("o-{n}")})
+        };
+        p.main.set_account(Some(&who("a"))).unwrap();
+        heal(&p, &list).unwrap();
+        // A `/login` as a, during a switch to b, which writes its name last.
+        let new = |n: &str| {
+            json!({"accessToken": n, "refreshToken": format!("{n}-new"),
+                "accountUuid": format!("u-{n}"), "organizationUuid": format!("o-{n}")})
+        };
+        p.main.set_oauth(Some(&new("a"))).unwrap();
+        p.main.set_account(Some(&who("b"))).unwrap();
+        assert_eq!(active_account(&p, &list).unwrap().name, "a");
+        assert_eq!(heal(&p, &list).unwrap().renamed.as_deref(), Some("a"));
+        // As somebody who is in no list, under a's name without ids: nobody's here.
+        p.main.set_oauth(Some(&new("z"))).unwrap();
+        p.main
+            .set_account(Some(&json!({"emailAddress": "a@x.io"})))
+            .unwrap();
+        assert!(active_account(&p, &list).is_none());
+        assert!(switch(&p, &list, "b").is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
