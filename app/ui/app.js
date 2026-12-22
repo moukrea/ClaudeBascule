@@ -1360,9 +1360,9 @@ const goneSaid = (entries) => (r) => {
 function renderSessions(root) {
   const entries = S.resume || [];
   const sendable = entries.filter(canSend);
-  const n = termSessions().length;
+  const n = termSessions().length, left = entries.filter((e) => e.state !== "resumed").length;
   root.append(el("div", { class: "head" },
-    el("div", {}, el("h1", { text: tr("tab_sessions") }), el("div", { class: "sub", text: entries.length ? trn("sessions_sub_r", n, { r: entries.length }) : trn("sessions_sub", n) })),
+    el("div", {}, el("h1", { text: tr("tab_sessions") }), el("div", { class: "sub", text: left ? trn("sessions_sub_r", n, { r: left }) : trn("sessions_sub", n) })),
     sendable.length >= 2 ? el("button", { class: "btn ink", type: "button", disabled: runs("send"), onclick: () => sendResume(sendable, "send") }, icon("send"), trn("send_all", sendable.length)) : null));
   root.append(el("h2", { class: "sec", text: tr("to_resume") }));
   if (!entries.length) root.append(el("div", { class: "calm" }, el("span", { class: "ic" }, icon("check")), tr("no_resume")));

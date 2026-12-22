@@ -675,6 +675,17 @@ async def update_question(p):
     return (asked, during, left) == (1, 1, 0), f"{asked} {during} {left}"
 
 
+@check("the sessions page counts what is still to resume, not what goes on again", st=state(3, [ready(0), ready(1, state="resumed")]))
+async def still_to_resume(p):
+    await p.evaluate("go('sessions')")
+    sub = "document.querySelector('.head .sub').textContent"
+    one = await p.evaluate(sub)
+    await p.evaluate("STATE.resume[0].state = 'resumed'")
+    await p.wait_for_timeout(POLL)
+    none = await p.evaluate(sub)
+    return "1 to resume" in one and "to resume" not in none, f"{one!r} then {none!r}"
+
+
 @check("the cross closes a small form at once; Escape does not lose what was typed in it")
 async def cross_closes(p):
     await p.evaluate("openRename(S.accounts[0])")
