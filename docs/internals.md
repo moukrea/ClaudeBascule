@@ -202,7 +202,9 @@ marketplace in `<state>/claude-mod` (`.claude-plugin/marketplace.json` and the p
 with a `hooks/where.js` naming this machine's `bascule` and the app's version), then runs Claude
 Code's own CLI: `claude plugin marketplace add <state>/claude-mod --scope user` and `claude plugin
 install bascule@bascule --scope user` (`claude plugin uninstall` and `claude plugin marketplace
-remove bascule` to remove it). Each command has a minute to answer.
+remove bascule` to remove it). Each command has a minute to answer, and runs with
+`CLAUDE_CODE_SIMPLE=1`: without it (Claude Code 2.1.352), one that started up to half a second before
+a switch writes the previous account's name back into `.claude.json`.
 
 The service does it by itself (`claude_mod::look_after`): it looks at `claude plugin list --json`
 at its start, when the file behind `claude` changes (looked at every minute) and once a day, and
@@ -305,12 +307,14 @@ taken for one.
 - Dismissing a session sends its mod `{"type": "cancel", "id", "at_ms"}`: it drops the message it
   may hold, and that stop.
 
-The list is in `<state>/resume.json` and in the mods: a restart, an update, a crash or a sleep
-loses nothing. A session whose mod is silent for two minutes is closed: it leaves the app's list and
-is kept for a day, in case its conversation is opened again. The journal has a line for each step
-(`session.limit`, `resume.asked`, `resume.sent`, `resume.resumed` with `by`, `resume.needs_you`,
-`resume.retry`, `resume.moved`, `resume.dropped` with `why`, `resume.failed`), with the session's id:
-its title is the first line of what the person typed, which only the app shows.
+The list is in `<state>/resume.json` and in the mods: a restart, an update, a crash or a sleep loses
+nothing. A service that starts takes the accounts of that list for out until the reset its sessions
+were told, so it waits for the first one back. A session whose mod is silent for two minutes is
+closed: it leaves the app's list and is kept for a day, in case its conversation is opened again.
+The journal has a line for each step (`session.limit`, `resume.asked`, `resume.sent`,
+`resume.resumed` with `by`, `resume.needs_you`, `resume.retry`, `resume.moved`, `resume.dropped`
+with `why`, `resume.failed`), with the session's id: its title is the first line of what the person
+typed, which only the app shows.
 
 **The usage-limit menu** (Claude Code 2.1.352, observed with a throwaway `CLAUDE_CONFIG_DIR` and
 `HOME`, fake credentials and a local stand-in for the Messages API answering 429 with the
@@ -341,10 +345,12 @@ the same as when typed), and a hook that answers `{ text }` without calling `nex
 command: no menu opens, the text shows as the command's output under the mod's name, and the
 session goes back to `idle`. So the mod, for the first `rate-limit-options` run after a main-loop
 turn that stopped on a limit, waits for the service's answer to its limit report (8 s at most: a
-hook has 10) and, when it carries `menu`, answers with that text (`isTextDisplayOnly`: it goes in no request).
-Any other run, a later one or one with no `menu`, opens the menu as usual. Outside the
-terminal (`claude -p`, the SDK stream that IDE and desktop hosts use) no menu opens: the host gets
-a `rate_limit_event` and the session is `idle`.
+hook has 10) and, when it carries `menu`, answers with that text (`isTextDisplayOnly`: it goes in no
+request). Any other run, a later one or one with no `menu`, opens the menu as usual. `claude
+--resume` of a stopped conversation runs it too, 40 ms after `session.start`: the mod waits for its
+own start, which told the stop, then for the same answer. Outside the terminal (`claude -p`, the SDK
+stream that IDE and desktop hosts use) no menu opens: the host gets a `rate_limit_event` and the
+session is `idle`.
 
 **Claude Code's own continue** (Claude Code 2.1.337 and 2.1.352). After a usage limit that resets
 less than a day later, an interactive session shows « set to continue automatically » and continues
