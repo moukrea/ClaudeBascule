@@ -745,6 +745,10 @@ unlist() { # a version someone installs by hand is given another chance
 }
 list_bad() { unlist "$1"; printf '%s\n' "$1" >>"$bad"; }
 
+# Version $1 is in place. Those up to 0.18.1 do not keep the note of whose sign-in Claude Code's place
+# holds (vault/moves.rs): left there, it would tell the version that follows them what is no longer true.
+drop_note() { [ "$1" = 0.0.0 ] || newer "$1" 0.18.1 || rm -f "$state/switch.json"; }
+
 # Version $want does not work here ($why): the programs of $from come back, and the service never
 # installs $want again on its own. With an argument, it is the system that kept it from being put
 # in place or started, which says nothing of the version. Ends the script.
@@ -770,6 +774,7 @@ go_back() {
     last_words
     fail 6 "neither Claude Bascule $want nor $from works here: $why"
   fi
+  drop_note "$from"
   if [ -n "${1:-}" ]; then
     unlist "$from"
     open_window
@@ -884,6 +889,7 @@ main() {
   fi
   if [ "$started" != 0 ]; then why="its service could not be started"; go_back anyway; fi
   if ! answers "$want" 120; then go_back; fi
+  drop_note "$want"
   trap 'exit 130' INT TERM HUP
   write_desktop || warn "the menu entry or the browsers' files could not be written"
   open_window

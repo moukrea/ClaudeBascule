@@ -812,6 +812,9 @@ them. In this order:
    version joins `update-bad.txt`: the service never installs it again by itself, only a newer one.
    Going back by hand (`CLAUDE_BASCULE_VERSION=<older>`) lists the version left as well, so it holds.
    Installing a version by hand takes it off the list.
+   Versions up to 0.18.1 do not know `switch.json` ([The vault](#the-vault)), and switch accounts
+   without it: when one comes back, by itself or by hand, the installer removes that note, and the
+   version that follows looks for whose sign-in is in place as it does after 0.18.1.
 
 Their exit codes: 0 installed; 1, 3 (no room) and 75 (the network): nothing changed; 4: the version
 does not work here, the one before is back; 5: refused, it did not work here before; 6: no service

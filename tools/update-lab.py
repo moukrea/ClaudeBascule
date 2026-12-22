@@ -438,7 +438,9 @@ class Machine:
             ("bascule --version", self.version(), version), ("the extension's folder", self.extension(), version),
             ("the account in use", s["active"], "perso"), ("a setting", s["settings"]["auto_switch"], False),
             ("kept by the system", self.managed(), True), ("services", len(self.services()) >= 1, True),
-            ("services of other versions", len(self.services()) <= (2 if WIN else 1), True)] if got != want]
+            ("services of other versions", len(self.services()) <= (2 if WIN else 1), True),
+            # Versions up to 0.18.1 do not know it, and what it says would soon be wrong.
+            ("a later version's note of who is signed in", (self.state / "switch.json").exists() and [int(n) for n in version.split(".")] <= [0, 18, 1], False)] if got != want]
         left = [p for p in ([self.dir / ".bascule.new", self.dir / ".bascule-app.new"] if KIND == "linux" else [])
                 + [self.state / "update-lock"] if p.exists()] if not self.installing() else []
         if bad or left:

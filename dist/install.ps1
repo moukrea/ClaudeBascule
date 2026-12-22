@@ -322,6 +322,10 @@
     function Bad { if (Has $badFile) { @([IO.File]::ReadAllLines($badFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ }) } else { @() } }
     function SetBad($list) { WriteText $badFile ((@($list) | ForEach-Object { "$_`n" }) -join '') }
 
+    # Version $v is in place. Those up to 0.18.1 do not keep the note of whose sign-in Claude Code's place
+    # holds (vault/moves.rs): left there, it would tell the version that follows them what is no longer true.
+    function DropNote($v) { if ($v -ne '0.0.0' -and -not (Newer $v '0.18.1')) { Remove (Join-Path $state 'switch.json') } }
+
     # The version does not work here ($run.why): the programs of the one before come back, and the service
     # never installs it again on its own. Not $guilty: Windows kept it from being put in place, which says
     # nothing of it. Ends the script.
@@ -337,6 +341,7 @@
         Remove $trial
         StartService
         if (-not (Answers $run.from 120)) { Fail 6 "neither Claude Bascule $($run.want) nor $($run.from) works here: $($run.why)" }
+        DropNote $run.from
         if (-not $guilty) {
             OpenWindow
             Remove $prev
@@ -481,6 +486,7 @@
         }
         StartService
         if (-not (Answers $run.want 120)) { GoBack }
+        DropNote $run.want
         try { SetDesktop } catch { Say "The Start menu, the PATH or the browsers' files could not be written: $_" }
         OpenWindow
         Say "Claude Bascule $($run.want) answers. Making sure that it stays (a minute)..."
