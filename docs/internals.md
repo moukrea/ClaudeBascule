@@ -742,7 +742,8 @@ newer release (`update::due`) when:
   itself, wherever it sits;
 - the release is old enough for this machine: each takes it within three hours of its publication,
   at a moment of its own (`update::share_ms`, from the machine's key and the version), so that one
-  that does harm can be taken back before it reached them all;
+  that does harm can be taken back before it reached them all. When only GitHub's website answers,
+  which gives no date, the three hours count from when the service heard of that version;
 - it never turned out not to work here (`update-bad.txt`, below), and did not fail in the last day.
   The network does not count as a failure: 5, 15, then 60 minutes later it is tried again; a full
   disk, an hour later;
@@ -781,53 +782,63 @@ chance. Without a service that answers, the window does it itself.
 `install.sh` and `install.ps1` come with each release, and the versions already out update with
 them. In this order:
 
-1. One installer at a time: it holds the folder `<state>/update-lock`, with its process number in
+1. On Linux it looks for the user's systemd first. One that is there and does not answer is waited
+   for, a minute and a half, then nothing is changed (75): taken for absent, its service would give
+   way to a copy that ends with the installer's own unit.
+2. One installer at a time: it holds the folder `<state>/update-lock`, with its process number in
    `pid`, from its first second to its last, however it ends. That folder is what says that an
    install is under way (`update::installer_runs`), to whatever would start a service it finds
-   stopped. The installer touches it before each step in which the service may be stopped: one left by
-   a computer that was turned off is not believed for longer than ten minutes, even when that number is
-   another program's since. Started by the service for a version listed in `update-bad.txt`, the
-   installer stops there (services up to 0.18.1 do not read that list).
-2. The archive is downloaded when it is not given (five tries, a line silent for a minute is given
-   up), checked against `SHA256SUMS`, and unpacked beside what is installed, once the disk is seen to
-   have the room. The new program must run (`--version`) and be the version asked: one built for a
-   newer glibc changes nothing.
-3. The programs in place and the extension are kept (`previous/`: hard links on Linux, a clone on
-   macOS, a copy on Windows). `<state>/update-trial/` says which version is on trial, over which one.
-4. The service's program is replaced in one step: a rename on Linux, a swap of the two apps on macOS
-   (`renamex_np`, by `bascule setup-step swap`), a replacing rename on Windows once the service is
-   stopped. The window's program and the extension follow, the extension's manifest last. At any
-   moment the program that starts with the session is a whole one, old or new; a service whose
-   extension folder is of another version than its own (`update::whole`) knows that its install was
-   cut, and has that version installed again (`update.repaired`; when it does not help, a day later,
-   then each week).
-5. The service starts again. A Claude Code it runs is waited for first (a minute and a half at
-   most): it may be refreshing a token, and services up to 0.18.1 do not wait when they are asked to
-   end. On macOS, `launchctl bootout` comes back before the service is gone, and `bootstrap` is then
-   refused: the script waits, and tries again.
-6. The new service must answer with its version within two minutes, and be the same process, still
-   answering, a minute later. The window opens again in between, when it was open (`--after-update`:
-   as it was, without taking the keyboard).
-7. Otherwise the previous programs come back, the previous service starts and must answer, and the
+   stopped. The installer touches it before each step in which the service may be stopped: one left
+   by a computer that was turned off is not believed for longer than ten minutes, even when that
+   number is another program's since. Started by the service for a version listed in
+   `update-bad.txt`, the installer stops there (services up to 0.18.1 do not read that list).
+3. The archive is downloaded when it is not given (five tries, a line silent for a minute is given
+   up), checked against `SHA256SUMS`, and unpacked beside what is installed, once the disk is seen
+   to have the room. The new program must run (`--version`) and be the version asked: one built for
+   a newer glibc changes nothing.
+4. The programs in place and the extension are kept (`previous/`: hard links on Linux, a clone on
+   macOS, a copy on Windows). `<state>/update-trial/` says which version is on trial, over which
+   one.
+5. The service's program is replaced in one step: a rename on Linux, a swap of the two apps on
+   macOS (`renamex_np`, by `bascule setup-step swap`), a replacing rename on Windows once the
+   service is stopped. The window's program and the extension follow, the extension's manifest
+   last. At any moment the program that starts with the session is a whole one, old or new; a
+   service whose extension folder is of another version than its own (`update::whole`) knows that
+   its install was cut, and has that version installed again (`update.repaired`; when it does not
+   help, a day later, then each week).
+6. The service starts again, in the place of the one that runs, however that one was started: by
+   the system, or by hand (it is the process that listens on the service's endpoint). A Claude Code
+   it runs is waited for first (a minute and a half at most): it may be refreshing a token, and
+   services up to 0.18.1 do not wait when they are asked to end. On macOS, `launchctl bootout`
+   comes back before the service is gone, and `bootstrap` is then refused: the script waits, and
+   tries again.
+7. The new service must answer with its version within two minutes, and be the same process, still
+   answering, a minute later. (One look that gets no answer says nothing.) The window opens again
+   in between, when it was open (`--after-update`: as it was, without taking the keyboard).
+8. Otherwise the previous programs come back, the previous service starts and must answer, and the
    version joins `update-bad.txt`: the service never installs it again by itself, only a newer one.
-   Going back by hand (`CLAUDE_BASCULE_VERSION=<older>`) lists the version left as well, so it holds.
-   Installing a version by hand takes it off the list.
-   Versions up to 0.18.1 do not know `switch.json` ([The vault](#the-vault)), and switch accounts
-   without it: when one comes back, by itself or by hand, the installer removes that note, and the
-   version that follows looks for whose sign-in is in place as it does after 0.18.1.
+   It does not join it when the version is not what is wrong: its programs could not be put in
+   place, or the service from before could not be ended. Going back by hand
+   (`CLAUDE_BASCULE_VERSION=<older>`) lists the version left as well, so it holds. Installing a
+   version by hand takes it off the list. Versions up to 0.18.1 do not know `switch.json` ([The
+   vault](#the-vault)), and switch accounts without it: when one comes back, by itself or by hand,
+   the installer removes that note, and the version that follows looks for whose sign-in is in
+   place as it does after 0.18.1.
 
-Their exit codes: 0 installed; 1, 3 (no room) and 75 (the network): nothing changed; 4: the version
-does not work here, the one before is back; 5: refused, it did not work here before; 6: no service
-answers. The last line of the output says why.
+Their exit codes: 0 installed; 1, 3 (no room) and 75 (the network, a systemd that is busy): nothing
+changed; 4: the version does not work here, the one before is back; 5: refused, it did not work here
+before; 6: no service answers. The last line of the output says why.
 
 ### A version on trial
 
 The installer watches for a minute; what comes later is the service's to see (`update/trial.rs`).
-Its start is counted before anything else runs. Two minutes later that run counts as good: after
-the second good run (a version can start once, then fail on what it wrote), or a week, the previous
-programs are deleted. At the third start in a row that did not last two minutes, with no installer
-at work, the service journals `update.giving_up` and starts the installer kept with the trial, which
-puts the previous version back as above. A service that is asked to end does not count.
+Its start is counted before anything else runs, unless another service runs already: that start
+ends at once, and says nothing of the version. Two minutes later that run counts as good: after the
+second good run (a version can start once, then fail on what it wrote), or a week, the previous
+programs are deleted (installing that version again meanwhile keeps them). At the third start in a
+row that did not last two minutes, with no installer at work, the service journals
+`update.giving_up` and starts the installer kept with the trial, which puts the previous version
+back as above. A service that is asked to end does not count.
 
 ### What is said
 
@@ -845,7 +856,8 @@ journaled `update.check_failed`.
 
 `tools/update-lab.py` tries all of this for real, on the three systems: CI runs it when a change
 touches the updates, and the release workflow with the packages it is about to publish, from the
-version people have. A release that fails there is not published.
+version people have. A release that fails there is not published. On Apple silicon
+(`apple-silicon.yml`) it is tried just after, and made a pre-release if it fails.
 
 ## What a restart remembers
 
