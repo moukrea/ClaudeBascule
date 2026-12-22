@@ -45,6 +45,12 @@ def each_in_its_place(w, active):
         raise Failed(f"the sign-ins are held by {held}")
 
 
+def config_names(w, account):
+    """Claude Code's config names the account whose sign-in is in place: at once, or when a session let it be."""
+    w.wait(f"Claude Code's config names {account.name}", lambda: json.load(open(f"{HOME}/.claude.json"))
+           .get("oauthAccount", {}).get("emailAddress") == account.email, 15)
+
+
 # ---- the mod -----------------------------------------------------------------------------------------
 
 
@@ -153,8 +159,7 @@ def other_account(w):
     s.ask("And its next step.", "one")
 
 
-@scenario("Two switches in a row, with a session that writes Claude Code's config from an older copy: no sign-in is lost",
-          known=("the sign-ins are held by", "crash-03, tokens are filed under the account the config names"))
+@scenario("Two switches in a row, with a session that writes Claude Code's config from an older copy: no sign-in is lost")
 def switches_in_a_row(w):
     for a in w.accounts:
         w.sign_in(a)
@@ -168,8 +173,7 @@ def switches_in_a_row(w):
     each_in_its_place(w, w.three)
 
 
-@scenario("A switch while Claude Code waits for new tokens leaves them time to arrive: no sign-in is lost",
-          known=("the sign-ins are held by", "custody-01, the switch keeps the tokens that were just replaced"))
+@scenario("A switch while Claude Code waits for new tokens leaves them time to arrive: no sign-in is lost")
 def switch_in_a_refresh(w):
     s = w.ready()
     w.token_ends(f"{HOME}/.claude")
@@ -179,6 +183,57 @@ def switch_in_a_refresh(w):
     w.run("bascule", "switch", "two", "--yes")
     w.wait("the prompt is answered", lambda: w.api.prompts("Do the next step.", ok=True), 40)
     each_in_its_place(w, w.two)
+
+
+@scenario("Switches 100 ms apart under a session at work, five times: every sign-in in its place, the session on the last")
+def switches_under_a_session(w):
+    s, active = w.ready(), w.one
+    w.set(auto_switch=False)
+    for i in range(5):
+        passing, last = (a for a in w.accounts if a is not active)
+        s.type(f"Step {i}.")  # its turn writes Claude Code's config, around the switches
+        w.run("bascule", "switch", passing.name, "--yes")
+        time.sleep(0.1)
+        w.run("bascule", "switch", last.name, "--yes")
+        each_in_its_place(w, last)
+        s.ask(f"Step {i}, second half.", last.name)
+        config_names(w, last)
+        each_in_its_place(w, last)
+        active = last
+
+
+@scenario("The service is killed in the middle of switches: the next start finds every sign-in, and frees Claude Code's locks")
+def killed_in_a_switch(w):
+    s = w.ready()
+    w.set(auto_switch=False)
+    for i in range(8):
+        to = next(a for a in w.accounts if a.name != w.state()["active"])
+        asked = w.start("bascule", "switch", to.name, "--yes")
+        time.sleep(0.005 * (i + 1))
+        w.service.kill()
+        w.service.wait()
+        asked.wait()
+        w.start_service()
+        active = next(a for a in w.accounts if a.name == w.state()["active"])
+        # One left behind stops every session's refresh for a minute.
+        w.wait("no lock is left", lambda: not [f for f in os.listdir(f"{HOME}/.claude") if f.endswith(".lock")], 25)
+        each_in_its_place(w, active)
+        config_names(w, active)
+    w.wait("the session is connected again", s.info, 60)
+    s.ask("Do the next step.", active.name)
+
+
+@scenario("~/.claude.json is a link, as with dotfiles kept in a repository: switches work, and no sign-in is lost")
+def linked_config(w):
+    s = w.ready()
+    w.set(auto_switch=False)
+    os.rename(f"{HOME}/.claude.json", f"{HOME}/dotfiles.json")
+    os.symlink(f"{HOME}/dotfiles.json", f"{HOME}/.claude.json")
+    for a in (w.two, w.three, w.one):
+        w.run("bascule", "switch", a.name, "--yes")
+        each_in_its_place(w, a)
+        s.ask(f"Go on with {a.name}.", a.name)
+        each_in_its_place(w, a)
 
 
 # ---- sign-ins ------------------------------------------------------------------------------------------
