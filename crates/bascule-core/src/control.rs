@@ -518,14 +518,9 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 .and_then(Value::as_str)
                 .context("accounts.remove needs 'name'")?;
             let mut list = AccountList::load(&ctx.paths.accounts_file())?;
-            let account = list.by_name(name).cloned().context("unknown account")?;
-            if ctx
-                .paths
-                .main
-                .email()
-                .map(|e| e.eq_ignore_ascii_case(&account.email))
-                .unwrap_or(false)
-            {
+            list.by_name(name).context("unknown account")?;
+            // By its tokens: `.claude.json` may name another one.
+            if crate::vault::active_account(&ctx.paths, &list).is_some_and(|a| a.name == name) {
                 bail!("this account is the active one: switch to another account first");
             }
             // Its tokens on this machine go with it (Claude Code itself is not touched).
@@ -961,14 +956,8 @@ fn login_start(ctx: &Arc<Ctx>, name: &str) -> Result<Value> {
             _ => Err(anyhow::anyhow!("the sign-in did not finish")),
         };
         // Signing the active account in again: its new tokens go to the main slot.
-        if result.is_ok()
-            && ctx2
-                .paths
-                .main
-                .email()
-                .map(|e| e.eq_ignore_ascii_case(&account.email))
-                .unwrap_or(false)
-        {
+        let active = crate::vault::active_account(&ctx2.paths, &list);
+        if result.is_ok() && active.is_some_and(|a| a.name == account.name) {
             result = ask(
                 &ctx2,
                 |reply| Cmd::AdoptLogin {

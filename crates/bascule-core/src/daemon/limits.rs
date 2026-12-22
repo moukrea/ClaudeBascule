@@ -182,6 +182,7 @@ impl Daemon {
     /// `limit.report`'s (docs/internals.md).
     fn limit_hit(&mut self, active: &str, windows: Vec<String>, until: i64, reason: &str) -> Value {
         self.mark_exhausted(active, windows.clone(), until);
+        self.switch_error = None;
         if !(self.can_auto() && self.settings.switch_on_limit) {
             self.publish();
             return json!({"switched": false, "reason": "auto_off", "active": active});
@@ -191,6 +192,14 @@ impl Daemon {
         let now_active = self.active();
         if switched {
             return json!({"switched": true, "from": active, "to": now_active, "active": now_active});
+        }
+        // Claude Code holds the switch up for a moment: it goes on by itself (`held_switch_tick`).
+        if let Some(to) = self.switching_to() {
+            return json!({"switched": false, "reason": "switching", "active": active, "to": to});
+        }
+        // An account has room, and Claude Code could not be moved to it: its own menu shows.
+        if let Some(e) = &self.switch_error {
+            return json!({"switched": false, "reason": "failed", "active": active, "error": e});
         }
         let back = self
             .waiting_return
@@ -204,7 +213,7 @@ impl Daemon {
     fn limit_message(&self, answer: &Value) -> Option<String> {
         let lang = self.lang();
         // A straggler of the account Claude Bascule just left: the session is on the new one.
-        let to = if answer["switched"] == true {
+        let to = if answer["switched"] == true || answer["reason"] == "switching" {
             answer["to"].as_str()
         } else if answer["reason"] == "already_switched" {
             answer["active"].as_str()

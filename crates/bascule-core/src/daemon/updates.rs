@@ -142,6 +142,7 @@ impl Daemon {
             .last_switch
             .as_ref()
             .is_some_and(|s| now - s.at_ms < settle)
+            || self.held_switch.is_some()
             || !self.rechecks.is_empty()
             || self.art.lock().unwrap().busy
         {

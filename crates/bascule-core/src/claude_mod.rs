@@ -127,8 +127,11 @@ pub fn write_files(paths: &Paths) -> Result<bool> {
 fn claude(paths: &Paths) -> std::process::Command {
     let mut c = crate::platform::claude();
     c.env("DISABLE_AUTOUPDATER", "1");
-    // Claude Code then leaves the sign-in alone. Else (seen in 2.1.352) a command that started up to
-    // half a second before a switch writes the previous account's name back into its config.
+    // They run in Claude Code's own place, at each start of the service. With an ended token there,
+    // Claude Code (2.1.341 to 2.1.352) sends the refresh token behind any of them and ends after 8 s,
+    // answer or not: a late one is lost, and the active account with it. One that started up to half a
+    // second before a switch writes the previous account's name back into its config. With this it never
+    // reads the sign-in, and the commands give the same answers.
     c.env("CLAUDE_CODE_SIMPLE", "1");
     if let Some(dir) = &paths.claude_config {
         c.env("CLAUDE_CONFIG_DIR", dir);
@@ -1209,5 +1212,13 @@ mod tests {
             h.answers,
             vec![json!({"session": "a", "id": "1.1", "outcome": "sent", "note": null})]
         );
+    }
+
+    #[test]
+    fn plugin_commands_leave_the_sign_in_alone() {
+        let c = claude(&Paths::from_env());
+        let simple = c.get_envs().find(|(k, _)| *k == "CLAUDE_CODE_SIMPLE");
+        let simple = simple.and_then(|(_, v)| v.map(|v| v.to_os_string()));
+        assert_eq!(simple.as_deref(), Some(std::ffi::OsStr::new("1")));
     }
 }

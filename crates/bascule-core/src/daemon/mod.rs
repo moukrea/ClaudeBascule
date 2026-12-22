@@ -5,6 +5,7 @@
 mod accounts;
 mod artifacts;
 mod browser;
+mod custody;
 mod limits;
 mod mods;
 mod renewal;
@@ -121,6 +122,15 @@ pub struct Daemon {
     exhausted: ExhaustedMap,
     last_switch: Option<SwitchInfo>,
     rechecks: Vec<(Instant, String)>,
+    /// A switch Claude Code holds up for a moment (`custody.rs`), and why the last one failed.
+    held_switch: Option<custody::HeldSwitch>,
+    switch_error: Option<String>,
+    /// When every sign-in's place is looked at next, whether what a killed program left was removed,
+    /// the last error (said once), and since when `.claude.json` names another account.
+    custody_at: Option<Instant>,
+    custody_clean: bool,
+    custody_error: Option<String>,
+    misnamed_at: Option<Instant>,
     /// When `approve_moves` last ran (`vault::approve_moves`).
     moves_at: Option<Instant>,
     /// The last error of `approve_moves`, logged once.
@@ -222,6 +232,12 @@ impl Daemon {
             exhausted: ExhaustedMap::new(),
             last_switch,
             rechecks: vec![],
+            held_switch: None,
+            switch_error: None,
+            custody_at: None,
+            custody_clean: false,
+            custody_error: None,
+            misnamed_at: None,
             moves_at: None,
             moves_error: None,
             sessions: BTreeMap::new(),
@@ -341,11 +357,18 @@ impl Daemon {
         match cmd {
             Cmd::Switch { to, follow, reply } => {
                 self.follow_override = follow;
-                let r = self
-                    .do_switch(&to, "manual", true)
-                    .map_err(|e| format!("{e:#}"));
+                let r = self.do_switch(&to, "manual", true);
                 self.follow_override = None;
-                let _ = reply.send(r);
+                match (&r, self.held_switch.as_mut()) {
+                    // Answered once Claude Code lets it go on (`held_switch_tick`).
+                    (Err(e), Some(h)) if crate::claude_locks::busy(e) => {
+                        h.follow = follow;
+                        h.replies.push(reply);
+                    }
+                    _ => {
+                        let _ = reply.send(r.map_err(|e| format!("{e:#}")));
+                    }
+                }
             }
             Cmd::Restate => {
                 if let Ok(l) = AccountList::load(&self.paths.accounts_file()) {
@@ -353,6 +376,11 @@ impl Daemon {
                 }
                 if let Ok(states) = vault::states(&self.paths, &self.list) {
                     for st in states {
+                        // It cannot be read just now: what was known of it holds.
+                        if let (Some(e), Some(v)) = (&st.error, self.accounts.get_mut(&st.name)) {
+                            v.state.error = Some(e.clone());
+                            continue;
+                        }
                         let changed = self
                             .accounts
                             .get(&st.name)
@@ -495,11 +523,8 @@ impl Daemon {
 
     pub fn run(&mut self, stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
         crate::store::private_dir(&self.paths.state)?;
-        if let Ok(fixed) = vault::heal(&self.paths, &self.list) {
-            if !fixed.is_empty() {
-                self.event("heal", json!({"removed_copies": fixed}));
-            }
-        }
+        // Before anything looks at the accounts: a switch that was cut short is finished or undone.
+        self.custody_tick();
         self.event("daemon.start", json!({"version": env!("CARGO_PKG_VERSION"), "observe_only": self.observe_only, "settings": self.settings}));
         self.update_start();
         // First run: the account Claude Code is signed in with becomes the first account.
@@ -509,6 +534,7 @@ impl Daemon {
                     && self.list.save(&self.paths.accounts_file()).is_ok()
                 {
                     self.event("accounts.imported", json!({"email": email}));
+                    self.custody_at = None;
                 }
             }
         }
@@ -532,8 +558,12 @@ impl Daemon {
             while let Ok(cmd) = self.rx.try_recv() {
                 self.handle(cmd);
             }
+            if !self.observe_only {
+                self.custody_tick();
+            }
+            self.held_switch_tick();
             self.renew_drive();
-            self.approve_moves(false);
+            let _ = self.approve_moves(false);
             self.read_due(false);
             self.look_after_mod();
             self.mod_tick();
@@ -561,7 +591,7 @@ impl Daemon {
                     self.event("switch.account_rewritten", json!({"to": n}));
                 }
                 // A session that rewrote `.claude.json` from an older copy may have dropped them.
-                self.approve_moves(true);
+                let _ = self.approve_moves(true);
             }
             self.publish();
             self.wait();

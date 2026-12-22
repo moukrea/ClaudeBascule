@@ -1,0 +1,343 @@
+//! The sign-ins in their places: a switch that waits for Claude Code, two in a row, a restart in the
+//! middle, a new sign-in that nobody moved in.
+
+use super::*;
+
+fn token(slot: &crate::store::Slot) -> String {
+    let o = slot.oauth().unwrap();
+    o.and_then(|o| o["refreshToken"].as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// Claude Code's place, then the vault entries of perso and pro.
+fn places(d: &Daemon) -> [String; 3] {
+    [
+        token(&d.paths.main),
+        token(&d.paths.account_slot("perso")),
+        token(&d.paths.account_slot("pro")),
+    ]
+}
+
+/// The service started again on the same folders, with nothing kept in memory.
+fn restarted(old: &Daemon) -> Daemon {
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut d = Daemon::new(
+        old.paths.clone(),
+        old.list.clone(),
+        old.settings.clone(),
+        false,
+        Arc::new(Mutex::new(json!({}))),
+        rx,
+    );
+    d.custody_tick();
+    d.handle(Cmd::Restate);
+    d
+}
+
+fn named(d: &Daemon, email: &str) {
+    let object = json!({"emailAddress": email});
+    d.paths.main.set_account(Some(&object)).unwrap();
+}
+
+#[test]
+fn a_switch_claude_code_holds_up_goes_on_by_itself_and_answers_then() {
+    let (mut d, _t) = daemon("held", false);
+    d.held_switch = None;
+    // Claude Code is renewing the active account's token.
+    let lock = d.paths.main.dir.join(".oauth_refresh.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // As after the first try, which waits longer.
+    d.hold_switch("pro", "manual", true, "test");
+    d.handle(Cmd::Switch {
+        to: "pro".into(),
+        follow: None,
+        reply: tx,
+    });
+    assert!(rx.try_recv().is_err(), "no answer yet");
+    d.held_switch_tick();
+    assert!(rx.try_recv().is_err());
+    assert_eq!(places(&d), ["RT-perso", "", "RT-pro"], "nothing moved");
+    assert_eq!(events_of(&d, "switch.waits").len(), 1, "said once");
+    assert!(events_of(&d, "switch.failed").is_empty());
+    std::fs::remove_dir(&lock).unwrap();
+    d.held_switch_tick();
+    assert_eq!(rx.try_recv().unwrap().unwrap()["to"], "pro");
+    assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
+    assert!(d.held_switch.is_none());
+}
+
+#[test]
+fn all_who_ask_for_a_switch_that_waits_hear_how_it_ends() {
+    let (mut d, _t) = daemon("held-twice", false);
+    let lock = d.paths.main.dir.join(".oauth_refresh.lock");
+    std::fs::create_dir(&lock).unwrap();
+    d.hold_switch("pro", "manual", true, "test");
+    let ask = |d: &mut Daemon| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        d.handle(Cmd::Switch {
+            to: "pro".into(),
+            follow: None,
+            reply: tx,
+        });
+        rx
+    };
+    let (first, second) = (ask(&mut d), ask(&mut d));
+    std::fs::remove_dir(&lock).unwrap();
+    d.held_switch_tick();
+    assert_eq!(first.try_recv().unwrap().unwrap()["to"], "pro");
+    assert_eq!(second.try_recv().unwrap().unwrap()["to"], "pro");
+}
+
+#[test]
+fn another_switch_takes_the_place_of_one_that_waits() {
+    let (mut d, _t) = daemon("held2", false);
+    d.hold_switch("pro", "limit: five_hour", false, "test");
+    d.do_switch("pro", "manual", true).unwrap();
+    d.hold_switch("perso", "limit: five_hour", false, "test");
+    // Claude Code changed account by itself (a `/login`): what was asked is about the past.
+    d.hold_switch("perso", "limit: five_hour", false, "test");
+    d.paths.main.set_oauth(Some(&oauth("RT-perso-9"))).unwrap();
+    named(&d, "perso@example.com");
+    d.held_switch_tick();
+    assert!(d.held_switch.is_none());
+    assert_eq!(d.last_switch.as_ref().unwrap().to, "pro");
+}
+
+#[test]
+fn a_newer_switch_cancels_the_rechecks_of_the_older_one() {
+    let (mut d, _t) = daemon("recheck2", false);
+    d.do_switch("pro", "wall: five_hour", false).unwrap();
+    d.do_switch("perso", "manual", true).unwrap();
+    assert!(d.rechecks.iter().all(|(_, n)| n == "perso"));
+    // One of them already on its way changes nothing either.
+    assert!(!vault::recheck_account(&d.paths, &d.list, "pro").unwrap());
+    assert_eq!(d.active().as_deref(), Some("perso"));
+}
+
+#[test]
+fn a_name_a_session_puts_back_never_counts_and_is_put_right() {
+    let (mut d, _t) = daemon("name", false);
+    d.do_switch("pro", "manual", true).unwrap();
+    // The service restarts; later than any recheck a session writes the older name.
+    let mut d = restarted(&d);
+    named(&d, "perso@example.com");
+    assert_eq!(d.active().as_deref(), Some("pro"));
+    d.custody_tick();
+    let still = d.paths.main.email();
+    assert_eq!(
+        still.as_deref(),
+        Some("perso@example.com"),
+        "a /login may be under way"
+    );
+    d.misnamed_at = Some(Instant::now() - Duration::from_secs(6));
+    d.custody_tick();
+    assert_eq!(d.paths.main.email().as_deref(), Some("pro@example.com"));
+    assert_eq!(events_of(&d, "switch.account_rewritten").len(), 1);
+    assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
+}
+
+#[test]
+fn a_switch_cut_halfway_is_put_right_at_the_next_start() {
+    // An older version, stopped between the credentials and `.claude.json`.
+    let (d, _t) = daemon("halfway", false);
+    let perso = d.paths.account_slot("perso");
+    perso.set_oauth(Some(&oauth("RT-perso"))).unwrap();
+    d.paths.main.set_oauth(Some(&oauth("RT-pro"))).unwrap();
+    let mut d = restarted(&d);
+    assert_eq!(d.active().as_deref(), Some("pro"));
+    assert_eq!(d.paths.main.email().as_deref(), Some("pro@example.com"));
+    assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
+    assert_eq!(events_of(&d, "heal").len(), 1);
+    d.do_switch("perso", "manual", true).unwrap();
+    assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
+}
+
+#[test]
+fn a_sign_in_nobody_moved_in_reaches_claude_code() {
+    // `bascule login` while the service runs, or a service stopped before it moved it.
+    let (mut d, _t) = daemon("left", false);
+    d.paths.main.set_oauth(Some(&ended())).unwrap();
+    let entry = d.paths.account_slot("perso");
+    entry.set_oauth(Some(&oauth("RT-perso-2"))).unwrap();
+    named(&d, "perso@example.com");
+    let object = json!({"emailAddress": "perso@example.com"});
+    entry.set_account(Some(&object)).unwrap();
+    d.custody_tick();
+    assert_eq!(places(&d), ["RT-perso-2", "", "RT-pro"]);
+    assert_eq!(d.accounts["perso"].state.place, Where::Active);
+}
+
+#[test]
+fn one_unreadable_entry_leaves_the_others_working() {
+    let (mut d, _t) = daemon("unreadable", false);
+    std::fs::write(&d.paths.account_slot("pro").creds, "{\"claudeAiOauth\": {").unwrap();
+    d.handle(Cmd::Restate);
+    d.read_at.clear();
+    d.read_account("pro");
+    assert!(d.read_at.contains_key("pro"), "not read again at each turn");
+    assert!(events_of(&d, "error").is_empty());
+    assert_eq!(d.accounts["perso"].state.place, Where::Active);
+    assert_eq!(published(&d, "pro")["ended"], "unreadable");
+}
+
+/// What a locked keychain does on a Mac: the read fails, and says nothing of the sign-in.
+#[cfg(unix)]
+#[test]
+fn a_sign_in_that_cannot_be_read_just_now_is_not_signed_out() {
+    let (mut d, _t) = daemon("locked", false);
+    let files = [
+        d.paths.main.creds.clone(),
+        d.paths.account_slot("pro").creds,
+    ];
+    // A folder in the file's place: it cannot be read, whoever asks (root too).
+    for f in &files {
+        std::fs::rename(f, f.with_extension("away")).unwrap();
+        std::fs::create_dir(f).unwrap();
+    }
+    d.handle(Cmd::Restate);
+    for n in ["perso", "pro"] {
+        d.read_at.remove(n);
+        d.read_account(n);
+        assert!(d.read_at.contains_key(n));
+    }
+    d.settings.auto_switch = true;
+    d.after_active_read("perso");
+    assert_eq!(d.accounts["perso"].state.place, Where::Active);
+    assert_eq!(d.accounts["pro"].state.place, Where::Resting);
+    assert_eq!(d.active().as_deref(), Some("perso"), "by its name");
+    for f in &files {
+        std::fs::remove_dir(f).unwrap();
+        std::fs::rename(f.with_extension("away"), f).unwrap();
+    }
+    d.do_switch("pro", "manual", true).unwrap();
+    assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
+}
+
+/// The best account cannot be read (an error of the disk, of the keychain): the next one is used.
+#[cfg(unix)]
+#[test]
+fn an_account_that_cannot_be_read_leaves_its_turn_to_the_others() {
+    let (mut d, _t) = daemon("unread", false);
+    with_a_third(&mut d);
+    let creds = d.paths.account_slot("pro").creds;
+    std::fs::rename(&creds, creds.with_extension("away")).unwrap();
+    std::fs::create_dir(&creds).unwrap();
+    let limit = |d: &mut Daemon| {
+        let claim = Some("five_hour".to_string());
+        d.limit_report("test", claim, None, None).unwrap()
+    };
+    assert_eq!(limit(&mut d)["to"], "third");
+    assert_eq!(d.accounts["pro"].state.place, Where::Resting, "still known");
+    // Nobody else: it has room, and that is not said to be no account left.
+    let r = limit(&mut d);
+    assert_eq!(r["reason"], "failed", "{r}");
+    assert!(events_of(&d, "all_exhausted").is_empty());
+    // It can be read again: it counts again.
+    std::fs::remove_dir(&creds).unwrap();
+    std::fs::rename(creds.with_extension("away"), &creds).unwrap();
+    d.handle(Cmd::Restate);
+    assert_eq!(limit(&mut d)["to"], "pro");
+}
+
+/// `~/.claude.json` cannot be written and names another account: a new sign-in of the one in use still
+/// reaches Claude Code, and what is in the way is said once.
+#[cfg(unix)]
+#[test]
+fn a_name_that_cannot_be_written_holds_nothing_else() {
+    let (mut d, _t) = daemon("unnamed", false);
+    let conf = d.paths.main.conf.clone();
+    let real = conf.with_extension("dotfiles");
+    std::fs::rename(&conf, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &conf).unwrap();
+    d.do_switch("pro", "manual", true).unwrap();
+    assert_eq!(d.paths.main.email().as_deref(), Some("perso@example.com"));
+    let mut new = oauth("RT-pro-2");
+    new["refreshTokenExpiresAt"] = json!(4102444800000_i64 + 20 * 86_400_000);
+    d.paths.account_slot("pro").set_oauth(Some(&new)).unwrap();
+    for _ in 0..2 {
+        d.custody_at = None;
+        d.custody_tick();
+    }
+    assert_eq!(places(&d), ["RT-pro-2", "RT-perso", ""]);
+    assert_eq!(d.active().as_deref(), Some("pro"));
+    let said = events_of(&d, "error");
+    assert!(said.len() == 1 && said[0]["data"]["where"] == "custody");
+}
+
+/// `~/.claude.json` is empty just now (a computer that stopped while it was written): the next session
+/// that saves anything writes it whole again, and the switch waits for that.
+#[test]
+fn a_switch_waits_for_a_config_that_is_empty_just_now() {
+    let (mut d, _t) = daemon("emptied", false);
+    d.custody_tick();
+    let conf = d.paths.main.conf.clone();
+    let text = std::fs::read(&conf).unwrap();
+    std::fs::write(&conf, "").unwrap();
+    let claim = Some("five_hour".to_string());
+    let r = d.limit_report("test", claim, None, None).unwrap();
+    assert_eq!(r["reason"], "switching");
+    assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
+    std::fs::write(&conf, text).unwrap();
+    d.held_switch_tick();
+    assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
+}
+
+/// `~/.claude.json` is a link (dotfiles in a repository): Claude Code's approvals cannot be written
+/// there, and without them a switch stops every open session on a question.
+#[cfg(unix)]
+#[test]
+fn a_switch_that_would_stop_every_session_touches_nothing() {
+    let (mut d, _t) = daemon("linked", false);
+    let who = |n: &str| {
+        json!({"emailAddress": format!("{n}@example.com"), "accountUuid": format!("u-{n}"),
+            "organizationUuid": format!("o-{n}")})
+    };
+    d.paths.main.set_account(Some(&who("perso"))).unwrap();
+    let pro = d.paths.account_slot("pro");
+    pro.set_account(Some(&who("pro"))).unwrap();
+    let conf = d.paths.main.conf.clone();
+    let real = conf.with_extension("dotfiles");
+    let link = || {
+        std::fs::rename(&conf, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &conf).unwrap();
+    };
+    link();
+    let e = d.do_switch("pro", "manual", true).unwrap_err();
+    let e = format!("{e:#}");
+    assert!(
+        e.contains("symlink") && e.contains("nothing was changed"),
+        "{e}"
+    );
+    assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
+    assert_eq!(events_of(&d, "switch.failed").len(), 1);
+    assert_eq!(d.active().as_deref(), Some("perso"));
+    let near = d.switch_away("perso", &[], &|_| 100.0, "anticipate: five_hour 96%");
+    assert!(!near && events_of(&d, "switch.failed").len() == 2);
+    assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
+    // At a limit they are stopped already: it is made, and says that each session asks.
+    let claim = Some("five_hour".to_string());
+    let r = d.limit_report("test", claim, None, None).unwrap();
+    assert_eq!(r["to"], "pro");
+    assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
+    let said = &events_of(&d, "switch")[0]["data"];
+    assert!(said["approvals_error"]
+        .as_str()
+        .unwrap()
+        .contains("symlink"));
+    d.exhausted.clear();
+    let back = d.do_switch("perso", "limit: five_hour", false);
+    assert!(back.is_ok() && places(&d) == ["RT-perso", "", "RT-pro"]);
+    // A plain file again: it works. Linked once more, with the answers in it: it goes on working.
+    std::fs::rename(&real, &conf).unwrap();
+    d.do_switch("pro", "manual", true).unwrap();
+    assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
+    link();
+    d.do_switch("perso", "manual", true).unwrap();
+    assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
+    assert_eq!(d.active().as_deref(), Some("perso"));
+    assert!(
+        conf.symlink_metadata().unwrap().is_symlink(),
+        "never replaced"
+    );
+}

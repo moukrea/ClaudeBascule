@@ -15,19 +15,21 @@ impl Daemon {
             if self.active().as_deref() != Some(account) {
                 return Ok(json!({"adopted": false}));
             }
-            let slot = self.paths.account_slot(account);
-            let o = slot.oauth()?.ok_or_else(|| anyhow::anyhow!("no tokens"))?;
-            self.paths.main.set_oauth(Some(&o))?;
-            if let Some(a) = slot.account()? {
-                self.paths.main.set_account(Some(&a))?;
-            }
-            slot.set_oauth(None)?;
-            Ok(json!({"adopted": account}))
+            let entry = self.paths.account_slot(account);
+            let placed = vault::place(&self.paths, &self.list, account, &entry, vault::PATIENCE)?;
+            Ok(json!({"adopted": if placed.active { json!(account) } else { json!(false) }}))
         })();
-        self.event(
-            "login.adopted",
-            json!({"account": account, "ok": r.is_ok()}),
-        );
+        if r.as_ref().is_err_and(crate::claude_locks::busy) {
+            // Claude Code is renewing the token there: the new sign-in waits in its entry, and is
+            // taken at the next look (`custody_tick`).
+            self.custody_at = Some(std::time::Instant::now());
+        } else {
+            let error = r.as_ref().err().map(|e| format!("{e:#}"));
+            self.event(
+                "login.adopted",
+                json!({"account": account, "ok": r.is_ok(), "error": error}),
+            );
+        }
         self.read_at.remove(account);
         r
     }

@@ -65,6 +65,28 @@ pub fn last_event(paths: &Paths, kinds: &[&str]) -> Option<Value> {
         })
 }
 
+/// The last switch in the journal: to which account, and when (ms).
+pub fn last_switch(paths: &Paths) -> Option<(String, i64)> {
+    let file = paths.log_file();
+    let of = |file: &std::path::Path| -> Option<(String, i64)> {
+        let bytes = std::fs::read(file).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines = text.lines().rev();
+        lines.find_map(|l| {
+            let e: Value = l
+                .contains("\"kind\":\"switch\"")
+                .then(|| serde_json::from_str(l).ok())??;
+            // The command line's own, without the service, has it in its report.
+            let to = e["data"]["to"]
+                .as_str()
+                .or(e["data"]["report"]["to"].as_str())?;
+            let at = chrono::DateTime::parse_from_rfc3339(e["at"].as_str()?).ok()?;
+            (e["kind"] == "switch").then(|| (to.to_string(), at.timestamp_millis()))
+        })
+    };
+    of(&file).or_else(|| of(&file.with_extension("jsonl.1")))
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct AccountView {
     #[serde(flatten)]
