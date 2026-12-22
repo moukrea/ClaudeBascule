@@ -27,7 +27,7 @@ impl Daemon {
     /// (setting `republish_artifacts`), in the background, one run at a time; a switch during a
     /// run waits its turn, and only the last one waiting counts.
     pub(super) fn queue_artifacts(&mut self, from: Option<String>, to: &str) {
-        let convs: Vec<String> = self.sessions.keys().cloned().collect();
+        let convs = self.conversations();
         let transcripts = crate::artifacts::transcripts(&self.paths.main.dir, &convs);
         if transcripts.is_empty() {
             return;

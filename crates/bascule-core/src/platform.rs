@@ -184,6 +184,56 @@ pub fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Run `cmd` and return what it printed. One that does not end within `limit` is stopped, and is
+/// an error: a command that waits for the network, a keychain or an answer holds nothing for ever.
+pub fn output_within(cmd: &mut Command, limit: Duration) -> Result<std::process::Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Each pipe is read in its own thread: a full one would stop the program, and a program it
+    // left behind may keep one open for ever.
+    fn reader(from: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut text = vec![];
+            let _ = from.map(|mut f| f.read_to_end(&mut text));
+            let _ = tx.send(text);
+        });
+        rx
+    }
+    let (out, err) = (reader(child.stdout.take()), reader(child.stderr.take()));
+    let until = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("no answer after {} s", limit.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let text = |r: std::sync::mpsc::Receiver<Vec<u8>>| r.recv_timeout(Duration::from_secs(5));
+    Ok(std::process::Output {
+        status,
+        stdout: text(out).unwrap_or_default(),
+        stderr: text(err).unwrap_or_default(),
+    })
+}
+
+/// Which `claude` runs: the file behind PATH's entry and its time. It changes when Claude Code is
+/// installed or updates itself; None when there is none.
+pub fn claude_file() -> Option<(PathBuf, std::time::SystemTime)> {
+    let names = ["claude", "claude.exe", "claude.cmd"];
+    let file = names.iter().find_map(|n| which(n))?;
+    let file = std::fs::canonicalize(&file).unwrap_or(file);
+    let time = std::fs::metadata(&file).ok()?.modified().ok()?;
+    Some((file, time))
+}
+
 /// The mini-app's executable next to ours (all binaries are installed together).
 pub fn app_path() -> Option<PathBuf> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
@@ -783,5 +833,28 @@ mod tests {
             xdg_download_dir("XDG_DOWNLOAD_DIR=\"/data/dl\"", home),
             Some(PathBuf::from("/data/dl"))
         );
+    }
+
+    #[test]
+    fn a_command_that_never_ends_is_an_error_in_time() {
+        // A program that prints a line then lasts, in this system's shell.
+        let lasts = |secs: u32| {
+            let (shell, flag, script) = if cfg!(windows) {
+                let wait = format!("ping -n {} 127.0.0.1 >nul", secs + 1);
+                ("cmd", "/C", format!("echo here& {wait}"))
+            } else {
+                ("sh", "-c", format!("echo here; exec sleep {secs}"))
+            };
+            let mut c = Command::new(shell);
+            c.args([flag, &script]);
+            c
+        };
+        let start = std::time::Instant::now();
+        let r = output_within(&mut lasts(30), Duration::from_millis(500));
+        assert!(r.unwrap_err().to_string().contains("no answer"));
+        assert!(start.elapsed() < Duration::from_secs(20));
+        let out = output_within(&mut lasts(0), Duration::from_secs(30)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "here");
     }
 }

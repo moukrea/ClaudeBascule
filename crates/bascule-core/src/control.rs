@@ -6,8 +6,9 @@
 //! (`POPUP_METHODS`); the Claude Code mod's mod.* (its sessions' reports and polls; install,
 //! remove, status).
 
+use crate::claude_mod;
 use crate::config::{AccountList, Settings};
-use crate::daemon::Cmd;
+use crate::daemon::{strings, Cmd};
 use crate::login::{self, Login};
 use crate::observe::log;
 use crate::observe::now_ms;
@@ -22,6 +23,10 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// How long a session's mod waits for the service's loop to handle its limit: it is then answered
+/// with what stands (`standing`).
+const LIMIT_ANSWER: Duration = Duration::from_millis(700);
 
 pub fn socket_path(paths: &Paths) -> PathBuf {
     paths.state.join("bascule.sock")
@@ -179,6 +184,7 @@ fn client(ctx: &Arc<Ctx>, stream: Stream, browser: bool) -> Result<()> {
                 continue;
             }
         }
+        let mut polled = None;
         let (id, reply) = match parsed {
             Ok(m) => {
                 let id = m.get("id").cloned().unwrap_or(Value::Null);
@@ -191,6 +197,9 @@ fn client(ctx: &Arc<Ctx>, stream: Stream, browser: bool) -> Result<()> {
                 if browser && !browser_may(&method) {
                     (id, Err(anyhow::anyhow!("not allowed")))
                 } else {
+                    if method == "mod.next" {
+                        polled = params["session"].as_str().map(str::to_string);
+                    }
                     (id, dispatch(ctx, &method, &params))
                 }
             }
@@ -200,9 +209,87 @@ fn client(ctx: &Arc<Ctx>, stream: Stream, browser: bool) -> Result<()> {
             Ok(result) => json!({"id": id, "ok": true, "result": result}),
             Err(e) => json!({"id": id, "ok": false, "error": format!("{e:#}")}),
         };
-        writeln!(w, "{out}")?;
+        if let Err(e) = writeln!(w, "{out}") {
+            // A session's link ended while it waited: the command is for the one after it.
+            if let Some(session) = polled {
+                let mut hub = ctx.mods.lock().unwrap();
+                hub.give_back(&session, out["result"].clone());
+            }
+            return Err(e.into());
+        }
     }
     Ok(())
+}
+
+/// What the service does with a limit whatever its loop is at: the sentence that stands for its
+/// answer until it has one, and what the mod says if the service goes away meanwhile. None when a
+/// limit is Claude Code's own business: automatic switching or « Switch on limit » off, nobody at
+/// the prompt.
+fn standing(ctx: &Ctx, session: Option<&str>) -> Option<Value> {
+    let watching = ctx.shared.lock().unwrap()["observe_only"] == true;
+    let s = Settings::load(&ctx.paths.settings_file()).ok()?;
+    let interactive = {
+        let hub = ctx.mods.lock().unwrap();
+        session
+            .and_then(|id| hub.sessions.get(id))
+            .is_some_and(|s| s.interactive)
+    };
+    if watching || !interactive || !s.auto_switch || !s.switch_on_limit {
+        return None;
+    }
+    let (text, menu) = strings::limit_taken(&s);
+    let lang = s.lang();
+    let hint = strings::tr(&lang, "limit_menu_hint");
+    let away = format!("{} {hint}", strings::tr(&lang, "service_away"));
+    Some(json!({"message": text, "menu": menu, "away": away}))
+}
+
+/// A usage limit stopped a session (`mod.report`, kind `limit`). The hub knows it by now; the
+/// service's loop handles it (it reads the account when it must, and switches), and may be in the
+/// middle of something else for minutes. The session cannot wait: past a moment, it gets what
+/// stands.
+fn take_limit(ctx: &Ctx, p: &Value, standing: Option<Value>) -> Result<Value> {
+    let session: String = p
+        .get("session")
+        .and_then(Value::as_str)
+        .context("no session")?
+        .chars()
+        .take(100)
+        .collect();
+    let agent = p.get("agent").and_then(Value::as_bool) == Some(true);
+    let claim = p
+        .get("claim")
+        .and_then(Value::as_str)
+        .map(|c| c.chars().filter(|c| !c.is_control()).take(40).collect());
+    let resets_at_ms = p.get("resets_at_ms").and_then(Value::as_i64);
+    let at_ms = p
+        .get("at_ms")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(now_ms);
+    let done = ask(
+        ctx,
+        |reply| Cmd::ModLimit {
+            session,
+            agent,
+            claim,
+            resets_at_ms,
+            at_ms,
+            reply,
+        },
+        LIMIT_ANSWER,
+    );
+    let mut answer = done.unwrap_or_else(|_| json!({"switched": false, "reason": "taken"}));
+    if let Some(s) = standing {
+        // Not answered in time, or a limit told again.
+        if matches!(answer["reason"].as_str(), Some("taken" | "duplicate")) {
+            answer["menu"] = s["menu"].clone();
+            if answer["reason"] == "taken" {
+                answer["message"] = s["message"].clone();
+            }
+        }
+        answer["standing"] = s;
+    }
+    Ok(answer)
 }
 
 fn ask(
@@ -314,7 +401,8 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
         )?)?),
         "settings.set" => {
             // Merge the given keys into the current settings, check them, write the TOML file.
-            let mut cur = serde_json::to_value(Settings::load(&ctx.paths.settings_file())?)?;
+            let before = Settings::load(&ctx.paths.settings_file())?;
+            let mut cur = serde_json::to_value(&before)?;
             if let (Some(c), Some(n)) = (
                 cur.as_object_mut(),
                 p.get("settings").and_then(Value::as_object),
@@ -323,7 +411,9 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                     c.insert(k.clone(), v.clone());
                 }
             }
-            let s: Settings = serde_json::from_value(cur).context("invalid settings")?;
+            let mut s: Settings = serde_json::from_value(cur).context("invalid settings")?;
+            // The window sends every setting: this one was chosen when it changes.
+            s.auto_send_chosen |= s.auto_send != before.auto_send;
             if !(1.0..=100.0).contains(&s.threshold_percent) {
                 bail!("threshold_percent must be between 1 and 100");
             }
@@ -451,40 +541,16 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             let _ = ctx.tx.lock().unwrap().send(Cmd::Restate);
             Ok(json!({"ok": true}))
         }
-        // The Claude Code mod, from a session: `hello`, `state`, `title`, `resume` (its answer to
-        // a resume request) or `limit` (a usage limit stopped the session's turn).
+        // The Claude Code mod, from a session: where it stands, `limit` (a usage limit stopped its
+        // turn), `resume` (its answer to a resume request). Answered at once, whatever the
+        // service's loop is at.
         "mod.report" => {
-            if p.get("kind").and_then(Value::as_str) == Some("limit") {
-                let session = p
-                    .get("session")
-                    .and_then(Value::as_str)
-                    .context("no session")?
-                    .chars()
-                    .take(100)
-                    .collect();
-                let claim = p
-                    .get("claim")
-                    .and_then(Value::as_str)
-                    .map(|c| c.chars().filter(|c| !c.is_control()).take(40).collect());
-                let resets_at_ms = p.get("resets_at_ms").and_then(Value::as_i64);
-                let at_ms = p
-                    .get("at_ms")
-                    .and_then(Value::as_i64)
-                    .unwrap_or_else(now_ms);
-                return ask(
-                    ctx,
-                    |reply| Cmd::ModLimit {
-                        session,
-                        claim,
-                        resets_at_ms,
-                        at_ms,
-                        reply,
-                    },
-                    long,
-                );
-            }
             let known = ctx.mods.lock().unwrap().report(p, now_ms());
-            Ok(json!({"ok": true, "known": known}))
+            let standing = standing(ctx, p.get("session").and_then(Value::as_str));
+            if p.get("kind").and_then(Value::as_str) == Some("limit") {
+                return take_limit(ctx, p, standing);
+            }
+            Ok(json!({"ok": true, "known": known, "standing": standing}))
         }
         // Long poll from a session's `bascule mod link`: its next command, or null after
         // `timeout_ms`; `{"type": "hello"}` when the service does not know the session.
@@ -514,29 +580,36 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             if method == "mod.status" && p.get("refresh").and_then(Value::as_bool) != Some(true) {
                 return Ok(json!(ctx.mods.lock().unwrap().status));
             }
-            {
-                let mut hub = ctx.mods.lock().unwrap();
-                if hub.working {
-                    bail!("busy");
-                }
-                hub.working = true;
-            }
-            let r = match method {
-                "mod.install" => crate::claude_mod::install(&ctx.paths),
-                "mod.remove" => crate::claude_mod::remove(&ctx.paths),
-                _ => Ok(crate::claude_mod::status(&ctx.paths)),
+            // The look the service takes at its start is waited for.
+            let Some(working) = claude_mod::working(&ctx.mods, Duration::from_secs(30)) else {
+                bail!("busy");
             };
-            let mut hub = ctx.mods.lock().unwrap();
-            hub.working = false;
+            let r = match method {
+                "mod.install" => claude_mod::install(&ctx.paths),
+                "mod.remove" => claude_mod::remove(&ctx.paths),
+                _ => Ok(claude_mod::status(&ctx.paths)),
+            };
+            drop(working);
             if method != "mod.status" {
+                // What the person chose stays: removed, it is not installed again by itself.
+                if r.is_ok() {
+                    claude_mod::want(&ctx.paths, method == "mod.install");
+                }
                 log(
                     &ctx.paths,
                     method,
-                    json!({"ok": r.is_ok(), "error": r.as_ref().err().map(|e| format!("{e:#}"))}),
+                    json!({"ok": r.is_ok(), "error": r.as_ref().err().map(|e| format!("{e:#}")), "kept": true}),
                 );
             }
             let st = r?;
+            let mut hub = ctx.mods.lock().unwrap();
             hub.status = Some(st.clone());
+            // The sessions already open let go of a mod that was removed.
+            if method == "mod.remove" {
+                let all: Vec<String> = hub.sessions.keys().cloned().collect();
+                all.iter()
+                    .for_each(|id| hub.give(id, json!({"type": "reload"})));
+            }
             Ok(json!(st))
         }
         m if POPUP_METHODS.contains(&m) => {
@@ -984,4 +1057,166 @@ pub fn call_socket(path: &std::path::Path, method: &str, params: Value) -> Resul
 /// Whether the service answers on its local endpoint.
 pub fn is_running(paths: &Paths) -> bool {
     platform::connect(&socket_path(paths), &json_path(paths)).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::claude_mod::ModHub;
+    use std::sync::mpsc::Receiver;
+    use std::time::Instant;
+
+    /// The endpoint alone, in throwaway folders; its commands go to `rx`.
+    struct Served {
+        paths: Paths,
+        mods: Arc<Mutex<ModHub>>,
+        rx: Receiver<Cmd>,
+        root: PathBuf,
+    }
+
+    impl Drop for Served {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn served(tag: &str) -> Served {
+        let root = std::env::temp_dir().join(format!("bascule-ctl-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut paths = Paths::from_env();
+        paths.home = root.join("home");
+        paths.state = root.join("state");
+        paths.config_dir = root.join("config");
+        std::fs::create_dir_all(&paths.home).unwrap();
+        std::fs::create_dir_all(&paths.state).unwrap();
+        let mods: Arc<Mutex<ModHub>> = Default::default();
+        let (tx, rx) = channel();
+        serve(
+            paths.clone(),
+            Default::default(),
+            tx,
+            Default::default(),
+            Default::default(),
+            mods.clone(),
+            Default::default(),
+        )
+        .unwrap();
+        Served {
+            paths,
+            mods,
+            rx,
+            root,
+        }
+    }
+
+    fn stands(more: Value) -> Value {
+        let mut r = json!({"kind": "hello", "protocol": 2, "session": "s1", "conversation": "c1", "title": "x",
+            "interactive": true, "status": "idle", "stop": null});
+        for (k, v) in more.as_object().unwrap() {
+            r[k] = v.clone();
+        }
+        r
+    }
+
+    fn limit() -> Value {
+        let at = now_ms();
+        let reset = at + 86_400_000;
+        stands(
+            json!({"kind": "limit", "claim": "seven_day", "resets_at_ms": reset, "at_ms": at,
+            "stop": {"at_ms": at, "claim": "seven_day", "resets_at_ms": reset, "menu": false}}),
+        )
+    }
+
+    /// The mod reloads (`/reload-plugins`) or its session starts again: the link that polled is
+    /// gone, a new one polls. What comes next is for the new one.
+    #[test]
+    fn a_command_is_not_given_to_a_link_that_is_gone() {
+        let s = served("gone");
+        call(&s.paths, "mod.report", stands(json!({}))).unwrap();
+        let ep = platform::connect(&socket_path(&s.paths), &json_path(&s.paths)).unwrap();
+        let mut old = ep.stream;
+        let poll = json!({"id": 1, "method": "mod.next", "params": {"session": "s1", "timeout_ms": 20_000}});
+        writeln!(old, "{}", platform::keyed(poll, &ep.key)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        drop(old);
+        let resume = json!({"type": "resume", "id": "1.1", "text": "Go on."});
+        s.mods.lock().unwrap().give("s1", resume);
+        std::thread::sleep(Duration::from_millis(700));
+        let next = json!({"session": "s1", "timeout_ms": 1_000});
+        let c = call(&s.paths, "mod.next", next.clone()).unwrap();
+        assert_eq!(c["type"], "resume", "{c}");
+        // A poll with nothing to say ends at its time; an unknown session is asked for a hello.
+        let start = Instant::now();
+        assert_eq!(call(&s.paths, "mod.next", next).unwrap(), Value::Null);
+        assert!(start.elapsed() >= Duration::from_millis(900));
+        let c = call(&s.paths, "mod.next", json!({"session": "s2"})).unwrap();
+        assert_eq!(c["type"], "hello");
+    }
+
+    /// The service's loop is in a slow read, for minutes: the session is answered all the same.
+    #[test]
+    fn a_limit_is_answered_at_once_whatever_the_loop_is_at() {
+        let s = served("busy");
+        let hello = call(&s.paths, "mod.report", stands(json!({}))).unwrap();
+        // What the mod does by itself if the service is not there at that moment.
+        let standing = hello["standing"].clone();
+        assert!(standing["menu"]
+            .as_str()
+            .unwrap()
+            .ends_with("/rate-limit-options."));
+        assert!(standing["away"].as_str().is_some());
+        let start = Instant::now();
+        let r = call(&s.paths, "mod.report", limit()).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(r["reason"], "taken", "{r}");
+        assert_eq!(r["menu"], standing["menu"]);
+        // It names no account: which one takes over is not known yet.
+        assert_eq!(r["message"], standing["message"]);
+        // The hub knows the stop, and the loop finds the command when it comes back.
+        assert!(s.mods.lock().unwrap().sessions["s1"].hit_limit());
+        let Ok(Cmd::ModLimit { session, reply, .. }) = s.rx.try_recv() else {
+            panic!("no command for the loop");
+        };
+        assert_eq!(session, "s1");
+        // Its answer comes too late for the mod: the loop is told, and says it in the session.
+        assert!(reply.send(Ok(json!({}))).is_err());
+    }
+
+    #[test]
+    fn a_quick_loop_answers_with_what_it_did() {
+        let s = served("quick");
+        call(&s.paths, "mod.report", stands(json!({}))).unwrap();
+        let paths = s.paths.clone();
+        let session = std::thread::spawn(move || call(&paths, "mod.report", limit()).unwrap());
+        let Ok(Cmd::ModLimit { reply, .. }) = s.rx.recv_timeout(Duration::from_secs(5)) else {
+            panic!("no command for the loop");
+        };
+        let did = json!({"switched": true, "to": "b", "menu": "Switched to b."});
+        assert!(reply.send(Ok(did)).is_ok());
+        let r = session.join().unwrap();
+        assert_eq!(r["menu"], "Switched to b.");
+        assert!(r["standing"]["menu"].as_str().is_some());
+    }
+
+    #[test]
+    fn a_limit_claude_bascule_leaves_alone_has_no_menu() {
+        let s = served("alone");
+        // Nobody at the prompt (`claude -p`).
+        let r = stands(json!({"session": "p1", "interactive": false}));
+        assert_eq!(
+            call(&s.paths, "mod.report", r).unwrap()["standing"],
+            Value::Null
+        );
+        for off in ["auto_switch", "switch_on_limit"] {
+            let mut settings = Settings::default();
+            match off {
+                "auto_switch" => settings.auto_switch = false,
+                _ => settings.switch_on_limit = false,
+            }
+            settings.save(&s.paths.settings_file()).unwrap();
+            let r = call(&s.paths, "mod.report", limit()).unwrap();
+            assert_eq!(r["standing"], Value::Null, "{off}: {r}");
+            assert_eq!(r["menu"], Value::Null, "{off}: {r}");
+        }
+    }
 }

@@ -2,6 +2,7 @@
 
 mod accounts;
 mod limits;
+mod mods;
 mod renewal;
 mod resume;
 mod updates;
@@ -79,6 +80,12 @@ fn daemon(tag: &str, auto_send: bool) -> (Daemon, Tmp) {
         spontaneous_restart_seconds: 0,
         ..Default::default()
     };
+    (start(p, list, settings), tmp)
+}
+
+/// The service starts on these folders, with the quotas both accounts had: perso at its five-hour
+/// wall, pro with room.
+fn start(p: Paths, list: AccountList, settings: Settings) -> Daemon {
     let (_tx, rx) = std::sync::mpsc::channel();
     let mut d = Daemon::new(
         p,
@@ -98,7 +105,62 @@ fn daemon(tag: &str, auto_send: bool) -> (Daemon, Tmp) {
         Some(usage(&[("five_hour", 10.0), ("seven_day", 20.0)]));
     d.accounts.get_mut("perso").unwrap().usage =
         Some(usage(&[("five_hour", 100.0), ("seven_day", 40.0)]));
-    (d, tmp)
+    d
+}
+
+/// The service stops (a crash, an update) and another one starts in its place.
+fn restarted(d: Daemon) -> Daemon {
+    let (paths, list, settings) = (d.paths.clone(), d.list.clone(), d.settings.clone());
+    drop(d);
+    start(paths, list, settings)
+}
+
+/// No account has room but the active one's own, once its window resets.
+fn all_out(d: &mut Daemon) {
+    d.accounts.get_mut("pro").unwrap().usage =
+        Some(usage(&[("five_hour", 100.0), ("seven_day", 20.0)]));
+}
+
+/// A report of a mod up to 0.18.1.
+fn report(d: &Daemon, r: Value) -> bool {
+    d.mods.lock().unwrap().report(&r, now_ms())
+}
+
+/// Where a session stands, as this version's mod says it with every report; `more` changes it.
+fn stands(d: &Daemon, id: &str, more: Value) {
+    let now = now_ms();
+    let mut r = json!({"kind": "state", "protocol": 2, "session": id, "conversation": format!("c-{id}"),
+        "title": "Fix the login", "titled": true, "cwd": "/w", "interactive": true, "status": "idle",
+        "waiting_for": null, "busy_at_ms": now - 60_000, "turn_at_ms": now - 60_000, "started_ms": now - 600_000,
+        "turn_end": "error", "claude_version": "2.1.352", "mod_version": env!("CARGO_PKG_VERSION"),
+        "stop": null, "request": null});
+    for (k, v) in more.as_object().unwrap() {
+        r[k] = v.clone();
+    }
+    assert!(report(d, r));
+}
+
+/// The stop of a weekly limit, as the mod keeps saying it.
+fn week(at: i64) -> Value {
+    json!({"at_ms": at, "how": "stop_failure", "claim": "seven_day", "resets_at_ms": at + 3 * 86_400_000,
+        "message": "You've hit your weekly limit", "menu": true})
+}
+
+/// One turn of the service's loop, for the sessions.
+fn turn(d: &mut Daemon) {
+    d.mod_tick();
+    d.process_resume();
+}
+
+/// The next command of a session's link.
+fn next(d: &Daemon, id: &str) -> Option<Value> {
+    d.mods.lock().unwrap().next(id, now_ms())
+}
+
+/// The next resume request its mod gets.
+fn asked(d: &Daemon, id: &str) -> Value {
+    let c = std::iter::from_fn(|| next(d, id)).find(|c| c["type"] == "resume");
+    c.expect("no resume request")
 }
 
 fn hello(d: &Daemon, id: &str, interactive: bool) {
@@ -106,17 +168,24 @@ fn hello(d: &Daemon, id: &str, interactive: bool) {
     let mut hub = d.mods.lock().unwrap();
     hub.report(
         &json!({"kind": "hello", "session": id, "title": "Fix the login", "cwd": "/w",
-            "interactive": interactive, "status": "busy", "busy_at_ms": now - 60_000}),
+            "interactive": interactive, "status": "idle", "busy_at_ms": now - 60_000}),
         now,
     );
 }
 
+/// A five-hour limit, as a mod up to 0.18.1 tells it: to the hub, then to the loop.
 fn limit(d: &mut Daemon, id: &str, at: i64) -> Value {
+    let (claim, resets_at_ms) = ("five_hour", at + 3_600_000);
+    report(
+        d,
+        json!({"kind": "limit", "session": id, "claim": claim, "resets_at_ms": resets_at_ms, "at_ms": at}),
+    );
     let (tx, rx) = std::sync::mpsc::channel();
     d.handle(Cmd::ModLimit {
         session: id.into(),
-        claim: Some("five_hour".into()),
-        resets_at_ms: Some(at + 3_600_000),
+        agent: false,
+        claim: Some(claim.into()),
+        resets_at_ms: Some(resets_at_ms),
         at_ms: at,
         reply: tx,
     });
@@ -154,16 +223,8 @@ fn entry(session: &str, state: EntryState, updated_ms: i64) -> Entry {
     Entry {
         session: session.into(),
         title: format!("title of {session}"),
-        cwd: None,
-        blocked_at_ms: 0,
-        limit_kind: None,
         state,
-        text: None,
-        ready_at_ms: 0,
         updated_ms,
-        note: None,
-        sends: 0,
-        request: None,
-        account: None,
+        ..Default::default()
     }
 }

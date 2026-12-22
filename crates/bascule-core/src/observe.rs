@@ -39,6 +39,28 @@ pub fn log(paths: &Paths, kind: &str, data: Value) {
     }
 }
 
+/// The journal's last event of one of these kinds (`{at, kind, data}`), from both its files.
+pub fn last_event(paths: &Paths, kinds: &[&str]) -> Option<Value> {
+    let file = paths.log_file();
+    let marks: Vec<String> = kinds
+        .iter()
+        .map(|k| format!("\"kind\":{}", json!(k)))
+        .collect();
+    [file.clone(), file.with_extension("jsonl.1")]
+        .iter()
+        .filter_map(|f| std::fs::read(f).ok())
+        .find_map(|bytes| {
+            let text = String::from_utf8_lossy(&bytes);
+            let found = text
+                .lines()
+                .rev()
+                .filter(|l| marks.iter().any(|m| l.contains(m.as_str())))
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|v| v["kind"].as_str().is_some_and(|k| kinds.contains(&k)));
+            found
+        })
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct AccountView {
     #[serde(flatten)]

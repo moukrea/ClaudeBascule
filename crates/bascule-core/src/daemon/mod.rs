@@ -6,15 +6,18 @@ mod accounts;
 mod artifacts;
 mod browser;
 mod limits;
+mod mods;
 mod renewal;
 mod resume;
-mod strings;
+pub(crate) mod strings;
 mod updates;
 mod view;
 
+pub use crate::resume::{Entry, EntryState};
+
 use self::artifacts::ArtQueue;
 use self::strings::tr;
-use crate::claude_mod::{ModHub, Session};
+use crate::claude_mod::{LastTurn, ModHub, Session};
 use crate::config::{AccountList, Settings};
 use crate::engine::ExhaustedMap;
 use crate::observe::{log, now_ms, AccountView};
@@ -23,6 +26,7 @@ use crate::vault::{self, Where};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -51,9 +55,12 @@ pub enum Cmd {
         reply: Reply,
     },
     /// The Claude Code mod saw a usage limit stop a session's turn: `claim` is the full window
-    /// the session saw (`five_hour`, `seven_day`), `at_ms` when the turn stopped.
+    /// the session saw (`five_hour`, `seven_day`), `at_ms` when the turn stopped. The control
+    /// endpoint answers the mod itself when this takes too long (`control::take_limit`).
     ModLimit {
         session: String,
+        /// A subagent met it: the session itself goes on.
+        agent: bool,
         claim: Option<String>,
         resets_at_ms: Option<i64>,
         at_ms: i64,
@@ -87,51 +94,6 @@ pub enum Cmd {
     /// Accounts or their sign-ins changed on disk (an import, an account added or removed):
     /// show where each one stands now, and read the ones that changed at once.
     Restate,
-}
-
-/// An automatic update waits at most this long for a session to resume that waits on the person
-/// (« Send », a dialog) or on an account coming back: the resume is then withdrawn, as « Dismiss »
-/// does, and the update installs. The list lives in the service's memory, which the update ends.
-const UPDATE_HOLD_MS: i64 = 24 * 3600 * 1000;
-
-#[derive(Clone, Debug, Serialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum EntryState {
-    /// Every account is at its wall: waits for a return.
-    Waiting,
-    /// Collecting: other sessions may still fail on the old account, or it may restart alone.
-    Pending,
-    /// Ready to be sent the resume message (the user confirms, unless auto-send).
-    Ready,
-    Sending,
-    Sent,
-    Resumed,
-    /// A dialog Bascule must not answer covers the prompt.
-    NeedsYou,
-    Failed,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct Entry {
-    pub session: String,
-    pub title: String,
-    pub cwd: Option<String>,
-    pub blocked_at_ms: i64,
-    pub limit_kind: Option<String>,
-    pub state: EntryState,
-    pub text: Option<String>,
-    pub ready_at_ms: i64,
-    pub updated_ms: i64,
-    pub note: Option<String>,
-    /// How many times the resume message was asked for, and the last request's id (the mod
-    /// submits each id once).
-    #[serde(skip)]
-    pub sends: u32,
-    #[serde(skip)]
-    pub request: Option<String>,
-    /// The account in use when the limit stopped the session.
-    #[serde(skip)]
-    pub account: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -172,13 +134,16 @@ pub struct Daemon {
     /// Model each conversation last answered with (from its transcript): (file mtime, model id).
     models: HashMap<String, (std::time::SystemTime, String)>,
     anticipation_idle_logged: Option<Instant>,
+    /// The sessions to resume (`crate::resume`), and the list as last written to disk.
     resume: BTreeMap<String, Entry>,
+    resume_saved: Value,
+    /// When the sessions were last looked at (`mod_tick`): a gap is a sleep.
+    ticked_ms: i64,
     waiting_return: Option<(String, i64)>,
     events: VecDeque<Value>,
     /// When the sessions' models were last read from their transcripts.
     models_read: Instant,
     anticipation_miss_logged: Option<Instant>,
-    notified_ready: usize,
     shared: Arc<Mutex<Value>>,
     rx: Receiver<Cmd>,
     /// Latest release check, shared with the control endpoint (`update.check`).
@@ -187,6 +152,11 @@ pub struct Daemon {
     pub web: Arc<Mutex<crate::web::WebHub>>,
     /// The Claude Code mod's sessions and status, shared with the control endpoint.
     pub mods: Arc<Mutex<ModHub>>,
+    /// When the mod was last looked at (`mods.rs`), and with which `claude`.
+    mod_looked: Option<(i64, Option<(PathBuf, SystemTime)>)>,
+    claude_checked: Option<Instant>,
+    /// The version each open session was last asked to load, and when.
+    mod_asked: HashMap<String, (String, i64)>,
     /// Artifacts to publish again after a switch, one run at a time.
     art: Arc<Mutex<ArtQueue>>,
     update_busy: Arc<std::sync::atomic::AtomicBool>,
@@ -222,7 +192,14 @@ impl Daemon {
         shared: Arc<Mutex<Value>>,
         rx: Receiver<Cmd>,
     ) -> Self {
-        Daemon {
+        // The sessions that waited when the service last stopped, and the account it had left.
+        let resume = if observe_only {
+            BTreeMap::new()
+        } else {
+            crate::resume::load(&paths, now_ms())
+        };
+        let last_switch = last_switch(&paths);
+        let mut d = Daemon {
             settings_mtime: std::fs::metadata(paths.settings_file())
                 .and_then(|m| m.modified())
                 .ok(),
@@ -236,7 +213,7 @@ impl Daemon {
             failures: HashMap::new(),
             retry_at: HashMap::new(),
             exhausted: ExhaustedMap::new(),
-            last_switch: None,
+            last_switch,
             rechecks: vec![],
             moves_at: None,
             moves_error: None,
@@ -246,17 +223,21 @@ impl Daemon {
             tiers: HashMap::new(),
             models: HashMap::new(),
             anticipation_idle_logged: None,
-            resume: BTreeMap::new(),
+            resume_saved: crate::resume::to_disk(&resume),
+            ticked_ms: 0,
+            resume,
             waiting_return: None,
             events: VecDeque::new(),
             models_read: Instant::now() - Duration::from_secs(60),
             anticipation_miss_logged: None,
-            notified_ready: 0,
             shared,
             rx,
             update_busy: Default::default(),
             web: Default::default(),
             mods: Default::default(),
+            mod_looked: None,
+            claude_checked: None,
+            mod_asked: HashMap::new(),
             update_tried_ms: 0,
             update_auto_ms: 0,
             update_waits: None,
@@ -274,7 +255,16 @@ impl Daemon {
                 current: env!("CARGO_PKG_VERSION").into(),
                 ..Default::default()
             })),
+        };
+        // The accounts these sessions stopped on are still out: the marks went with the last run.
+        let now = now_ms();
+        for e in d.resume.values().cloned().collect::<Vec<_>>() {
+            let until = e.resets_at_ms.filter(|t| *t > now);
+            if let (Some(account), Some(kind), Some(t)) = (e.account, e.limit_kind, until) {
+                d.mark_exhausted(&account, vec![kind], t);
+            }
         }
+        d
     }
 
     fn lang(&self) -> String {
@@ -283,6 +273,24 @@ impl Daemon {
 
     fn event(&mut self, kind: &str, data: Value) {
         log(&self.paths, kind, data.clone());
+        self.show_event(kind, data);
+    }
+
+    /// An event of a session. The journal's file names it by its id: its title is the first line
+    /// of what the person typed, which only the window shows.
+    fn session_event(&mut self, kind: &str, session: &str, mut data: Value) {
+        data["session"] = json!(session);
+        log(&self.paths, kind, data.clone());
+        let listed = self.resume.get(session).map(|e| e.title.clone());
+        let title = listed.or_else(|| self.sessions.get(session).map(|s| s.title.clone()));
+        if let Some(t) = title {
+            data["title"] = json!(t);
+        }
+        self.show_event(kind, data);
+    }
+
+    /// The window's log keeps the last events.
+    fn show_event(&mut self, kind: &str, data: Value) {
         self.events
             .push_back(json!({"at": now_ms(), "kind": kind, "data": data}));
         while self.events.len() > 60 {
@@ -386,46 +394,14 @@ impl Daemon {
             }
             Cmd::ModLimit {
                 session,
+                agent,
                 claim,
                 resets_at_ms,
                 at_ms,
                 reply,
             } => {
-                // The same stop reported twice: no turn started since the last limit.
-                let again = self
-                    .mods
-                    .lock()
-                    .unwrap()
-                    .sessions
-                    .get(&session)
-                    .is_some_and(|s| s.hit_limit());
-                if again || self.handled_limits.get(&session) == Some(&at_ms) {
-                    let _ = reply.send(Ok(json!({"switched": false, "reason": "duplicate"})));
-                    return;
-                }
-                self.handled_limits.insert(session.clone(), at_ms);
-                let known = {
-                    let mut hub = self.mods.lock().unwrap();
-                    hub.limit(&session, claim.clone(), resets_at_ms, at_ms);
-                    hub.sessions.get(&session).cloned()
-                };
-                // A session the mod did not register (it started before the service): the
-                // account is handled all the same; nothing to resume.
-                let s = known.clone().unwrap_or_else(|| Session {
-                    session: session.clone(),
-                    last_turn: crate::claude_mod::LastTurn {
-                        reason: Some("limit".into()),
-                        limit_kind: claim,
-                        resets_at_ms,
-                        ended_at_ms: Some(at_ms),
-                    },
-                    ..Default::default()
-                });
-                if known.is_some() {
-                    self.sessions.insert(session, s.clone());
-                }
-                let r = self.on_limit(&s);
-                let _ = reply.send(Ok(r));
+                let by = LastTurn::limit(claim, resets_at_ms, at_ms);
+                let _ = reply.send(Ok(self.mod_limit(&session, by, agent)));
             }
             Cmd::Reread { reply } => {
                 self.read_due(true);
@@ -437,36 +413,26 @@ impl Daemon {
                 reply,
             } => {
                 for s in &sessions {
-                    if let Some(e) = self.resume.get_mut(s) {
-                        if let Some(t) = texts.get(s) {
-                            e.text = Some(t.clone());
-                        }
-                        e.state = EntryState::Sending;
-                        e.note = None;
-                    }
+                    self.send_now(s, texts.get(s).cloned());
                 }
                 self.process_resume();
                 let _ = reply.send(Ok(json!({"ok": true})));
             }
             Cmd::Add { sessions, reply } => {
-                let now = now_ms();
                 let mut added = vec![];
                 for id in &sessions {
-                    if let Some(s) = self.sessions.get(id).filter(|s| s.interactive).cloned() {
-                        self.add_entry(&s, now);
-                        if let Some(e) = self.resume.get_mut(id) {
-                            e.state = EntryState::Ready;
-                            e.blocked_at_ms = now;
-                        }
+                    if self.offer_by_hand(id) {
                         added.push(id.clone());
                     }
                 }
+                self.save_resume();
                 let _ = reply.send(Ok(json!({"added": added})));
             }
             Cmd::Dismiss { sessions, reply } => {
                 for s in &sessions {
-                    self.withdraw_resume(s);
+                    self.dismiss_resume(s);
                 }
+                self.save_resume();
                 let _ = reply.send(Ok(json!({"ok": true})));
             }
             Cmd::AdoptLogin { account, reply } => {
@@ -477,6 +443,22 @@ impl Daemon {
                 let r = self.renew_now(&account);
                 let _ = reply.send(r.map_err(|e| format!("{e:#}")));
             }
+        }
+    }
+
+    /// « Resume without asking » is on unless the person turned it off. A settings file written by
+    /// a version up to 0.18.1 holds every setting, this one off with nobody having chosen it: it
+    /// is turned on once, and said.
+    fn resume_by_default(&mut self) {
+        if self.observe_only || self.settings.auto_send || self.settings.auto_send_chosen {
+            return;
+        }
+        self.settings.auto_send = true;
+        if self.settings.save(&self.paths.settings_file()).is_ok() {
+            self.event("settings.auto_send", json!({"auto_send": true}));
+            let lang = self.lang();
+            let title = tr(&lang, "auto_send_title");
+            self.notify(&title, &tr(&lang, "auto_send_body"), true);
         }
     }
 
@@ -528,9 +510,12 @@ impl Daemon {
             }
         }
         self.web.lock().unwrap().cic_account = crate::web::load_cic(&self.paths);
-        if !self.observe_only {
-            self.mod_start();
+        if !self.resume.is_empty() {
+            let ids: Vec<String> = self.resume.keys().cloned().collect();
+            self.event("resume.restored", json!({"sessions": ids}));
         }
+        self.look_after_mod();
+        self.resume_by_default();
         // The app can show the accounts at once, before the first (possibly slow) quota reads.
         self.publish();
         while !stop() {
@@ -547,6 +532,7 @@ impl Daemon {
             self.renew_drive();
             self.approve_moves(false);
             self.read_due(false);
+            self.look_after_mod();
             self.mod_tick();
             let now = now_ms();
             self.exhausted.retain(|_, e| e.until_ms + 120_000 > now);
@@ -580,6 +566,21 @@ impl Daemon {
         self.event("daemon.stop", json!({}));
         Ok(())
     }
+}
+
+/// The last switch, from the journal: what a session stopped before it is the previous account's
+/// limit, also for a service that just started.
+fn last_switch(paths: &Paths) -> Option<SwitchInfo> {
+    let e = crate::observe::last_event(paths, &["switch"])?;
+    let at = chrono::DateTime::parse_from_rfc3339(e["at"].as_str()?).ok()?;
+    let d = &e["data"];
+    Some(SwitchInfo {
+        at_ms: at.timestamp_millis(),
+        from: d["from"].as_str().map(str::to_string),
+        to: d["to"].as_str()?.to_string(),
+        reason: d["reason"].as_str().unwrap_or("").to_string(),
+        manual: d["manual"] == true,
+    })
 }
 
 /// The mini-app writes its pid here while it runs.

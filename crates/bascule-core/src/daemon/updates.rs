@@ -1,6 +1,6 @@
-//! Updates: release checks, automatic installs, and the Claude Code mod kept at this version.
+//! Updates: release checks and automatic installs.
 
-use super::{app_running, Daemon, EntryState, UPDATE_HOLD_MS};
+use super::{app_running, Daemon};
 use crate::observe::{log, now_ms};
 use serde_json::json;
 use std::sync::atomic::Ordering;
@@ -112,7 +112,6 @@ impl Daemon {
             return;
         }
         self.update_waits = None;
-        self.withdraw_stale_resumes(&to);
         let a = match update::begin(&self.paths, &to, true) {
             Ok(a) => a,
             Err(e) => {
@@ -133,8 +132,9 @@ impl Daemon {
     }
 
     /// What an automatic update waits for. Installing stops the service and the window, and with
-    /// them a switch settling, a Claude in Chrome move, a resume (the sessions to resume, kept in
-    /// memory), a sign-in (by hand or renewed), or the Claude Code mod's install.
+    /// them a switch settling, a Claude in Chrome move, a sign-in (by hand or renewed), or the
+    /// Claude Code mod's install. Not the sessions to resume: their mods and `resume.json` keep
+    /// them, and the service that starts goes on with them.
     pub(super) fn update_blocker(&self) -> Option<&'static str> {
         let now = now_ms();
         let settle = (self.settings.collect_seconds as i64 + 60) * 1000;
@@ -146,17 +146,6 @@ impl Daemon {
             || self.art.lock().unwrap().busy
         {
             return Some("switch");
-        }
-        // A resume under way holds the update; one waiting on the person or on an account, for
-        // a day at most (`UPDATE_HOLD_MS`).
-        if self.resume.values().any(|e| match e.state {
-            EntryState::Resumed | EntryState::Failed => false,
-            EntryState::Waiting | EntryState::Ready | EntryState::NeedsYou => {
-                now - e.updated_ms < UPDATE_HOLD_MS
-            }
-            EntryState::Pending | EntryState::Sending | EntryState::Sent => true,
-        }) {
-            return Some("resume");
         }
         if self
             .web
@@ -186,19 +175,5 @@ impl Daemon {
             return Some("sign_in");
         }
         None
-    }
-
-    /// At start: an installed mod follows this version; then its status, for the app.
-    pub(super) fn mod_start(&self) {
-        let paths = self.paths.clone();
-        let mods = self.mods.clone();
-        std::thread::spawn(move || {
-            mods.lock().unwrap().working = true;
-            let st = crate::claude_mod::sync(&paths);
-            log(&paths, "claude_mod.status", json!(st));
-            let mut hub = mods.lock().unwrap();
-            hub.status = Some(st);
-            hub.working = false;
-        });
     }
 }

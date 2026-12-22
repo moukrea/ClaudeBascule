@@ -484,7 +484,7 @@ fn run() -> Result<()> {
             let active = vault::active_account(&paths, &list)
                 .map(|a| a.name.clone())
                 .context("no active account")?;
-            let convs = session_ids(&control::call(&paths, "state", json!({}))?);
+            let convs = conversations(&control::call(&paths, "state", json!({}))?);
             let found: Vec<_> = artifacts::transcripts(&paths.main.dir, &convs)
                 .iter()
                 .flat_map(|t| artifacts::scan(t))
@@ -526,7 +526,7 @@ fn run() -> Result<()> {
             for s in st["sessions"].as_array().into_iter().flatten() {
                 let lt = &s["lastTurn"];
                 println!(
-                    "{:<38} {:<8} {:<34} {}{}",
+                    "{:<44} {:<8} {:<34} {}{}{}",
                     s["session"].as_str().unwrap_or(""),
                     s["status"].as_str().unwrap_or("-"),
                     s["title"]
@@ -539,6 +539,11 @@ fn run() -> Result<()> {
                         ""
                     } else {
                         "(claude -p) "
+                    },
+                    if s["old_mod"] == true {
+                        "(older mod) "
+                    } else {
+                        ""
                     },
                     match (lt["reason"].as_str(), lt["limit_kind"].as_str()) {
                         (Some("limit"), Some(k)) => format!("usage limit ({k})"),
@@ -616,7 +621,7 @@ fn run() -> Result<()> {
             } else {
                 for e in entries {
                     println!(
-                        "{:<18} {:<10} {}  {}",
+                        "{:<44} {:<10} {}  {}",
                         e["session"].as_str().unwrap_or(""),
                         e["state"].as_str().unwrap_or(""),
                         e["title"].as_str().unwrap_or(""),
@@ -691,13 +696,13 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-/// The ids of the sessions in the service's state (each a conversation's id).
-fn session_ids(state: &serde_json::Value) -> Vec<String> {
+/// The conversations the sessions in the service's state show.
+fn conversations(state: &serde_json::Value) -> Vec<String> {
     state["sessions"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|s| s["session"].as_str().map(str::to_string))
+        .filter_map(|s| s["conversation"].as_str().map(str::to_string))
         .collect()
 }
 
@@ -717,7 +722,7 @@ fn run_mod(cmd: ModCmd) -> Result<()> {
         ModCmd::Status => {
             println!("{}", through("mod.status", |p| Ok(claude_mod::status(p)))?);
             if let Ok(st) = control::call(&paths, "state", json!({})) {
-                println!("sessions connected: {}", session_ids(&st).len());
+                println!("sessions connected: {}", conversations(&st).len());
             }
         }
         ModCmd::Link => mod_link(&paths)?,
@@ -725,16 +730,48 @@ fn run_mod(cmd: ModCmd) -> Result<()> {
             use std::io::Read;
             let mut text = String::new();
             std::io::stdin().take(64 * 1024).read_to_string(&mut text)?;
-            let report: serde_json::Value = serde_json::from_str(text.trim()).context("report")?;
+            let report: serde_json::Value =
+                serde_json::from_str(&whole_characters(text.trim())).context("report")?;
             println!("{}", control::call(&paths, "mod.report", report)?);
         }
     }
     Ok(())
 }
 
+/// A mod up to 0.18.1 cuts a title inside an emoji: half a character, which JSON writes as a lone
+/// `\ud83d`, makes the whole report unreadable, and with it the session unknown. Each such half
+/// becomes « � ».
+fn whole_characters(json: &str) -> String {
+    // The value of the escape at `i`, when it is one half of a character.
+    let half = |i: usize| -> Option<u32> {
+        let hex = json.get(i..i + 6)?.strip_prefix("\\u")?;
+        let v = u32::from_str_radix(hex, 16).ok()?;
+        (0xD800..0xE000).contains(&v).then_some(v)
+    };
+    let mut out = String::with_capacity(json.len());
+    let mut i = 0;
+    while let Some(c) = json[i..].chars().next() {
+        let (len, lone) = match (half(i), half(i + 6)) {
+            (Some(high), Some(low)) if high < 0xDC00 && low >= 0xDC00 => (12, false),
+            (Some(_), _) => (6, true),
+            // An escaped backslash is no start of another escape.
+            _ if json[i..].starts_with("\\\\") => (2, false),
+            _ => (c.len_utf8(), false),
+        };
+        out.push_str(if lone { "\\ufffd" } else { &json[i..i + len] });
+        i += len;
+    }
+    out
+}
+
+/// The mod is told that the service is gone when it has not answered for this long: longer than
+/// an update takes to restart it.
+const AWAY: Duration = Duration::from_secs(120);
+
 /// `bascule mod link`: started by the mod for a session's life. Reads `{session, pid}` on stdin,
 /// then polls the service for that session's commands and prints each as a JSON line. Waits for
-/// the service while it is down, and ends with the Claude Code process it was started for.
+/// the service while it is down, says so when that lasts, and ends with the Claude Code process it
+/// was started for.
 fn mod_link(paths: &Paths) -> Result<()> {
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
@@ -750,23 +787,35 @@ fn mod_link(paths: &Paths) -> Result<()> {
         }
         pid.is_none_or(bascule_core::platform::pid_alive)
     };
-    let mut out = std::io::stdout();
+    // The mod is gone when its end of the pipe is: stop with it.
+    let say = |c: &serde_json::Value| -> Result<()> {
+        let mut out = std::io::stdout();
+        writeln!(out, "{c}")?;
+        Ok(out.flush()?)
+    };
+    let mut silent: Option<std::time::Instant> = None;
+    let mut away = false;
     while alive() {
-        match control::call(
+        let next = control::call(
             paths,
             "mod.next",
             json!({"session": session, "timeout_ms": 20_000}),
-        ) {
-            Ok(serde_json::Value::Null) => {}
-            Ok(c) => {
-                // The mod is gone when its end of the pipe is: stop with it.
-                writeln!(out, "{c}")?;
-                out.flush()?;
-                if c["type"] == "hello" {
-                    std::thread::sleep(Duration::from_secs(2));
-                }
+        );
+        let Ok(command) = next else {
+            let since = *silent.get_or_insert_with(std::time::Instant::now);
+            if !away && since.elapsed() >= AWAY {
+                away = true;
+                say(&json!({"type": "service", "up": false}))?;
             }
-            Err(_) => std::thread::sleep(Duration::from_secs(5)),
+            std::thread::sleep(Duration::from_secs(5));
+            continue;
+        };
+        (silent, away) = (None, false);
+        if !command.is_null() {
+            say(&command)?;
+            if command["type"] == "hello" {
+                std::thread::sleep(Duration::from_secs(2));
+            }
         }
     }
     Ok(())
@@ -820,6 +869,20 @@ fn usage_view(state: &serde_json::Value, now_ms: i64) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_report_with_half_an_emoji_is_read() {
+        let read = |json: &str| {
+            let r = serde_json::from_str::<serde_json::Value>(&whole_characters(json));
+            r.unwrap()["title"].as_str().unwrap().to_string()
+        };
+        assert_eq!(read(r#"{"title": "xx\ud83d…"}"#), "xx\u{fffd}…");
+        assert_eq!(read(r#"{"title": "\ude80 xx"}"#), "\u{fffd} xx");
+        // A whole one, an escaped backslash before a « u », a plain text: as they are.
+        assert_eq!(read(r#"{"title": "\ud83d\ude80 xx"}"#), "🚀 xx");
+        assert_eq!(read(r#"{"title": "C:\\ud83d"}"#), r"C:\ud83d");
+        assert_eq!(read(r#"{"title": "é 🚀 \n"}"#), "é 🚀 \n");
+    }
 
     #[test]
     fn usage_is_numbers_only() {

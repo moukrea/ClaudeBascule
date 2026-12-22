@@ -37,12 +37,14 @@ pub struct Settings {
     pub next_account_rule: String,
     /// Accounts the automatic switch may use, in order. Empty = every account.
     pub rotation: Vec<String>,
-    /// Send the resume message without asking.
+    /// Send the resume message without asking. On by default.
     pub auto_send: bool,
+    /// The person set `auto_send` themselves: it is left as it is.
+    pub auto_send_chosen: bool,
     /// Custom resume message; empty = the default for the system language.
     pub resume_message: String,
-    /// When the window opens, offer to install the Claude Code mod while it is not installed
-    /// (off after « Don't ask again »).
+    /// Install the Claude Code mod by itself. On by default; off once the person removes the mod
+    /// (or said « Don't ask again » up to 0.18.1).
     pub offer_claude_mod: bool,
     /// Read the active account's quotas from the usage API this often (the only numbers used:
     /// a session's status line lags behind the account, docs/internals.md).
@@ -109,7 +111,8 @@ impl Default for Settings {
             refresh_days_before: 3,
             next_account_rule: "headroom".into(),
             rotation: vec![],
-            auto_send: false,
+            auto_send: true,
+            auto_send_chosen: false,
             resume_message: String::new(),
             offer_claude_mod: true,
             active_poll_seconds: 300,
