@@ -106,6 +106,7 @@ impl Login {
 
     fn spawn(paths: &Paths, account: &Account, handover: Option<&Handover>) -> Result<Self> {
         let slot = paths.account_slot(&account.name);
+        crate::credman::refuse(&slot)?;
         private_dir(&paths.vault)?;
         private_dir(&slot.dir)?;
         let before = slot

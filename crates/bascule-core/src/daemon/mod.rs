@@ -221,6 +221,9 @@ pub struct Daemon {
     was_connected: bool,
     /// The last time claude.ai, found signed out, was put on the active account's saved session.
     web_tried: Option<(String, i64)>,
+    /// Windows: Claude Code keeps its sign-in in the Credential Manager, as last looked at: nothing
+    /// is switched meanwhile (`credman.rs`).
+    credman: Option<crate::credman::Credman>,
 }
 
 impl Daemon {
@@ -286,6 +289,7 @@ impl Daemon {
             access_prepared: false,
             was_connected: false,
             web_tried: None,
+            credman: None,
             updates: Arc::new(Mutex::new(crate::update::UpdateState {
                 current: env!("CARGO_PKG_VERSION").into(),
                 ..Default::default()
@@ -335,7 +339,7 @@ impl Daemon {
     }
 
     fn can_auto(&self) -> bool {
-        !self.observe_only && self.settings.auto_switch
+        !self.observe_only && self.settings.auto_switch && self.credman.is_none()
     }
 
     // ---- commands, state ------------------------------------------------------------------

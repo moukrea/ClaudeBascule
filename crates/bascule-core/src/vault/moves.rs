@@ -250,6 +250,7 @@ impl<'a> Desk<'a> {
         to: &Slot,
         kept: Option<(Slot, Ready)>,
     ) -> Result<()> {
+        crate::credman::refuse(to)?;
         let ready = to.ready_oauth(Some(value))?;
         let (from, account) = (self.entry(&m.from), m.account.clone());
         let (incoming, outgoing) = (m.incoming.clone(), m.outgoing.clone());

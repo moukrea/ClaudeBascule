@@ -23,6 +23,7 @@ pub use refresh::{due, fresh_access, refresh, refresh_within, renew_refused};
 pub use whose::{account_object, active_account, kept_account, misnamed, not_theirs};
 
 use crate::config::AccountList;
+use crate::credman;
 use crate::paths::Paths;
 use crate::store::{email_of, fp, login_key, sign_in_ended, unreadable, Slot, TokenInfo};
 use anyhow::Result;
@@ -47,9 +48,9 @@ pub struct AccountState {
     pub place: Where,
     pub token: Option<TokenInfo>,
     /// Why its sign-in ended (`store::sign_in_ended`: `time_limit` after Claude Code's 30 days),
-    /// when the block Claude Code left is no usable sign-in, or `unreadable` when what is there
-    /// cannot be read. The place is then `SignedOut`, the active account's included: Claude Code is
-    /// signed out.
+    /// when the block Claude Code left is no usable sign-in, `unreadable` when what is there cannot be
+    /// read, or `credential_manager` when only Claude Code reaches it (`credman.rs`). The place is
+    /// then `SignedOut`, the active account's included: Claude Code is signed out.
     pub ended: Option<String>,
     /// Why its sign-in could not be read just now (a locked keychain, a disk error): what was known of
     /// the account still holds.
@@ -91,9 +92,17 @@ pub fn states(paths: &Paths, list: &AccountList) -> Result<Vec<AccountState>> {
             }
         };
         let (oauth, ended, error) = match oauth {
-            Ok(o) => {
-                let ended = o.as_ref().and_then(|o| sign_in_ended(o, now));
-                (o, ended, None)
+            // On Windows, one that is not in the file may be out of reach here, and Claude Code signed in.
+            Ok(None) => {
+                let entry = paths.account_slot(&a.name);
+                let current = Some(&a.name) == active.as_ref();
+                let place = if current { &paths.main } else { &entry };
+                let out_of_reach = credman::in_use(place).map(|_| credman::REASON.to_string());
+                (None, out_of_reach, None)
+            }
+            Ok(Some(o)) => {
+                let ended = sign_in_ended(&o, now);
+                (Some(o), ended, None)
             }
             // It is there and holds nothing: only a new sign-in helps.
             Err(e) if unreadable(&e) => (None, Some("unreadable".into()), None),

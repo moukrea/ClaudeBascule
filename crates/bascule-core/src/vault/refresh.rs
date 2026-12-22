@@ -90,6 +90,7 @@ fn renew(
     if renewing(slot) {
         bail!("refresh: Claude Code is already renewing this token");
     }
+    crate::credman::refuse(slot).context("refresh: it was not asked for")?;
     slot.can_save().context("refresh: it was not asked for")?;
     let failed = || TRY_LIST.lock().unwrap_or_else(|e| e.into_inner());
     let list = !is_main && failed().remove(&slot.dir);

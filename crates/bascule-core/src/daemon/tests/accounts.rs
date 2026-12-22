@@ -1,4 +1,4 @@
-//! Accounts whose sign-in ended: never picked, and left when active.
+//! Accounts whose sign-in ended: never picked, and left when active; a sign-in out of reach.
 
 use super::*;
 
@@ -56,4 +56,22 @@ fn when_the_active_sign_in_ended_the_automatic_switch_moves_claude_code_away() {
     // perso's entry keeps why its sign-in ended.
     let st = vault::states(&d.paths, &d.list).unwrap();
     assert_eq!(st[0].ended.as_deref(), Some("time_limit"));
+}
+
+#[test]
+fn nothing_switches_while_claude_code_keeps_its_sign_in_out_of_reach() {
+    use crate::credman::Credman;
+    let (mut d, _t) = daemon("credman", false);
+    hello(&d, "s1", true);
+    d.look_at_credman(Some(Credman::Anthropic));
+    d.look_at_credman(Some(Credman::Anthropic));
+    assert_eq!(events_of(&d, "credential_manager").len(), 1);
+    let r = limit(&mut d, "s1", now_ms());
+    assert_eq!(r["switched"], false, "{r}");
+    assert_eq!(d.active().as_deref(), Some("perso"));
+    assert!(events_of(&d, "switch.failed").is_empty());
+    // Over: the account at its limit is left as usual.
+    d.look_at_credman(None);
+    d.after_active_read("perso");
+    assert_eq!(d.active().as_deref(), Some("pro"));
 }
