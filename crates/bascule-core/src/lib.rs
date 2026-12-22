@@ -19,6 +19,7 @@ pub mod paths;
 pub mod platform;
 pub mod popup;
 pub mod renew;
+pub mod stop;
 pub mod store;
 pub mod update;
 pub mod usage;

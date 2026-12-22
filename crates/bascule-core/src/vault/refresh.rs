@@ -51,6 +51,30 @@ pub fn refresh(slot: &Slot, is_main: bool, margin_ms: i64) -> Result<()> {
     if !due(slot, margin_ms)? {
         return Ok(());
     }
+    renew(slot, is_main, |s| {
+        // A token good for another minute can still be used as it is.
+        Ok(!due(s, margin_ms)? || s.oauth()?.is_some_and(|o| left(&o) > 60_000))
+    })
+}
+
+/// Have Claude Code renew a token Anthropic refuses, whatever its date says (once for one token). Ok
+/// when another one is there, or when the sign-in turned out to have ended.
+pub fn renew_refused(slot: &Slot, is_main: bool) -> Result<()> {
+    let token = |s: &Slot| -> Result<Option<String>> {
+        let oauth = s.oauth()?.filter(usable);
+        Ok(oauth.as_ref().and_then(access_token).map(crate::store::fp))
+    };
+    let Some(refused) = token(slot)? else {
+        return Ok(());
+    };
+    renew(slot, is_main, |s| Ok(token(s)?.as_ref() != Some(&refused)))
+}
+
+/// One run of Claude Code there, where the answer can be saved; `done` says whether it helped.
+fn renew(slot: &Slot, is_main: bool, done: impl Fn(&Slot) -> Result<bool>) -> Result<()> {
+    if crate::stop::asked() {
+        bail!("refresh: the service is ending");
+    }
     if renewing(slot) {
         bail!("refresh: Claude Code is already renewing this token");
     }
@@ -60,8 +84,7 @@ pub fn refresh(slot: &Slot, is_main: bool, margin_ms: i64) -> Result<()> {
     let ran = run_claude(slot, is_main, args);
     slot.settle();
     ran?;
-    // A token good for another minute can still be used as it is.
-    if !due(slot, margin_ms)? || slot.oauth()?.is_some_and(|o| left(&o) > 60_000) {
+    if done(slot)? {
         return Ok(());
     }
     if !is_main {

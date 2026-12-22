@@ -313,27 +313,20 @@ impl Slot {
             let _ = sync(&dir);
         }
     }
+}
 
-    /// Remove what a write that was killed left next to the files (it may hold tokens).
-    pub(crate) fn sweep(&self) {
-        for file in [&self.creds, &self.conf] {
-            let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
-                continue;
-            };
-            let start = format!(".{}.", name.to_string_lossy());
-            for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-                let left = e.file_name().to_string_lossy().into_owned();
-                let left = left.starts_with(&start) && left.contains(".bascule.");
-                let old = left
-                    && e.metadata()
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age > Duration::from_secs(120));
-                if old {
-                    let _ = fs::remove_file(e.path());
-                }
-            }
+/// Remove what a write that was killed left in a folder: a temporary file (`Ready::file`), which may
+/// hold a sign-in. Not a recent one: another program may be writing it.
+pub(crate) fn sweep(dir: &Path) {
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with('.') && name.contains(".bascule.") && name.ends_with(".tmp")) {
+            continue;
+        }
+        let made = e.metadata().and_then(|m| m.modified()).ok();
+        let age = made.and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|a| a > Duration::from_secs(120)) {
+            let _ = fs::remove_file(e.path());
         }
     }
 }

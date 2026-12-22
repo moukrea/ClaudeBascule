@@ -11,7 +11,7 @@ use super::whose::{self, by_ids, mark, named_right, owner, usable, Mark};
 use crate::claude_locks::{free_left, Guards, Held};
 use crate::config::{Account, AccountList};
 use crate::paths::Paths;
-use crate::store::{atomic_write, pause, sign_in_ended, unreadable, Ready, Slot, TokenInfo};
+use crate::store::{atomic_write, pause, sign_in_ended, sweep, unreadable, Ready, Slot, TokenInfo};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -767,9 +767,14 @@ pub fn clean(paths: &Paths) -> bool {
             slots.push(paths.account_slot(name));
         }
     }
+    sweep(&paths.state);
+    sweep(&paths.config_dir);
     let mut done = true;
     for s in slots {
-        s.sweep();
+        sweep(&s.dir);
+        if let Some(dir) = s.conf.parent().filter(|d| *d != s.dir) {
+            sweep(dir);
+        }
         let locks = s.renewal_locks().into_iter();
         for (dir, _) in locks.chain([s.creds_lock(), s.conf_lock()]) {
             done &= free_left(&dir);

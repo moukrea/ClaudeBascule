@@ -7,6 +7,7 @@ use crate::engine::{self, Candidate, Exhausted};
 use crate::observe::{now_ms, AccountView};
 use crate::usage::{self, Usage};
 use crate::vault::{self, Where};
+use anyhow::Context;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,9 @@ impl Daemon {
     // ---- accounts -------------------------------------------------------------------------
 
     pub(super) fn read_account(&mut self, name: &str) {
+        if crate::stop::asked() {
+            return;
+        }
         let states = vault::states(&self.paths, &self.list).unwrap_or_default();
         let Some(st) = states.into_iter().find(|s| s.name == name) else {
             return;
@@ -448,9 +452,13 @@ impl Daemon {
         manual: bool,
     ) -> anyhow::Result<Value> {
         let from = self.active();
-        // Before the sign-in changes: no session is held by "belongs to another account".
-        self.approve_moves(true);
-        match vault::switch_within(&self.paths, &self.list, to, self.switch_patience()) {
+        // Before the sign-in changes: no session is held by "belongs to another account". Where that
+        // cannot be written (a link, an empty file), every open one would be: nothing is touched.
+        let approved = self.approve_moves(true).context(
+            "open sessions would stop on \"This session belongs to another account\": nothing was changed",
+        );
+        let patience = self.switch_patience();
+        match approved.and_then(|()| vault::switch_within(&self.paths, &self.list, to, patience)) {
             Ok(report) => {
                 let now = now_ms();
                 if manual {
@@ -535,25 +543,28 @@ impl Daemon {
     /// listed accounts (`vault::approve_moves`): at once when `now`, else once a minute, since a
     /// session that rewrites `.claude.json` from an older copy, a new account or a new sign-in
     /// can each leave one missing.
-    pub(super) fn approve_moves(&mut self, now: bool) {
+    pub(super) fn approve_moves(&mut self, now: bool) -> anyhow::Result<()> {
         if !self.settings.continue_sessions || self.observe_only {
-            return;
+            return Ok(());
         }
         if !now
             && self
                 .moves_at
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
         {
-            return;
+            return Ok(());
         }
         self.moves_at = Some(Instant::now());
-        match vault::approve_moves(&self.paths, &self.list) {
+        let done = vault::approve_moves(&self.paths, &self.list);
+        match &done {
             Ok(added) => {
                 self.moves_error = None;
-                if added > 0 {
+                if *added > 0 {
                     self.event("moves.approved", json!({"added": added}));
                 }
             }
+            // At the next look.
+            Err(e) if crate::claude_locks::busy(e) => {}
             Err(e) => {
                 let e = format!("{e:#}");
                 if self.moves_error.as_deref() != Some(e.as_str()) {
@@ -562,5 +573,6 @@ impl Daemon {
                 }
             }
         }
+        done.map(drop)
     }
 }

@@ -17,7 +17,7 @@ pub use moves::{
     clean, heal, place, recheck_account, switch, switch_within, waiting, Cut, Healed, Placed,
     SwitchReport, PATIENCE,
 };
-pub use refresh::{due, fresh_access, refresh};
+pub use refresh::{due, fresh_access, refresh, renew_refused};
 pub use whose::{account_object, active_account, kept_account, misnamed, not_theirs};
 
 use crate::config::AccountList;
@@ -822,6 +822,8 @@ mod tests {
         let left = [
             p.main.dir.join("..credentials.json.bascule.4242.tmp"),
             b.dir.join("..credentials.json.bascule.4242.7.tmp"),
+            b.dir.join(".web-session.json.bascule.4242.9.tmp"),
+            p.state.join(".snapshot.json.bascule.4242.8.tmp"),
         ];
         for f in &left {
             std::fs::write(f, "{\"claudeAiOauth\": {\"refreshToken\": \"AR\"}}").unwrap();

@@ -191,3 +191,46 @@ fn a_sign_in_that_cannot_be_read_just_now_is_not_signed_out() {
     d.do_switch("pro", "manual", true).unwrap();
     assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
 }
+
+/// `~/.claude.json` is a link (dotfiles in a repository): Claude Code's approvals cannot be written
+/// there, and without them a switch stops every open session on a question.
+#[cfg(unix)]
+#[test]
+fn a_switch_that_would_stop_every_session_touches_nothing() {
+    let (mut d, _t) = daemon("linked", false);
+    let who = |n: &str| {
+        json!({"emailAddress": format!("{n}@example.com"), "accountUuid": format!("u-{n}"),
+            "organizationUuid": format!("o-{n}")})
+    };
+    d.paths.main.set_account(Some(&who("perso"))).unwrap();
+    let pro = d.paths.account_slot("pro");
+    pro.set_account(Some(&who("pro"))).unwrap();
+    let conf = d.paths.main.conf.clone();
+    let real = conf.with_extension("dotfiles");
+    let link = || {
+        std::fs::rename(&conf, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &conf).unwrap();
+    };
+    link();
+    let e = d.do_switch("pro", "manual", true).unwrap_err();
+    let e = format!("{e:#}");
+    assert!(
+        e.contains("symlink") && e.contains("nothing was changed"),
+        "{e}"
+    );
+    assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
+    assert_eq!(events_of(&d, "switch.failed").len(), 1);
+    assert_eq!(d.active().as_deref(), Some("perso"));
+    // A plain file again: it works. Linked once more, with the answers in it: it goes on working.
+    std::fs::rename(&real, &conf).unwrap();
+    d.do_switch("pro", "manual", true).unwrap();
+    assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
+    link();
+    d.do_switch("perso", "manual", true).unwrap();
+    assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
+    assert_eq!(d.active().as_deref(), Some("perso"));
+    assert!(
+        conf.symlink_metadata().unwrap().is_symlink(),
+        "never replaced"
+    );
+}

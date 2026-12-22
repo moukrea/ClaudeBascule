@@ -567,12 +567,16 @@ impl Daemon {
             while let Ok(cmd) = self.rx.try_recv() {
                 self.handle(cmd);
             }
+            // Asked to end meanwhile: nothing more starts.
+            if stop() {
+                break;
+            }
             if !self.observe_only {
                 self.custody_tick();
             }
             self.held_switch_tick();
             self.renew_drive();
-            self.approve_moves(false);
+            let _ = self.approve_moves(false);
             self.read_due(false);
             self.mod_tick();
             let now = now_ms();
@@ -599,7 +603,7 @@ impl Daemon {
                     self.event("switch.account_rewritten", json!({"to": n}));
                 }
                 // A session that rewrote `.claude.json` from an older copy may have dropped them.
-                self.approve_moves(true);
+                let _ = self.approve_moves(true);
             }
             self.publish();
             self.wait();
@@ -656,7 +660,8 @@ pub fn run_service(
         daemon.login.clone(),
     )?;
     let mut daemon = daemon;
-    daemon.run(&|| false)
+    crate::stop::listen();
+    daemon.run(&crate::stop::asked)
 }
 
 #[cfg(test)]

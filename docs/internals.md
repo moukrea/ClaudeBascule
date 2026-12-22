@@ -74,8 +74,13 @@ A switch (`vault::switch`) holds the refresh and credentials locks of the three 
 6. empties the incoming account's directory of that very sign-in (one live copy; a newer one that
    landed there meanwhile stays), and ends the note,
 7. gives the locks back, and writes the incoming `oauthAccount` in `.claude.json` under its own lock.
-   When that file cannot be written (held, a link, empty), the switch is done all the same, the event
-   says why, and the name follows later: sessions go by the tokens.
+   When that file cannot be written just then, the switch is done all the same, the event says why, and
+   the name follows later: sessions go by the tokens.
+
+Before all that, the approvals of "Sessions keep going on the new account" (below) must be in
+`.claude.json`. Where one is missing and cannot be written (the file is a link, mounted, or empty), a
+switch would stop every open session on a question: it is refused, with nothing touched. Claude Bascule
+never writes through a link.
 
 An error undoes what was begun. When the service is killed in the middle, `vault::heal` finds the note
 at its next start and finishes the move or undoes it, from what each place holds. Every minute (ten on
@@ -101,11 +106,16 @@ less than five minutes are left (earlier it does nothing). What each command doe
   starts the user's servers. Tried once the first changed nothing, in vault entries only.
 - `claude auth status` ends after 8 seconds or less, answer or not: sent then, the new token is lost.
   Never used.
+- `claude plugin …` does the same behind any of its commands, in Claude Code's own place, at each start
+  of the service. Claude Bascule runs them with `CLAUDE_CODE_SIMPLE=1` (`claude_mod.rs`): Claude Code
+  then never reads the sign-in, and the commands give the same answers.
 
 A refresh is not asked for when Anthropic does not answer, when the result could not be saved (a full
 disk: Claude Code does not look first), nor a second time right after one that changed nothing. The
-process is in a group and a systemd scope of its own: neither a restart of the service nor a deadline
-ends it between the answer and the save.
+process is in a group and a systemd scope of its own (one that a logout lets finish): neither a restart
+of the service nor a deadline ends it between the answer and the save. Asked to end (SIGTERM), the
+service starts nothing more, waits for a refresh under way, a minute at most, and ends with code 0
+(`stop.rs`).
 
 Claude Bascule checks that the expiry moved and never reads quotas with an expired token: Anthropic
 answers those with 429s (`Retry-After: 3600`) on every later try, which is how quota reads stalled for

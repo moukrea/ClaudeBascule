@@ -31,4 +31,7 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
+
+# SIGTERM (stop.rs), and the accessibility calls on macOS.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

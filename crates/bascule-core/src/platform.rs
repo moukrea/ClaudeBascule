@@ -155,8 +155,20 @@ pub fn claude_apart() -> Command {
     c
 }
 
+/// At a logout systemd stops the scope too: with a signal that does nothing, so that it has the time
+/// to finish.
 #[cfg(target_os = "linux")]
-const SCOPE: [&str; 5] = ["--user", "--scope", "--quiet", "--collect", "--"];
+const SCOPE: [&str; 9] = [
+    "--user",
+    "--scope",
+    "--quiet",
+    "--collect",
+    "-p",
+    "KillSignal=SIGCONT",
+    "-p",
+    "TimeoutStopSec=90",
+    "--",
+];
 
 /// Whether the user's systemd gives a program a scope of its own here (looked at once).
 #[cfg(target_os = "linux")]

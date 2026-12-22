@@ -36,12 +36,13 @@ def tokens(folder):
         return {}
 
 
-def each_in_its_place(w, active):
-    """Every account's sign-in is in one place: Claude Code's own for the active account, its entry for the others."""
+def each_in_its_place(w, active, but=()):
+    """Every account's sign-in is in one place: Claude Code's own for the active account, its entry for the others
+    (`but` those not signed in)."""
     places = {"Claude Code": f"{HOME}/.claude", **{f"{a.name}'s entry": w.place(a) for a in w.accounts}}
     held = {a.name: [p for p, folder in places.items() if tokens(folder).get("refreshToken") == a.refresh()]
-            for a in w.accounts}
-    if held != {a.name: ["Claude Code" if a is active else f"{a.name}'s entry"] for a in w.accounts}:
+            for a in w.accounts if a not in but}
+    if held != {a.name: ["Claude Code" if a is active else f"{a.name}'s entry"] for a in w.accounts if a not in but}:
         raise Failed(f"the sign-ins are held by {held}")
 
 
@@ -202,6 +203,26 @@ def switches_under_a_session(w):
         active = last
 
 
+@scenario("A second switch a few seconds after the first: nothing puts the first one's name back over the second one's sign-in")
+def switch_again_soon(w):
+    for a in w.accounts:
+        w.sign_in(a)
+    w.start_service()
+    w.set(auto_switch=False)
+    w.run("bascule", "switch", "two", "--yes")
+    time.sleep(5)
+    w.run("bascule", "switch", "three", "--yes")
+    config_names(w, w.three)
+    end = time.time() + 9  # what the first switch still had to look at came within these seconds
+    while time.time() < end:
+        config_names(w, w.three)
+        time.sleep(0.3)
+        if json.load(open(f"{HOME}/.claude.json"))["oauthAccount"]["emailAddress"] != w.three.email:
+            raise Failed("Claude Code's config names the first switch's account again")
+    w.run("bascule", "switch", "one", "--yes")
+    each_in_its_place(w, w.one)
+
+
 @scenario("The service is killed in the middle of switches: the next start finds every sign-in, and frees Claude Code's locks")
 def killed_in_a_switch(w):
     s = w.ready()
@@ -223,17 +244,23 @@ def killed_in_a_switch(w):
     s.ask("Do the next step.", active.name)
 
 
-@scenario("~/.claude.json is a link, as with dotfiles kept in a repository: switches work, and no sign-in is lost")
+@scenario("~/.claude.json is a link, as with dotfiles kept in a repository: a switch says so and touches nothing")
 def linked_config(w):
+    # Claude Bascule writes through no link: without its approvals in there, a switch would leave every open session
+    # on « This session belongs to another account ».
+    config = f"{HOME}/.claude.json"
+    os.rename(config, f"{HOME}/dotfiles.json")
+    os.symlink(f"{HOME}/dotfiles.json", config)
     s = w.ready()
-    w.set(auto_switch=False)
-    os.rename(f"{HOME}/.claude.json", f"{HOME}/dotfiles.json")
-    os.symlink(f"{HOME}/dotfiles.json", f"{HOME}/.claude.json")
-    for a in (w.two, w.three, w.one):
-        w.run("bascule", "switch", a.name, "--yes")
-        each_in_its_place(w, a)
-        s.ask(f"Go on with {a.name}.", a.name)
-        each_in_its_place(w, a)
+    r = w.run("bascule", "switch", "two", "--yes", check=False)
+    if r.returncode == 0 or "symlink" not in r.stderr:
+        raise Failed(f"bascule switch ended with {r.returncode}: {(r.stdout + r.stderr).strip()}")
+    each_in_its_place(w, w.one)
+    s.ask("Go on.", "one")
+    os.replace(f"{HOME}/dotfiles.json", config)  # a plain file, as the message asks
+    w.run("bascule", "switch", "two", "--yes")
+    each_in_its_place(w, w.two)
+    s.ask("And over there.", "two")
 
 
 # ---- sign-ins ------------------------------------------------------------------------------------------
@@ -298,6 +325,36 @@ def refresh(w):
     status = json.loads(w.run("claude", "auth", "status", env={"CLAUDE_CONFIG_DIR": folder}).stdout)
     if not status["loggedIn"] or status["email"] != w.two.email:
         raise Failed(f"claude auth status says {status}")
+
+
+@scenario("The service starts on a slow network, the active account's token over since the night: its sign-in stays good")
+def slow_start(w):
+    w.sign_in(w.one)
+    w.sign_in(w.two)
+    w.token_ends(f"{HOME}/.claude")
+    # Longer than Claude Code waits for new tokens behind most of its commands (8 s).
+    before, w.one.slow = w.one.serial, 12
+    w.start("bascule", "daemon", cwd=HOME)
+    w.wait("Claude Code asks for new tokens", lambda: w.one.serial > before, 30)
+    w.wait("they are in place", lambda: tokens(f"{HOME}/.claude").get("refreshToken") == w.one.refresh(), 30)
+    each_in_its_place(w, w.one, but=[w.three])
+
+
+@scenario("The service is stopped while Claude Code waits for a resting account's new tokens: they arrive all the same")
+def stopped_in_a_refresh(w):
+    w.sign_in(w.one)
+    w.sign_in(w.two)
+    w.start_service()
+    w.token_ends(w.place(w.two))
+    before, w.two.slow = w.two.serial, 6
+    refresh = w.start("bascule", "refresh", "two")  # as the service does for each account every 8 hours
+    w.wait("Claude Code asks for new tokens", lambda: w.two.serial > before, 30)
+    refresh.terminate()
+    w.service.terminate()
+    if w.service.wait(70):
+        raise Failed(f"the service ended with {w.service.returncode}")
+    w.wait("they are in place", lambda: tokens(w.place(w.two)).get("refreshToken") == w.two.refresh(), 20)
+    each_in_its_place(w, w.one, but=[w.three])
 
 
 @scenario("A headless run with the options Claude Bascule publishes pages with has the Artifact tool")

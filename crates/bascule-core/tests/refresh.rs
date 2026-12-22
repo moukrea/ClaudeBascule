@@ -94,6 +94,27 @@ fn a_token_is_renewed_once_and_never_where_it_would_be_lost() {
     assert_eq!(p.calls().len(), 3);
     assert_eq!(p.token(), "R1");
 
+    // Anthropic refuses a token its date says good: renewed all the same, once.
+    let p = Place::new("refused", "save");
+    vault::refresh(&p.slot, false, 600_000).unwrap();
+    std::fs::write(
+        p.root.join("new.json"),
+        std::fs::read_to_string(p.root.join("new.json"))
+            .unwrap()
+            .replace("A2", "A3")
+            .replace("R2", "R3"),
+    )
+    .unwrap();
+    vault::renew_refused(&p.slot, false).unwrap();
+    assert_eq!((p.calls().len(), p.token()), (2, json!("R3")));
+    // The refresh token is refused too: Claude Code empties the block, and that is an answer.
+    let ended = json!({"claudeAiOauth": {"accessToken": "", "refreshToken": "", "expiresAt": 0}});
+    std::fs::write(p.root.join("new.json"), ended.to_string()).unwrap();
+    vault::renew_refused(&p.slot, false).unwrap();
+    assert_eq!((p.calls().len(), p.token()), (3, json!("")));
+    vault::renew_refused(&p.slot, false).unwrap();
+    assert_eq!(p.calls().len(), 3, "nothing to renew any more");
+
     // Another Claude Code is renewing it: left alone.
     let p = Place::new("held", "save");
     let lock = p.slot.dir.join(".oauth_refresh.lock");
