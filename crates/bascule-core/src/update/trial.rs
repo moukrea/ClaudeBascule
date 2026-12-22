@@ -67,15 +67,16 @@ impl Trial {
     }
 }
 
-/// The installed service starts, before it reads or writes anything: what an installer left in its
-/// environment is dropped, and the start is counted when its version is on trial. At the third one
-/// in a row that did not last, the previous programs are asked for. The installer that put the
-/// version in place does it itself while it watches.
+/// The installed service starts, before it reads or writes anything, its own endpoint included: what
+/// an installer left in its environment is dropped, and the start is counted when its version is on
+/// trial. At the third one in a row that did not last, the previous programs are asked for. The
+/// installer that put the version in place does it itself while it watches. A start beside a service
+/// that runs ends at once, which says nothing of the version.
 pub fn on_start(paths: &Paths) {
     for k in run::OPTIONS {
         std::env::remove_var(k);
     }
-    if super::installed_copy() {
+    if super::installed_copy() && !crate::control::is_running(paths) {
         count(paths, env!("CARGO_PKG_VERSION"), |script| {
             let put_back = [("CLAUDE_BASCULE_PUT_BACK", "1".to_string())];
             run::start(paths, script, &put_back);

@@ -98,6 +98,11 @@ impl Updates {
     pub(super) fn lived(&self) -> Duration {
         self.started.elapsed()
     }
+
+    #[cfg(test)]
+    pub(super) fn pretend_checking(&self) {
+        self.checking.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Lowered at the end of the thread that raised it, whatever ends it.
@@ -204,17 +209,9 @@ impl Daemon {
         };
         let mut despite = None;
         if asked.is_none() {
-            match self.update_waits(&to) {
-                Wait::Yes => return,
-                Wait::No => {}
-                Wait::LongEnough(what) => despite = Some(what),
-            }
-            let answered = self.updates.lock().unwrap().answered_at.unwrap_or(0);
-            if to != VERSION && !(0..FRESH_MS).contains(&(now_ms() - answered)) {
-                if self.upd.checked.as_ref().is_none_or(|c| c.past(TICK * 4)) {
-                    self.look_for_updates();
-                }
-                return;
+            match self.update_goes(&to) {
+                None => return,
+                Some(what) => despite = what,
             }
         }
         self.withdraw_stale_resumes(&to);
@@ -325,6 +322,25 @@ impl Daemon {
     /// a program that runs from elsewhere: a build, a test).
     fn whole(&self, current: &str) -> bool {
         !update::installed_copy() || update::whole(current)
+    }
+
+    /// Whether the update that is due, downloaded, is installed now, and despite what, when what it
+    /// waits for has been there for too long.
+    pub(super) fn update_goes(&mut self, to: &str) -> Option<Option<&'static str>> {
+        let despite = match self.update_waits(to) {
+            Wait::Yes => return None,
+            Wait::No => None,
+            Wait::LongEnough(what) => Some(what),
+        };
+        // A release taken back since GitHub's last answer is not installed: asked once more.
+        let answered = self.updates.lock().unwrap().answered_at.unwrap_or(0);
+        if to != VERSION && !(0..FRESH_MS).contains(&(now_ms() - answered)) {
+            if self.upd.checked.as_ref().is_none_or(|c| c.past(TICK * 4)) {
+                self.look_for_updates();
+            }
+            return None;
+        }
+        Some(despite)
     }
 
     #[cfg(test)]

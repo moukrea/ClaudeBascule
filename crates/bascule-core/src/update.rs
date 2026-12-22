@@ -12,7 +12,7 @@ mod fetch;
 mod run;
 mod trial;
 
-pub use fetch::{checksum_ok, clear, fetch, Package};
+pub use fetch::{clear, fetch, Package};
 pub use run::{install, installer_command, installer_runs, spawn_detached};
 pub use trial::{bad_versions, end_trial, on_start, on_stop, proved, went_back, KEPT, PROVEN};
 
@@ -68,6 +68,10 @@ pub struct UpdateState {
     /// When someone last used the window (`window.used`).
     #[serde(skip)]
     pub used: Option<std::time::Instant>,
+    /// When this service first heard of `latest`: what its turn is counted from when GitHub does
+    /// not say when it was published.
+    #[serde(skip)]
+    pub heard_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -99,6 +103,12 @@ impl UpdateState {
             self.url = known.url;
             self.published_at = known.published_at;
             self.answered_at = known.answered_at;
+            self.heard_at = known.heard_at;
+        } else if self.latest == known.latest {
+            self.published_at = self.published_at.or(known.published_at);
+            self.heard_at = known.heard_at;
+        } else {
+            self.heard_at = self.checked_at;
         }
     }
 }
@@ -574,9 +584,9 @@ pub struct Here<'a> {
     pub now_ms: i64,
 }
 
-/// The version to install on its own now, if any: a newer release, published for long enough, that
-/// neither failed here in the last day nor turned out not to work here; else the running version
-/// itself when an install of it was cut half-way.
+/// The version to install on its own now, if any: a newer release, published (or heard of) for long
+/// enough, that neither failed here in the last day nor turned out not to work here; else the running
+/// version itself when an install of it was cut half-way.
 pub fn due(st: &UpdateState, here: &Here) -> Option<String> {
     if from_source(&st.current) || here.last.is_some_and(|a| a.failed.is_none()) {
         return None;
@@ -589,8 +599,7 @@ pub fn due(st: &UpdateState, here: &Here) -> Option<String> {
         .filter(|_| {
             // One that runs a version it should not does not wait.
             is_bad(&st.current)
-                || st
-                    .published_at
+                || (st.published_at.or(st.heard_at))
                     .is_none_or(|t| here.now_ms >= t + here.share_ms)
         });
     let to = match release {

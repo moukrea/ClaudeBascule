@@ -204,6 +204,30 @@ fn an_update_is_not_held_for_ever() {
     assert_eq!(journal.matches("update.waits").count(), 2, "{journal}");
 }
 
+/// A release may have been taken back since GitHub last answered.
+#[test]
+fn github_is_asked_once_more_before_an_install() {
+    let (mut d, _t) = daemon("upd-fresh", false);
+    // A check is said to run already: the test asks nobody.
+    d.upd.pretend_checking();
+    let answered = |d: &Daemon, ms: i64| {
+        d.updates.lock().unwrap().answered_at = Some(now_ms() - ms);
+    };
+    assert_eq!(d.update_goes("0.99.0"), None);
+    answered(&d, 3 * 60_000);
+    assert_eq!(d.update_goes("0.99.0"), None);
+    answered(&d, 60_000);
+    assert_eq!(d.update_goes("0.99.0"), Some(None));
+    // The clock was set back since: not an answer of now.
+    answered(&d, -3_600_000);
+    assert_eq!(d.update_goes("0.99.0"), None);
+    // The version that runs, installed again because its install was cut: nothing to ask.
+    assert_eq!(d.update_goes(env!("CARGO_PKG_VERSION")), Some(None));
+    d.mods.lock().unwrap().working = true;
+    answered(&d, 0);
+    assert_eq!(d.update_goes("0.99.0"), None);
+}
+
 /// What was asked or said once is not asked or said again by the service that an update starts.
 #[test]
 fn a_restart_forgets_nothing_that_was_said_once() {

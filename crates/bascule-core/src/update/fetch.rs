@@ -33,12 +33,7 @@ pub fn clear(paths: &Paths) {
     let _ = std::fs::remove_dir_all(dir(paths));
 }
 
-/// `data` is the file `name` the release's `SHA256SUMS` (`sha256sum` output) lists.
-pub fn checksum_ok(sums: &str, name: &str, data: &[u8]) -> bool {
-    use sha2::{Digest, Sha256};
-    listed(sums, name, &format!("{:x}", Sha256::digest(data)))
-}
-
+/// Whether the release's `SHA256SUMS` (`sha256sum`'s output) lists the file `name` with that sum.
 fn listed(sums: &str, name: &str, got: &str) -> bool {
     sums.lines().any(|line| {
         let mut it = line.split_whitespace();
@@ -153,29 +148,20 @@ fn download(url: &str, to: &Path) -> Result<String, (String, Cause)> {
 mod tests {
     use super::*;
 
+    /// The rest, from the download on: tests/updates.rs.
     #[test]
-    fn a_file_is_used_only_if_the_release_lists_its_checksum() {
-        let script = b"#!/bin/sh\necho hi\n";
-        let sums = "0d5c4c4b6c1e4e2a7d0c1c0e5d0f8b6f5b4b3c2a1f0e9d8c7b6a5f4e3d2c1b0a  claude-bascule-linux-x86_64.tar.gz\n\
-                    82c0dc9c3f4d4d1bf8b0bd4b9e2aeb0d3b3f1e6f0eb2ef4c5b3a2f8b9e6c1d7a  install.ps1\n";
-        use sha2::{Digest, Sha256};
-        let good = format!("{:x}", Sha256::digest(script));
-        let with = format!("{sums}{good}  install.sh\n");
-        assert!(checksum_ok(&with, "install.sh", script));
+    fn a_checksum_is_the_one_of_that_file() {
+        let sums = "0d5c  claude-bascule-linux-x86_64.tar.gz\n82c0 *install.sh\n";
+        assert!(listed(sums, "claude-bascule-linux-x86_64.tar.gz", "0d5c"));
         // `sha256sum -b` marks binary files with '*'; uppercase hex is the same digest.
-        assert!(checksum_ok(
-            &format!("{} *install.sh", good.to_uppercase()),
-            "install.sh",
-            script
-        ));
-        // Another file's line, a changed script, no line: refused.
-        assert!(!checksum_ok(&with, "install.ps1", script));
-        assert!(!checksum_ok(
-            &with,
-            "install.sh",
-            b"#!/bin/sh\necho changed\n"
-        ));
-        assert!(!checksum_ok(sums, "install.sh", script));
-        assert!(!checksum_ok("", "install.sh", script));
+        assert!(listed(sums, "install.sh", "82C0"));
+        for (name, sum) in [
+            ("install.sh", "0d5c"),
+            ("install.ps1", "82c0"),
+            ("install.sh", ""),
+        ] {
+            assert!(!listed(sums, name, sum), "{name} {sum}");
+        }
+        assert!(!listed("", "install.sh", "82c0"));
     }
 }

@@ -201,12 +201,10 @@ fn each_machine_waits_its_own_part_of_three_hours() {
     };
     assert_eq!(at(2 * HOUR - 1), None);
     assert_eq!(at(2 * HOUR).as_deref(), Some("0.19.0"));
-    // A machine on a version it should not run does not wait; nor when nobody said the date.
+    // A machine on a version it should not run does not wait.
     let bad = ["0.18.1".to_string()];
     let now = due_with(&st, |h| h.bad = &bad);
     assert_eq!(now.as_deref(), Some("0.19.0"));
-    st.published_at = None;
-    assert_eq!(due_with(&st, |_| ()).as_deref(), Some("0.19.0"));
     // Shares are spread, stay the same for a machine and a version, and change with the version.
     let shares: Vec<i64> = (0..300)
         .map(|i| share_ms(&format!("m{i}"), "0.19.0"))
@@ -218,6 +216,37 @@ fn each_machine_waits_its_own_part_of_three_hours() {
     }
     assert_eq!(share_ms("m1", "v0.19.0"), share_ms("m1", "0.19.0"));
     assert_ne!(share_ms("m1", "0.19.1"), share_ms("m1", "0.19.0"));
+}
+
+/// GitHub's website gives the version and no date (its API refuses): the date said before holds, else
+/// the turn of each machine counts from when it heard of that release.
+#[test]
+fn a_release_without_a_date_does_not_go_everywhere_at_once() {
+    let answer = |latest: &str, at: i64, date: Option<i64>| UpdateState {
+        checked_at: Some(at),
+        published_at: date,
+        ..state("0.18.1", latest)
+    };
+    let due_at = |st: &UpdateState, ms: i64| due_with(st, |h| h.now_ms = NOW + ms).is_some();
+    let mut st = UpdateState::default();
+    st.refresh(answer("0.19.0", NOW, None));
+    assert!(!due_at(&st, HOUR - 1));
+    // Heard again, or not: the same turn.
+    st.refresh(answer("0.19.0", NOW + HOUR / 2, None));
+    st.refresh(UpdateState {
+        current: "0.18.1".into(),
+        checked_at: Some(NOW + HOUR / 2),
+        ..Default::default()
+    });
+    assert!(!due_at(&st, HOUR - 1) && due_at(&st, HOUR));
+    // The date, once it is known, is not forgotten; another version has a turn of its own.
+    st.refresh(answer("0.19.0", NOW + HOUR, Some(NOW - 2 * HOUR)));
+    st.refresh(answer("0.19.0", NOW + HOUR, None));
+    assert_eq!(st.published_at, Some(NOW - 2 * HOUR));
+    assert!(due_at(&st, 0));
+    st.refresh(answer("0.19.1", NOW + HOUR, None));
+    assert_eq!(st.published_at, None);
+    assert!(!due_at(&st, 2 * HOUR - 1) && due_at(&st, 2 * HOUR));
 }
 
 /// An install cut half-way (the computer was turned off) is finished by itself.
