@@ -53,12 +53,12 @@ pub(super) fn tr(lang: &str, key: &str) -> String {
             "Claude in Chrome: uma permissão",
         ],
         "cic_permission_body" => [
-            "Allow Claude Bascule once in System Settings → Privacy & Security → Accessibility: Claude in Chrome then follows each switch by itself.",
-            "Autorisez Claude Bascule une fois dans Réglages Système → Confidentialité et sécurité → Accessibilité : Claude in Chrome suit ensuite chaque bascule toute seule.",
-            "Erlauben Sie Claude Bascule einmal in Systemeinstellungen → Datenschutz & Sicherheit → Bedienungshilfen: Danach folgt Claude in Chrome jedem Wechsel selbst.",
-            "Permite Claude Bascule una vez en Ajustes del Sistema → Privacidad y seguridad → Accesibilidad: después Claude in Chrome sigue cada cambio sola.",
-            "Consenti Claude Bascule una volta in Impostazioni di Sistema → Privacy e sicurezza → Accessibilità: poi Claude in Chrome segue ogni cambio da sola.",
-            "Permita o Claude Bascule uma vez em Definições do Sistema → Privacidade e segurança → Acessibilidade: depois o Claude in Chrome segue cada troca sozinho.",
+            "Allow Claude Bascule once in System Settings → Privacy & Security → Accessibility: Claude in Chrome then follows each switch by itself. Already ticked there? Remove it (−), then press “Allow” in Claude Bascule, Settings → Browser.",
+            "Autorisez Claude Bascule une fois dans Réglages Système → Confidentialité et sécurité → Accessibilité : Claude in Chrome suit ensuite chaque bascule toute seule. Déjà coché ? Retirez-le (−), puis cliquez sur « Autoriser » dans Claude Bascule, Réglages → Navigateur.",
+            "Erlauben Sie Claude Bascule einmal in Systemeinstellungen → Datenschutz & Sicherheit → Bedienungshilfen: Danach folgt Claude in Chrome jedem Wechsel selbst. Schon angehakt? Entfernen Sie es (−) und klicken Sie in Claude Bascule unter Einstellungen → Browser auf „Erlauben“.",
+            "Permite Claude Bascule una vez en Ajustes del Sistema → Privacidad y seguridad → Accesibilidad: después Claude in Chrome sigue cada cambio sola. ¿Ya está marcado? Quítalo (−) y pulsa «Permitir» en Claude Bascule, Ajustes → Navegador.",
+            "Consenti Claude Bascule una volta in Impostazioni di Sistema → Privacy e sicurezza → Accessibilità: poi Claude in Chrome segue ogni cambio da sola. È già selezionato? Rimuovilo (−), poi premi “Consenti” in Claude Bascule, Impostazioni → Browser.",
+            "Permita o Claude Bascule uma vez em Definições do Sistema → Privacidade e segurança → Acessibilidade: depois o Claude in Chrome segue cada troca sozinho. Já está assinalado? Retire-o (−) e prima «Permitir» no Claude Bascule, Definições → Navegador.",
         ],
         "cic_sign_in_title" => [
             "claude.ai: sign in to finish",
