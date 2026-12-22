@@ -7,16 +7,44 @@ use bascule_core::config::{AccountList, Settings};
 use bascule_core::control;
 use bascule_core::paths::Paths;
 use bascule_core::platform;
-use serde_json::Value;
+use bascule_core::window::{self, Place, Silence};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
+use tauri::Manager;
+
+/// Seconds since the page last asked for something (`watch`).
+static QUIET: AtomicU32 = AtomicU32::new(0);
+/// The window was moved or resized since its place was last kept.
+static MOVED: AtomicBool = AtomicBool::new(false);
 
 /// Any service method (state, switch, resume.*, settings.*, login.*, accounts.*, update.*), off the main thread.
 #[tauri::command]
 async fn call(method: String, params: Value) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        control::call(&Paths::from_env(), &method, params).map_err(|e| format!("{e:#}"))
+    QUIET.store(0, Ordering::Relaxed);
+    off_main(move || control::call(&Paths::from_env(), &method, params)).await
+}
+
+async fn off_main<T: Send + 'static>(
+    f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Start the service, which stopped answering. A file it reads first and cannot understand stops it
+/// each time: that is what is said then.
+#[tauri::command]
+async fn start_service() -> Result<(), String> {
+    off_main(|| {
+        let paths = Paths::from_env();
+        AccountList::load(&paths.accounts_file())?;
+        Settings::load(&paths.settings_file())?;
+        platform::start_service()
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 /// Open a page (sign-in, source code) in the default browser.
@@ -50,27 +78,130 @@ fn open_folder(path: String) -> Result<(), String> {
     platform::open_folder(std::path::Path::new(&path)).map_err(|e| format!("{e:#}"))
 }
 
-/// Install the latest release over this one: the platform's install command, on its own
-/// (`bascule_core::update::spawn_detached`), which replaces the binaries, restarts the service and
-/// opens the app again. `version`: the one offered, recorded so that the service does not start
-/// its own update meanwhile and the next one says it installed.
+/// Install `version` over this one when the service does not answer: with the release's installer,
+/// checked first, as the service does (`bascule_core::update::install`). It restarts the service and
+/// opens the window again.
 #[tauri::command]
-fn apply_update(version: Option<String>) -> Result<(), String> {
+async fn apply_update(version: String) -> Result<(), String> {
     use bascule_core::update;
-    let paths = Paths::from_env();
-    if let Some(v) = version.as_deref().filter(|v| !v.is_empty()) {
-        let _ = update::begin(&paths, v, false);
-    }
-    let (program, args) = update::install_command();
-    update::spawn_detached(
-        &program,
-        &args,
-        &[("CLAUDE_BASCULE_RELAUNCH", "1".into())],
-        &update::log_file(&paths),
-    )
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    off_main(move || {
+        let paths = Paths::from_env();
+        update::begin(&paths, &version, false)?;
+        update::install(&paths, &version, true);
+        // What stopped it before its installer ran; afterwards the file holds an exit code.
+        match std::fs::read_to_string(update::exit_file(&paths)) {
+            Ok(why) if why.trim().parse::<i32>().is_err() => anyhow::bail!("{}", why.trim()),
+            _ => Ok(()),
+        }
+    })
+    .await
 }
+
+/// Start this program again: an update replaced it on the disk while the window stayed open.
+#[tauri::command]
+fn restart(app: tauri::AppHandle) {
+    app.request_restart();
+}
+
+/// In front of the others, and in the taskbar where the system keeps it behind.
+fn raise(w: &tauri::WebviewWindow) {
+    let _ = w.unminimize();
+    let _ = w.show();
+    let _ = w.set_focus();
+    let _ = w.request_user_attention(Some(tauri::UserAttentionType::Informational));
+}
+
+/// Put the window where it was, at its size.
+fn put_back(w: &tauri::WebviewWindow, was: Place) {
+    let screens: Vec<window::Screen> = w
+        .available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| {
+            (
+                m.position().x,
+                m.position().y,
+                m.size().width,
+                m.size().height,
+            )
+        })
+        .collect();
+    let p = was.on(&screens, w.scale_factor().unwrap_or(1.0));
+    let _ = w.set_size(tauri::LogicalSize::new(p.width, p.height));
+    let _ = match (p.x, p.y) {
+        (Some(x), Some(y)) => w.set_position(tauri::PhysicalPosition::new(x, y)),
+        _ => w.center(),
+    };
+    if p.maximized {
+        let _ = w.maximize();
+    }
+}
+
+/// Where the window is now. Maximised, it keeps the size and place it had before.
+fn place(w: &tauri::WebviewWindow, before: Option<Place>) -> Option<Place> {
+    if w.is_minimized().unwrap_or(false) {
+        return None;
+    }
+    if w.is_maximized().unwrap_or(false) {
+        return Some(Place {
+            maximized: true,
+            ..before?
+        });
+    }
+    let size = w
+        .inner_size()
+        .ok()?
+        .to_logical::<f64>(w.scale_factor().ok()?);
+    let at = w.outer_position().ok();
+    Some(Place {
+        width: size.width,
+        height: size.height,
+        x: at.map(|p| p.x),
+        y: at.map(|p| p.y),
+        maximized: false,
+    })
+}
+
+/// Load the page again: its process ended or hangs, and its last picture stayed on the screen with
+/// numbers that no longer move.
+fn reload(w: &tauri::WebviewWindow, why: &str) {
+    let data = json!({ "why": why });
+    bascule_core::observe::log(&Paths::from_env(), "window.reloaded", data);
+    let _ = w.reload();
+}
+
+/// Every second, for as long as the window lives: it comes forward when another program asks for it,
+/// its place is kept, and a page that fell silent is loaded again (`window::silence`). A computer
+/// that sleeps stops this count too.
+fn watch(w: tauri::WebviewWindow, mut held: window::Held, paths: Paths) {
+    let mut last = Place::load(&paths);
+    // `tools/window-e2e.py` does not wait for minutes.
+    let every = std::env::var("BASCULE_TEST_WATCH_MS").ok();
+    let every = every.and_then(|v| v.parse().ok()).unwrap_or(1000);
+    loop {
+        std::thread::sleep(Duration::from_millis(every));
+        if held.asked_forward() {
+            raise(&w);
+        }
+        if MOVED.swap(false, Ordering::Relaxed) {
+            if let Some(p) = place(&w, last).filter(|p| Some(*p) != last) {
+                p.save(&paths);
+                last = Some(p);
+            }
+        }
+        match window::silence(QUIET.fetch_add(1, Ordering::Relaxed) + 1) {
+            Silence::Fine => {}
+            Silence::Reload => reload(&w, "silent"),
+            // Once: a page that never comes back is not helped by starting for ever.
+            Silence::Restart if std::env::var_os(RESTARTED).is_none() => {
+                std::env::set_var(RESTARTED, "1");
+                w.app_handle().request_restart();
+            }
+            Silence::Restart => {}
+        }
+    }
+}
+const RESTARTED: &str = "CLAUDE_BASCULE_WINDOW_RESTARTED";
 
 fn service() -> anyhow::Result<()> {
     let paths = Paths::from_env();
@@ -103,12 +234,19 @@ fn main() {
         unsafe { gtk::gdk::ffi::gdk_set_program_class(c"claude-bascule".as_ptr()) };
     }
     let paths = Paths::from_env();
-    let _ = bascule_core::store::private_dir(&paths.state);
+    // One window: started again (from the menu, a terminal), the one that runs comes forward.
+    let Some(held) = window::claim(&paths) else {
+        window::ask_forward(&paths);
+        return;
+    };
+    // For a service from before the lock, until it is updated.
     let pid_file = paths.state.join("app.pid");
     let _ = std::fs::write(&pid_file, std::process::id().to_string());
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             call,
+            start_service,
+            restart,
             open_url,
             apply_update,
             open_folder,
@@ -116,7 +254,46 @@ fn main() {
             open_extensions_page,
             open_remote_debugging
         ])
-        .run(tauri::generate_context!())
+        .on_window_event(|_, e| {
+            if let tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) = e {
+                MOVED.store(true, Ordering::Relaxed);
+            }
+        })
+        .setup(move |app| {
+            let w = app.get_webview_window("main").ok_or("no window")?;
+            if let Some(was) = Place::load(&paths) {
+                put_back(&w, was);
+            }
+            // Created hidden (tauri.conf.json): it shows once it is where it belongs.
+            w.show()?;
+            #[cfg(target_os = "linux")]
+            {
+                use gtk::glib::prelude::ObjectExt;
+                let again = w.clone();
+                let _ = w.with_webview(move |view| {
+                    view.inner()
+                        .connect_local("web-process-terminated", false, move |_| {
+                            reload(&again, "ended");
+                            None
+                        });
+                });
+            }
+            std::thread::spawn(move || watch(w, held, paths));
+            Ok(())
+        });
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_web_content_process_terminate(|view| {
+        if let Some(w) = view.app_handle().get_webview_window("main") {
+            reload(&w, "ended");
+        }
+    });
+    let app = builder
+        .build(tauri::generate_context!())
         .expect("Claude Bascule could not start");
-    let _ = std::fs::remove_file(pid_file);
+    app.run(move |_, e| {
+        // The event loop ends the process itself: nothing runs after it.
+        if let tauri::RunEvent::Exit = e {
+            let _ = std::fs::remove_file(&pid_file);
+        }
+    });
 }

@@ -1,8 +1,9 @@
 //! The daemon's local socket for the mini-app and the CLI: `<state>/bascule.sock` (0600).
 //! One JSON object per line: `{id, method, params}` → `{id, ok, result|error}`.
-//! Methods: state, switch, reread, limit.report, resume.add, resume.send, resume.dismiss, settings.get,
-//! settings.set, renew.start, login.start, login.code, login.cancel, accounts.add, accounts.remove,
-//! accounts.export, accounts.import; the browser's (`BROWSER_METHODS`) and its popup's
+//! Methods: state (with `rev` and `wait_ms`: once something changed), journal, switch, reread,
+//! limit.report, resume.add, resume.send, resume.dismiss, settings.get, settings.set, renew.start,
+//! login.start, login.code, login.cancel, accounts.add, accounts.remove, accounts.export,
+//! accounts.import; the browser's (`BROWSER_METHODS`) and its popup's
 //! (`POPUP_METHODS`); the Claude Code mod's mod.* (its sessions' reports and polls; install,
 //! remove, status).
 
@@ -54,6 +55,20 @@ pub struct LoginState {
     pub lines: Vec<String>,
     pub message: Option<String>,
 }
+
+/// The sign-in under way as the window shows it.
+pub(crate) fn login_view(s: &LoginState) -> Value {
+    let mut v = json!(s);
+    // Its page is open already, or the user has to open it.
+    v["opened"] = json!(login::opens_browser());
+    // What Claude Code printed that says something of a sign-in that did not end well.
+    v["said"] = json!(login::said(&s.lines));
+    v
+}
+
+#[cfg(test)]
+#[path = "control_state_tests.rs"]
+mod state_tests;
 
 struct Ctx {
     paths: Paths,
@@ -236,9 +251,39 @@ fn strings(v: &Value, key: &str) -> Vec<String> {
 fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
     let long = Duration::from_secs(120);
     match method {
+        // With `rev` (the last answer's) and `wait_ms`: answered once something changed since, null
+        // when nothing did.
         "state" => {
+            let rev = || {
+                let state = ctx.shared.lock().unwrap()["rev"].to_string();
+                let login = ctx.login.lock().unwrap();
+                format!("{state}.{}.{}", login.status, login.lines.len())
+            };
+            if let Some(had) = p.get("rev").and_then(Value::as_str) {
+                let wait = p.get("wait_ms").and_then(Value::as_u64).unwrap_or(0);
+                if !crate::live::changed(had, Duration::from_millis(wait.min(60_000)), rev) {
+                    return Ok(Value::Null);
+                }
+            }
+            let rev = rev();
             let mut v = ctx.shared.lock().unwrap().clone();
-            v["login"] = serde_json::to_value(&*ctx.login.lock().unwrap())?;
+            v["login"] = login_view(&ctx.login.lock().unwrap());
+            if v["settings"]["hide_emails"] == true {
+                for k in ["lines", "message"] {
+                    crate::config::mask_value(&mut v["login"][k]);
+                }
+            }
+            v["rev"] = json!(rev);
+            Ok(v)
+        }
+        // The journal's last events, newest first, from its file (`journal::page`).
+        "journal" => {
+            let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(200);
+            let before = p.get("before").and_then(Value::as_i64);
+            let mut v = crate::journal::page(&ctx.paths, limit.clamp(1, 2000) as usize, before);
+            if ctx.shared.lock().unwrap()["settings"]["hide_emails"] == true {
+                crate::config::mask_value(&mut v);
+            }
             Ok(v)
         }
         "switch" => {
@@ -338,6 +383,8 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             }
             std::fs::rename(&tmp, ctx.paths.settings_file())?;
             log(&ctx.paths, "settings.set", serde_json::to_value(&s)?);
+            // The service reads them again now rather than at its next turn.
+            let _ = ctx.tx.lock().unwrap().send(Cmd::Restate);
             Ok(serde_json::to_value(s)?)
         }
         // Sign an account in again on the user's request: unattended when a way is there
@@ -394,6 +441,14 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 ),
             };
             crate::backup::write(&path, &backup)?;
+            // Accounts whose Claude Code sign-in ended or could not be read: the file has none.
+            let list = AccountList::load(&ctx.paths.accounts_file())?;
+            let without_cli: Vec<&str> = backup
+                .accounts
+                .iter()
+                .filter(|e| e.claude_code.is_none())
+                .filter_map(|e| Some(list.by_email(&e.email)?.name.as_str()))
+                .collect();
             let with_web = backup
                 .accounts
                 .iter()
@@ -405,7 +460,8 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 json!({"accounts": backup.accounts.len(), "with_web": with_web}),
             );
             Ok(
-                json!({"path": path, "dir": path.parent(), "accounts": backup.accounts.len(), "with_web": with_web}),
+                json!({"path": path, "dir": path.parent(), "accounts": backup.accounts.len(), "with_web": with_web,
+                    "without_cli": without_cli}),
             )
         }
         "accounts.import" => {
@@ -543,6 +599,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             crate::popup::call(m, p, &ctx.paths, |m, p| dispatch(ctx, m, p))
         }
         "web.hello" => {
+            crate::web::save_seen(&ctx.paths, now_ms());
             let mut hub = ctx.web.lock().unwrap();
             hub.seen_ms = now_ms();
             hub.browser = p.get("browser").and_then(Value::as_str).map(str::to_string);
@@ -944,8 +1001,17 @@ pub fn call(paths: &Paths, method: &str, params: Value) -> Result<Value> {
             &ep.key
         )
     )?;
+    answer(s)
+}
+
+/// The answer to a one-shot request.
+fn answer(s: impl std::io::Read) -> Result<Value> {
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line)?;
+    if line.trim().is_empty() {
+        // It restarted meanwhile (an update, most often).
+        bail!("the Claude Bascule service is not running (it stopped before it answered)");
+    }
     let v: Value = serde_json::from_str(&line)?;
     if v.get("ok").and_then(Value::as_bool) == Some(true) {
         Ok(v.get("result").cloned().unwrap_or(Value::Null))
@@ -968,17 +1034,7 @@ pub fn call_socket(path: &std::path::Path, method: &str, params: Value) -> Resul
         "{}",
         json!({"id": 1, "method": method, "params": params})
     )?;
-    let mut line = String::new();
-    BufReader::new(s).read_line(&mut line)?;
-    let v: Value = serde_json::from_str(&line)?;
-    if v.get("ok").and_then(Value::as_bool) == Some(true) {
-        Ok(v.get("result").cloned().unwrap_or(Value::Null))
-    } else {
-        bail!(
-            "{}",
-            v.get("error").and_then(Value::as_str).unwrap_or("refused")
-        )
-    }
+    answer(s)
 }
 
 /// Whether the service answers on its local endpoint.

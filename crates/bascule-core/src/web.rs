@@ -136,6 +136,8 @@ pub struct WebHub {
     pub queue: VecDeque<Value>,
     /// Last time the extension asked for commands (it does so constantly while connected).
     pub seen_ms: i64,
+    /// When the Connector was last there for a service before this one (`web-seen.json`), once read.
+    pub seen_before: Option<Option<i64>>,
     pub browser: Option<String>,
     pub version: Option<String>,
     /// A reload was asked of an extension that polled without saying hello (once per service run).
@@ -221,7 +223,34 @@ pub fn save_cic(paths: &Paths, account: &str) {
     let _ = atomic_write(&cic_file(paths), &json!({"account": account}));
 }
 
+/// The Connector said hello at this moment: a browser that is closed is known to have it.
+pub fn save_seen(paths: &Paths, now_ms: i64) {
+    let v = json!({ "at_ms": now_ms });
+    let _ = crate::store::atomic_write(&paths.state.join("web-seen.json"), &v);
+}
+
+/// When the Connector last said hello to this service or one before it.
+pub fn seen(paths: &Paths) -> Option<i64> {
+    let text = std::fs::read_to_string(paths.state.join("web-seen.json")).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    v["at_ms"].as_i64()
+}
+
 impl WebHub {
+    /// When the Connector was last there, once it is not; kept on the disk for the next service.
+    pub fn last_seen(&mut self, paths: &Paths, connected: bool) -> Option<i64> {
+        let before = *self.seen_before.get_or_insert_with(|| seen(paths));
+        if connected {
+            return None;
+        }
+        let last = before.max((self.seen_ms > 0).then_some(self.seen_ms));
+        if last > before {
+            save_seen(paths, self.seen_ms);
+            self.seen_before = Some(last);
+        }
+        last
+    }
+
     pub fn connected(&self, now_ms: i64) -> bool {
         now_ms - self.seen_ms < 45_000
     }

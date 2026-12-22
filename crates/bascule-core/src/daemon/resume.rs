@@ -222,7 +222,7 @@ impl Daemon {
             } else {
                 tr(&lang, "resume_other").replace("{n}", &ready.to_string())
             };
-            self.notify("Claude Bascule", &body, true);
+            self.notify_you("Claude Bascule", &body, true);
             if !app_running(&self.paths) {
                 launch_app(&self.paths);
             }

@@ -290,18 +290,35 @@ impl Daemon {
         }
     }
 
+    /// Tell the user what Claude Bascule did. They may turn these notices off.
     fn notify(&self, title: &str, body: &str, open_app: bool) {
-        if !self.settings.notify {
-            return;
+        if self.settings.notify {
+            self.tell(title, body, open_app, false);
         }
-        let (title, body) = (title.to_string(), body.to_string());
-        let open_label = tr(&self.lang(), "open");
-        let paths = self.paths.clone();
-        std::thread::spawn(move || {
-            if crate::platform::notify(&title, &body, open_app.then_some(open_label.as_str())) {
-                launch_app(&paths);
+    }
+
+    /// Tell the user what only they can do (a sign-in, a permission, a session to resume): always,
+    /// and until they close it. What waits for them would otherwise wait unseen.
+    fn notify_you(&self, title: &str, body: &str, open_app: bool) {
+        self.tell(title, body, open_app, true);
+    }
+
+    fn tell(&self, title: &str, body: &str, open_app: bool, for_you: bool) {
+        let hide = |t: &str| {
+            if self.settings.hide_emails {
+                crate::config::mask_emails(t)
+            } else {
+                t.to_string()
             }
-        });
+        };
+        let notice = crate::platform::Notice {
+            title: hide(title),
+            body: hide(body),
+            action: open_app.then(|| tr(&self.lang(), "open")),
+            for_you,
+        };
+        let (paths, web) = (self.paths.clone(), self.web.clone());
+        std::thread::spawn(move || deliver(&notice, &paths, &web));
     }
 
     /// An account as the user wants it shown (display name, email, or masked email).
@@ -332,6 +349,8 @@ impl Daemon {
                     .do_switch(&to, "manual", true)
                     .map_err(|e| format!("{e:#}"));
                 self.follow_override = None;
+                // Who asked looks at the state as soon as it has the answer.
+                self.publish();
                 let _ = reply.send(r);
             }
             Cmd::Restate => {
@@ -429,16 +448,21 @@ impl Daemon {
             }
             Cmd::Reread { reply } => {
                 self.read_due(true);
-                let _ = reply.send(Ok(json!({"ok": true})));
+                self.publish();
+                let _ = reply.send(Ok(self.read_report()));
             }
             Cmd::Send {
                 sessions,
                 texts,
                 reply,
             } => {
-                for s in &sessions {
-                    if let Some(e) = self.resume.get_mut(s) {
-                        if let Some(t) = texts.get(s) {
+                // One may have left the list since the page was drawn: who asked is told.
+                let (sent, unknown): (Vec<_>, Vec<_>) = sessions
+                    .iter()
+                    .partition(|s| self.resume.contains_key(s.as_str()));
+                for s in &sent {
+                    if let Some(e) = self.resume.get_mut(s.as_str()) {
+                        if let Some(t) = texts.get(s.as_str()) {
                             e.text = Some(t.clone());
                         }
                         e.state = EntryState::Sending;
@@ -446,7 +470,8 @@ impl Daemon {
                     }
                 }
                 self.process_resume();
-                let _ = reply.send(Ok(json!({"ok": true})));
+                self.publish();
+                let _ = reply.send(Ok(json!({"ok": true, "sent": sent, "unknown": unknown})));
             }
             Cmd::Add { sessions, reply } => {
                 let now = now_ms();
@@ -461,12 +486,14 @@ impl Daemon {
                         added.push(id.clone());
                     }
                 }
+                self.publish();
                 let _ = reply.send(Ok(json!({"added": added})));
             }
             Cmd::Dismiss { sessions, reply } => {
                 for s in &sessions {
                     self.withdraw_resume(s);
                 }
+                self.publish();
                 let _ = reply.send(Ok(json!({"ok": true})));
             }
             Cmd::AdoptLogin { account, reply } => {
@@ -475,6 +502,7 @@ impl Daemon {
             }
             Cmd::Renew { account, reply } => {
                 let r = self.renew_now(&account);
+                self.publish();
                 let _ = reply.send(r.map_err(|e| format!("{e:#}")));
             }
         }
@@ -582,19 +610,48 @@ impl Daemon {
     }
 }
 
-/// The mini-app writes its pid here while it runs.
 pub fn app_running(paths: &Paths) -> bool {
-    std::fs::read_to_string(paths.state.join("app.pid"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .map(crate::platform::pid_alive)
-        .unwrap_or(false)
+    crate::window::running(paths)
 }
 
-/// Start the mini-app on its own, unless it already runs.
-pub fn launch_app(paths: &Paths) {
-    if !app_running(paths) {
-        crate::platform::launch_app();
+/// Open the mini-app's window, or bring the one that runs forward. Whether either was possible.
+pub fn launch_app(paths: &Paths) -> bool {
+    crate::window::open(paths)
+}
+
+/// Show a notice, and open the window when it is clicked. The desktop may not be there yet (the
+/// service starts before it at login): a notice that could not be shown is tried again every
+/// minute, for an hour when it waits for the user, a few minutes when it is only news. The first
+/// failure is journaled, and what was shown too: nobody could tell later otherwise.
+fn deliver(notice: &crate::platform::Notice, paths: &Paths, web: &Arc<Mutex<crate::web::WebHub>>) {
+    static FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let last = || FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    for _ in 0..if notice.for_you { 60 } else { 5 } {
+        match crate::platform::notify(notice) {
+            Ok(clicked) => {
+                *last() = None;
+                log(
+                    paths,
+                    "notified",
+                    json!({"title": notice.title, "for_you": notice.for_you}),
+                );
+                if clicked {
+                    launch_app(paths);
+                }
+                return;
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                let new = last().as_deref() != Some(e.as_str());
+                if new {
+                    let note = json!({"error": e.clone(), "title": notice.title});
+                    let mut hub = web.lock().unwrap();
+                    hub.notes.push_back(("notify.failed".into(), note));
+                    *last() = Some(e);
+                }
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
     }
 }
 

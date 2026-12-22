@@ -5,6 +5,7 @@ mod limits;
 mod renewal;
 mod resume;
 mod updates;
+mod window;
 
 use super::*;
 use crate::usage::{Usage, Window};

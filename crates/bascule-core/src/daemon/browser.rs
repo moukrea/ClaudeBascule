@@ -5,6 +5,7 @@ use super::{Cmd, Daemon};
 use crate::observe::now_ms;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 impl Daemon {
     /// After Claude Code switched: claude.ai in the browser follows, when the Connector is there,
@@ -237,7 +238,7 @@ impl Daemon {
                         return;
                     }
                     let lang = self.lang();
-                    self.notify(
+                    self.notify_you(
                         &tr(&lang, "cic_permission_title"),
                         &tr(&lang, "cic_permission_body"),
                         true,
@@ -271,9 +272,9 @@ impl Daemon {
             return;
         }
         let lang = self.lang();
-        self.notify(
+        self.notify_you(
             &tr(&lang, "renew_sign_in_title"),
-            &tr(&lang, "renew_sign_in_body").replace("{a}", &self.label(name)),
+            &self.about_browser(&tr(&lang, "renew_sign_in_body"), name),
             false,
         );
     }
@@ -289,16 +290,45 @@ impl Daemon {
             serde_json::from_value(data["cause"].clone()).unwrap_or(crate::cic::Cause::Other);
         if cause == crate::cic::Cause::SignIn && self.sign_in_asked.insert(to.clone()) {
             let lang = self.lang();
-            self.notify(
+            self.notify_you(
                 &tr(&lang, "cic_sign_in_title"),
-                &tr(&lang, "cic_sign_in_once_body").replace("{a}", &self.label(&to)),
+                &self.about_browser(&tr(&lang, "cic_sign_in_once_body"), &to),
                 false,
             );
         }
     }
 
+    /// The name of the browser Claude Bascule works with, for what is asked of the user. Looked up
+    /// again now and then: installing one is rare.
+    fn browser_name(&self) -> Option<String> {
+        type Found = (Instant, String, Option<String>);
+        static NAME: std::sync::Mutex<Option<Found>> = std::sync::Mutex::new(None);
+        let mut name = NAME.lock().unwrap_or_else(|e| e.into_inner());
+        let chosen = &self.settings.browser;
+        let fresh = name
+            .as_ref()
+            .filter(|(at, id, _)| id == chosen && at.elapsed() < Duration::from_secs(60));
+        if let Some((_, _, n)) = fresh {
+            return n.clone();
+        }
+        let n = crate::platform::chosen_browser(&self.paths).map(|b| b.name);
+        *name = Some((Instant::now(), chosen.clone(), n.clone()));
+        n
+    }
+
+    /// A text about an account (`{a}`) in the browser Claude Bascule works with (`{b}`).
+    pub(super) fn about_browser(&self, text: &str, account: &str) -> String {
+        let name = self.browser_name().unwrap_or_else(|| "Chrome".into());
+        let short = ["Google ", "Microsoft "]
+            .iter()
+            .find_map(|maker| name.strip_prefix(maker))
+            .unwrap_or(&name);
+        text.replace("{b}", short)
+            .replace("{a}", &self.label(account))
+    }
+
     pub(super) fn web_view(&self) -> Value {
-        let hub = self.web.lock().unwrap();
+        let mut hub = self.web.lock().unwrap();
         let sessions: Vec<&str> = self
             .list
             .accounts
@@ -306,7 +336,12 @@ impl Daemon {
             .filter(|a| crate::web::has(&self.paths, &a.name))
             .map(|a| a.name.as_str())
             .collect();
-        json!({"connected": hub.connected(now_ms()), "browser": hub.browser, "version": hub.version,
+        // A browser that is closed is not one that never had the Connector.
+        let connected = hub.connected(now_ms());
+        let seen = hub.last_seen(&self.paths, connected);
+        json!({"connected": connected, "browser": hub.browser, "version": hub.version,
+            "known": connected || seen.is_some() || !sessions.is_empty(), "seen_ms": seen,
+            "browser_name": self.browser_name(),
             "cic_account": hub.cic_account, "cic_flow": hub.cic_flow, "cdp": cdp_state(&hub), "a11y": hub.a11y_state,
             "cic_pending": hub.cic_pending, "cic_hold": hub.cic_hold,
             "account": hub.account, "unknown_email": hub.unknown_email, "last_error": hub.last_error,
@@ -385,9 +420,9 @@ impl Daemon {
                 let to = data["account"].as_str().unwrap_or_default().to_string();
                 self.sign_in_asked.insert(to.clone());
                 let lang = self.lang();
-                self.notify(
+                self.notify_you(
                     &tr(&lang, "cic_sign_in_title"),
-                    &tr(&lang, "cic_sign_in_body").replace("{a}", &self.label(&to)),
+                    &self.about_browser(&tr(&lang, "cic_sign_in_body"), &to),
                     false,
                 );
             }
