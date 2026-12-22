@@ -3,10 +3,11 @@ name: Start again
 # A job no runner took within 15 minutes is cancelled by GitHub, which never starts it again by
 # itself: a release, or the checks of a pull request, then waited for someone to press "Re-run".
 # A release whose packages were tried and failed gets a second try too, in case the runner or the
-# network was at fault; the first one stays red in the run's history.
+# network was at fault; the first one stays red in the run's history. What someone cancelled stays so
+# (a run nobody cancelled ends as a failure when a runner is missing).
 on:
   workflow_run:
-    workflows: [CI, Release]
+    workflows: [CI, Release, Apple silicon]
     types: [completed]
 
 permissions:
@@ -15,7 +16,7 @@ permissions:
 
 jobs:
   again:
-    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 6
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 6
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,10 +28,13 @@ jobs:
           BRANCH: ${{ github.event.workflow_run.head_branch }}
           FROM: ${{ github.event.workflow_run.head_repository.full_name }}
           SHA: ${{ github.event.workflow_run.head_sha }}
+          WORKFLOW: ${{ github.event.workflow_run.name }}
         run: |
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" > jobs.json
           tools/start-again.py jobs.json "$ATTEMPT" || exit 0
           sleep 600
-          # Superseded meanwhile: the last commit of the branch has a run of its own.
-          [ "$(gh api "repos/$FROM/commits/$BRANCH" -q .sha)" = "$SHA" ] || { echo "a newer commit has its own run"; exit 0; }
+          # Superseded meanwhile: the last commit of the branch has a run of its own. (Not the trial of a
+          # release that is out.)
+          [ "$WORKFLOW" = "Apple silicon" ] || [ "$(gh api "repos/$FROM/commits/$BRANCH" -q .sha)" = "$SHA" ] \
+            || { echo "a newer commit has its own run"; exit 0; }
           gh run rerun "$RUN" --failed --repo "$GITHUB_REPOSITORY"

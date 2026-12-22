@@ -52,6 +52,7 @@ is "stopped by a newer commit, half-way" "$(rerun "$(job linux cancelled "$step"
 is "all is well" "$(rerun "$(job linux success "$step")")" no
 is "a release's packages that failed, once" "$(rerun "$(job "Try it (macos)" failure "$step"),$(job publish skipped "")")" yes
 is "the same, twice" "$(rerun "$(job "Try it (macos)" failure "$step"),$(job publish skipped "")" 2)" no
-is "a release out already, taken back" "$(rerun "$(job publish success "$step"),$(job "Apple silicon" failure "$step")")" no
+is "Apple silicon, without a runner" "$(rerun "$(job "What was built" success "$step"),$(job "The life of a Mac" failure "")")" yes
+is "a release that failed there" "$(rerun "$(job "The life of a Mac" failure "$step"),$(job "Take the release back" success "$step")")" no
 is "its packages and a test" "$(rerun "$(job "Try it (macos)" failure "$step"),$(job "Test (linux)" failure "$step")")" no
 exit $failed

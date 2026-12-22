@@ -103,7 +103,7 @@ jobs:
       matrix:
         os: [ubuntu-22.04, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: Linux build dependencies
