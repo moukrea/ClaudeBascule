@@ -13,8 +13,8 @@ versions already published update exactly as they do on people's machines.
   --only NAME[,NAME]   some of the scenarios; --list names them
 
 The scenarios, in order: `scratch` (the README's command on a computer without it, on a bad network),
-`bad-first` (the published version meets a release that does not work: it comes back, and is not left
-again for that one), `published` (then the good one), `bad` (the same from the new version), `next` (an
+`bad-first` (the published version meets a release that does not work, then one that works for a while:
+it comes back, finds what it had, and is not left again for those), `published` (then the good one), `bad` (the same from the new version), `next` (an
 update by the new version itself), `many` (updates in a row), `cut` (the installer and the computer
 stopped at any moment), on Linux `refresh` (Claude Code renews a token meanwhile), `plain` (no systemd)
 and `elsewhere` (systems the programs do not run on), `button` ("Update" in the published version's window), `by-hand` (going back holds).
@@ -582,7 +582,6 @@ class Lab:
     def __init__(self, a, tmp):
         self.m, self.site, self.r = Machine(tmp), GitHub(tmp), Releases(tmp)
         self.old, self.old_dir = self.r.published()
-        self.late = None
         if a.bin:
             built = pathlib.Path(a.bin).resolve()
             major = a.version.split(".")[0]
@@ -591,15 +590,18 @@ class Lab:
             self.new_dir = self.r.pack(self.new, self.r.build(built, a.version, self.new))
             later = self.r.build(built, a.version, self.next)
             self.next_dir = self.r.pack(self.next, later)
-            self.bad, self.late, self.newer_bad = v(2), v(3), v(4)
+            self.bad, self.late = v(2), v(3)
             self.bad_dir = self.r.faulty(self.bad, "dies", self.r.build(built, a.version, self.bad))
             self.late_dir = self.r.faulty(self.late, "late", self.r.build(built, a.version, self.late))
         else:
             self.new, self.new_dir = self.given(a.new)
             self.next, self.next_dir = self.given(a.next)
             major = max(int(x.split(".")[0]) for x in (self.new, self.next))
-            self.bad = f"{major + 1}.0.0"
-            self.bad_dir = self.r.faulty(self.bad, "dies", self.r.unpack(self.next_dir))
+            self.bad, self.late = f"{major + 1}.0.0", f"{major + 2}.0.0"
+            programs = self.r.unpack(self.next_dir)
+            self.bad_dir = self.r.faulty(self.bad, "dies", programs)
+            # Its service says it is the version it was built as, which the installer does not take either.
+            self.late_dir = self.r.faulty(self.late, "late", programs)
         self.site.start()
 
     def given(self, folder):
@@ -685,30 +687,32 @@ class Lab:
         self.site.releases = []
         self.site.save()
 
+    def meets_bad_ones(self, version):
+        """Two releases that do not work: one whose service does not start, and one whose service works for
+        twenty seconds on what this version left, which finds it again afterwards."""
+        for bad, folder, how in [(self.bad, self.bad_dir, "does not start"), (self.late, self.late_dir, "ends a little later")]:
+            self.site.releases = [r for r in self.site.releases if r["version"] != bad]
+            self.offer(bad, folder)
+            self.comes_back(version, bad, f"{version} meets a release that {how}")
+            u = self.m.ask()["update"]
+            if version != self.old and (u.get("installing") or (u.get("failed") or {}).get("back") is False):
+                raise Failed(f"the window is told {u}")
+            # Taken back, and repaired by the next one.
+            self.site.take_back(bad)
+
     def bad_first(self):
         self.start_from(self.old, self.old_dir)
-        self.offer(self.bad, self.bad_dir)
-        self.comes_back(self.old, self.bad, f"{self.old} meets a release that does not work")
+        self.meets_bad_ones(self.old)
 
     def published(self):
         if self.m.answers() != self.old:
             self.start_from(self.old, self.old_dir)
-        # The bad release was taken back, and repaired by the next one.
-        self.site.take_back(self.bad)
         self.offer(self.new, self.new_dir)
         self.updates_itself(self.new, f"{self.old} updates itself")
 
     def bad_release(self):
-        m = self.m
         self.start_from(self.new, self.new_dir)
-        for version, folder in [(self.bad, self.bad_dir)] + ([(self.late, self.late_dir)] if self.late else []):
-            self.site.releases = [r for r in self.site.releases if r["version"] != version]
-            self.offer(version, folder)
-            self.comes_back(self.new, version, f"{self.new} meets a release that {'dies later' if version == self.late else 'does not start'}")
-            u = m.ask()["update"]
-            if u.get("installing") or (u.get("failed") or {}).get("back") is False:
-                raise Failed(f"the window is told {u}")
-            self.site.take_back(version)
+        self.meets_bad_ones(self.new)
 
     def next_release(self):
         m = self.m
