@@ -6,6 +6,7 @@ mod accounts;
 mod artifacts;
 mod browser;
 mod limits;
+mod memory;
 mod renewal;
 mod resume;
 mod strings;
@@ -14,6 +15,7 @@ mod view;
 
 use self::artifacts::ArtQueue;
 use self::strings::tr;
+pub use self::updates::update_words;
 use crate::claude_mod::{ModHub, Session};
 use crate::config::{AccountList, Settings};
 use crate::engine::ExhaustedMap;
@@ -82,6 +84,11 @@ pub enum Cmd {
     /// (`renew.rs`), else they sign in by hand.
     Renew {
         account: String,
+        reply: Reply,
+    },
+    /// The « Update » button: install that version (the latest when none is named).
+    Update {
+        version: Option<String>,
         reply: Reply,
     },
     /// Accounts or their sign-ins changed on disk (an import, an account added or removed):
@@ -189,11 +196,10 @@ pub struct Daemon {
     pub mods: Arc<Mutex<ModHub>>,
     /// Artifacts to publish again after a switch, one run at a time.
     art: Arc<Mutex<ArtQueue>>,
-    update_busy: Arc<std::sync::atomic::AtomicBool>,
-    update_tried_ms: i64,
-    /// Automatic updates: when they were last looked at, and what the one due waits for.
-    update_auto_ms: i64,
-    update_waits: Option<&'static str>,
+    /// The service's own updates (`updates.rs`).
+    upd: updates::Updates,
+    /// What a restart must not forget, as last written to disk (`memory.rs`).
+    remembered: memory::Memory,
     /// The sign-in under way, shared with the control endpoint: no update stops it.
     pub login: Arc<Mutex<Option<crate::login::Login>>>,
     a11y_checked_ms: i64,
@@ -203,8 +209,9 @@ pub struct Daemon {
     /// Accounts the user was asked to sign in to claude.ai for Claude in Chrome (once each), and
     /// has not yet: a move needing it waits instead of asking again.
     sign_in_asked: std::collections::HashSet<String>,
-    /// macOS: the user was asked for the Accessibility permission (once per run).
-    permission_asked: bool,
+    /// macOS: the version the user was asked to give the Accessibility permission to (once each:
+    /// macOS ties it to the program, and each version is another one).
+    permission_asked: Option<String>,
     /// Linux: Chrome's launchers were prepared by the service itself (once per run).
     access_prepared: bool,
     /// The Connector was connected at the last look (a new connection is a chance to move).
@@ -254,19 +261,17 @@ impl Daemon {
             notified_ready: 0,
             shared,
             rx,
-            update_busy: Default::default(),
+            upd: Default::default(),
+            remembered: Default::default(),
             web: Default::default(),
             mods: Default::default(),
-            update_tried_ms: 0,
-            update_auto_ms: 0,
-            update_waits: None,
             login: Default::default(),
             a11y_checked_ms: 0,
             a11y_busy: Default::default(),
             follow_override: None,
             art: Arc::new(Mutex::new(ArtQueue::default())),
             sign_in_asked: Default::default(),
-            permission_asked: false,
+            permission_asked: None,
             access_prepared: false,
             was_connected: false,
             web_tried: None,
@@ -477,6 +482,10 @@ impl Daemon {
                 let r = self.renew_now(&account);
                 let _ = reply.send(r.map_err(|e| format!("{e:#}")));
             }
+            Cmd::Update { version, reply } => {
+                let r = self.update_asked(version);
+                let _ = reply.send(r.map_err(|e| format!("{e:#}")));
+            }
         }
     }
 
@@ -516,7 +525,14 @@ impl Daemon {
             }
         }
         self.event("daemon.start", json!({"version": env!("CARGO_PKG_VERSION"), "observe_only": self.observe_only, "settings": self.settings}));
+        self.recall();
         self.update_start();
+        if let Some(why) = crate::proxy::current().unusable() {
+            self.event("error", json!({"where": "proxy", "error": why}));
+        }
+        if !crate::platform::has_claude() {
+            log(&self.paths, "claude.missing", json!({}));
+        }
         // First run: the account Claude Code is signed in with becomes the first account.
         if self.list.accounts.is_empty() {
             if let Some(email) = self.paths.main.email() {
@@ -574,8 +590,12 @@ impl Daemon {
                 // A session that rewrote `.claude.json` from an older copy may have dropped them.
                 self.approve_moves(true);
             }
+            self.remember();
             self.publish();
             self.wait();
+        }
+        if self.upd.lived() < crate::update::PROVEN {
+            crate::update::on_stop(&self.paths);
         }
         self.event("daemon.stop", json!({}));
         Ok(())
