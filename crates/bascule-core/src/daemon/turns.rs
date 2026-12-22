@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 /// The steps that panicked: how many times in a row, and when each is tried again.
 pub(super) type Failing = BTreeMap<&'static str, (u32, Instant)>;
 
+/// What is done once the service was asked to end: the state it leaves to the next one.
+pub(super) const LAST: &str = "final state";
+
 /// A clock set back by less changes nothing worth a word (a correction of the network's time).
 const SET_BACK_MS: i64 = 5_000;
 
@@ -48,8 +51,11 @@ impl Clock {
 impl Daemon {
     /// One step of the loop, by its name. A panic in it is in the journal (`alive::journal_panics`),
     /// and the step is left out for a minute, then longer and longer while it goes on; the others
-    /// do not notice.
+    /// do not notice. Once the service is asked to end, none begins but the last one.
     pub(super) fn step(&mut self, name: &'static str, run: impl FnOnce(&mut Daemon)) {
+        if crate::stop::asked() && name != LAST {
+            return;
+        }
         alive::pulse().step(name);
         alive::feed_systemd(&mut self.fed);
         let failing = self.failing.get(name);
@@ -94,6 +100,10 @@ impl Daemon {
     /// The rest of the turn: a second, or less when something is asked. An error when nobody can
     /// ask anything any more (the endpoint's threads are gone): the service then starts again.
     pub(super) fn wait(&mut self) -> anyhow::Result<()> {
+        // What wakes it may have come before this turn's commands were taken.
+        if crate::stop::asked() {
+            return Ok(());
+        }
         alive::pulse().step("rest");
         alive::feed_systemd(&mut self.fed);
         match self.rx.recv_timeout(Duration::from_secs(1)) {

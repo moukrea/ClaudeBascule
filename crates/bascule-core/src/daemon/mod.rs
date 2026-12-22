@@ -702,10 +702,6 @@ impl Daemon {
             self.step("chrome", |d| d.a11y_tick());
             self.step("browser", |d| d.take_web_notes());
             self.commands();
-            // Asked to end meanwhile: nothing more starts.
-            if stop() {
-                break;
-            }
             self.step("sign-ins", |d| {
                 if !d.observe_only {
                     d.custody_tick();
@@ -729,7 +725,7 @@ impl Daemon {
         }
         alive::tell_systemd("STOPPING=1");
         self.finish_renewals();
-        self.step("last state", |d| d.publish_last());
+        self.step(turns::LAST, |d| d.publish_last());
         self.event("daemon.stop", json!({}));
         Ok(())
     }
