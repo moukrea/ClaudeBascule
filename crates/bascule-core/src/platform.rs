@@ -1,6 +1,6 @@
 //! Everything that differs between Linux, macOS and Windows: local IPC, notifications, starting
-//! the mini-app, finding `claude` and `bascule`, detached processes (the macOS keychain
-//! is in `keychain.rs`).
+//! the mini-app, finding `claude` and `bascule`, detached processes, the person's language (the macOS
+//! keychain is in `keychain.rs`).
 
 pub use crate::keychain::{
     keychain_account, keychain_delete, keychain_read, keychain_service, keychain_write,
@@ -455,6 +455,52 @@ $id = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.
     }
     #[allow(unreachable_code)]
     false
+}
+
+/// The languages the person chose for this computer (`fr-FR`), the preferred one first, as the system
+/// itself knows them: Windows and launchd give a program none of the variables Linux does. They are
+/// those a window's own `navigator.language` comes from. Empty on Linux.
+pub fn languages() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        use core_foundation::array::{CFArray, CFArrayRef};
+        use core_foundation::base::TCFType;
+        use core_foundation::string::CFString;
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFLocaleCopyPreferredLanguages() -> CFArrayRef;
+        }
+        let all = unsafe { CFLocaleCopyPreferredLanguages() };
+        if all.is_null() {
+            return vec![];
+        }
+        let all: CFArray<CFString> = unsafe { CFArray::wrap_under_create_rule(all) };
+        all.iter().map(|l| l.to_string()).collect()
+    }
+    #[cfg(windows)]
+    {
+        use windows::core::PWSTR;
+        use windows::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
+        // A first call gives the length, a second the names, each ended by a zero.
+        let (mut count, mut len) = (0u32, 0u32);
+        let mut buf = vec![];
+        for _ in 0..2 {
+            buf.resize(len as usize, 0u16);
+            let to = (len > 0).then_some(PWSTR(buf.as_mut_ptr()));
+            let r =
+                unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, to, &mut len) };
+            if r.is_err() {
+                return vec![];
+            }
+        }
+        String::from_utf16_lossy(&buf)
+            .split('\0')
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    vec![]
 }
 
 /// Open a URL in the default browser.
@@ -948,6 +994,21 @@ mod tests {
         end(&mut child);
         assert!((0..10).any(|_| !theirs()), "its program ended with it");
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn the_system_names_the_persons_languages() {
+        let all = languages();
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(!all.is_empty());
+        }
+        for l in &all {
+            let code = l.split('-').next().unwrap();
+            assert!(
+                (2..=3).contains(&code.len()) && code.chars().all(|c| c.is_ascii_lowercase()),
+                "{all:?}"
+            );
+        }
     }
 
     #[test]
