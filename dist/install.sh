@@ -13,9 +13,9 @@
 # changes, the programs it replaces are kept, each is replaced in one step, and they come back
 # when the new service does not answer, or not for a minute.
 #
-# Exit codes: 0 installed; 1 or 3 (no room) or 75 (the network) nothing changed; 4 the new version
-# did not work here, the one before is back; 5 a version that did not work here, asked again by
-# the service on its own: nothing changed; 6 no service answers.
+# Exit codes: 0 installed; 1 or 3 (no room) or 75 (the network, a systemd that is busy: soon again)
+# nothing changed; 4 the new version did not work here, the one before is back; 5 a version that did
+# not work here, asked again by the service on its own: nothing changed; 6 no service answers.
 set -eu
 
 REPO="moukrea/ClaudeBascule"
@@ -165,14 +165,19 @@ mark() { touch -c "$state/update-lock" 2>/dev/null || true; }
 
 # ---- this computer ---------------------------------------------------------------------------
 
-# The user's own systemd answers. `su` and some scripts lose the variable it is found with.
+# The user's own systemd answers. `su` and some scripts lose the variable it is found with. One that is
+# there but busy is waited for, then left alone: taken for absent, its service would give way to a
+# copy that ends with the unit this script runs in.
 find_systemd() {
   command -v systemctl >/dev/null 2>&1 || return 1
   if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)/systemd" ]; then
     XDG_RUNTIME_DIR="/run/user/$(id -u)"
     export XDG_RUNTIME_DIR
   fi
-  manager=$(limited 20 systemctl --user show-environment 2>/dev/null)
+  if manager=$(limited 90 systemctl --user show-environment 2>/dev/null); then return 0; fi
+  [ ! -d "${XDG_RUNTIME_DIR:-/nowhere}/systemd" ] \
+    || fail 75 "systemd does not answer here for now: nothing was changed, try again in a moment"
+  return 1
 }
 
 # A folder the service's environment gives it (systemd's, not this shell's), when it is a plain path.
@@ -286,12 +291,16 @@ version_of() { if [ -x "$1" ]; then limited 60 "$1" --version 2>/dev/null | sed 
 
 # ---- the service -------------------------------------------------------------------------------
 
-# The version the service says it is; nothing when it does not answer.
-answer() {
-  limited 10 env BASCULE_STATE="$state" "$program" state 2>/dev/null | sed -n 's/^  "version": "\([^"]*\)".*/\1/p' | head -n 1
+# What the service says it is: its version ($is), and its process ($it; the system's word for those
+# from before this script, which do not say). Nothing when it does not answer.
+look() {
+  heard=$(limited 10 env BASCULE_STATE="$state" "$program" state 2>/dev/null) || true
+  is=$(printf '%s\n' "$heard" | sed -n 's/^  "version": "\([^"]*\)".*/\1/p' | head -n 1)
+  it=$(printf '%s\n' "$heard" | sed -n 's/^  "pid": \([0-9]*\).*/\1/p' | head -n 1)
+  if [ -n "$is" ] && [ -z "$it" ]; then it=$(service_pid); fi
 }
 
-property() { systemctl --user show -p "$1" "$UNIT" 2>/dev/null | sed -n "s/^$1=//p"; }
+property() { limited 10 systemctl --user show -p "$1" "$UNIT" 2>/dev/null | sed -n "s/^$1=//p"; }
 
 service_pid() {
   case $kind in
@@ -301,7 +310,7 @@ service_pid() {
   esac
 }
 
-# How many times the system has started it.
+# How many times the system has started it; nothing when it does not say.
 starts() {
   case $kind in
     systemd) property NRestarts ;;
@@ -330,16 +339,27 @@ wait_for_claude() {
   done
 }
 
-# A copy of the service that systemd did not start (an install from before it answered, one
+# The process that has the service's endpoint, however it was started: by its name alone, through a link.
+holder() {
+  if [ -d /proc/self ]; then
+    # Num RefCount Protocol Flags Type St Inode Path; that flag: it listens.
+    for at in $(awk -v s="$state/bascule.sock" '$4 == "00010000" && substr($0, index($0, "/")) == s { print $7 }' /proc/net/unix 2>/dev/null); do
+      find /proc/[0-9]*/fd -maxdepth 1 -lname "socket:\\[$at\\]" 2>/dev/null | cut -d/ -f3
+    done
+  else lsof -t -- "$state/bascule.sock" 2>/dev/null || true; fi
+}
+
+# A copy of the service that the system did not start (an install from before systemd answered, one
 # started by hand or by a session) would keep the place. A test's, on another state folder, is left
 # alone.
 strays() {
-  main=$(service_pid)
+  main=""
+  [ "$kind" = plain ] || main=$(service_pid)
   for at in $(running "$program" daemon); do
-    if [ "$kind" = systemd ] && [ "$at" = "$main" ]; then continue; fi
     named=$(tr '\0' '\n' <"/proc/$at/environ" 2>/dev/null | sed -n 's/^BASCULE_STATE=//p')
-    if [ -z "$named" ] || [ "$named" = "$state" ]; then echo "$at"; fi
+    if [ "$at" != "$main" ] && { [ -z "$named" ] || [ "$named" = "$state" ]; }; then echo "$at"; fi
   done
+  for at in $(holder); do if [ "$at" != "$main" ]; then echo "$at"; fi; done
 }
 
 # Start the program in place as the service, in the place of the one that runs. The old one has
@@ -367,6 +387,8 @@ restart_service() {
         tries=500
         while [ "$tries" -gt 0 ] && launchctl print "$domain/$ID" >/dev/null 2>&1; do sleep 0.2; tries=$((tries - 1)); done
       fi
+      # shellcheck disable=SC2046
+      stop 100 $(strays)
       tries=30
       until launchctl bootstrap "$domain" "$plist" 2>"$work/error" || launchctl print "$domain/$ID" >/dev/null 2>&1; do
         tries=$((tries - 1))
@@ -378,32 +400,44 @@ restart_service() {
   [ "$kind" != plain ] || counted=0
 }
 
-# The service answers as version $1 within $2 seconds. When it does not, $why says how.
+# The service answers as version $1 within $2 seconds. When it does not, $why says how. (Seconds and
+# looks: a computer put to sleep meanwhile finds the time gone by when it wakes up.)
 answers() {
   mark
-  why=""
+  why="" looks=0
   began=$(date +%s)
-  until [ "$(answer)" = "$1" ]; do
+  while :; do
+    look; looks=$((looks + 1))
+    [ "$is" != "$1" ] || return 0
     past=$(($(date +%s) - began))
     if [ "$past" -ge 3 ]; then
       now=$(starts)
-      if [ $((${now:-0} - ${counted:-0})) -ge 3 ]; then why="its service ends as soon as it starts"; return 1; fi
+      if [ -n "$now" ] && [ -n "$counted" ] && [ $((now - counted)) -ge 3 ]; then
+        why="its service ends as soon as it starts"; return 1
+      fi
     fi
-    if [ "$past" -ge "$2" ]; then why="its service did not answer within $2 seconds"; return 1; fi
+    if [ "$past" -ge "$2" ] && [ "$looks" -ge $(($2 / 4)) ]; then
+      why="its service did not answer within $2 seconds"; return 1
+    fi
     sleep 1
   done
 }
 
 # The service that answered is still the same one a minute later, and answers.
 lasts() {
-  first=$(service_pid)
+  first=$it
   tries=12
   while [ "$tries" -gt 0 ]; do
     sleep 5; tries=$((tries - 1))
-    [ "$(service_pid)" = "$first" ] || { why="its service ended within a minute"; return 1; }
+    look; same || return 1
   done
-  answers "$1" 60 || return 1
-  [ "$(service_pid)" = "$first" ] || { why="its service ended within a minute"; return 1; }
+  answers "$1" 60 && same
+}
+
+# (A look without an answer says nothing: the computer may be busy.)
+same() {
+  [ -n "$first" ] || first=$it
+  [ -z "$it" ] || [ "$it" = "$first" ] || { why="its service ended within a minute"; return 1; }
 }
 
 # What the service said last, for the person or for update.log.
@@ -430,8 +464,9 @@ put_extension() {
 # What is in place, kept whole until the new version has proved itself.
 keep_previous() {
   # The last version tried here did not get that far (its install was cut, its service does not
-  # answer): the one kept then is still the last that worked.
-  if [ -f "$trial/trial.json" ] && [ -s "$prev/version" ] && { [ ! -f "$trial/placed" ] || [ "$was" != "$from" ]; }; then
+  # answer), or is the one that is installed again: the one kept then is still the last that worked.
+  if [ -f "$trial/trial.json" ] && [ -s "$prev/version" ] \
+    && { [ ! -f "$trial/placed" ] || [ "$was" != "$from" ] || [ "$want" = "$from" ]; }; then
     from=$(cat "$prev/version")
     return 0
   fi
@@ -636,8 +671,8 @@ Nice=10
 [Install]
 WantedBy=default.target
 EOF
-      [ -z "$changed" ] || systemctl --user daemon-reload || return 1
-      systemctl --user --quiet enable "$UNIT" || return 1
+      if [ -n "$changed" ] || [ "$(property NeedDaemonReload)" = yes ]; then systemctl --user daemon-reload || return 75; fi
+      systemctl --user --quiet enable "$UNIT" || return 75
       # From an install made before systemd answered: the service would start twice.
       rm -f "$conf/autostart/claude-bascule-service.desktop" ;;
     plain)
@@ -724,16 +759,22 @@ open_window() {
   shown=$(running "$window")
   if [ -n "$by_app" ]; then [ -n "$shown" ] || return 0
   elif [ -n "$no_launch" ]; then return 0; fi
+  screen=${DISPLAY:-}${WAYLAND_DISPLAY:-}
+  if [ "$kind" != launchd ] && [ -z "$screen" ]; then
+    # Run from elsewhere (ssh): only a window that is open is, on the screen systemd knows of.
+    [ -n "$shown" ] && printf '%s\n' "$manager" | grep -qE '^(WAYLAND_)?DISPLAY=.' || return 0
+  fi
   # shellcheck disable=SC2086
   stop 5 $shown
   if [ "$kind" = launchd ]; then
     if [ -n "$by_app" ]; then open -g "$app" --args --after-update || true; else open "$app" || true; fi
     return 0
   fi
-  [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ] || return 0
   set -- "$window" ${by_app:+--after-update}
   if ! { command -v systemd-run >/dev/null 2>&1 \
-    && systemd-run --user --collect --quiet --unit "claude-bascule-app-$$-$(date +%s)" "$@" >/dev/null 2>&1; }; then
+    && systemd-run --user --collect --quiet --unit "claude-bascule-app-$$-$(date +%s)" \
+      ${DISPLAY:+"--setenv=DISPLAY=$DISPLAY"} ${WAYLAND_DISPLAY:+"--setenv=WAYLAND_DISPLAY=$WAYLAND_DISPLAY"} \
+      ${XAUTHORITY:+"--setenv=XAUTHORITY=$XAUTHORITY"} "$@" >/dev/null 2>&1; }; then
     leave "$@"
   fi
 }
@@ -765,6 +806,8 @@ go_back() {
   mkdir -p "$work"
   if [ "$kind" = launchd ]; then teller="$(program_in "$prev")" # where the swap leaves it
   else ln "$program" "$teller" 2>/dev/null || cp "$program" "$teller" 2>/dev/null || true; fi
+  # Of no use any more: a full disk needs that room for what comes back.
+  rm -rf "$new" "$work/kept" "${work:?}/$asset"
   if ! prepare "$prev" || ! put "$prev"; then
     fail 6 "Claude Bascule $want does not work here ($what), and version $from could not be put back"
   fi
@@ -818,7 +861,7 @@ main() {
   put_back=${CLAUDE_BASCULE_PUT_BACK:-} # started by a service that keeps ending
   unset CLAUDE_BASCULE_VERSION CLAUDE_BASCULE_ARCHIVE CLAUDE_BASCULE_NO_LAUNCH CLAUDE_BASCULE_RELAUNCH
   unset CLAUDE_BASCULE_ASKED CLAUDE_BASCULE_PUT_BACK BASCULE_STATE BASCULE_VAULT BASCULE_CONFIG BASCULE_CLAUDE_DIR
-  said="" locked="" swapped="" why="" was="" manager="" svc_path="" counted=0 bin="" conf="" data=""
+  said="" locked="" swapped="" why="" was="" is="" it="" manager="" svc_path="" counted=0 bin="" conf="" data=""
   find_system
   new="$work/new"
 
@@ -858,9 +901,9 @@ main() {
 
   get_release
   find_claude
-  was=$(answer)
+  look; was=$is
   keep_proxy || warn "the proxy could not be kept for the service"
-  write_service || fail 1 "the service could not be set up: nothing was changed"
+  write_service || fail $? "the service could not be set up: nothing was changed"
   keep_previous || fail 3 "the programs in place could not be kept: nothing was changed"
   prepare "$new" || fail 3 "the new programs could not be written: nothing was changed"
   if [ "$kind" != launchd ]; then script="$new/install.sh"; else script="$new/app/Contents/Resources/install.sh"; fi
@@ -888,7 +931,14 @@ main() {
     exit 0
   fi
   if [ "$started" != 0 ]; then why="its service could not be started"; go_back anyway; fi
-  if ! answers "$want" 120; then go_back; fi
+  if ! answers "$want" 120; then
+    # The service from before has kept the place, whatever starts it: that says nothing of this version.
+    if [ -n "$was" ] && [ "$was" != "$want" ] && [ "$is" = "$was" ]; then
+      why="the service of version $was could not be ended"
+      go_back anyway
+    fi
+    go_back
+  fi
   drop_note "$want"
   trap 'exit 130' INT TERM HUP
   write_desktop || warn "the menu entry or the browsers' files could not be written"

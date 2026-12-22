@@ -52,7 +52,7 @@
     $aside = Join-Path $dir 'old'                    # programs replaced while they ran
     $trial = Join-Path $state 'update-trial'
     $badFile = Join-Path $state 'update-bad.txt'
-    $run = @{ code = 1; stopped = $false; lock = $null; from = ''; want = $want; why = '' }
+    $run = @{ code = 1; stopped = $false; lock = $null; from = ''; want = $want; why = ''; is = ''; id = '' }
 
     # ---- small tools -----------------------------------------------------------------------
 
@@ -193,12 +193,23 @@
     # An install is under way (Lock): not believed when nothing has said it for ten minutes.
     function Mark { try { [IO.Directory]::SetLastWriteTime((Join-Path $state 'update-lock'), [DateTime]::Now) } catch { } }
 
+    # The service that someone started as `bascule daemon`: the process that listens where the service's
+    # file says. (After a crash, that port may be any other program's.)
+    function Holder {
+        try {
+            $port = ([IO.File]::ReadAllText((Join-Path $state 'control.json')) | ConvertFrom-Json).port
+            Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction Stop | ForEach-Object { Get-Process -Id $_.OwningProcess -ErrorAction Stop } |
+                Where-Object { $_.Name -in 'bascule', 'bascule-app' }
+        } catch { }
+    }
+
     function StopApp {
         Mark
         $run.stopped = $true
+        $holder = @(Holder)
         for ($i = 0; $i -lt 50; $i++) {
             # The oldest first: it may be one that starts the other again.
-            $them = Running | Sort-Object { try { $_.StartTime } catch { 0 } }
+            $them = @(Running) + @($holder | Where-Object { -not $_.HasExited }) | Sort-Object { try { $_.StartTime } catch { 0 } }
             if (-not $them) { return }
             $them | Stop-Process -Force -ErrorAction SilentlyContinue
             Start-Sleep -Milliseconds 200
@@ -220,11 +231,17 @@
         return @{ version = $v; id = $n }
     }
 
+    # The service answers as that version within so many seconds ($run.id: its process, $run.is: the
+    # version that answered last). Seconds and looks: a computer put to sleep meanwhile finds the time
+    # gone by when it wakes up.
     function Answers($version, $seconds) {
         Mark
         $until = (Get-Date).AddSeconds($seconds)
-        while ((Answer).version -ne $version) {
-            if ((Get-Date) -gt $until) { $run.why = "its service did not answer within $seconds seconds"; return $false }
+        for ($looks = 1; ; $looks++) {
+            $said = Answer
+            $run.is = $said.version; $run.id = $said.id
+            if ($said.version -eq $version) { return $true }
+            if ((Get-Date) -gt $until -and $looks -ge $seconds / 4) { $run.why = "its service did not answer within $seconds seconds"; return $false }
             if (-not (Running)) {
                 # It may be starting still: another look before giving it up.
                 Start-Sleep -Seconds 3
@@ -232,15 +249,14 @@
             }
             Start-Sleep -Seconds 1
         }
-        return $true
     }
 
     # The service that answered is still the same one a minute later, and answers.
     function Lasts($version) {
-        $first = (Answer).id
+        $first = $run.id
         Start-Sleep -Seconds 60
         if (-not (Answers $version 60)) { return $false }
-        if ((Answer).id -ne $first) { $run.why = 'its service ended within a minute'; return $false }
+        if ($run.id -ne $first) { $run.why = 'its service ended within a minute'; return $false }
         return $true
     }
 
@@ -293,8 +309,8 @@
     function KeepPrevious($was) {
         $kept = Join-Path $prev 'version'
         # The last version tried here did not get that far (its install was cut, its service does not
-        # answer): the one kept then is still the last that worked.
-        if ((Has "$trial\trial.json") -and (Has $kept) -and (-not (Has "$trial\placed") -or $was -ne $run.from)) {
+        # answer), or is the one that is installed again: the one kept then is still the last that worked.
+        if ((Has "$trial\trial.json") -and (Has $kept) -and (-not (Has "$trial\placed") -or $was -ne $run.from -or $run.want -eq $run.from)) {
             $run.from = [IO.File]::ReadAllText($kept).Trim()
             return
         }
@@ -337,6 +353,8 @@
         $teller = Join-Path $work 'teller.exe'
         New-Item -ItemType Directory -Force -Path $work | Out-Null
         try { Copy-Item -LiteralPath $cli -Destination $teller } catch { }
+        # Of no use any more: a full disk needs that room for what comes back.
+        foreach ($f in $new, (Join-Path $work 'kept'), (Join-Path $work $asset)) { Remove $f }
         try { Put $prev } catch { Say "$_" }
         Remove $trial
         StartService
@@ -471,7 +489,8 @@
         if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
             Say 'Claude Code (claude) was not found on this machine: install it first, Claude Bascule switches its account.'
         }
-        KeepPrevious (Answer).version
+        $was = (Answer).version
+        KeepPrevious $was
         BeginTrial
         $knows = Has "$new\install.ps1"
 
@@ -485,7 +504,11 @@
             SetBad $list
         }
         StartService
-        if (-not (Answers $run.want 120)) { GoBack }
+        if (-not (Answers $run.want 120)) {
+            # The service from before has kept the place, whatever starts it: that says nothing of this version.
+            if ($was -and $was -ne $run.want -and $run.is -eq $was) { $run.why = "the service of version $was could not be ended"; GoBack $false }
+            GoBack
+        }
         DropNote $run.want
         try { SetDesktop } catch { Say "The Start menu, the PATH or the browsers' files could not be written: $_" }
         OpenWindow
