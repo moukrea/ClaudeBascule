@@ -684,6 +684,25 @@ mod tests {
     }
 
     #[test]
+    fn an_account_whose_address_changed_at_anthropic_stays_in_use() {
+        let (p, list, root) = setup("address");
+        with_ids(&p);
+        assert!(heal(&p, &list).unwrap().is_empty());
+        // Claude Code read the profile again: a new address, the same ids.
+        let mut object = p.main.account().unwrap().unwrap();
+        object["emailAddress"] = json!("new-a@x.io");
+        p.main.set_account(Some(&object)).unwrap();
+        assert_eq!(active_account(&p, &list).unwrap().name, "a");
+        assert_eq!(states(&p, &list).unwrap()[0].place, Where::Active);
+        assert!(heal(&p, &list).unwrap().is_empty() && !misnamed(&p, &list));
+        // It can be left, and taken again.
+        switch(&p, &list, "b").unwrap();
+        switch(&p, &list, "a").unwrap();
+        assert_eq!(custody(&p), ["AR", "a@x.io", "", "BR"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn never_switches_to_an_entry_signed_in_as_someone_else() {
         let (p, list, root) = setup("someone-else");
         p.account_slot("b")
