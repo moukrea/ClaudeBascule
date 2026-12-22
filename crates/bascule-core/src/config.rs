@@ -285,7 +285,7 @@ impl AccountList {
     /// `some-one-2`...). Returns the id; an email already listed returns the existing id.
     pub fn add(&mut self, email: &str) -> Result<String> {
         let email = email.trim();
-        if !email.contains('@') || email.contains(char::is_whitespace) {
+        if !email.contains('@') || email.contains(|c: char| c.is_whitespace() || c.is_control()) {
             anyhow::bail!("not an email address: {email}");
         }
         if let Some(a) = self.by_email(email) {
@@ -393,6 +393,7 @@ mod tests {
         assert_eq!(l.add("some.one@other.org").unwrap(), "some-one-2");
         assert_eq!(l.add("Some.One@example.com").unwrap(), "some-one");
         assert!(l.add("not an email").is_err());
+        assert!(l.add("a\u{1b}[2J@example.com").is_err());
         assert!(l.remove("some-one"));
         assert_eq!(l.accounts.len(), 1);
     }

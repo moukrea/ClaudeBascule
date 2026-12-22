@@ -133,9 +133,49 @@ pub fn quiet(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-/// `claude`, found on PATH (on Windows also `claude.cmd` through cmd).
+/// `claude`, found on PATH (on Windows also npm's `claude.cmd`).
 pub fn claude() -> Command {
-    tool("claude")
+    #[cfg(windows)]
+    if which("claude.exe").is_none() {
+        if let Some(script) = which("claude.cmd") {
+            return npm_command(&script);
+        }
+    }
+    let mut c = Command::new("claude");
+    quiet(&mut c);
+    c
+}
+
+/// A command npm installed as a script (`claude.cmd`): the program the script starts, started
+/// directly. Started through `cmd`, giving up on it would end `cmd` alone, with Claude Code going on
+/// behind. A script that starts something else is run by its full path: each argument is then
+/// escaped for it (never `cmd /C claude …`, where an address with `&` in it runs a command).
+#[cfg(windows)]
+fn npm_command(script: &Path) -> Command {
+    let program = std::fs::read_to_string(script)
+        .ok()
+        .and_then(|text| npm_program(&text, script.parent()?))
+        .filter(|p| p.is_file());
+    let mut c = Command::new(program.as_deref().unwrap_or(script));
+    quiet(&mut c);
+    c
+}
+
+/// The program the script of an npm command starts, `dir` being the script's folder: its last line is
+/// `"%dp0%\node_modules\…\claude.exe"   %*`. None when it starts it through another one (`node`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn npm_program(script: &str, dir: &Path) -> Option<PathBuf> {
+    let line = script.lines().rev().find(|l| l.contains("%*"))?;
+    let named = line.split('"').nth(1)?;
+    let inside = named
+        .strip_prefix("%dp0%")
+        .or_else(|| named.strip_prefix("%~dp0"))?;
+    inside.ends_with(".exe").then(|| {
+        inside
+            .split('\\')
+            .filter(|part| !part.is_empty())
+            .fold(dir.to_path_buf(), |path, part| path.join(part))
+    })
 }
 
 /// `claude`, in a process that outlives this program: in a group of its own (launchd ends a
@@ -213,21 +253,16 @@ pub fn ask_to_end(pid: u32) {
     let _ = detach(&mut c).status();
 }
 
-fn tool(name: &str) -> Command {
-    #[cfg(windows)]
-    {
-        if which(&format!("{name}.exe")).is_none() && which(&format!("{name}.cmd")).is_some() {
-            let mut c = Command::new("cmd");
-            c.args(["/D", "/C", name]);
-            quiet(&mut c);
-            return c;
-        }
-        let mut c = Command::new(name);
-        quiet(&mut c);
-        c
+/// End a program this one started, and on Windows those it started in turn: behind a script (`claude.cmd`),
+/// the program itself would go on.
+pub fn end(child: &mut std::process::Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
     }
-    #[cfg(not(windows))]
-    Command::new(name)
+    #[cfg(windows)]
+    ask_to_end(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 pub fn which(file: &str) -> Option<PathBuf> {
@@ -819,6 +854,101 @@ pub fn open_in_browser(id: &str, url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_program_behind_an_npm_script() {
+        let dir = Path::new("npm");
+        // As npm 11 writes it for Claude Code 2.1.352, whose package holds a program.
+        let exe = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*\r\n";
+        let inside = [
+            "node_modules",
+            "@anthropic-ai",
+            "claude-code",
+            "bin",
+            "claude.exe",
+        ];
+        let want = inside.iter().fold(dir.to_path_buf(), |p, d| p.join(d));
+        assert_eq!(npm_program(exe, dir), Some(want.clone()));
+        assert_eq!(
+            npm_program(&exe.replace("\"%dp0%\\", "\"%~dp0\\"), dir),
+            Some(want)
+        );
+        // Older packages held a script for Node.js.
+        let js = "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n";
+        assert_eq!(npm_program(js, dir), None);
+        assert_eq!(npm_program("@echo off\r\nrem nothing\r\n", dir), None);
+    }
+
+    /// npm's folder, in a user's folder with an accent, with this `claude.cmd`.
+    #[cfg(windows)]
+    fn npm(tag: &str, script: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "bascule-npm-{tag}-Ren\u{e9}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("inside")).unwrap();
+        std::fs::write(d.join("claude.cmd"), script).unwrap();
+        d
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_address_given_to_claude_cmd_is_no_command() {
+        // A script whose program is not found: it runs itself.
+        let d = npm("args", "@echo off\r\necho %*>\"%~dp0got.txt\"\r\n");
+        let address = "a&echo x>pwned.txt&b^c%PATH%@x.io";
+        let st = npm_command(&d.join("claude.cmd"))
+            .args(["auth", "login", "--email", address])
+            .current_dir(&d)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(!d.join("pwned.txt").exists());
+        let got = std::fs::read_to_string(d.join("got.txt")).unwrap();
+        assert!(got.contains(address), "{got}");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn giving_up_on_claude_cmd_leaves_nothing_behind() {
+        let ping = Path::new(&std::env::var("SystemRoot").unwrap())
+            .join("System32")
+            .join("ping.exe");
+        // The program npm's script names is started without the script.
+        let d = npm("end", "@\"%~dp0\\inside\\claude.exe\"   %*\r\n");
+        std::fs::copy(&ping, d.join("inside").join("claude.exe")).unwrap();
+        let c = npm_command(&d.join("claude.cmd"));
+        assert_eq!(
+            Path::new(c.get_program()),
+            d.join("inside").join("claude.exe")
+        );
+        // Behind a script whose program cannot be told, that program ends with it.
+        let script = "@set P=%~dp0inside\\claude.exe\r\n@\"%P%\" %*\r\n";
+        std::fs::write(d.join("claude.cmd"), script).unwrap();
+        let mut child = npm_command(&d.join("claude.cmd"))
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let theirs = || {
+            let mut c = Command::new("powershell");
+            c.args([
+                "-NoProfile",
+                "-Command",
+                "(Get-Process claude -ErrorAction SilentlyContinue).Path",
+            ]);
+            let out = String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned();
+            out.contains("bascule-npm-end-")
+        };
+        assert!((0..40).any(|_| theirs()), "its program started");
+        end(&mut child);
+        assert!((0..10).any(|_| !theirs()), "its program ended with it");
+        std::fs::remove_dir_all(d).unwrap();
+    }
 
     #[test]
     fn xdg_downloads() {

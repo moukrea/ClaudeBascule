@@ -833,7 +833,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
         }
         "login.cancel" => {
             if let Some(l) = ctx.child.lock().unwrap().as_mut() {
-                let _ = l.child.kill();
+                platform::end(&mut l.child);
             }
             let mut s = ctx.login.lock().unwrap();
             s.status = "cancelled".into();

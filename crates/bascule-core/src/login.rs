@@ -69,8 +69,7 @@ pub struct Login {
 
 impl Drop for Login {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        crate::platform::end(&mut self.child);
         *BUSY.lock().unwrap() = None;
     }
 }
