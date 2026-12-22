@@ -413,4 +413,93 @@ mod tests {
         assert!(!said.contains("made-up-secret"), "{said}");
         assert_eq!(gone.unwrap(), None);
     }
+
+    /// A keychain that is locked next to one that is not: only the one that holds the item counts, and
+    /// an item that is in none is not there (Claude Code then keeps its sign-in in the file). For a runner
+    /// alone: it changes the user's list of keychains. Each look is a program of its own: one keeps what it
+    /// once knew of them.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn on_a_mac_only_the_keychain_that_holds_the_item_is_told_locked() {
+        const ASKED: &str = "BASCULE_TEST_KEYCHAIN";
+        if std::env::var_os("GITHUB_ACTIONS").is_none() {
+            return;
+        }
+        let user = keychain_account();
+        if let Ok(what) = std::env::var(ASKED) {
+            let said = match what.split_once(' ').unwrap() {
+                ("read", s) => keychain_read(s, &user).map(|t| t.unwrap_or("nothing".into())),
+                (_, s) => keychain_write(s, &user, "{}").map(|_| "written".to_string()),
+            };
+            println!("SAID {}", said.unwrap_or_else(|e| e.to_string()));
+            return;
+        }
+        let ask = |what: &str| {
+            let me =
+                "keychain::tests::on_a_mac_only_the_keychain_that_holds_the_item_is_told_locked";
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([me, "--exact", "--ignored", "--nocapture"])
+                .env(ASKED, what)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            let said = said.lines().find_map(|l| l.split_once("SAID "));
+            said.map(|(_, s)| s.to_string()).unwrap_or_default()
+        };
+        let tool = |args: &[&str]| {
+            let out = security(args, "").unwrap();
+            assert!(out.status.success(), "{args:?} {out:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let quoted = |said: String| -> Vec<String> {
+            let paths = said.lines().filter_map(|l| l.split('"').nth(1));
+            paths.map(str::to_string).collect()
+        };
+        let list = quoted(tool(&["list-keychains", "-d", "user"]));
+        let login = quoted(tool(&["default-keychain", "-d", "user"])).remove(0);
+        let other = format!("bascule-test-{}.keychain-db", std::process::id());
+        let other = std::env::temp_dir().join(other).display().to_string();
+        tool(&["create-keychain", "-p", "x", &other]);
+        tool(&["unlock-keychain", "-p", "x", &other]);
+        let of_user = |k: &str| ["-a", &user, "-s", k].map(str::to_string);
+        for (service, keychain) in [("bascule-login", &login), ("bascule-other", &other)] {
+            let item = of_user(service);
+            let mut put = vec!["add-generic-password"];
+            put.extend(item.iter().map(String::as_str));
+            put.extend(["-w", "{\"a\":1}", keychain]);
+            tool(&put);
+        }
+        let in_list = |all: &[&str]| {
+            let mut set = vec!["list-keychains", "-d", "user", "-s"];
+            set.extend(all);
+            tool(&set);
+        };
+        let locked = "the login keychain is locked";
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            in_list(&[&login, &other]);
+            assert_eq!(ask("read bascule-other"), "{\"a\":1}");
+            // The other one is locked, and the default one.
+            tool(&["default-keychain", "-d", "user", "-s", &other]);
+            tool(&["lock-keychain", &other]);
+            for (what, want) in [
+                ("read bascule-login", "{\"a\":1}"),
+                ("write bascule-login", "written"),
+                ("read bascule-none", "nothing"),
+                ("read bascule-other", locked),
+                ("write bascule-other", locked),
+                ("write bascule-none", locked),
+            ] {
+                assert_eq!(ask(what), want, "{what}");
+            }
+            // A Mac used over SSH: nothing else, locked and without the item.
+            in_list(&[&other]);
+            assert_eq!(ask("read bascule-none"), "nothing");
+        }));
+        in_list(&list.iter().map(String::as_str).collect::<Vec<_>>());
+        tool(&["default-keychain", "-d", "user", "-s", &login]);
+        keychain_delete("bascule-login", &user);
+        tool(&["delete-keychain", &other]);
+        r.unwrap();
+    }
 }

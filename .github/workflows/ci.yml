@@ -94,7 +94,8 @@ jobs:
       - name: Sign-ins in the login keychain (macOS)
         if: runner.os == 'macOS'
         # It adds throwaway items there and removes them: never on somebody's computer, hence `ignore`.
-        run: cargo test -p bascule-core --lib on_a_mac -- --ignored
+        # One test at a time: one of them changes the list of keychains.
+        run: cargo test -p bascule-core --lib on_a_mac -- --ignored --test-threads=1
       - name: The window starts (Linux)
         if: runner.os == 'Linux'
         run: |
