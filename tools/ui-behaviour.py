@@ -1142,6 +1142,15 @@ async def popup_stays(p):
     return seen == [False] * 5 and r == [True, True], f"shown {seen}, question in view {r}"
 
 
+@check("the popup counts what is still to resume, not what goes on again", popup=popup_view(3, [ready(0), ready(1, state="resumed")]))
+async def popup_still_to_resume(p):
+    n = "(document.querySelector('.sec .n') || {}).textContent || ''"
+    one = await p.evaluate(n)
+    await p.evaluate("VIEW.resume[0].state = 'resumed'; refresh()")
+    await p.wait_for_timeout(300)
+    return one == "1" and await p.evaluate(n) == "", one
+
+
 @check("the popup: it stays when no window opened, and says so", popup=popup_view())
 async def popup_open(p):
     await p.evaluate("window.CLOSED = 0; window.close = () => { CLOSED++; }; RESULT.open = { ok: true, opened: false }; document.getElementById('open').click()")

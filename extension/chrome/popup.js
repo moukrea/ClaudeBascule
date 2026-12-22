@@ -306,7 +306,8 @@ const goneSaid = (entries) => (r) => {
 
 function resumeList(entries) {
   const sendable = entries.filter((e) => ["ready", "needs_you", "failed"].includes(e.state));
-  const head = el("div", { class: "sec" }, el("span", {}, tr("to_resume"), el("span", { class: "n", text: String(entries.length) })),
+  const left = entries.filter((e) => e.state !== "resumed").length;
+  const head = el("div", { class: "sec" }, el("span", {}, tr("to_resume"), left ? el("span", { class: "n", text: String(left) }) : null),
     sendable.length >= 2 ? el("button", { class: "btn ink", type: "button", disabled: busy.has("send"), onclick: () => act(() => call("resume", { sessions: sendable.map((e) => e.session) }), goneSaid(sendable), { key: "send" }) },
       icon("send"), trn("send_all", sendable.length)) : null);
   const rows = entries.map((e) => {
