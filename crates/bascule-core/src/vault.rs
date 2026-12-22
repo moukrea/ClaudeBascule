@@ -22,7 +22,7 @@ pub use whose::{account_object, active_account, kept_account, misnamed, not_thei
 
 use crate::config::AccountList;
 use crate::paths::Paths;
-use crate::store::{email_of, fp, login_key, sign_in_ended, Slot, TokenInfo};
+use crate::store::{email_of, fp, login_key, sign_in_ended, unreadable, Slot, TokenInfo};
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
@@ -49,6 +49,10 @@ pub struct AccountState {
     /// cannot be read. The place is then `SignedOut`, the active account's included: Claude Code is
     /// signed out.
     pub ended: Option<String>,
+    /// Why its sign-in could not be read just now (a locked keychain, a disk error): what was known of
+    /// the account still holds.
+    #[serde(skip)]
+    pub error: Option<String>,
 }
 
 /// When the account's sign-in must be renewed by (Unix ms): its refresh expiry, once it is less
@@ -63,30 +67,35 @@ pub fn renew_by(state: &AccountState, now_ms: i64, days: u64) -> Option<i64> {
 
 /// Where each listed account stands. What cannot be read is out by itself: the others go on.
 pub fn states(paths: &Paths, list: &AccountList) -> Result<Vec<AccountState>> {
-    let main = paths.main.oauth();
-    let there = main.as_ref().ok().and_then(Option::as_ref);
-    let mark = there.map(whose::Mark::of);
+    let mut main = Some(paths.main.oauth());
+    let mark = match &main {
+        Some(Ok(o)) => o.as_ref().map(whose::Mark::of),
+        _ => None,
+    };
     let active = whose::owner(paths, list, mark.as_ref()).map(|a| a.name.clone());
     let now = chrono::Utc::now().timestamp_millis();
     let mut out = vec![];
     for a in &list.accounts {
-        let (oauth, place) = match &main {
-            Ok(Some(o)) if Some(&a.name) == active.as_ref() => (Ok(Some(o.clone())), Where::Active),
-            Err(_) if Some(&a.name) == active.as_ref() => (Err(()), Where::Active),
-            _ => {
+        let in_place = Some(&a.name) == active.as_ref() && !matches!(main, Some(Ok(None)));
+        let (oauth, place) = match main.take_if(|_| in_place) {
+            Some(oauth) => (oauth, Where::Active),
+            None => {
                 // Another account's sign-in is not this one's (`heal` puts it back in its own).
                 let own = |o: &Value| {
                     whose::by_ids(paths, list, &whose::Mark::of(o)).is_none_or(|w| w.name == a.name)
                 };
                 let oauth = paths.account_slot(&a.name).oauth();
-                (oauth.map(|o| o.filter(own)).map_err(drop), Where::Resting)
+                (oauth.map(|o| o.filter(own)), Where::Resting)
             }
         };
-        let unreadable = oauth.is_err();
-        let oauth = oauth.unwrap_or_default();
-        let ended = match &oauth {
-            _ if unreadable => Some("unreadable".to_string()),
-            o => o.as_ref().and_then(|o| sign_in_ended(o, now)),
+        let (oauth, ended, error) = match oauth {
+            Ok(o) => {
+                let ended = o.as_ref().and_then(|o| sign_in_ended(o, now));
+                (o, ended, None)
+            }
+            // It is there and holds nothing: only a new sign-in helps.
+            Err(e) if unreadable(&e) => (None, Some("unreadable".into()), None),
+            Err(e) => (None, Some("unreadable".into()), Some(format!("{e:#}"))),
         };
         let place = match (&oauth, &ended) {
             (Some(_), None) => place,
@@ -98,6 +107,7 @@ pub fn states(paths: &Paths, list: &AccountList) -> Result<Vec<AccountState>> {
             place,
             token: oauth.as_ref().map(TokenInfo::of),
             ended,
+            error,
         });
     }
     Ok(out)

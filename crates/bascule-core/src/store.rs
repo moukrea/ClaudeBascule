@@ -108,9 +108,8 @@ impl Slot {
         if let Some((service, account)) = &self.keychain {
             if let Some(text) = crate::platform::keychain_read(service, account)? {
                 // Not in a form this version knows: never taken for an empty one.
-                return Ok(Some(
-                    Doc::parse(&text).context("the keychain item is not a JSON object")?,
-                ));
+                let doc = Doc::parse(&text).map_err(|e| Unreadable(e.to_string()));
+                return Ok(Some(doc.context("the keychain item is not a JSON object")?));
             }
         }
         read_doc(&self.creds)

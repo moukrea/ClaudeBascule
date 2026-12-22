@@ -137,19 +137,22 @@ impl<'a> Desk<'a> {
     /// Hold these folders as well.
     fn hold(&mut self, folders: &[&Slot]) -> Result<()> {
         let mut wanted: Vec<(PathBuf, Guards)> = vec![];
+        let new = |dir: &PathBuf, wanted: &[(PathBuf, Guards)]| {
+            !self.taken.contains(dir) && !wanted.iter().any(|(d, _)| d == dir)
+        };
         for s in folders {
             if !s.dir.is_dir() {
                 crate::store::private_dir(&s.dir)?;
             }
             for (dir, guards) in s.renewal_locks().into_iter().chain([s.creds_lock()]) {
-                if !self.taken.contains(&dir) {
-                    self.taken.push(dir.clone());
+                if new(&dir, &wanted) {
                     wanted.push((dir, guards));
                 }
             }
         }
         if !wanted.is_empty() {
             self.locks.push(Held::take(&wanted, self.wait)?);
+            self.taken.extend(wanted.into_iter().map(|(dir, _)| dir));
         }
         Ok(())
     }

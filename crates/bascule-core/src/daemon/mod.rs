@@ -361,6 +361,10 @@ impl Daemon {
                 }
                 if let Ok(states) = vault::states(&self.paths, &self.list) {
                     for st in states {
+                        // It cannot be read just now: what was known of it holds.
+                        if st.error.is_some() && self.accounts.contains_key(&st.name) {
+                            continue;
+                        }
                         let changed = self
                             .accounts
                             .get(&st.name)
@@ -542,6 +546,7 @@ impl Daemon {
                     && self.list.save(&self.paths.accounts_file()).is_ok()
                 {
                     self.event("accounts.imported", json!({"email": email}));
+                    self.custody_at = None;
                 }
             }
         }

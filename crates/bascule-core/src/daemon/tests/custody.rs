@@ -158,3 +158,36 @@ fn one_unreadable_entry_leaves_the_others_working() {
     assert_eq!(d.accounts["perso"].state.place, Where::Active);
     assert_eq!(published(&d, "pro")["ended"], "unreadable");
 }
+
+/// What a locked keychain does on a Mac: the read fails, and says nothing of the sign-in.
+#[cfg(unix)]
+#[test]
+fn a_sign_in_that_cannot_be_read_just_now_is_not_signed_out() {
+    let (mut d, _t) = daemon("locked", false);
+    let files = [
+        d.paths.main.creds.clone(),
+        d.paths.account_slot("pro").creds,
+    ];
+    // A folder in the file's place: it cannot be read, whoever asks (root too).
+    for f in &files {
+        std::fs::rename(f, f.with_extension("away")).unwrap();
+        std::fs::create_dir(f).unwrap();
+    }
+    d.handle(Cmd::Restate);
+    for n in ["perso", "pro"] {
+        d.read_at.remove(n);
+        d.read_account(n);
+        assert!(d.read_at.contains_key(n));
+    }
+    d.settings.auto_switch = true;
+    d.after_active_read("perso");
+    assert_eq!(d.accounts["perso"].state.place, Where::Active);
+    assert_eq!(d.accounts["pro"].state.place, Where::Resting);
+    assert_eq!(d.active().as_deref(), Some("perso"), "by its name");
+    for f in &files {
+        std::fs::remove_dir(f).unwrap();
+        std::fs::rename(f.with_extension("away"), f).unwrap();
+    }
+    d.do_switch("pro", "manual", true).unwrap();
+    assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
+}

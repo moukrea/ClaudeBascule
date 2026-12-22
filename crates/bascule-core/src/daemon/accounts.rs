@@ -17,20 +17,19 @@ impl Daemon {
     // ---- accounts -------------------------------------------------------------------------
 
     pub(super) fn read_account(&mut self, name: &str) {
-        let states = match vault::states(&self.paths, &self.list) {
-            Ok(s) => s,
-            Err(e) => {
-                self.event(
-                    "error",
-                    json!({"where": "states", "error": format!("{e:#}")}),
-                );
-                self.read_at.insert(name.to_string(), Instant::now());
-                return;
-            }
-        };
+        let states = vault::states(&self.paths, &self.list).unwrap_or_default();
         let Some(st) = states.into_iter().find(|s| s.name == name) else {
             return;
         };
+        if let Some(e) = &st.error {
+            // A locked keychain, a disk error: what was known of it holds, until the next read.
+            self.event(
+                "error",
+                json!({"where": "states", "account": name, "error": e}),
+            );
+            self.read_at.insert(name.to_string(), Instant::now());
+            return;
+        }
         let (usage, usage_error) = match st.place {
             Where::SignedOut => (None, Some("signed out".to_string())),
             ref place => {
