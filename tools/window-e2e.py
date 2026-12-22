@@ -126,6 +126,10 @@ class Folders:
     def windows(self, program):
         return [p for p, exe in self.ours().items() if exe == program]
 
+    def again(self, program):
+        """Whether the window started itself again: in the same process, with the reason in its environment."""
+        return any(b"CLAUDE_BASCULE_WINDOW_AGAIN=" in Path(f"/proc/{p}/environ").read_bytes() for p in self.windows(program))
+
     def web(self):
         """The page's own processes."""
         return [p for p, exe in self.ours().items() if exe.endswith("WebKitWebProcess")]
@@ -187,16 +191,16 @@ def one_window(program):
         check(f.service.heard_after(time.time(), 60), "a page that hangs comes back")
         time.sleep(3)
         left = f.windows(program)
-        how = "the page was loaded again" if left == [window.pid] else "the program started itself again"
-        check(len(left) == 1, f"and there is one window ({how}; {len(left)} run)")
+        how = "the program started itself again" if f.again(program) else "the page was loaded again"
+        check(left == [window.pid], f"and there is one window, in the same process ({how}; {len(left)} run)")
         if failed:
             kill(f.ours())
             print("the window said:\n" + window.stderr.read().decode(errors="replace")[-3000:])
 
 
 def by_systemd(program):
-    """Opened in a unit, as the service and the installers do: systemd ends a unit with everything it
-    started, but the window that starts itself again is there after it."""
+    """Opened in a unit, as the service and the installers do: systemd ends a unit with its process and
+    everything that one started, and the window that starts itself again is still there."""
     manager = Path(f"/run/user/{os.getuid()}/systemd")
     if not (manager / "private").exists():
         print("skip a window that systemd started: no systemd session here")
@@ -211,14 +215,14 @@ def by_systemd(program):
         check(r.returncode == 0 and f.service.heard_after(began, 60), f"a window that systemd started asks for the state {r.stderr[:200]}")
         time.sleep(3)
         first, until = f.windows(program), time.time() + 60
-        while f.windows(program) == first and time.time() < until:
+        while not f.again(program) and time.time() < until:
             kill(f.web(), signal.SIGSTOP)
             time.sleep(0.05)
         now = time.time()
-        check(f.service.heard_after(now, 30), "started again by itself, it asks for the state")
+        check(f.again(program) and f.service.heard_after(now, 30), "started again by itself, it asks for the state")
         time.sleep(4)
         left = f.windows(program)
-        check(len(left) == 1 and left != first, f"and it is there after the unit ended ({len(left)} run)")
+        check(left == first and len(left) == 1, f"and it is there, in the same unit ({len(left)} run)")
 
 
 def main(program):

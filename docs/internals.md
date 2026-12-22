@@ -866,9 +866,9 @@ ends as soon as it starts would end the whole program), or when it has asked for
 Linux its process is killed first: one that hangs hears of nothing). The program starts itself again at
 150 s, once. The journal has `window.reloaded`. A window older than its service (an update that could
 not close it) starts again on the program that is there, once per version, when nobody has used it for a
-minute. On Linux the service and the installers open the window in a systemd unit of its own, with
-`KillMode=process`: a unit ends with everything it started, the next window too. A window whose unit does
-not have it starts the next one in a unit of its own (`platform::window_again`).
+minute. On Linux it does so in the same process (`exec`): the service and the installers open the window
+in a systemd unit of its own, which ends with its process and everything that process started. That unit
+has `KillMode=process`: a browser opened by a link of the window stays when the window goes.
 
 **The Log** reads the journal's files (`journal`, newest first, `{limit, before, group}`): the state only
 has the last events since the service started. The same event over and over is one line, with its count

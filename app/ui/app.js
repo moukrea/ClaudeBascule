@@ -374,13 +374,16 @@ function modal({ title, body, actions = [], wide, onClose, stays, follow, about 
   modals.push(api);
   holdPage();
   placeStrips();
-  setTimeout(() => {
+  const focus = () => {
     if (!box.isConnected || (box.contains(document.activeElement) && box !== document.activeElement)) return;
     const safe = [...foot.querySelectorAll(".btn:not(:disabled):not(.danger):not([data-ends])")];
     const f = box.querySelector("input:not([type=checkbox]):not([type=range]), textarea") || safe.find((b) => b.matches(".ink")) || safe[0]
       || bodyBox.querySelector("[aria-checked=true]") || box;
     f.focus();
-  }, 30);
+  };
+  // At once: what is typed from now on is for the dialog. Again once its body is there, for one given later.
+  focus();
+  setTimeout(focus, 30);
   return api;
 }
 // While a dialog is open the page behind it can be neither pressed nor reached with Tab.
@@ -842,7 +845,7 @@ function openRename(a) {
       { label: tr("save"), primary: true, onClick: save },
     ] });
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") save(m); });
-  setTimeout(() => input.select(), 40);
+  input.select();
 }
 // Pick an icon for an account (or its initial); saved at once.
 function openIconPicker(a) {

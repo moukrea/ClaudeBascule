@@ -358,7 +358,7 @@ pub fn launch_app() -> bool {
 }
 
 /// `systemd-run` for a window in a unit of its own. systemd ends a unit with everything it started,
-/// but for `KillMode=process`: a window that starts itself again must not take the next one along.
+/// but for `KillMode=process`: a browser that a link of the window opened stays when the window goes.
 #[cfg(target_os = "linux")]
 fn window_unit() -> Command {
     let unit = format!(
@@ -369,34 +369,6 @@ fn window_unit() -> Command {
     c.args(["--user", "--collect", "--quiet", "--unit", &unit])
         .args(["-p", "KillMode=process"]);
     c
-}
-
-/// The window's program again, in a unit of its own and with this one's environment, for a window that
-/// systemd started (an older version did not ask for `KillMode=process`: what such a window starts by
-/// itself ends with it). False when systemd did not start this one, or does not start the next.
-pub fn window_again() -> bool {
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("INVOCATION_ID").is_some() {
-        let Some(app) = app_path() else { return false };
-        let mut c = window_unit();
-        // By their names: the values stay out of the command line, which anyone can read.
-        const OWN: [&str; 6] = [
-            "INVOCATION_ID",
-            "JOURNAL_STREAM",
-            "MANAGERPID",
-            "SYSTEMD_EXEC_PID",
-            "NOTIFY_SOCKET",
-            "LISTEN_FDS",
-        ];
-        for (k, _) in std::env::vars_os() {
-            let plain = |k: &&str| k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if let Some(k) = k.to_str().filter(plain).filter(|k| !OWN.contains(k)) {
-                c.arg(format!("--setenv={k}"));
-            }
-        }
-        return detach(c.arg(&app)).status().is_ok_and(|s| s.success());
-    }
-    false
 }
 
 /// A desktop notification.

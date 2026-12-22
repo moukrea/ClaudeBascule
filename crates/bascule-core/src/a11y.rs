@@ -198,7 +198,7 @@ pub fn browser_open(family: &str) -> Option<bool> {
 
 /// Whether a browser's program (its path) is of this family: Chrome's is `chrome` in each package, and
 /// so is Chromium's in some.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn is_of(program: &str, family: &str) -> bool {
     let p = program.to_lowercase();
     match family {

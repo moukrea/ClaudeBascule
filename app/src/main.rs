@@ -109,11 +109,16 @@ const AGAIN: &str = "CLAUDE_BASCULE_WINDOW_AGAIN";
 
 fn start_again(app: &tauri::AppHandle, why: &str) {
     std::env::set_var(AGAIN, why);
-    if platform::window_again() {
-        app.exit(0);
-    } else {
-        app.request_restart();
+    // Linux: in this very process. systemd ends a unit with its process, and everything that
+    // process started with it: a next window started from here would end too.
+    #[cfg(target_os = "linux")]
+    if let Some(program) = platform::app_path() {
+        use std::os::unix::process::CommandExt;
+        let args = std::env::args_os().skip(1);
+        // It only comes back from this when it could not.
+        let _ = std::process::Command::new(program).args(args).exec();
     }
+    app.request_restart();
 }
 
 /// In front of the others, and in the taskbar where the system keeps it behind.
