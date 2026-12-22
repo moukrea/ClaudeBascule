@@ -14,10 +14,14 @@ versions already published update exactly as they do on people's machines.
 
 The scenarios, in order: `scratch` (the README's command on a computer without it, on a bad network),
 `bad-first` (the published version meets a release that does not work, then one that works for a while:
-it comes back, finds what it had, and is not left again for those), `published` (then the good one), `bad` (the same from the new version), `next` (an
-update by the new version itself), `many` (updates in a row), `cut` (the installer and the computer
-stopped at any moment), on Linux `refresh` (Claude Code renews a token meanwhile), `plain` (no systemd)
-and `elsewhere` (systems the programs do not run on), `button` ("Update" in the published version's window), `by-hand` (going back holds).
+it comes back, finds what it had, and is not left again for those), `published` (then the good one),
+`later` (a version that keeps ending once its installer has left), `bad` (`bad-first` from the new
+version), `next` (an update by the new version itself), `many` (updates in a row), `cut` (the installer
+and the computer stopped at any moment), `by-name` (the service was started by hand), `window` (one that
+was open is opened again), `proxy` (GitHub is reached through one), on Linux `busy` (systemd does not
+answer for a while), `refresh` (Claude Code renews a token meanwhile), `plain` (no systemd) and
+`elsewhere` (systems the programs do not run on), `button` ("Update" in the published version's window),
+`by-hand` (going back holds).
 """
 import argparse
 import datetime
@@ -31,11 +35,13 @@ import re
 import shutil
 import signal
 import socket
+import socketserver
 import ssl
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 import zipfile
@@ -48,6 +54,7 @@ ARCHIVE = {"windows": "claude-bascule-windows-x86_64.zip", "macos": "claude-basc
            "linux": "claude-bascule-linux-x86_64.tar.gz"}[KIND]
 INSTALLER = "install.ps1" if WIN else "install.sh"
 HOSTS = ["github.com", "api.github.com", "api.anthropic.com"]
+PROXY = 8118
 HOME = pathlib.Path.home()
 EXE = ".exe" if WIN else ""
 SUDO = [] if WIN or os.geteuid() == 0 else ["sudo", "-n"]
@@ -100,7 +107,8 @@ def serve(web, port=443):
             site = json.loads((web / "site.json").read_text())
             live = [r for r in site["releases"] if not r["prerelease"]]
             live.sort(key=lambda r: [int(n) for n in r["version"].split(".")], reverse=True)
-            path = self.path.split("?")[0]
+            # Through a proxy, the service names the server again (RFC 9112, 3.2.2: a server accepts it).
+            path = re.sub(r"^https?://[^/]*", "", self.path).split("?")[0]
             if path == f"/repos/{REPO}/releases":
                 return self.answer(200, json.dumps([{
                     "tag_name": "v" + r["version"], "body": "", "draft": False, "prerelease": r["prerelease"],
@@ -111,18 +119,49 @@ def serve(web, port=443):
                 r = next((r for r in (site["releases"] if m[1] else live) if m[1] in (None, r["version"])), None)
                 file = r and pathlib.Path(r["dir"]) / m[2]
                 if file and file.is_file():
-                    # A bad network: that file's first answers stop half-way.
+                    # A bad network: that file's first answers stop half-way, or are another file's.
                     left = web / f"faults-{m[2]}"
                     faults = left.read_text().split() if left.exists() else []
                     if faults:
                         left.write_text(" ".join(faults[1:]))
-                    return self.answer(200, file.read_bytes(), fault=next(iter(faults), None))
+                    fault = next(iter(faults), None)
+                    if fault == "another":
+                        return self.answer(200, (web / "another").read_bytes())
+                    return self.answer(200, file.read_bytes(), fault=fault)
             if path == f"/{REPO}/releases/latest" and live:
                 return self.answer(302, head=[("Location", f"https://github.com/{REPO}/releases/tag/v{live[0]['version']}")])
             self.answer(200 if "/releases/tag/" in path else 404)
 
         do_HEAD = do_GET
 
+    class Proxy(socketserver.StreamRequestHandler):
+        """A company's: `CONNECT <host>:<port>`, then what each side says to the other."""
+
+        def handle(self):
+            first = self.rfile.readline().decode().split()
+            while self.rfile.readline().strip():
+                pass
+            with open(web / "proxy.log", "a") as f:
+                f.write(" ".join(first[:2]) + "\n")
+            host, _, to = first[1].partition(":")
+            with socket.create_connection((host, int(to))) as there:
+                self.wfile.write(b"HTTP/1.1 200 OK\r\n\r\n")
+
+                def pass_on(a, b):
+                    try:
+                        while data := a.recv(65536):
+                            b.sendall(data)
+                        b.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+
+                t = threading.Thread(target=pass_on, args=(there, self.connection))
+                t.start()
+                pass_on(self.connection, there)
+                t.join()
+
+    socketserver.ThreadingTCPServer.allow_reuse_address = socketserver.ThreadingTCPServer.daemon_threads = True
+    threading.Thread(target=socketserver.ThreadingTCPServer(("127.0.0.1", PROXY), Proxy).serve_forever, daemon=True).start()
     s = http.server.ThreadingHTTPServer(("127.0.0.1", port), GitHub)
     c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     c.load_cert_chain(web / "server.crt", web / "server.key")
@@ -161,11 +200,11 @@ class GitHub:
         self.save()
 
     def faults(self, name, *how):
-        """The next downloads of that file are `cut`, or fall `silent`."""
+        """The next downloads of that file are `cut`, fall `silent`, or give the file `another`."""
         (self.web / f"faults-{name}").write_text(" ".join(how))
 
-    def requests(self):
-        f = self.web / "requests.log"
+    def requests(self, log="requests.log"):
+        f = self.web / log
         return f.read_text() if f.exists() else ""
 
     def start(self):
@@ -231,6 +270,8 @@ fn main() {
     if env!("FAULT") == "late" {
         let mut c = Command::new(env!("REAL")).args(&args).spawn().unwrap();
         std::thread::sleep(Duration::from_secs(20));
+        // On Windows, with what it started.
+        let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &c.id().to_string()]).status();
         let _ = c.kill();
         let _ = c.wait();
     }
@@ -272,10 +313,12 @@ class Releases:
         """Package a folder of programs as the release does."""
         folder = self.dir / version
         folder.mkdir(parents=True)
+        # Nobody but this computer ever sees them: signed with no certificate, where the release has one.
+        env = {**os.environ, "MACOS_CERTIFICATE": "", "MACOS_CERTIFICATE_PEM": "/nowhere"}
         if WIN:
-            run(["pwsh", "-NoProfile", "-File", ROOT / "dist/package.ps1", programs, folder, version])
+            run(["pwsh", "-NoProfile", "-File", ROOT / "dist/package.ps1", programs, folder, version], env=env)
         else:
-            run(["bash", ROOT / "dist/package.sh", KIND, programs, folder, version])
+            run(["bash", ROOT / "dist/package.sh", KIND, programs, folder, version], env=env)
         return self.finish(version, folder)
 
     def build(self, built, real, version):
@@ -345,11 +388,24 @@ class Machine:
             self.state, self.config = HOME / ".local/state/bascule", HOME / ".config/bascule"
             self.ext = HOME / ".local/share/claude-bascule/chrome-extension"
         self.program = self.dir / ("bascule" + EXE)
+        # Where the user's npm puts programs: a folder only their own shell has on its PATH.
+        self.tools = HOME / "lab-tools"
+        self.browser = HOME / ("Library/Application Support/Google/Chrome" if MAC else ".config/google-chrome")
+        self.host = self.dir / "native-host.json" if WIN else self.browser / "NativeMessagingHosts/io.github.moukrea.claudebascule.json"
+        self.menu = None if MAC else HOME / ".local/share/applications/claude-bascule.desktop"
+        if WIN:
+            self.menu = pathlib.Path(os.environ["APPDATA"], "Microsoft/Windows/Start Menu/Programs/Claude Bascule.lnk")
 
     # What it has ---------------------------------------------------------------------------------
 
     def sign_in(self):
         """A made-up account and a setting the updates must keep. No request leaves with it."""
+        self.tools.mkdir(exist_ok=True)
+        claude = self.tools / ("claude.cmd" if WIN else "claude")
+        claude.write_text("@echo 2.1.352 (Claude Code)\r\n" if WIN else "#!/bin/sh\necho '2.1.352 (Claude Code)'\n")
+        claude.chmod(0o755)
+        if not WIN:
+            self.browser.mkdir(parents=True, exist_ok=True)
         now = int(time.time() * 1000)
         (HOME / ".claude").mkdir(exist_ok=True)
         (HOME / ".claude/.credentials.json").write_text(json.dumps({"claudeAiOauth": {
@@ -416,9 +472,11 @@ class Machine:
             r = run(["powershell", "-NoProfile", "-Command",
                      "Get-CimInstance Win32_Process -Filter \"Name='bascule-app.exe'\" | Where-Object { $_.CommandLine -match '--service' } | ForEach-Object { $_.ProcessId }"], ok=False)
             return r.stdout.split()
-        r = run(["ps", "-axo", "pid=", "-o", "args="], ok=False)
-        want = f"{self.program} daemon"
-        return [x.split()[0] for x in r.stdout.splitlines() if x.split(None, 1)[1:] and x.split(None, 1)[1].startswith(want)]
+        r = run(["ps", "-axo", "pid=", "-o", "ppid=", "-o", "args="], ok=False)
+        rows = [x.split(None, 2) for x in r.stdout.splitlines()]
+        them = {x[0]: x[1] for x in rows if x[2:] and x[2].startswith((f"{self.program} daemon", "bascule daemon"))}
+        # What it is starting has its own command line for an instant.
+        return [pid for pid, parent in them.items() if parent not in them]
 
     def managed(self):
         """The system has the service: it starts with the next session."""
@@ -441,11 +499,30 @@ class Machine:
             ("services of other versions", len(self.services()) <= (2 if WIN else 1), True),
             # Versions up to 0.18.1 do not know it, and what it says would soon be wrong.
             ("a later version's note of who is signed in", (self.state / "switch.json").exists() and [int(n) for n in version.split(".")] <= [0, 18, 1], False)] if got != want]
+        bad += self.around()
         left = [p for p in ([self.dir / ".bascule.new", self.dir / ".bascule-app.new"] if KIND == "linux" else [])
                 + [self.state / "update-lock"] if p.exists()] if not self.installing() else []
         if bad or left:
             raise Failed(f"{what}: {'; '.join(bad)} {'left behind: ' + str(left) if left else ''}")
         say(f"ok: {what}: {version}, whole, with its account and its settings")
+
+    def around(self):
+        """What is wrong with what goes with the programs: the browser's host, the menu, where Claude Code is."""
+        bad = []
+        try:
+            if pathlib.Path(json.loads(self.host.read_text(encoding="utf-8"))["path"]) != self.program:
+                bad.append(f"the browser starts something else: {self.host.read_text(encoding='utf-8')}")
+        except (OSError, ValueError, KeyError) as e:
+            bad.append(f"the browser does not find it: {e}")
+        if WIN:
+            key = r"HKCU\Software\Google\Chrome\NativeMessagingHosts\io.github.moukrea.claudebascule"
+            if str(self.host) not in run(["reg", "query", key, "/ve"], ok=False).stdout:
+                bad.append("the browser is not told of it")
+        elif str(self.tools) not in (self.plist if MAC else HOME / ".config/systemd/user/claude-bascule.service").read_text():
+            bad.append("the service no longer finds Claude Code")
+        if self.menu and not self.menu.exists():
+            bad.append("it is not in the menu")
+        return bad
 
     def installing(self):
         return (self.state / "update-lock").exists()
@@ -479,9 +556,12 @@ class Machine:
         return (["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)] if WIN else ["sh", str(script)]), e
 
     def install(self, folder=None, env=None):
+        """By hand, from a shell that has Claude Code on its PATH (what scripts and the service start has not)."""
         args, e = self.command(folder, env)
+        e["PATH"] = f"{self.tools}{os.pathsep}{e['PATH']}"
         r = run(args, ok=False, env=e, timeout=600)
-        print("    " + "\n    ".join((r.stdout + r.stderr).strip().splitlines()[-6:]), flush=True)
+        self.said = r.stdout + r.stderr
+        print("    " + "\n    ".join(self.said.strip().splitlines()[-6:]), flush=True)
         return r.returncode
 
     def start_install(self, folder, env=None):
@@ -538,6 +618,33 @@ class Machine:
             run(["systemctl", "--user", "daemon-reload"])
             run(["systemctl", "--user", "start", "claude-bascule"])
 
+    def ask_to_end(self):
+        """As at a logout; the system starts it again."""
+        before = self.ask()
+        run(["launchctl", "kill", "TERM", self.unit] if MAC else ["systemctl", "--user", "restart", "claude-bascule"])
+        self.wait("another service is there", 100, lambda: (self.ask() or before)["pid"] != before["pid"])
+
+    def stop_service(self):
+        """The system no longer runs the service."""
+        if WIN:
+            run(["powershell", "-NoProfile", "-Command", "Get-Process bascule-app -ErrorAction SilentlyContinue | Stop-Process -Force"], ok=False)
+        elif MAC:
+            run(["launchctl", "bootout", self.unit], ok=False)
+        else:
+            run(["systemctl", "--user", "stop", "claude-bascule"], ok=False)
+        self.wait("the service is stopped", 60, lambda: self.answers() is None)
+
+    def window(self):
+        """The window's process, as it says itself."""
+        try:
+            pid = int(self.text("app.pid"))
+        except ValueError:
+            return None
+        if WIN:
+            r = run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], ok=False).stdout
+            return pid if "bascule-app" in r else None
+        return pid if "bascule-app" in run(["ps", "-o", "args=", "-p", pid], ok=False).stdout else None
+
     def forget_trial(self):
         for p in ("update-trial", "update-bad.txt", "update.json", "update.exit"):
             f = self.state / p
@@ -561,6 +668,9 @@ class Machine:
                 p.unlink(missing_ok=True)
             shutil.rmtree(self.ext.parent, ignore_errors=True)
         shutil.rmtree(self.state, ignore_errors=True)
+        for p in (self.host, self.menu, self.config / "proxy.env"):
+            if p:
+                p.unlink(missing_ok=True)
         self.sign_in()
 
     def show(self):
@@ -677,6 +787,11 @@ class Lab:
         m = self.m
         m.uninstall()
         self.site.publish(self.new, self.new_dir)
+        # Another version's archive, whole and good to run, in the place of this one's.
+        shutil.copy(self.next_dir / ARCHIVE, self.site.web / "another")
+        self.site.faults(ARCHIVE, "another")
+        if m.install() == 0 or "checksum" not in m.said or m.version() or m.answers():
+            raise Failed(f"an archive that is not the published one was used: {m.version()}")
         self.site.faults(ARCHIVE, "cut", "silent")
         if m.install() != 0:
             raise Failed("the README's command did not install it")
@@ -711,6 +826,154 @@ class Lab:
             self.start_from(self.old, self.old_dir)
         self.offer(self.new, self.new_dir)
         self.updates_itself(self.new, f"{self.old} updates itself")
+
+    def later(self):
+        """A version whose service keeps ending once its installer has left asks for the one before by
+        itself. One that is started beside the service that runs says nothing of its version, nor one
+        that was asked to end."""
+        m = self.m
+        self.start_from(self.new, self.new_dir)
+        self.offer(self.next, self.next_dir)
+        self.updates_itself(self.next, f"{self.new} updates itself")
+        gave_up, back = (len(m.journal(k)) for k in ("update.giving_up", "update.went_back"))
+        given_up = lambda: len(m.journal("update.giving_up")) > gave_up
+        for _ in range(3):
+            if run([m.program, "daemon"], ok=False, timeout=60).returncode == 0:
+                raise Failed("a second service runs beside the first")
+        time.sleep(5)
+        if given_up():
+            raise Failed("a healthy version was given up for services started beside its own")
+        for _ in range(3):
+            stops = len(m.journal("daemon.stop"))
+            if WIN:  # nothing asks a program without a window to end
+                break
+            m.ask_to_end()
+            m.wait("the service that was asked to end is back", 60, lambda: m.answers() == self.next)
+            if len(m.journal("daemon.stop")) == stops:
+                say("this service does not hear that it is asked to end")
+                break
+        time.sleep(5)
+        if given_up():
+            raise Failed("a healthy version was given up for services that were asked to end")
+        for _ in range(4):
+            m.logon()
+            end = time.time() + 10
+            while time.time() < end and not given_up():
+                time.sleep(0.5)
+            if given_up():
+                break
+        m.wait("the version that keeps ending gives way", 200, lambda: len(m.journal("update.went_back")) > back)
+        m.settled()
+        m.check(self.new, f"{self.next} kept ending after its installer had left: back")
+        if self.next not in m.text("update-bad.txt").split():
+            raise Failed(f"{self.next} is not listed")
+
+    def by_name(self):
+        """The service was started by its name alone, by hand: it is replaced like any other."""
+        m = self.m
+        self.start_from(self.new, self.new_dir)
+        m.stop_service()
+        by_hand = subprocess.Popen(["bascule", "daemon"], executable=str(m.program), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            m.wait("the service started by hand answers", 60, lambda: m.answers() == self.new)
+            if m.install(self.next_dir) != 0:
+                raise Failed("the update did not install")
+            m.wait("the one started by hand has ended", 10, lambda: by_hand.poll() is not None)
+            m.settled()
+            m.check(self.next, "an update over a service started by hand")
+        finally:
+            by_hand.kill()
+
+    def window(self):
+        """The window that is open during an automatic update is opened again, and is told why."""
+        m, screen = self.m, None
+        self.start_from(self.new, self.new_dir)
+        env = dict(os.environ)
+        if KIND == "linux":
+            env["DISPLAY"] = ":97"
+            if shutil.which("Xvfb"):
+                screen = subprocess.Popen(["Xvfb", ":97", "-screen", "0", "1280x800x24"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            # As a desktop session does.
+            run(["systemctl", "--user", "set-environment", "DISPLAY=:97"])
+            m.logon()
+        try:
+            subprocess.Popen([m.dir / ("bascule-app" + EXE)], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                m.wait("the window is open", 30, m.window)
+            except Failed:
+                return say("no window opens on this computer: not tried")
+            time.sleep(3)
+            before = m.window()
+            self.offer(self.next, self.next_dir)
+            self.updates_itself(self.next, f"{self.new} updates itself with its window open")
+            m.wait("the window is open again", 30, lambda: m.window() not in (None, before))
+            how = run(["powershell", "-NoProfile", "-Command", f"(Get-CimInstance Win32_Process -Filter 'ProcessId={m.window()}').CommandLine"] if WIN
+                      else ["ps", "-o", "args=", "-p", m.window()]).stdout
+            if "--after-update" not in how:
+                raise Failed(f"the window is not told why it opens: {how}")
+            say("ok: the window is open again")
+        finally:
+            if m.window():
+                os.kill(m.window(), signal.SIGTERM)
+            if KIND == "linux":
+                run(["systemctl", "--user", "unset-environment", "DISPLAY"])
+            if screen:
+                screen.kill()
+
+    def proxy(self):
+        """A company's proxy, in the shell the README's command is typed in: the service uses it as well."""
+        m, at = self.m, f"http://127.0.0.1:{PROXY}"
+        m.uninstall()
+        self.site.releases = []
+        self.site.publish(self.new, self.new_dir)
+        seen = lambda: self.site.requests("proxy.log").splitlines()
+        try:
+            if m.install(None, {"HTTPS_PROXY": at}) != 0:
+                raise Failed("it did not install through a proxy")
+            m.settled()
+            m.check(self.new, "through a proxy")
+            if "CONNECT github.com:443" not in seen():
+                raise Failed(f"the installer did not go through the proxy: {seen()}")
+            m.logon()
+            m.check(self.new, "started again")
+            n = len(seen())
+            self.offer(self.next, self.next_dir)
+            self.updates_itself(self.next, "an update through a proxy")
+            if not {"CONNECT api.github.com:443", "CONNECT github.com:443"} <= set(seen()[n:]):
+                raise Failed(f"the service did not go through the proxy: {seen()[n:]}")
+            if at not in (m.config / "proxy.env").read_text():
+                raise Failed("the update forgot the proxy")
+        finally:
+            m.uninstall()
+
+    def busy(self):
+        """The user's systemd does not answer for half a minute as the installer begins, then again while the
+        new service is watched (it reads its units again, the computer is short of memory)."""
+        m = self.m
+        self.start_from(self.old, self.old_dir)
+        # The same release, whose installer leaves the time to hold systemd before it looks for it.
+        folder = self.r.tmp / "slow-to-begin"
+        shutil.copytree(self.new_dir, folder)
+        (folder / INSTALLER).write_text("sleep 3\n" + (folder / INSTALLER).read_text())
+        self.r.finish(self.new, folder)
+        self.site.releases = []
+        self.offer(self.new, folder)
+        manager = int(run(["systemctl", "show", "-p", "MainPID", "--value", f"user@{os.getuid()}"]).stdout)
+
+        def hold(seconds):
+            os.kill(manager, signal.SIGSTOP)
+            try:
+                time.sleep(seconds)
+            finally:
+                os.kill(manager, signal.SIGCONT)
+
+        m.wait("the installer begins", 120, lambda: re.search(r"^sleep 3$", run(["ps", "-axo", "args="], ok=False).stdout, re.M))
+        time.sleep(0.5)
+        hold(30)
+        m.wait("the new service is watched", 200, lambda: "Making sure" in m.text("update.log"))
+        time.sleep(3)
+        hold(40)
+        self.updates_itself(self.new, f"{self.old} updates itself while systemd does not always answer")
 
     def bad_release(self):
         self.start_from(self.new, self.new_dir)
@@ -837,13 +1100,31 @@ esac
 
     def cut(self):
         """The installer ends at any moment from its first change on, and the computer with it."""
-        m, seen = self.m, {}
+        m, seen, half = self.m, {}, 0
         self.start_from(self.new, self.new_dir)
-        for i in range(16):
+        first = m.dir / ("bascule-app.exe" if WIN else "bascule")
+
+        def look():
+            try:
+                at = first.stat()
+                return at.st_ino, at.st_mtime_ns, at.st_size
+            except OSError:
+                return None
+
+        for i in range(40):
+            # Enough, some of them with the service's program in place and the rest still to come.
+            if i >= 16 and half >= 3:
+                break
             by_service = {"CLAUDE_BASCULE_RELAUNCH": "1", "CLAUDE_BASCULE_VERSION": self.next}
+            before = look()
             p = m.start_install(self.next_dir, by_service)
             m.wait("the installer's first change", 120, lambda: (m.state / "update-trial/trial.json").exists() or p.poll() is not None)
-            delay = random.random() * (2.5 if WIN else 0.8)
+            if i % 2:
+                while look() in (None, before) and p.poll() is None:
+                    time.sleep(0.001)
+                delay = random.random() * 0.1
+            else:
+                delay = random.random() * (2.5 if WIN else 0.8)
             time.sleep(delay)
             m.end_install(p)
             m.logon()
@@ -855,10 +1136,13 @@ esac
                 raise Failed(f"the service answers as {a}, and the command is {f}")
             k = f"service {a}, extension {m.extension()}"
             seen[k] = seen.get(k, 0) + 1
+            half += a == self.next and m.extension() != self.next
             m.quick(self.next_dir, by_service)
             m.check(self.next, f"cut {i + 1}, then the same version again")
             m.quick(self.new_dir)
             m.forget_trial()
+        if not half:
+            raise Failed(f"no install was cut half-way: {seen}")
         say("ok: cut at any moment:", "; ".join(f"{n} x {k}" for k, n in sorted(seen.items())))
         self.finishes_by_itself()
 
@@ -932,8 +1216,10 @@ esac
         run(["reg", "delete", r"HKLM\SOFTWARE\Policies\Microsoft\Windows\PowerShell", "/f"])
 
 
-SCENARIOS = {"scratch": Lab.scratch, "bad-first": Lab.bad_first, "published": Lab.published, "bad": Lab.bad_release,
-             "next": Lab.next_release, "many": Lab.many, "cut": Lab.cut, **({} if WIN or MAC else {"refresh": Lab.refresh, "plain": Lab.plain, "elsewhere": Lab.elsewhere}), "button": Lab.button, "by-hand": Lab.by_hand}
+SCENARIOS = {"scratch": Lab.scratch, "bad-first": Lab.bad_first, "published": Lab.published, "later": Lab.later, "bad": Lab.bad_release,
+             "next": Lab.next_release, "many": Lab.many, "cut": Lab.cut, "by-name": Lab.by_name, "window": Lab.window, "proxy": Lab.proxy,
+             **({} if WIN or MAC else {"busy": Lab.busy, "refresh": Lab.refresh, "plain": Lab.plain, "elsewhere": Lab.elsewhere}),
+             "button": Lab.button, "by-hand": Lab.by_hand}
 
 
 def main():
