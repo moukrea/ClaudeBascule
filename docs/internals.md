@@ -33,7 +33,7 @@ whenever it stays wrong for five seconds (a `/login` writes the name first, the 
 
 ### Claude Code's locks
 
-Read in the bundle of 2.1.337 and observed with 2.1.341 to 2.1.352. A lock is a folder: made with
+Read in the bundle of 2.1.337 and observed with 2.1.341 to 2.1.355. A lock is a folder: made with
 `mkdir` (it fails while another program holds it), its time touched every few seconds, removed after.
 One left untouched for its time was abandoned, and the next program removes it and takes it.
 
@@ -91,7 +91,7 @@ refreshes, sign-ins and config writes, with kills and failing writes at any step
 
 Resting tokens are refreshed by Claude Code itself, run with that account's `CLAUDE_CONFIG_DIR` when
 less than five minutes are left (earlier it does nothing). What each command does, observed with
-2.1.341 to 2.1.352 against a stand-in for the token server:
+2.1.341 to 2.1.355 against a stand-in for the token server:
 
 - `claude mcp get <a name nobody has>` looks at the account's claude.ai connectors, so it refreshes
   the token first, saves it, and ends in about a second; it waits up to 30 s for a slow answer and

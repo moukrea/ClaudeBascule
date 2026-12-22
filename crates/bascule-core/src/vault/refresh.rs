@@ -19,7 +19,7 @@ const EARLY_MS: i64 = 270_000;
 
 /// Asked about an MCP server nobody has, Claude Code first looks at the account's claude.ai
 /// connectors: it renews the token for that, saves it, says there is no such server and ends, in a
-/// second (2.1.341 to 2.1.352). It waits half a minute for a slow answer, and starts none of the
+/// second (2.1.341 to 2.1.355). It waits half a minute for a slow answer, and starts none of the
 /// user's MCP servers.
 const ASK: [&str; 3] = ["mcp", "get", "claude-bascule-none"];
 /// Does it too, but waits for every connector, and starts the user's servers: for a vault entry only,
