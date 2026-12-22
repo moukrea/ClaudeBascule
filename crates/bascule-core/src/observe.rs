@@ -26,7 +26,11 @@ pub fn log(paths: &Paths, kind: &str, data: Value) {
     {
         let _ = std::fs::rename(&file, file.with_extension("jsonl.1"));
     }
-    let line = json!({"at": chrono::Local::now().to_rfc3339(), "kind": kind, "data": data});
+    // Written in one piece: several threads and programs append at the same moment.
+    let line = format!(
+        "{}\n",
+        json!({"at": chrono::Local::now().to_rfc3339(), "kind": kind, "data": data})
+    );
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -35,7 +39,7 @@ pub fn log(paths: &Paths, kind: &str, data: Value) {
         opts.mode(0o600);
     }
     if let Ok(mut f) = opts.open(&file) {
-        let _ = writeln!(f, "{line}");
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
