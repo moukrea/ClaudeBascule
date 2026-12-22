@@ -16,29 +16,101 @@ observation (Claude Code 2.1.x, November 2026); they can change with any Claude 
   written, every other key is kept.
 - A running Claude Code re-reads its credentials when the file's modification time changes, before
   its next request. A switch therefore reaches every running session at its next request.
-- The OAuth refresh is guarded (compare-and-swap): a refresh token must have **one** live copy;
-  copying it makes two holders, and the first refresh invalidates the other.
+- A refresh token serves once: each refresh returns a new one, which retires it. It must have **one**
+  live copy: copying it makes two holders, and the first refresh invalidates the other. Claude Code
+  saves the answer only if the token it sent is still in place, and drops it otherwise.
+
+### Whose tokens they are
+
+Since December 2026 a sign-in writes who it is for next to the tokens: `claudeAiOauth.accountUuid` and
+`organizationUuid`, the same as in `oauthAccount`; a refresh keeps them and does not add them to an
+older block. `.claude.json` names an account too, but every session rewrites that whole file, at times
+from an older copy: seen a few hundred milliseconds after a switch, the old account's name was back
+over the new account's tokens. So the account in use is the one whose tokens are in place
+(`vault::active_account`): their own ids first, then what Claude Bascule itself put there last
+(`switch.json`, below), then `.claude.json`. Its name is put right 3 and 10 seconds after a switch, and
+whenever it stays wrong for five seconds (a `/login` writes the name first, the tokens a moment later).
+
+### Claude Code's locks
+
+Read in the bundle of 2.1.337 and observed with 2.1.341 to 2.1.352. A lock is a folder: made with
+`mkdir` (it fails while another program holds it), its time touched every few seconds, removed after.
+One left untouched for its time was abandoned, and the next program removes it and takes it.
+
+| Lock | Held around | Abandoned after |
+| --- | --- | --- |
+| `<dir>/.oauth_refresh.lock`, then `<dir>.lock` (the one older versions know) | a token refresh, from before the request to the save | 60 s |
+| `<dir>/.storage-write.lock` | each change of the credentials (inside the first two during a refresh) | 15 s |
+| `<conf>.lock` (`~/.claude.json.lock`) | each change of the global config | 10 s |
+
+`<dir>` is `~/.claude` or the `CLAUDE_CONFIG_DIR`; `<dir>.lock` stands next to its real path. A session
+that finds a refresh under way waits about 17 s, then its turn fails (« another Claude Code process is
+refreshing it »): an abandoned lock blocks every session for a minute. Each program reads the file
+again once it holds the lock, changes it, writes a temporary file and renames it. Claude Code gives the
+folder a time in whole milliseconds as soon as it has made it.
+
+Claude Bascule takes the same locks for each change it makes (`claude_locks.rs`), for the time of the
+move only, and never around a run of Claude Code or a request. Its own carry a mark in their time: left
+by a program of ours that was killed, they are removed at the service's next start instead of blocking
+the sessions. A lock that looks abandoned is watched for up to six seconds before it is taken over:
+when a computer wakes up every lock looks old, and its holder goes on.
+
+Without these locks, a switch during a refresh lost the outgoing account's sign-in (the answer was
+dropped), and a credentials save under way put the old account back over the new one.
 
 ## The vault
 
 Each account has its own `CLAUDE_CONFIG_DIR` under the state folder (`accounts/<id>`). The active
 account's tokens live in Claude Code's own place; resting accounts' tokens live in their vault
-directory. A switch:
+directory. The files keep every key Claude Bascule does not change exactly as Claude Code wrote it.
 
-1. checks the outgoing tokens back into the outgoing account's vault directory,
-2. writes the incoming account's `claudeAiOauth` and `oauthAccount` into Claude Code's place,
-3. clears the incoming account's vault copy (one live copy),
-4. verifies the result.
+A switch (`vault::switch`) holds the refresh and credentials locks of the three folders, then:
 
-Writes are atomic (temporary file, then rename), mode 0600 on Unix, and never through a symlink.
-Resting tokens are refreshed by Claude Code itself, run with that account's `CLAUDE_CONFIG_DIR`
-before they expire: `claude auth status` did it until Claude Code 2.1.33x, `claude mcp list` still
-does (it lists the account's claude.ai connectors first). Claude Bascule checks that the expiry moved
-and never reads quotas with an expired token: Anthropic answers those with 429s (`Retry-After:
-3600`) on every later try, which is how quota reads stalled for days in December 2026. In the main
-slot only `claude auth status` runs (`claude mcp list` would start the user's own MCP servers);
-Claude Code refreshes the active account's token while its sessions run. Signing in runs `claude auth login --email <email>` in the
-account's vault directory.
+1. checks that it can be done: the incoming sign-in is usable and is that account's,
+2. writes the new files next to the old ones, so that a full disk stops it here,
+3. notes what is about to move in `<state>/switch.json`: accounts and fingerprints, never a token,
+4. puts the outgoing tokens in the outgoing account's vault directory,
+5. puts the incoming `claudeAiOauth` in Claude Code's place, and reads it back,
+6. empties the incoming account's directory of that very sign-in (one live copy; a newer one that
+   landed there meanwhile stays), and ends the note,
+7. gives the locks back, and writes the incoming `oauthAccount` in `.claude.json` under its own lock.
+   When that file cannot be written (held, a link, empty), the switch is done all the same, the event
+   says why, and the name follows later: sessions go by the tokens.
+
+An error undoes what was begun. When the service is killed in the middle, `vault::heal` finds the note
+at its next start and finishes the move or undoes it, from what each place holds. Every minute (ten on
+macOS) it also looks for a second copy of a sign-in, a sign-in filed in another account's directory
+(left by 0.18.1 and before), and one that waits in the active account's directory.
+
+When Claude Code holds a lock for more than three seconds (a slow refresh), nothing changes and the
+switch is tried again each second, for a minute and a half (`switch.waits` in the journal); the window
+and the command line get their answer once it is done.
+
+`vault/sim.rs` tries all this against a model of Claude Code: thousands of random orders of switches,
+refreshes, sign-ins and config writes, with kills and failing writes at any step.
+
+Resting tokens are refreshed by Claude Code itself, run with that account's `CLAUDE_CONFIG_DIR` when
+less than five minutes are left (earlier it does nothing). What each command does, observed with
+2.1.341 to 2.1.352 against a stand-in for the token server:
+
+- `claude mcp get <a name nobody has>` looks at the account's claude.ai connectors, so it refreshes
+  the token first, saves it, and ends in about a second; it waits up to 30 s for a slow answer and
+  starts no MCP server. This is the one used, in Claude Code's own place too, where no session may
+  have worked for hours.
+- `claude mcp list` refreshes it as well, then waits for each connector (a minute with dead ones) and
+  starts the user's servers. Tried once the first changed nothing, in vault entries only.
+- `claude auth status` ends after 8 seconds or less, answer or not: sent then, the new token is lost.
+  Never used.
+
+A refresh is not asked for when Anthropic does not answer, when the result could not be saved (a full
+disk: Claude Code does not look first), nor a second time right after one that changed nothing. The
+process is in a group and a systemd scope of its own: neither a restart of the service nor a deadline
+ends it between the answer and the save.
+
+Claude Bascule checks that the expiry moved and never reads quotas with an expired token: Anthropic
+answers those with 429s (`Retry-After: 3600`) on every later try, which is how quota reads stalled for
+days in December 2026. Signing in runs `claude auth login --email <email>` in the account's vault
+directory.
 
 ### A sign-in lasts 30 days
 
@@ -75,11 +147,12 @@ sign in again (`renew_by` in the service's view) and offers the same sign-in. A 
 account's vault entry and replaces what it holds; it counts only when the entry then holds a usable
 block with a new refresh token for that account's email (`login::verify`). The active account's
 entry holds no token (they are checked out), so it serves as the sign-in's own folder: once the
-sign-in is verified, the service writes its `claudeAiOauth` and `oauthAccount` into Claude Code's
-place and clears the entry (`Cmd::AdoptLogin`, one live copy), provided the account is still the
-active one; after a switch in between, the new sign-in simply rests in its vault entry (a switch
-never checks an older sign-in in over it). Running sessions take the new tokens at their next
-request, as after a switch.
+sign-in is verified, the service moves it into Claude Code's place (`Cmd::AdoptLogin`,
+`vault::place`: the same locks, note and checks as a switch), provided the account is still the active
+one; after a switch in between, the new sign-in simply rests in its vault entry (a switch never checks
+an older sign-in in over it). One that nobody moved (`bascule login`, a service stopped before) is
+found there within a minute. Running sessions take the new tokens at their next request, as after a
+switch.
 
 #### Renewing a sign-in without the user (`renew.rs`)
 
