@@ -57,4 +57,11 @@
   answering `/rate-limit-options` in its place); a dialog that is open waits for the person, and
   the resume goes once it is closed. Never simulate keystrokes. The mod never reads credentials
   and no token passes through it. Its tests run with `claude plugin test` in `mod/bascule`.
+- **The page never rebuilds what the person is touching** (`app/ui`, the Connector's popup): describe the
+  page from the state and let `draw()` (`dom.js`) change what differs; name repeated elements with
+  `data-k`; take the element from `ev.currentTarget` in a handler. An action goes through `act()` with a
+  `key` (its button waits meanwhile), a dialog that would lose something has `stays`. A new error of the
+  service gets words in `ERRORS` (`i18n.js`), a new field the page reads goes in `tools/state-fields.txt`.
+  After a change there: `node tools/strings-check.js`, `tools/ui-behaviour.py`, `tools/ui-check.py --quick`,
+  and `tools/sync-extension.sh` for the popup's copies.
 - PR titles follow Conventional Commits; every merge on `main` is released (CONTRIBUTING.md).

@@ -10,7 +10,7 @@
 | `mod` | Claude Bascule's mod for Claude Code (a local marketplace with the `bascule` plugin), embedded in the binary. Its tests: `claude plugin test` in `mod/bascule`. |
 | `extension/chrome` | Claude Bascule Connector, the browser extension for claude.ai, and its toolbar popup (loaded unpacked; no build step: `tools/sync-extension.sh` copies the app's strings, icons and fonts into `shared/`, CI checks the copies). |
 | `dist` | Installers and packaging used by the release. |
-| `tools` | Icons, README images, version calculation, local install. |
+| `tools` | Icons, README images, version calculation, local install, the checks of the window and its texts. |
 | `tools/claude-lab` | The lab: the real Claude Code with the service and the mod of the checkout, on throwaway computers with made-up accounts and a stand-in for Anthropic's servers ([how it works](docs/internals.md#the-lab)). |
 | `docs/internals.md` | How it works: where Claude Code keeps tokens, the switch, quotas, rules. |
 
@@ -20,6 +20,9 @@
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 (cd mod/bascule && claude plugin validate . && claude plugin test)   # the Claude Code mod
+node tools/strings-check.js # the texts, in six languages
+tools/ui-behaviour.py       # what the window and the popup do (needs Playwright), tools/ui-check.py: their layout
+xvfb-run -a tools/window-e2e.py target/debug/bascule-app   # Linux: the window itself
 tools/claude-lab/lab.py     # Linux: the real Claude Code with this checkout (after cargo build -p bascule)
 tools/dev-install.sh        # Linux: build, package and install like a release
 ```
@@ -35,7 +38,8 @@ Linux needs `libwebkit2gtk-4.1-dev` (Debian/Ubuntu) or `webkit2gtk4.1-devel` (Fe
   `BASCULE_VAULT` and `BASCULE_CONFIG` at test folders.
 - Only `claudeAiOauth` (credentials) and `oauthAccount` (`.claude.json`) are written; every other key
   is preserved. Atomic writes, private permissions, no symlinks.
-- UI strings exist in all six languages (`app/ui/i18n.js`); CI checks it.
+- UI strings exist in all six languages (`app/ui/i18n.js`), with one form of address and one word per
+  thing in each; CI checks it (`tools/strings-check.js`).
 
 ## Pull requests and releases
 

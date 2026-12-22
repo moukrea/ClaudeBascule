@@ -398,14 +398,14 @@ switch does not hold the Connector's reports) to the service. The service allows
 | --- | --- | --- |
 | `popup.state` | the view the popup shows (`popup::view`) | no token, fingerprint, email behind a display name, path, raw error or resume text |
 | `popup.switch` `{to}` | `switch`, following the settings for claude.ai and Claude in Chrome | moves tokens inside the machine; the report (fingerprints) is not returned |
-| `popup.reread` | `reread` | reads quotas as the service would |
+| `popup.reread` | `reread`; answers which accounts could not be read, by name | reads quotas as the service would; no error text |
 | `popup.resume` `{sessions}` | `resume.send` without texts | only sessions already offered, with the user's own message: the popup cannot write to a session |
 | `popup.dismiss` `{sessions}` | `resume.dismiss` | forgets an offer |
 | `popup.settings` `{settings}` | `settings.set` for `popup::SETTINGS` (`auto_switch`), booleans only | the automatic switch, as the window's toggle |
-| `popup.open` | starts the app's window when it is closed | nothing leaves the service |
+| `popup.open` | opens the app's window, or brings it forward; answers whether it could (`opened`) | nothing leaves the service |
 
-Its strings, account icons, logo and fonts are the app's: `tools/sync-extension.sh` copies them
-into `extension/chrome/shared` (the extension has no build step) and CI fails when the copies
+Its strings, drawing (`dom.js`), account icons, logo and fonts are the app's: `tools/sync-extension.sh`
+copies them into `extension/chrome/shared` (the extension has no build step) and CI fails when the copies
 differ (`--check`).
 
 ### Updating the Connector
@@ -632,7 +632,9 @@ installer checks the archive against `SHA256SUMS` and stops before it replaces a
 differ; it then replaces the programs, restarts the service and, unless
 `CLAUDE_BASCULE_NO_LAUNCH` is set, opens the window again.
 
-**The « Update » button** runs the latest release's installer (`irm … | iex`, `curl … | sh`).
+**The « Update » button** installs the version it names the way an automatic update does (below: the
+installer checked, its output and exit code kept), at once. A failure stays on screen with its
+reason, and Settings → About keeps it.
 
 **Automatic updates** (`auto_update`, on by default; off when `check_updates` is off). The service
 installs a newer release on its own when:
@@ -684,7 +686,8 @@ on its own for a day; a newer release goes at once.
 `place` is `active` or `rest`; window names are `five_hour`, `seven_day`, `seven_day_opus`,
 `seven_day_sonnet` and `model:<name>`; a window whose reset time has passed shows 0. No name,
 address, token or fingerprint, and no network request (it asks the local service). When the
-service does not run, it exits with a non-zero code and prints nothing on stdout.
+service does not run, or has just started and has not looked at its accounts yet, it exits with a
+non-zero code and prints nothing on stdout.
 
 ### Reporting a usage limit
 
@@ -720,6 +723,59 @@ account is still marked exhausted until its reset) or `none_available` (`back`: 
 to come back, and when). After a switch, every Claude Code session uses the new account from its
 next request: the proxy replays nothing and reads no credentials. A session that stopped on the
 limit is offered for resume as usual (the Claude Code mod).
+
+## The window
+
+`app/src/main.rs` is a frame around the page in `app/ui`; the page asks the service for everything
+(`call`, one request per connection).
+
+**It follows the service.** `state` with `{rev, wait_ms}` is answered once the state is another one than
+`rev`, or with `null` after `wait_ms` (`live.rs`: `rev` changes when something else than the time does):
+each change shows at once, and at rest the window asks three times a minute. A service without `rev`
+answers at once, and is asked every 1.5 s. After a command (`switch`, `resume.send`, `reread`…) the
+service publishes its state before it answers. The page reads the fields listed in
+`tools/state-fields.txt`: a test of the service publishes every one, a check of the page reads no other.
+
+**It is drawn by change** (`dom.js`). The page is described anew from each state, then only what
+differs from that description is changed in what is on screen: the focus, the caret, a text being
+typed, an open menu and a button held down survive. `data-k` names an element among its siblings; a
+handler takes its element from `ev.currentTarget`.
+
+**Every action says how it ends** (`act`): its button waits, a line says that it runs when it takes
+longer than a moment, an error stays until it is closed, in words (`ERRORS` in `i18n.js`: the first
+pattern that matches the service's text; that text is in the tooltip).
+
+**Without the service**, the page keeps the last numbers, greyed, and says since when. After 12 s (2
+minutes during an update) the window starts the service as the system does at login
+(`platform::start_service`), again every minute, and has a button for it.
+
+**One window per state folder** (`window.rs`). It holds a lock on `app.lock` for as long as it lives;
+whoever wants it in front (a notification, the popup, a second start of the app) touches `app.show`,
+which it looks at every second. Its size and place are kept in `window.json` and used again unless no
+screen shows them. `app.pid` is written for the services from before the lock.
+
+**A page that died comes back.** WebKit and WebView2 run the page in a process of its own: when it
+ends (no memory left, a crash) the window keeps its last picture, with dead buttons. The page is
+loaded again when the system says that its process ended (Linux, macOS), or when it has asked for
+nothing for 90 s; the program starts itself again at 150 s, once. The journal has
+`window.reloaded`. A window older than its service (an update that could not close it) starts again on
+the program that is there, once per version, when nobody has used it for a minute.
+
+**The Log** reads the journal's files (`journal`, newest first, `{limit, before}`): the state only has
+the last events since the service started. The same event over and over is one line with its count.
+
+**Notices.** News (a switch, nobody left, artifacts) can be turned off (**Settings → Advanced**).
+What only the person can do (a sign-in, a permission, a session to resume) is always said, and stays
+until it is closed (`Daemon::notify_you`). A notice the desktop could not show is tried again every
+minute, for an hour when it waits for the person; the first failure is journaled (`notify.failed`).
+
+**Hidden addresses** (`hide_emails`) are masked in everything the service sends, errors and titles
+included (`config::mask_value`); only the settings go as they are, since the window sends them back.
+
+What runs without a desktop: `tools/ui-check.py` (nothing overflows, in every language and size),
+`tools/ui-behaviour.py` (what the page does while the service moves, waits, fails or restarts),
+`tools/strings-check.js` (the texts), `tools/window-e2e.py` (the program itself, on Linux: one window,
+a page that comes back).
 
 ## Local endpoint
 
