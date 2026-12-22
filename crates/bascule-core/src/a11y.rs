@@ -282,26 +282,16 @@ pub fn prepared() -> bool {
 /// launcher overrides (`~/.local/share/applications`) and the user's own autostart entries
 /// (`~/.config/autostart`), never in the system's: it takes effect when the browser next starts,
 /// and the running browser is left alone. An override the user wrote is kept and only gets the
-/// additions; one Claude Bascule wrote is written again from the system's launcher. macOS: show the
-/// system's prompt for the Accessibility permission, then its settings page (the user allows
-/// Claude Bascule there; nothing is changed here). Windows: nothing to do.
+/// additions; one Claude Bascule wrote is written again from the system's launcher. macOS: have the
+/// system ask for the Accessibility permission, which puts Claude Bascule on its list (the user allows
+/// it there; nothing is changed here). Windows: nothing to do.
 pub fn prepare() -> Result<usize> {
     #[cfg(windows)]
     return Ok(0);
     #[cfg(target_os = "macos")]
     {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static ASKED: AtomicBool = AtomicBool::new(false);
-        if mac::trusted() {
-            return Ok(0);
-        }
-        // macOS shows its prompt once per app: later, its settings page opens instead.
-        if !ASKED.swap(true, Ordering::SeqCst) {
+        if !mac::trusted() {
             mac::ask();
-        } else {
-            let _ = crate::platform::open_url(
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-            );
         }
         Ok(0)
     }
@@ -383,6 +373,24 @@ pub fn prepare() -> Result<usize> {
     }
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     anyhow::bail!("not on this system")
+}
+
+/// macOS, when the user asks (« Allow »): show the page of System Settings where they allow Claude
+/// Bascule, besides the system's own question (`prepare`), which leads there too. Elsewhere, and once
+/// it is allowed, nothing.
+pub fn open_settings() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if !mac::trusted() {
+        // Not through `platform::open_url`, which takes web addresses only: some come from the window.
+        let page = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+        let opened = std::process::Command::new("open").arg(page).status();
+        if !opened.is_ok_and(|s| s.success()) {
+            anyhow::bail!(
+                "System Settings did not open: look in Privacy & Security, Accessibility"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A launcher (desktop entry) whose `Exec=` lines start the browser with its accessibility on,
