@@ -334,6 +334,7 @@
         if (-not (Answers $run.from 120)) { Fail 6 "neither Claude Bascule $($run.want) nor $($run.from) works here: $($run.why)" }
         if (-not $guilty) {
             OpenWindow
+            Remove $prev
             Fail 1 "Claude Bascule $($run.want) is not installed: $why"
         }
         # Only now: when neither works, the version is not what is wrong.

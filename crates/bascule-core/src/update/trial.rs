@@ -142,9 +142,13 @@ pub fn end_trial(paths: &Paths) {
     }
 }
 
+fn bad_file(paths: &Paths) -> PathBuf {
+    paths.state.join("update-bad.txt")
+}
+
 /// The versions that did not work on this machine.
 pub fn bad_versions(paths: &Paths) -> Vec<String> {
-    std::fs::read_to_string(paths.state.join("update-bad.txt"))
+    std::fs::read_to_string(bad_file(paths))
         .unwrap_or_default()
         .lines()
         .map(|l| l.trim().to_string())
@@ -161,6 +165,13 @@ pub fn went_back(paths: &Paths, bad: &str, from: &str, why: &str, notify: bool) 
         "update.went_back",
         json!({"to": bad, "back_to": from, "why": why}),
     );
+    // The installer lists it too; written twice rather than not at all.
+    let mut all = bad_versions(paths);
+    if !all.iter().any(|v| v == bad) {
+        all.push(bad.into());
+        let text = all.iter().map(|v| format!("{v}\n")).collect::<String>();
+        let _ = crate::store::atomic_write_text(&bad_file(paths), &text, 0o600);
+    }
     let now = now_ms();
     let last = load_attempt(paths);
     let mut a = Attempt {
@@ -286,6 +297,7 @@ mod tests {
         assert_eq!(a.clone().tell(now_ms()), None);
         let journal = std::fs::read_to_string(p.log_file()).unwrap();
         assert!(journal.contains("update.went_back"), "{journal}");
+        assert_eq!(bad_versions(&p), ["0.19.0"]);
         std::fs::write(p.state.join("update-bad.txt"), "0.19.0\n\n0.17.2\n").unwrap();
         assert_eq!(bad_versions(&p), ["0.19.0", "0.17.2"]);
     }

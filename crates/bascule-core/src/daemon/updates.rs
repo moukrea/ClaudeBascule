@@ -399,7 +399,7 @@ impl Daemon {
     fn update_installed(&mut self, a: Attempt, current: &str) {
         update::forget_attempt(&self.paths);
         update::clear(&self.paths);
-        let again = a.from == current;
+        let again = a.repairs();
         let done = Attempt {
             to: current.into(),
             at_ms: now_ms(),
@@ -433,7 +433,10 @@ impl Daemon {
         let said = json!({"to": a.to, "why": a.failed, "auto": a.auto, "again_ms": a.again_ms,
             "log": update::log_file(&self.paths)});
         self.updates.lock().unwrap().installing = None;
-        if cause == Cause::Network && a.auto && word.is_none() {
+        if a.repairs() {
+            // The version runs: nothing to say of it but in the file.
+            log(&self.paths, "update.repair_failed", said);
+        } else if cause == Cause::Network && a.auto && word.is_none() {
             // Tried again within minutes: a line in the file is enough.
             log(&self.paths, "update.cut", said);
         } else {

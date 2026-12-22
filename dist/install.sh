@@ -748,6 +748,7 @@ go_back() {
   if [ -n "${1:-}" ]; then
     unlist "$from"
     open_window
+    rm -rf "$prev"
     fail 1 "Claude Bascule $want is not installed: $what"
   fi
   # Only now: when neither works, the version is not what is wrong.

@@ -339,9 +339,26 @@ fn an_update_cut_after_the_first_program_is_not_installed() {
         from: "0.18.0".into(),
         ..a
     };
-    let look = |e: Option<Ended>| outcome(&again, "0.18.0", e.as_ref(), PROVEN, false, NOW + 1000);
-    assert_eq!(look(None), Outcome::Running);
-    assert_eq!(look(ended(0, "")), Outcome::Installed);
+    let look = |e: Option<Ended>, whole: bool| {
+        outcome(&again, "0.18.0", e.as_ref(), PROVEN, whole, NOW + 1000)
+    };
+    assert_eq!(look(None, false), Outcome::Running);
+    assert_eq!(look(ended(0, ""), true), Outcome::Installed);
+    // It did not help (a folder of another user's): not again before a day, then a week, and
+    // nobody is told that the version they run is not installed.
+    let failed = look(ended(0, ""), false);
+    assert!(
+        matches!(failed, Outcome::Failed(_, Cause::Install)),
+        "{failed:?}"
+    );
+    let mut a = again;
+    a.fail("x".into(), Cause::Install, NOW);
+    assert_eq!((a.again_ms, a.tell(NOW)), (Some(NOW + RETRY_MS), None));
+    let mut a = attempt(Some(&a), "0.18.0", true, NOW + RETRY_MS);
+    a.from = "0.18.0".into();
+    a.fail("x".into(), Cause::Install, NOW + RETRY_MS);
+    assert_eq!(a.again_ms, Some(NOW + 8 * RETRY_MS));
+    assert_eq!(a.tell(NOW + BEHIND_MS), None);
 }
 
 #[test]

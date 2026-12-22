@@ -700,7 +700,8 @@ them. In this order:
    stopped. The window's program and the extension follow, the extension's manifest last. At any
    moment the program that starts with the session is a whole one, old or new; a service whose
    extension folder is of another version than its own (`update::whole`) knows that its install was
-   cut, and has that version installed again.
+   cut, and has that version installed again (`update.repaired`; when it does not help, a day later,
+   then each week).
 5. The service starts again. A Claude Code it runs is waited for first (a minute and a half at
    most): it may be refreshing a token, and services up to 0.18.1 do not wait when they are asked to
    end. On macOS, `launchctl bootout` comes back before the service is gone, and `bootstrap` is then

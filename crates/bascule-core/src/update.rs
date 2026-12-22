@@ -346,6 +346,11 @@ impl Attempt {
         self.again_ms.unwrap_or(self.at_ms + RETRY_MS)
     }
 
+    /// The running version installed again, because its install had been cut.
+    pub fn repairs(&self) -> bool {
+        same(&self.from, &self.to)
+    }
+
     /// Note that this update failed.
     pub fn fail(&mut self, why: String, cause: Cause, now_ms: i64) {
         self.failed = Some(why);
@@ -361,6 +366,9 @@ impl Attempt {
             (Cause::Network, 1) => 5 * 60_000,
             (Cause::Network, 2) => 15 * 60_000,
             (Cause::Network | Cause::Room, _) => 3_600_000,
+            // The service works all the same: a repair that does not take is not worth a restart
+            // of it every day.
+            _ if self.repairs() && self.since_ms.is_some_and(|t| t < now_ms) => 7 * RETRY_MS,
             _ => RETRY_MS,
         };
         self.again_ms = Some(now_ms + wait);
@@ -369,6 +377,9 @@ impl Attempt {
     /// Which notification this failure calls for, if any: once when a version did not install,
     /// again after three days without it. A network that comes and goes is not worth a word.
     pub fn tell(&mut self, now_ms: i64) -> Option<&'static str> {
+        if self.repairs() {
+            return None;
+        }
         let behind = self.since_ms.is_some_and(|t| now_ms - t >= BEHIND_MS);
         if behind && self.told < 2 {
             self.told = 2;
@@ -534,6 +545,11 @@ pub fn outcome(
                 return Outcome::Installed;
             }
             return Outcome::Failed(e.why.clone(), e.cause());
+        }
+        // The same version again, and what was missing still is.
+        Some(_) if a.repairs() && !whole => {
+            let why = "the browser extension's folder could not be brought up to date";
+            return Outcome::Failed(why.into(), Cause::Install);
         }
         Some(_) if here || same(current, &a.to) => return Outcome::Installed,
         None if here && lived >= PROVEN => return Outcome::Installed,
