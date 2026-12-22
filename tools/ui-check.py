@@ -122,7 +122,8 @@ def fake_state(lang, n, variant=""):
     "mod_absent" (Claude Code without the mod), "a11y_<state>" (the unattended Claude in Chrome move's
     readiness: ready, restart, permission), "renew" (the active account's sign-in ends in a day and is
     being renewed), "ended" (the active account's sign-in ended: Claude Code is signed out; its renewal
-    failed and is tried again later)."""
+    failed and is tried again later), "credman" (Claude Code keeps the active account's sign-in in Windows'
+    Credential Manager, out of reach, as the user chose)."""
     accts = [account(t) for t in ACCOUNTS[:n]]
     if variant == "renew":
         accts[0].update(renew_by=NOW + DAY, token={"expires_at": NOW + HOUR, "refresh_expires_at": NOW + DAY}, renew={"running": True})
@@ -130,6 +131,8 @@ def fake_state(lang, n, variant=""):
         accts[0].update(place="signed_out", ended="time_limit", usage=None, usage_error="signed out",
                         token={"expires_at": 0, "refresh_expires_at": NOW - HOUR},
                         renew={"running": False, "hold": "later", "next_ms": NOW + 15 * 60_000, "error": "Claude Code's sign-in page did not open"})
+    if variant == "credman":
+        accts[0].update(credential_manager="person", usage=None, token=None)
     names = [a["name"] for a in accts]
     rotation = [x for x in names if x != "ops"] if variant == "hidden" and "ops" in names else []
     settings = {"active_poll_seconds": 300, "anticipate": True, "anticipate_model_windows": True, "auto_send": False, "auto_switch": True,
@@ -226,6 +229,7 @@ VIEWS = {
     "accounts-offline": "page = 'accounts'; showDisabled = false; render(true);",
     "accounts-renew": "page = 'accounts'; showDisabled = false; render(true);",
     "accounts-ended": "page = 'accounts'; showDisabled = false; render(true);",
+    "accounts-credman": "page = 'accounts'; showDisabled = false; render(true);",
     "menu": "page = 'accounts'; render(true); const b = document.querySelectorAll('.card .more'); b[b.length - 1].click();",
     "sessions": "page = 'sessions'; render(true);",
     "journal": "page = 'journal'; render(true);",
@@ -250,11 +254,11 @@ VIEWS = {
                "cli: ['restored_elsewhere', 'here', 'expired', 'none'][i % 4], web: ['restored', 'other_machine', 'here', 'none'][i % 4] })) });"),
 }
 VARIANT = {"accounts-hidden": "hidden", "accounts-banner": "banner", "accounts-offline": "offline", "cic": "cic",
-           "accounts-renew": "renew", "accounts-ended": "ended",
+           "accounts-renew": "renew", "accounts-ended": "ended", "accounts-credman": "credman",
            "settings:claude_code-absent": "mod_absent", "mod-offer": "mod_absent",
            **{f"settings:browser-{ax}": f"a11y_{ax}" for ax in ("ready", "restart", "permission")}}
 # Views whose content changes with the number of accounts.
-PER_COUNT = ["accounts", "accounts-hidden", "accounts-renew", "accounts-ended", "menu", "settings:accounts", "settings:browser", "switch", "import"]
+PER_COUNT = ["accounts", "accounts-hidden", "accounts-renew", "accounts-ended", "accounts-credman", "menu", "settings:accounts", "settings:browser", "switch", "import"]
 
 # Puts the page in one case: no dialog open, the theme, the made-up state, then the view.
 # Expects st (the state), th (the theme) and code (the view's JavaScript).

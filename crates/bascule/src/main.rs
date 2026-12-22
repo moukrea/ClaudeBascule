@@ -247,6 +247,14 @@ fn ended_note(name: &str, why: &str) -> String {
     format!("sign-in ended ({what}): bascule login {name}")
 }
 
+/// What a status line says of an account's sign-in when no number or date can: it ended, or Claude Code
+/// keeps it where only Claude Code reads it.
+fn sign_in_note(s: &vault::AccountState) -> Option<String> {
+    let apart = "its sign-in is in Windows' Credential Manager, where only Claude Code reads it";
+    let ended = s.ended.as_ref().map(|why| ended_note(&s.name, why));
+    ended.or_else(|| s.credential_manager.map(|_| apart.to_string()))
+}
+
 fn run_daemon(
     paths: Paths,
     list: AccountList,
@@ -273,8 +281,8 @@ fn run() -> Result<()> {
                         Where::Resting => "resting",
                         Where::SignedOut => "signed out",
                     };
-                    let detail = match (&v.usage, &v.usage_error, &v.state.ended) {
-                        (_, _, Some(why)) => ended_note(&v.state.name, why),
+                    let detail = match (&v.usage, &v.usage_error, sign_in_note(&v.state)) {
+                        (_, _, Some(note)) => note,
                         (Some(u), _, _) => windows(u),
                         (None, Some(e), _) => e.clone(),
                         _ => String::new(),
@@ -297,14 +305,10 @@ fn run() -> Result<()> {
                         Where::Resting => "resting",
                         Where::SignedOut => "signed out",
                     };
-                    match &s.ended {
-                        Some(why) => println!(
-                            "{:<8} {:<10} {:<24} {}",
-                            s.name,
-                            place,
-                            s.email,
-                            ended_note(&s.name, why)
-                        ),
+                    match sign_in_note(&s) {
+                        Some(note) => {
+                            println!("{:<8} {:<10} {:<24} {note}", s.name, place, s.email)
+                        }
                         None => println!(
                             "{:<8} {:<10} {:<24} token until {}  refresh until {}",
                             s.name,

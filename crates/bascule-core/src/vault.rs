@@ -23,7 +23,7 @@ pub use refresh::{due, fresh_access, refresh, refresh_within, renew_refused};
 pub use whose::{account_object, active_account, kept_account, misnamed, not_theirs};
 
 use crate::config::{Account, AccountList};
-use crate::credman;
+use crate::credman::{self, Credman};
 use crate::paths::Paths;
 use crate::store::{email_of, fp, login_key, sign_in_ended, unreadable, Slot, TokenInfo};
 use anyhow::Result;
@@ -33,7 +33,8 @@ use serde_json::Value;
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Where {
-    /// Its tokens are in the main slot: Claude Code uses it now.
+    /// Claude Code uses it now: its tokens are in the main slot, or out of reach
+    /// (`AccountState::credential_manager`).
     Active,
     /// Its tokens are in its vault entry.
     Resting,
@@ -48,10 +49,14 @@ pub struct AccountState {
     pub place: Where,
     pub token: Option<TokenInfo>,
     /// Why its sign-in ended (`store::sign_in_ended`: `time_limit` after Claude Code's 30 days),
-    /// when the block Claude Code left is no usable sign-in, `unreadable` when what is there cannot be
-    /// read, or `credential_manager` when only Claude Code reaches it (`credman.rs`). The place is
-    /// then `SignedOut`, the active account's included: Claude Code is signed out.
+    /// when the block Claude Code left is no usable sign-in, or `unreadable` when what is there cannot
+    /// be read. The place is then `SignedOut`, the active account's included: Claude Code is signed
+    /// out.
     pub ended: Option<String>,
+    /// On Windows, for the active account: Claude Code moved its sign-in to the Credential Manager, where
+    /// nothing here reaches it (who turned that on: `credman.rs`). Claude Code goes on with it: the
+    /// place is `Active`, with no token.
+    pub credential_manager: Option<Credman>,
     /// Why its sign-in could not be read just now (a locked keychain, a disk error): what was known of
     /// the account still holds.
     #[serde(skip)]
@@ -86,10 +91,15 @@ fn look(paths: &Paths, list: &AccountList, only: Option<&str>) -> Result<Vec<Acc
     };
     let active = whose::owner(paths, list, mark.as_ref()).map(|a| a.name.clone());
     let now = chrono::Utc::now().timestamp_millis();
+    let empty = matches!(main, Some(Ok(None)));
     let mut out = vec![];
     let asked = |a: &&Account| only.is_none_or(|n| n == a.name);
     for a in list.accounts.iter().filter(asked) {
-        let in_place = Some(&a.name) == active.as_ref() && !matches!(main, Some(Ok(None)));
+        let current = Some(&a.name) == active.as_ref();
+        // Nothing in the file, and Claude Code signed in all the same.
+        let apart = current && empty;
+        let credential_manager = apart.then(|| credman::turned_on(&paths.main)).flatten();
+        let in_place = current && (!empty || credential_manager.is_some());
         let (oauth, place) = match main.take_if(|_| in_place) {
             Some(oauth) => (oauth, Where::Active),
             None => {
@@ -102,17 +112,9 @@ fn look(paths: &Paths, list: &AccountList, only: Option<&str>) -> Result<Vec<Acc
             }
         };
         let (oauth, ended, error) = match oauth {
-            // On Windows, one that is not in the file may be out of reach here, and Claude Code signed in.
-            Ok(None) => {
-                let entry = paths.account_slot(&a.name);
-                let current = Some(&a.name) == active.as_ref();
-                let place = if current { &paths.main } else { &entry };
-                let out_of_reach = credman::in_use(place).map(|_| credman::REASON.to_string());
-                (None, out_of_reach, None)
-            }
-            Ok(Some(o)) => {
-                let ended = sign_in_ended(&o, now);
-                (Some(o), ended, None)
+            Ok(o) => {
+                let ended = o.as_ref().and_then(|o| sign_in_ended(o, now));
+                (o, ended, None)
             }
             // It is there and holds nothing: only a new sign-in helps.
             Err(e) if unreadable(&e) => (None, Some("unreadable".into()), None),
@@ -120,6 +122,7 @@ fn look(paths: &Paths, list: &AccountList, only: Option<&str>) -> Result<Vec<Acc
         };
         let place = match (&oauth, &ended) {
             (Some(_), None) => place,
+            _ if credential_manager.is_some() => place,
             _ => Where::SignedOut,
         };
         out.push(AccountState {
@@ -128,6 +131,7 @@ fn look(paths: &Paths, list: &AccountList, only: Option<&str>) -> Result<Vec<Acc
             place,
             token: oauth.as_ref().map(TokenInfo::of),
             ended,
+            credential_manager,
             error,
         });
     }
@@ -368,6 +372,69 @@ mod tests {
             assert_eq!(*reads.borrow(), want);
         }
         assert!(state_of(&p, &list, "nobody").unwrap().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Windows' Credential Manager turned on: Claude Code reads its file until its next refresh, which takes
+    /// the sign-in out of reach and removes the file.
+    #[test]
+    fn a_sign_in_is_moved_until_claude_code_takes_it_out_of_reach() {
+        use crate::credman::{tests::turned_on_in, Credman};
+        let (p, list, root) = setup("credman");
+        let soon = chrono::Utc::now().timestamp_millis() + 30_000;
+        let sign_in = |t: &str, days: i64| {
+            json!({"accessToken": t, "refreshToken": t, "expiresAt": soon,
+                "refreshTokenExpiresAt": soon + days * 86_400_000})
+        };
+        p.main.set_oauth(Some(&sign_in("A1", 3))).unwrap();
+        let (a, b) = (p.account_slot("a"), p.account_slot("b"));
+        let refused = |r: Result<()>| {
+            let e = format!("{:#}", r.unwrap_err());
+            assert!(e.contains("Windows' Credential Manager (turned on"), "{e}");
+        };
+        let wait = std::time::Duration::from_millis(300);
+        let lock = p.main.dir.join(".oauth_refresh.lock");
+        turned_on_in(&p.main, || {
+            // No Claude Code is run there: it would be the one that takes it. (Were it not refused, none
+            // would start here either: the token is being renewed.)
+            std::fs::create_dir(&lock).unwrap();
+            refused(refresh(&p.main, false, 600_000));
+            refused(renew_refused(&p.main, false));
+            std::fs::remove_dir(&lock).unwrap();
+            // The file is still read: sign-ins go in and out as ever.
+            switch(&p, &list, "b").unwrap();
+            switch(&p, &list, "a").unwrap();
+            assert_eq!(custody(&p), ["A1", "a@x.io", "", "BR"]);
+            assert_eq!(states(&p, &list).unwrap()[0].credential_manager, None);
+
+            // Claude Code's refresh. A new sign-in of a waits to go in its place.
+            std::fs::remove_file(&p.main.creds).unwrap();
+            a.set_oauth(Some(&sign_in("A2", 30))).unwrap();
+            let all =
+                || [&p.main, &a, &b].map(|s| [&s.creds, &s.conf].map(|f| std::fs::read(f).ok()));
+            let before = all();
+            refused(switch(&p, &list, "b").map(|_| ()));
+            refused(place(&p, &list, "a", &a, wait).map(|_| ()));
+            // At once, even while Claude Code holds a lock.
+            std::fs::create_dir(&lock).unwrap();
+            refused(switch_within(&p, &list, "b", wait).map(|_| ()));
+            std::fs::remove_dir(&lock).unwrap();
+            assert_eq!(waiting(&p, &list), None);
+            heal(&p, &list).unwrap();
+            assert_eq!(all(), before);
+            // a is in use all the same: neither signed out nor ended.
+            let s = states(&p, &list).unwrap();
+            assert_eq!(s[0].place, Where::Active);
+            assert_eq!(s[0].credential_manager, Some(Credman::Anthropic));
+            assert!(s[0].ended.is_none() && s[0].token.is_none());
+            assert_eq!(s[1].place, Where::Resting);
+            assert_eq!(s[1].credential_manager, None);
+        });
+        // The same files on another system: a's new sign-in is all there is, and it goes in its place.
+        if !cfg!(windows) {
+            assert_eq!(states(&p, &list).unwrap()[0].place, Where::Resting);
+            assert_eq!(waiting(&p, &list).as_deref(), Some("a"));
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

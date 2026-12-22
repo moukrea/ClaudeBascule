@@ -4,7 +4,7 @@
 //! drives (`renew.rs`) has Claude Code hand its sign-in page's address over instead of opening it
 //! (`Handover`).
 
-use crate::config::Account;
+use crate::config::{Account, AccountList};
 use crate::paths::Paths;
 use crate::store::{private_dir, sign_in_ended, TokenInfo};
 use anyhow::{bail, Context, Result};
@@ -106,7 +106,8 @@ impl Login {
 
     fn spawn(paths: &Paths, account: &Account, handover: Option<&Handover>) -> Result<Self> {
         let slot = paths.account_slot(&account.name);
-        crate::credman::refuse(&slot)?;
+        let list = AccountList::load(&paths.accounts_file())?;
+        refuse_out_of_reach(paths, &list, account)?;
         private_dir(&paths.vault)?;
         private_dir(&slot.dir)?;
         let before = slot
@@ -177,6 +178,16 @@ impl Login {
     }
 }
 
+/// Refuse a sign-in nobody could use: made where Claude Code would put it out of reach (Windows'
+/// Credential Manager), or for the active account once Claude Code reads its own there.
+fn refuse_out_of_reach(paths: &Paths, list: &AccountList, account: &Account) -> Result<()> {
+    crate::credman::refuse_run(&paths.account_slot(&account.name))?;
+    match crate::vault::active_account(paths, list) {
+        Some(a) if a.name == account.name => crate::credman::refuse_write(&paths.main),
+        _ => Ok(()),
+    }
+}
+
 /// After `claude auth login` exits: the vault entry must hold a new, usable sign-in (a refresh
 /// token other than `before`, the one it held when the sign-in started) for the expected email.
 /// A sign-in with another account is undone (its tokens dropped) and reported.
@@ -199,7 +210,6 @@ pub fn verify(paths: &Paths, account: &Account, before: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AccountList;
     use crate::store::Slot;
     use serde_json::json;
 
@@ -215,6 +225,42 @@ mod tests {
         assert_eq!(one("https://a b"), None);
         assert_eq!(url_from_args(&[]), None);
         assert_eq!(url_from_args(&[url.into(), url.into()]), None);
+    }
+
+    /// Claude Code moved its sign-in to Windows' Credential Manager: it would not read the active account's
+    /// new one.
+    #[test]
+    fn a_sign_in_that_would_reach_nobody_is_refused_before_it_starts() {
+        let root = std::env::temp_dir().join(format!("bascule-login-no-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut p = Paths::from_env();
+        p.vault = root.join("state/accounts");
+        p.files_only = true;
+        p.main = Slot::config_dir(root.join("main")).files_only();
+        private_dir(&p.main.dir).unwrap();
+        p.main
+            .set_account(Some(&json!({"emailAddress": "a@x.io"})))
+            .unwrap();
+        let mut list = AccountList::default();
+        for e in ["a@x.io", "b@x.io"] {
+            list.add(e).unwrap();
+        }
+        let refused = |n: &str| refuse_out_of_reach(&p, &list, list.by_name(n).unwrap()).is_err();
+        assert!(!refused("a") && !refused("b"));
+        use crate::credman::tests::turned_on_in;
+        turned_on_in(&p.main, || {
+            // b's own folder is not concerned: its sign-in is kept for when a switch is possible again.
+            assert!(refused("a") && !refused("b"));
+            // Not moved yet: a's would go in the file, which is read.
+            let there = json!({"accessToken": "A1", "refreshToken": "AR"});
+            p.main.set_oauth(Some(&there)).unwrap();
+            assert!(!refused("a"));
+        });
+        // The folder it would be made in.
+        let b = p.account_slot("b");
+        private_dir(&b.dir).unwrap();
+        turned_on_in(&b, || assert!(refused("b")));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

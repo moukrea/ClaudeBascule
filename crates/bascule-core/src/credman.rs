@@ -1,10 +1,11 @@
 //! Windows' Credential Manager, the second place where Claude Code for Windows can keep a sign-in
-//! (docs/internals.md). Once it is turned on, Claude Code reads it before `.credentials.json` and removes
-//! that file: a switch written there reaches nobody, and the sign-in it moved is in no use. Claude
-//! Bascule does not write the Credential Manager: this tells when Claude Code uses it, and nothing is
-//! then moved.
+//! (docs/internals.md). Once it is turned on, Claude Code still reads `.credentials.json`, until its next
+//! token refresh: that one moves the sign-in there and removes the file, and a sign-in written to the
+//! file from then on reaches nobody. Claude Bascule does not write the Credential Manager. This tells
+//! where a sign-in can still be put, and where a run of Claude Code would take one out of reach.
 
 use crate::store::Slot;
+use anyhow::{bail, Result};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::Path;
@@ -22,37 +23,62 @@ pub enum Credman {
     Anthropic,
 }
 
-/// Why an account is shown signed out when its sign-in is only out of reach (`AccountState::ended`).
-pub const REASON: &str = "credential_manager";
+impl std::fmt::Display for Credman {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Credman::Person => write!(f, "{FORCED} is set"),
+            Credman::Anthropic => f.write_str("turned on by Anthropic"),
+        }
+    }
+}
 
-/// Whether Claude Code keeps the sign-in of `slot` in the Credential Manager, from its next start or
-/// already. None on the other systems.
-pub fn in_use(slot: &Slot) -> Option<Credman> {
-    if !cfg!(windows) {
+/// Whether it is turned on for the Claude Code of `slot`, from its next start or already. None on the
+/// other systems.
+pub fn turned_on(slot: &Slot) -> Option<Credman> {
+    if !on_windows() {
         return None;
     }
     let read =
         |file: &Path| -> Option<Value> { serde_json::from_slice(&std::fs::read(file).ok()?).ok() };
-    turned_on(
+    decided(
         std::env::var(FORCED).ok().as_deref(),
         read(&slot.dir.join("settings.json")).as_ref(),
         read(&slot.conf).as_ref(),
     )
 }
 
-/// Refuse to write a sign-in where Claude Code would not read it, or to run Claude Code where it would
-/// put one out of reach.
-pub fn refuse(slot: &Slot) -> anyhow::Result<()> {
-    let who = match in_use(slot) {
-        None => return Ok(()),
-        Some(Credman::Person) => format!("{FORCED} is set"),
-        Some(Credman::Anthropic) => "turned on by Anthropic".into(),
-    };
-    anyhow::bail!("Claude Code keeps its sign-in in Windows' Credential Manager ({who}), where Claude Bascule cannot change it")
+/// Whether Claude Code has moved the sign-in of `slot` there: it is turned on, and the file holds none.
+pub fn took(slot: &Slot) -> Option<Credman> {
+    let gone = on_windows() && matches!(slot.oauth(), Ok(None));
+    gone.then(|| turned_on(slot)).flatten()
+}
+
+fn on_windows() -> bool {
+    #[cfg(test)]
+    if tests::AS_ON_WINDOWS.get() {
+        return true;
+    }
+    cfg!(windows)
+}
+
+/// Refuse to write a sign-in where Claude Code would not read it.
+pub fn refuse_write(slot: &Slot) -> Result<()> {
+    match took(slot) {
+        None => Ok(()),
+        Some(who) => bail!("Claude Code keeps its sign-in in Windows' Credential Manager ({who}), where Claude Bascule cannot change it"),
+    }
+}
+
+/// Refuse to run Claude Code where it would take a sign-in out of reach.
+pub fn refuse_run(slot: &Slot) -> Result<()> {
+    match turned_on(slot) {
+        None => Ok(()),
+        Some(who) => bail!("Claude Code would put this sign-in in Windows' Credential Manager ({who}), where Claude Bascule cannot read it"),
+    }
 }
 
 /// As Claude Code decides it at its start (2.1.337 and 2.1.352 for Windows).
-fn turned_on(env: Option<&str>, settings: Option<&Value>, conf: Option<&Value>) -> Option<Credman> {
+fn decided(env: Option<&str>, settings: Option<&Value>, conf: Option<&Value>) -> Option<Credman> {
     let set = |v: Option<&str>| v == Some("1");
     let in_settings = settings.and_then(|s| s.pointer(&format!("/env/{FORCED}")));
     if set(env) || set(in_settings.and_then(Value::as_str)) {
@@ -66,14 +92,34 @@ fn turned_on(env: Option<&str>, settings: Option<&Value>, conf: Option<&Value>) 
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use serde_json::json;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Set by a test that looks at what holds on Windows, so that every system checks it.
+        pub static AS_ON_WINDOWS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Run `f` as on Windows, in a folder where a session learned that the servers turned it on.
+    pub fn turned_on_in<T>(slot: &Slot, f: impl FnOnce() -> T) -> T {
+        let mut conf: Value = std::fs::read(&slot.conf)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| json!({}));
+        conf["cachedGrowthBookFeatures"] = json!({FLAG: true});
+        std::fs::write(&slot.conf, conf.to_string()).unwrap();
+        AS_ON_WINDOWS.set(true);
+        let r = f();
+        AS_ON_WINDOWS.set(false);
+        r
+    }
 
     #[test]
     fn claude_code_says_when_it_uses_it() {
-        let on = |env, settings: Value, conf: Value| turned_on(env, Some(&settings), Some(&conf));
-        assert_eq!(turned_on(None, None, None), None);
+        let on = |env, settings: Value, conf: Value| decided(env, Some(&settings), Some(&conf));
+        assert_eq!(decided(None, None, None), None);
         assert_eq!(on(None, json!({}), json!({})), None);
         // By hand, in either place; only « 1 » counts.
         assert_eq!(on(Some("1"), json!({}), json!({})), Some(Credman::Person));
@@ -96,19 +142,27 @@ mod tests {
         }
     }
 
-    /// The whole way on Windows: what a session of Claude Code left in its folder.
-    #[cfg(windows)]
+    /// The whole way: what a session of Claude Code left in its folder. It counts on Windows only.
     #[test]
-    fn a_folder_whose_sign_in_is_out_of_reach_is_refused() {
+    fn a_sign_in_can_be_put_in_the_file_until_claude_code_moved_it() {
         let d = std::env::temp_dir().join(format!("bascule-credman-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let slot = Slot::config_dir(&d);
-        assert!(refuse(&slot).is_ok());
-        let kept = json!({"cachedGrowthBookFeatures": {"tengu_windows_credman": true}});
-        std::fs::write(&slot.conf, kept.to_string()).unwrap();
-        let why = refuse(&slot).unwrap_err().to_string();
-        assert!(why.contains("turned on by Anthropic"), "{why}");
+        let slot = Slot::config_dir(&d).files_only();
+        let sign_in = json!({"accessToken": "a", "refreshToken": "r"});
+        slot.set_oauth(Some(&sign_in)).unwrap();
+        assert!(refuse_run(&slot).is_ok() && refuse_write(&slot).is_ok());
+        turned_on_in(&slot, || {
+            // Read from the file still; the next refresh of a Claude Code started there moves it.
+            assert!(refuse_write(&slot).is_ok());
+            let why = refuse_run(&slot).unwrap_err().to_string();
+            assert!(why.contains("(turned on by Anthropic)"), "{why}");
+            std::fs::remove_file(&slot.creds).unwrap();
+            assert_eq!(took(&slot), Some(Credman::Anthropic));
+            let why = refuse_write(&slot).unwrap_err().to_string();
+            assert!(why.contains("(turned on by Anthropic)"), "{why}");
+        });
+        assert_eq!(took(&slot).is_some(), cfg!(windows));
         std::fs::remove_dir_all(d).unwrap();
     }
 }

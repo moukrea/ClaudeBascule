@@ -507,7 +507,10 @@ function renderAccounts(root) {
     // Where each Claude is (Claude Code, claude.ai, Claude in Chrome) shows as icons, top right.
     // A Claude Code sign-in lasts 30 days: one that ended (a.ended, Claude Code's reason) is
     // signed out; one that ends within a few days (a.renew_by) is renewed from the card.
-    const badges = a.place === "signed_out" ? [el("span", { class: "badge" + (a.ended ? " warn" : ""), text: tr(a.ended ? "signin_ended" : "signed_out") })] : [];
+    // On Windows, Claude Code may keep it where Claude Bascule does not reach it (a.credential_manager: who
+    // turned that on): in use, and nothing to do with it here.
+    const badges = a.credential_manager ? [el("span", { class: "badge warn", text: tr("credman_short") })]
+      : a.place === "signed_out" ? [el("span", { class: "badge" + (a.ended ? " warn" : ""), text: tr(a.ended ? "signin_ended" : "signed_out") })] : [];
     if (plan(a)) badges.push(el("span", { text: plan(a) }));
     if (a.exhausted && a.exhausted.until_ms > Date.now()) badges.push(el("span", { class: "badge warn", text: tr("until", { t: fmtWhen(a.exhausted.until_ms) }) }));
     if (!rot.includes(a.name)) badges.push(el("span", { text: tr("out_rot") }));
@@ -523,7 +526,7 @@ function renderAccounts(root) {
         { icon: "download", label: tr("export_account"), onClick: () => exportAccounts([a.name]) },
         webCan(a) ? { icon: "globe", label: tr("web_switch"), onClick: () => act(() => call("web.switch", { to: a.name }), tr("web_switch_sent")) } : null,
         cicCan(a) ? { icon: "puzzle", label: tr("cic_switch"), onClick: () => startCic(a) } : null,
-        { icon: "key", label: a.place === "signed_out" && !a.ended ? tr("sign_in") : tr("sign_in_again"), onClick: () => startLogin(a) },
+        a.credential_manager ? null : { icon: "key", label: a.place === "signed_out" && !a.ended ? tr("sign_in") : tr("sign_in_again"), onClick: () => startLogin(a) },
         "sep",
         { icon: "rotate", label: inRot ? tr("from_rot") : tr("to_rot"), onClick: () => {
           let next = inRot ? rotationOf(S.settings).filter((n) => n !== a.name) : [...rotationOf(S.settings), a.name];
@@ -538,9 +541,10 @@ function renderAccounts(root) {
       avatar(a),
       el("div", { class: "c-id" }, el("div", { class: "c-name ellipsis", text: a.label, "data-tip": a.label, "data-tip-sub": tipSub || null, ondblclick: () => openRename(a) }), el("div", { class: "c-state" }, badges)),
       el("div", { class: "c-top" }, whereIcons(a), more));
+    const unread = tr(a.credential_manager ? "unknown" : "not_read");
     const body = el("div", { class: "c-body" },
-      meter(tr("w_five_hour"), find("five_hour"), thresholdFor("five_hour"), is20x ? tr("na") : a.usage ? tr("not_running") : tr("not_read")),
-      meter(tr("w_seven_day"), find("seven_day"), thresholdFor("seven_day"), a.usage ? tr("not_running") : tr("not_read")),
+      meter(tr("w_five_hour"), find("five_hour"), thresholdFor("five_hour"), is20x ? tr("na") : a.usage ? tr("not_running") : unread),
+      meter(tr("w_seven_day"), find("seven_day"), thresholdFor("seven_day"), a.usage ? tr("not_running") : unread),
       wins.filter((w) => w.name === "seven_day_opus" || w.name === "seven_day_sonnet").map((w) => meter(tr("w_" + w.name), w, thresholdFor(w.name))),
       wins.filter((w) => w.name.startsWith("model:")).map((w) => meter(w.name.slice(6), w, thresholdFor(w.name))));
     const rs = a.usage && a.usage.resets;
@@ -548,6 +552,7 @@ function renderAccounts(root) {
     const resetsBtn = rs ? el("button", { class: "resets" + (left ? " has" : ""), type: "button", onclick: () => openResets(a) }, icon("gift"), left ? trn("resets", left) : tr("resets_none")) : el("span", {});
     const action = active ? el("span", { class: "muted", text: trn("active", sessions) })
       : a.place === "resting" ? el("button", { class: "btn ink", type: "button", onclick: () => confirmSwitch(a) }, icon("swap"), tr("switch_here"))
+      : a.credential_manager ? null
       : el("button", { class: "btn ink", type: "button", onclick: () => (a.ended ? renewNow(a) : startLogin(a)) }, icon("key"), tr(a.ended ? "sign_in_again" : "sign_in"));
     const err = a.usage_error && a.place !== "signed_out" ? el("div", { class: "err", text: usageError(a.usage_error, a.usage && a.usage.fetched_at), "data-tip": a.usage_error }) : null;
     // Claude Bascule renews a sign-in by itself (a.renew): running, or what it waits for.
@@ -555,7 +560,8 @@ function renderAccounts(root) {
     const renewLine = renewing ? el("span", { class: "renew-state" }, el("span", { class: "spinner" }), tr("renew_running"))
       : rn && rn.hold && rn.hold !== "busy" ? el("span", { class: "renew-state", text: rn.hold === "later" ? tr("renew_hold_later", { t: fmtTime(rn.next_ms) }) : tr("renew_hold_" + rn.hold), "data-tip": rn.error || null })
       : null;
-    const notice = a.ended ? el("div", { class: "notice" }, el("span", { text: tr(a.ended === "time_limit" ? "ended_time_limit" : "ended_other") }), renewLine)
+    const notice = a.credential_manager ? el("div", { class: "notice" }, el("span", { text: tr("credman_note") + (a.credential_manager === "person" ? " " + tr("credman_chosen") : "") }))
+      : a.ended ? el("div", { class: "notice" }, el("span", { text: tr(a.ended === "time_limit" ? "ended_time_limit" : "ended_other") }), renewLine)
       : a.renew_by && a.place !== "signed_out" ? el("div", { class: "notice" }, el("span", { text: tr("renew_before", { d: fmtDeadline(a.renew_by) }) }), renewLine,
         renewing ? null : el("button", { class: "btn", type: "button", onclick: () => renewNow(a) }, icon("key"), tr("sign_in_again")))
       : null;
@@ -1119,7 +1125,7 @@ function renderSessions(root) {
 let filter = "all";
 const KIND = { switch: "sw", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.withdrawn": "warn", "resume.needs_you": "lim", all_exhausted: "lim",
   "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "cic.switched": "sw", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn",
-  "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim" };
+  "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim", credential_manager: "warn" };
 const group = (k) => (k.startsWith("switch") ? "switch" : k.includes("limit") || k === "all_exhausted" || k.startsWith("anticipate.") ? "limit" : k.startsWith("resume") ? "resume" : "system");
 // The pages an event names (artifacts published again), as links opened in the browser.
 function evLinks(e) {
@@ -1158,6 +1164,7 @@ function evText(e) {
     case "web.session_expired": return tr("ev_web_session_expired", { a: lab(d.account) });
     case "cic.sign_in": return tr("ev_cic_sign_in", { a: lab(d.account) });
     case "cic.prepared": return d.error ? null : tr("ev_cic_prepared");
+    case "credential_manager": return tr(d.in_use ? "ev_credman" : "ev_credman_off");
     case "usage.rate_limited": return tr("ev_rate_limited", { a: lab(d.account), m: Math.max(1, Math.round((d.retry_after_s || 600) / 60)) });
     case "update.installing": return tr("ev_update_installing", { v: d.to });
     case "update.installed": return tr("ev_update_installed", { v: d.to });

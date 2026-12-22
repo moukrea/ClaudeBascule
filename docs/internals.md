@@ -66,7 +66,9 @@ dropped), and a credentials save under way put the old account back over the new
 ask the person for their password. An item another program writes (through the system's framework)
 becomes that program's: `security`, so Claude Code, can then no longer read it without the person (tried
 on macOS 26). So Claude Bascule goes through `security` both ways, with a deadline, and not at all while
-the keychain is locked, which macOS says without a question.
+the keychain that holds the item is locked, which macOS says without a question. The default keychain
+only counts to make a new item: it may be another one, or be locked and empty on a Mac used over SSH,
+where Claude Code keeps its sign-in in the file.
 
 A sign-in goes to `security` on its standard input (`security -i`), as Claude Code gives it: a command
 line shows to every user of the computer, and stays in the logs of some companies' tools. `security -i`
@@ -77,6 +79,10 @@ kept with the logins of several MCP servers) goes on the command line, by Claude
 refresh (unless the servers' flag `tengu_sorted_hippo` has it keep the rest sealed in a second item) and
 by Claude Bascule at each switch: nothing else writes it so that Claude Code can read it.
 
+Reading an item runs a program each time (about 50 ms), and the service asks who is active every second.
+macOS tells any program when an item was written, in a tenth of a millisecond: Claude Code's item is read
+again once that changed. A quota read looks at that account's item only, not at the others'.
+
 **Windows' Credential Manager** (`credman.rs`). Claude Code for Windows has a second place for its
 sign-in. Tried with 2.1.352 on Windows Server 2025, with made-up accounts and a stand-in for
 Anthropic's servers:
@@ -85,20 +91,30 @@ Anthropic's servers:
   keeps in `.claude.json` (`cachedGrowthBookFeatures`; `cachedFeatureFlags` in older versions), and
   which counts from the next start of Claude Code; or by the person, with
   `CLAUDE_CODE_FORCE_WINDOWS_CREDMAN=1` in the environment or in the `env` of its settings.
-- Claude Code then reads the Credential Manager first, the file only when nothing is there. Its next
-  token refresh writes the Credential Manager and removes `.credentials.json`.
+- Claude Code then reads the Credential Manager first, the file only when nothing is there. As long as
+  nothing is, another account written to `.credentials.json` is taken, by a new run and by a session that
+  stays (within half a minute).
+- Its next token refresh writes the Credential Manager and removes `.credentials.json`: a session's, and
+  that of the command Claude Bascule runs to renew a token (`claude mcp get`) alike.
 - From then on another account written to `.credentials.json` changes nothing: sessions go on with the
   first one.
 - The item is `Claude Code-credentials/claude-code-user` (`Claude Code-credentials-<8 hex>/…` with
   `CLAUDE_CONFIG_DIR`), a generic one; a long sign-in is cut in parts (`…#0`, `…#1`, counted in `…#m`:
   2.1.337's code).
-- `claude mcp list` learns no flag: an account's vault entry, where nothing else runs, keeps its file.
+- Neither `claude mcp get` nor `claude mcp list` learns the flag: an account's vault entry, where nothing
+  else runs, keeps its file.
 
 No sign of it in use for ordinary accounts: the public reports that name the flag say it is off (August
 and September 2026), and one person who turned it on by hand lost a sign-in to it (October 2026). So
-Claude Bascule does not write there: while it is turned on, it moves nothing, does not run Claude Code
-in that folder, says so once, and shows the account as out of reach (`credential_manager` in the
-journal and in `AccountState::ended`).
+Claude Bascule does not write there. Once it is turned on:
+
+- While the sign-in is still in the file, Claude Code reads it there and switches go on. Claude Bascule only
+  runs no Claude Code in that folder: its refresh would be the one that moves the sign-in.
+- Once Claude Code moved it (the file is gone), nothing is switched any more, no new sign-in of that
+  account is started (Claude Code would not read it), and the person is told once (`credential_manager` in
+  the journal). The account stays the active one, and Claude Code goes on with it: it is neither signed
+  out nor ended (`AccountState::credential_manager`, `credential_manager` in the state), and nobody is
+  asked to sign it in.
 
 ## The vault
 

@@ -249,7 +249,8 @@ function card(a) {
   if (plan(a)) sub.push(el("span", { text: plan(a) }));
   if (active && S.sessions) sub.push(el("span", { text: trn("active", S.sessions) }));
   // A Claude Code sign-in lasts 30 days: ended (a.ended), or to renew by a.renew_by. The app signs in.
-  if (a.place === "signed_out") sub.push(el("span", { class: "warn", text: tr(a.ended ? "signin_ended" : "signed_out") }));
+  if (a.credential_manager) sub.push(el("span", { class: "warn", text: tr("credman_short"), "data-tip": tr("credman_note") }));
+  else if (a.place === "signed_out") sub.push(el("span", { class: "warn", text: tr(a.ended ? "signin_ended" : "signed_out") }));
   else if (a.renew_by) sub.push(el("span", { class: "warn", text: tr("renew_short", { d: fmtWhen(a.renew_by) }) }));
   if (a.exhausted_until && a.exhausted_until > Date.now()) sub.push(el("span", { class: "warn", text: tr("until", { t: fmtWhen(a.exhausted_until) }) }));
   if (a.in_rotation === false) sub.push(el("span", { text: tr("out_rot") }));
@@ -259,7 +260,7 @@ function card(a) {
   else if (a.place === "resting") {
     action = el("button", { class: "btn go", type: "button", disabled: busy.has(sw) || null, onclick: () => { confirming = confirming === a.name ? null : a.name; paint(); } },
       busy.has(sw) ? el("span", { class: "spinner" }) : icon("swap"), tr("switch_here"));
-  } else {
+  } else if (!a.credential_manager) {
     action = el("button", { class: "btn", type: "button", "data-tip": tr("popup_in_app"), onclick: openApp }, icon("key"), tr(a.ended ? "sign_in_again" : "sign_in"));
   }
   const web = S.web_account === a.name ? el("span", { class: "where", "data-tip": tr("where_web_on") }, icon("claude", CLAUDE, "brand")) : null;
@@ -268,9 +269,10 @@ function card(a) {
       el("div", { class: "c-name" }, el("span", { class: "ellipsis", text: a.label || a.name, "data-tip": a.label || a.name }), web),
       sub.length ? el("div", { class: "c-sub" }, sub) : null),
     action);
+  const unread = tr(a.credential_manager ? "unknown" : "not_read");
   const meters = el("div", { class: "meters" },
-    meter(tr("w_five_hour"), find("five_hour"), is20x ? tr("na") : read ? tr("not_running") : tr("not_read")),
-    meter(tr("w_seven_day"), find("seven_day"), read ? tr("not_running") : tr("not_read")),
+    meter(tr("w_five_hour"), find("five_hour"), is20x ? tr("na") : read ? tr("not_running") : unread),
+    meter(tr("w_seven_day"), find("seven_day"), read ? tr("not_running") : unread),
     wins.filter((w) => w.name === "seven_day_opus" || w.name === "seven_day_sonnet" || w.name.startsWith("model:")).map((w) => meter(winName(w.name), w)));
   const err = a.error ? el("div", { class: "err", text: usageError(a) }) : null;
   const ask = confirming === a.name && a.place === "resting" ? el("div", { class: "confirm" },

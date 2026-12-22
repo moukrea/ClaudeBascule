@@ -34,6 +34,10 @@
   only the user grants the Accessibility permission.
 - **Only `security` writes Claude Code's keychain items** (`keychain.rs`), their text on its standard
   input: written by any other program, Claude Code can no longer read them.
+- **Windows' Credential Manager** (`credman.rs`): once Claude Code keeps its sign-in there, none is written
+  to its file (`refuse_write`, asked by `Desk::carry`), and no Claude Code is run where it would move one
+  there (`refuse_run`, asked by `renew` and `Login::start`). That account is in use and out of reach: never
+  show it as signed out.
 - **On Windows, Claude Code is started by `platform::claude`, never through `cmd`**: an argument would
   run as a command, and giving up on it would leave Claude Code running behind.
 - **Run the Linux end-to-end test only through `tools/cic-e2e-linux.sh`**: it gives the test a

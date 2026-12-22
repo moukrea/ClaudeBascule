@@ -222,7 +222,7 @@ pub struct Daemon {
     /// The last time claude.ai, found signed out, was put on the active account's saved session.
     web_tried: Option<(String, i64)>,
     /// Windows: Claude Code keeps its sign-in in the Credential Manager, as last looked at: nothing
-    /// is switched meanwhile (`credman.rs`).
+    /// is switched any more (`credman.rs`).
     credman: Option<crate::credman::Credman>,
 }
 
@@ -384,7 +384,7 @@ impl Daemon {
                         let name = st.name.clone();
                         match self.accounts.get_mut(&name) {
                             Some(v) => {
-                                if st.place == Where::SignedOut {
+                                if st.place == Where::SignedOut || st.credential_manager.is_some() {
                                     v.usage = None;
                                 }
                                 v.state = st;

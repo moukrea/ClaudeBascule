@@ -163,6 +163,7 @@ pub fn view(state: &Value) -> Value {
                 "place": a["place"],
                 // Its Claude Code sign-in ended (why), or must be renewed by then (ms).
                 "ended": a["ended"],
+                "credential_manager": a["credential_manager"],
                 "renew_by": a["renew_by"],
                 "tier": a["tier"],
                 "subscription": a["subscription"],

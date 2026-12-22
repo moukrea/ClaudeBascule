@@ -38,6 +38,8 @@ impl Daemon {
         let mut renewed = false;
         let (usage, usage_error) = match st.place {
             Where::SignedOut => (None, Some("signed out".to_string())),
+            // Out of reach: its numbers cannot be read, which is no failure to try again.
+            _ if st.credential_manager.is_some() => (None, None),
             ref place => {
                 let is_main = *place == Where::Active;
                 let slot = if is_main {
@@ -102,10 +104,11 @@ impl Daemon {
         if let Some(t) = state.token.as_ref().and_then(|t| t.tier.clone()) {
             self.tiers.insert(name.to_string(), t);
         }
-        // Keep the last good numbers when a read fails, unless the account has no usable sign-in
-        // (none, or one that ended): nothing could switch to it and its numbers will not move.
+        // Keep the last good numbers when a read fails, unless the account has no usable sign-in here
+        // (none, one that ended, one out of reach): its numbers will not move.
         let usage = match state.place {
             Where::SignedOut => None,
+            _ if state.credential_manager.is_some() => None,
             _ => usage.or_else(|| self.accounts.get(name).and_then(|v| v.usage.clone())),
         };
         self.accounts.insert(
@@ -276,7 +279,7 @@ impl Daemon {
 
     /// After each read of the active account: global walls, anticipation.
     pub(super) fn after_active_read(&mut self, active: &str) {
-        self.look_at_credman(crate::credman::in_use(&self.paths.main));
+        self.look_at_credman(crate::credman::took(&self.paths.main));
         // Its sign-in ended in Claude Code's place (Claude Code's 30 days): Claude Code is signed
         // out, so the automatic switch moves it to another account.
         let ended = self
@@ -382,8 +385,8 @@ impl Daemon {
         }
     }
 
-    /// Claude Code for Windows may start keeping its sign-in where Claude Bascule cannot change it: said
-    /// once, and nothing is switched until it is over.
+    /// Claude Code for Windows may move its sign-in where Claude Bascule cannot change it: said once, and
+    /// nothing is switched until it is over.
     pub(super) fn look_at_credman(&mut self, how: Option<Credman>) {
         if self.credman == how {
             return;

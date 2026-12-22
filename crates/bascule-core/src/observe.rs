@@ -88,6 +88,7 @@ pub fn read_accounts(
     for st in vault::states(paths, list)? {
         let (usage, usage_error) = match st.place {
             Where::SignedOut => (None, Some("signed out".to_string())),
+            _ if st.credential_manager.is_some() => (None, None),
             ref place => {
                 let (slot, is_main) = if *place == Where::Active {
                     (paths.main.clone(), true)
