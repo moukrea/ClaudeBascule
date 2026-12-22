@@ -6,7 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 dest=extension/chrome/shared
-files=(i18n.js avatars.js LICENSE-lucide logo.svg squircle.svg
+files=(i18n.js avatars.js dom.js LICENSE-lucide logo.svg squircle.svg
   fonts/ibm-plex-sans-latin-400-normal.woff2 fonts/ibm-plex-sans-latin-500-normal.woff2
   fonts/ibm-plex-sans-latin-600-normal.woff2 fonts/OFL-IBM-Plex.txt)
 if [ "${1:-}" = "--check" ]; then

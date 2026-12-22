@@ -118,7 +118,8 @@ SESSION_TITLES = [("Refactor the billing module and its invoice exports to the n
 def fake_state(lang, n, variant=""):
     """The service's `state` answer, made up. variant: "" (all in rotation), "hidden" (one account out of
     rotation, shown), "banner" (every account out, waiting for one), "cic" (a Claude in Chrome move),
-    "offline" (the browser not reachable and the Claude Code mod to update: the top bar's longest labels),
+    "offline" (a browser that never had the Connector and the Claude Code mod to update: the top bar's
+    longest labels), "closed" (the browser had the Connector and is closed), "no_claude" (no Claude Code),
     "mod_absent" (Claude Code without the mod), "a11y_<state>" (the unattended Claude in Chrome move's
     readiness: ready, restart, permission), "renew" (the active account's sign-in ends in a day and is
     being renewed), "ended" (the active account's sign-in ended: Claude Code is signed out; its renewal
@@ -166,10 +167,12 @@ def fake_state(lang, n, variant=""):
     events += [{"at": NOW - (2 - i * 0.3) * HOUR, "kind": "usage.rate_limited", "data": {"account": a0, "retry_after_s": 3600}} for i in range(3)]
     web = {"connected": True, "browser": "Mozilla/5.0 (X11; Linux x86_64) Chrome/141.0 Safari/537.36", "version": "1.0.0",
            "cic_account": a1, "cic_flow": None, "cdp": "connected", "a11y": "off", "account": a0, "unknown_email": None, "last_error": None,
-           "pending": False, "sessions": [a["name"] for a in accts if a["place"] != "signed_out"],
+           "known": True, "seen_ms": NOW, "browser_name": "Google Chrome", "pending": False, "sessions": [a["name"] for a in accts if a["place"] != "signed_out"],
            "extension_dir": "/home/user/.local/share/claude-bascule/extension/chrome-unpacked-connector"}
     if variant == "offline":
-        web.update(connected=False, cdp="off", account=None, cic_account=None)
+        web.update(connected=False, cdp="off", account=None, cic_account=None, sessions=[], version=None, known=False)
+    if variant == "closed":
+        web.update(connected=False, cdp="off", known=True, seen_ms=NOW - 3 * DAY)
     if variant.startswith("a11y_"):
         web["a11y"] = variant[len("a11y_"):]
         # A move Claude in Chrome still owes, and what it waits for (the longest line: a retry).
@@ -185,6 +188,8 @@ def fake_state(lang, n, variant=""):
         mod.update(installed="0.9.0", current=False)
     if variant == "mod_absent":
         mod.update(installed=None, enabled=False, current=False)
+    if variant == "no_claude":
+        mod.update(claude=None, supported=False, installed=None, enabled=False, current=False)
     notes = ("# 1.1.0\n## New\n- The window stays tidy with five accounts or more, at every size.\n- Claude in Chrome moves on macOS and Windows too.\n"
              "## Fixes\n- A long account name no longer pushes the switch button out of its card.\n- Quotas read again after waking from sleep.")
     return {"accounts": accts, "active": a0, "at": NOW, "default_message": "Continue.", "events": events,
@@ -199,16 +204,18 @@ def fake_state(lang, n, variant=""):
 BROWSERS = [{"id": "chrome", "name": "Google Chrome", "page": "chrome://extensions",
              "extension_dir": "/home/user/.local/share/claude-bascule/extension/chrome-unpacked-connector"},
             {"id": "chromium-flatpak", "name": "Chromium (Flatpak)", "page": "chrome://extensions",
-             "extension_dir": "/home/user/.var/app/org.chromium.Chromium/data/claude-bascule/extension/chrome-unpacked-connector"}]
+             "extension_dir": "/home/user/.var/app/org.chromium.Chromium/data/claude-bascule/extension/chrome-unpacked-connector"},
+            {"id": "chromium", "name": "Chromium", "page": "chrome://extensions", "extension_dir": None, "works": False}]
 
 # Stands in for Tauri: `state` answers window.__STATE__, a few calls answer made-up results.
 SHIM = """
 localStorage.setItem('bascule.accent', 'coral'); localStorage.setItem('bascule.page', 'accounts');
 localStorage.setItem('bascule.wcorder', 'classic'); localStorage.setItem('bascule.wcside', 'right');
-window.__STATE__ = %s; window.__BROWSERS__ = %s; window.__CALLS__ = {};
+window.__STATE__ = %s; window.__BROWSERS__ = %s; window.__CALLS__ = {}; window.__FAIL__ = {};
 const __noop = () => Promise.resolve();
 window.__TAURI__ = {
   core: { invoke: (cmd, args) => {
+    if (cmd === 'call' && window.__FAIL__[args.method]) return Promise.reject(window.__FAIL__[args.method]);
     if (cmd === 'call') return Promise.resolve(args.method === 'state' ? JSON.parse(JSON.stringify(window.__STATE__)) : (window.__CALLS__[args.method] ?? null));
     if (cmd === 'browsers') return Promise.resolve(window.__BROWSERS__);
     return Promise.resolve(null);
@@ -218,12 +225,21 @@ window.__TAURI__ = {
 };
 """
 
+# A sign-in under way, for the last account.
+LOGIN = ("const last = S.accounts[S.accounts.length - 1]; __STATE__.login = { account: last.name, status: 'running', url: 'https://claude.ai/oauth/authorize?made-up' }; "
+         "startLogin(last); await new Promise((r) => setTimeout(r, 60)); %s")
 # Each view: JavaScript run in the page (it sees app.js's globals) once the state is loaded.
 VIEWS = {
     "accounts": "page = 'accounts'; showDisabled = false; render(true);",
     "accounts-hidden": "page = 'accounts'; showDisabled = true; render(true);",
     "accounts-banner": "page = 'accounts'; showDisabled = false; render(true);",
     "accounts-offline": "page = 'accounts'; showDisabled = false; render(true);",
+    "accounts-closed": "page = 'accounts'; showDisabled = false; render(true);",
+    "accounts-no-claude": "page = 'accounts'; showDisabled = false; render(true);",
+    # The service: on its way back, being started, not starting (with its reason).
+    "service-back": "away = { since: Date.now(), phase: 'back', tried: 0, why: null }; showBanner();",
+    "service-down": ("away = { since: Date.now(), phase: 'down', tried: Date.now(), "
+                     "why: 'parse /home/user/.config/bascule/config.toml: TOML parse error at line 3, column 1' }; showBanner();"),
     "accounts-renew": "page = 'accounts'; showDisabled = false; render(true);",
     "accounts-ended": "page = 'accounts'; showDisabled = false; render(true);",
     "menu": "page = 'accounts'; render(true); const b = document.querySelectorAll('.card .more'); b[b.length - 1].click();",
@@ -231,7 +247,7 @@ VIEWS = {
     "journal": "page = 'journal'; render(true);",
     **{f"settings:{t}": f"openSettings('{t}');" for t in SETTINGS_TABS},
     "settings:claude_code-absent": "openSettings('claude_code');",
-    **{f"settings:browser-{ax}": "openSettings('browser');" for ax in ("ready", "restart", "permission")},
+    **{f"settings:browser-{ax}": "openSettings('browser');" for ax in ("ready", "restart", "permission", "closed", "offline")},
     "mod-offer": "openModOffer();",
     "switch": "confirmSwitch(S.accounts.find((a) => a.place === 'resting') || S.accounts[0]);",
     "cic": "",
@@ -240,8 +256,12 @@ VIEWS = {
     "icon": "openIconPicker(S.accounts[S.accounts.length - 1]);",
     "add": "openAddAccount();",
     "remove": "confirmRemove(S.accounts[S.accounts.length - 1]);",
-    "login": ("startLogin(S.accounts[S.accounts.length - 1]); S.login = { account: S.accounts[S.accounts.length - 1].name, status: 'running', "
-              "url: 'https://claude.ai/oauth/authorize?made-up', message: '' }; renderLogin();"),
+    "login": LOGIN % "",
+    "login-more": LOGIN % "login.more = true; paintLogin(login);",
+    "login-failed": "__FAIL__['login.start'] = 'run claude auth login: No such file or directory (os error 2)'; startLogin(S.accounts[S.accounts.length - 1]);",
+    # What an action says: that it runs, and why it failed (two at once).
+    "toasts": ("toast(tr('doing_switch', { a: S.accounts[0].label }), 'run'); complain('the browser is not connected'); "
+               "complain('no claude.ai session saved for x: sign it in in the browser once', S.accounts[S.accounts.length - 1].name);"),
     "guide": "await openBrowserGuide();",
     "update": "showUpdate();",
     "update-auto": "S.update = { ...S.update, installing: S.update.latest }; updateNotices(S);",
@@ -250,6 +270,7 @@ VIEWS = {
                "cli: ['restored_elsewhere', 'here', 'expired', 'none'][i % 4], web: ['restored', 'other_machine', 'here', 'none'][i % 4] })) });"),
 }
 VARIANT = {"accounts-hidden": "hidden", "accounts-banner": "banner", "accounts-offline": "offline", "cic": "cic",
+           "accounts-closed": "closed", "accounts-no-claude": "no_claude", "settings:browser-closed": "closed", "settings:browser-offline": "offline",
            "accounts-renew": "renew", "accounts-ended": "ended",
            "settings:claude_code-absent": "mod_absent", "mod-offer": "mod_absent",
            **{f"settings:browser-{ax}": f"a11y_{ax}" for ax in ("ready", "restart", "permission")}}
@@ -260,6 +281,7 @@ PER_COUNT = ["accounts", "accounts-hidden", "accounts-renew", "accounts-ended", 
 # Expects st (the state), th (the theme) and code (the view's JavaScript).
 PREPARE = """
     closePop(); while (modals.length) modals[modals.length - 1].close();
+    document.getElementById('toasts').replaceChildren(); __FAIL__ = {}; updating = null; away = null;
     cicShown = 0; cicSignShown = 0;
     modOffered = true; // the offer to install the mod is its own view ("mod-offer")
     window.__CALLS__ = { 'mod.status': st.claude_mod.status, 'accounts.export': { accounts: st.accounts.length, with_web: st.accounts.length - 1,
