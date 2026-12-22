@@ -208,8 +208,9 @@ def a_copy(w):
     copy.rests()
     two_is_back(w)
     s.goes_on("two", 50)
-    if copy.shows(RESUME) or on_the_list(w)[-1][1] != "ready":
-        raise Failed(f"the copy is not left to the person: {on_the_list(w)}")
+    w.wait("the copy is on the list, left to the person", lambda: "ready" in [state for _, state in on_the_list(w)], 20)
+    if copy.shows(RESUME):
+        raise Failed("the copy got the message")
 
 
 @scenario("A stopped session moved to the background (the agents view) goes on there, under its own title")

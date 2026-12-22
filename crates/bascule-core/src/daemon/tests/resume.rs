@@ -236,6 +236,26 @@ fn an_outage_keeps_the_stop_until_claude_answers() {
     assert_eq!(events_of(&d, "resume.resumed")[0]["data"]["by"], "message");
 }
 
+/// The turn worked for a while, then the API failed it: that is no usage limit's doing any more.
+#[test]
+fn an_answer_before_the_api_failed_is_one_all_the_same() {
+    let (mut d, _t) = daemon("answer-first", true);
+    let at = now_ms() - 10_000;
+    writes(&d, "c-s1", &[refusal(at)]);
+    stands(&d, "s1", json!({"stop": week(at)}));
+    turn(&mut d);
+    let t = later();
+    writes(
+        &d,
+        "c-s1",
+        &[prompt("plugin", t), answer(t), api_error(t, "server_error")],
+    );
+    stands(&d, "s1", json!({"turn_at_ms": t, "turn_end": "error"}));
+    turn(&mut d);
+    assert_eq!(state(&mut d, "s1"), EntryState::Resumed);
+    assert!(events_of(&d, "resume.retry").is_empty());
+}
+
 #[test]
 fn an_error_no_try_can_cure_is_told_at_once() {
     let (mut d, _t) = daemon("too-long", true);
@@ -247,7 +267,7 @@ fn an_error_no_try_can_cure_is_told_at_once() {
     let rows = [prompt("plugin", t), api_error(t + 100, "invalid_request")];
     writes(&d, "c-s1", &rows);
     stands(&d, "s1", json!({"turn_at_ms": t, "turn_end": "error"}));
-    look_again(&mut d);
+    turn(&mut d);
     turn(&mut d);
     assert_eq!(state(&mut d, "s1"), EntryState::Failed);
     let said = told(&d).pop().unwrap();
@@ -840,6 +860,21 @@ fn a_copy_waits_for_the_person_and_the_original_goes_on() {
     turn(&mut d);
     assert_eq!((requests(&d, "s1"), requests(&d, "s2")), (1, 0));
     assert_eq!(state(&mut d, "s2"), EntryState::Ready);
+    // Claude Code writes no transcript for it before its first turn.
+    let (mut d, _t, _) = waits("fork-unwritten");
+    opens(&d, "s2", "c-copy", json!({}));
+    turn(&mut d);
+    assert_eq!(shown(&d), ["s1"]);
+    let stop = json!({"at_ms": now_ms() - 10_000, "how": "start", "menu": true});
+    opens(&d, "s2", "c-copy", json!({"stop": stop}));
+    turn(&mut d);
+    back(&mut d);
+    turn(&mut d);
+    turn(&mut d);
+    assert_eq!((requests(&d, "s1"), requests(&d, "s2")), (1, 0));
+    assert_eq!(state(&mut d, "s2"), EntryState::Ready);
+    let note = tr(&d.lang(), "shown_copy");
+    assert_eq!(listed(&mut d, "s2").note.as_ref(), Some(&note));
     // The original closed: the only one left goes on by itself.
     let (mut d, _t, at) = waits("fork-alone");
     closes(&d, "s1");

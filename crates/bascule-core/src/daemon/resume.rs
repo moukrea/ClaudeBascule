@@ -17,8 +17,8 @@ const SLEPT_MS: i64 = 30_000;
 /// How long a session has to come back to a service that restarted, before another one that shows
 /// its conversation answers in its place.
 const RETURN_MS: i64 = 15_000;
-/// How long a session's transcript is looked for once it said that its conversation had stopped.
-const WRITTEN_MS: i64 = 60_000;
+/// How long the transcript of a conversation that opens stopped is looked for.
+const WRITTEN_MS: i64 = 10_000;
 /// How often the transcript is read while an answer is waited for; and while the conversation waits,
 /// for a mod up to 0.18.1, which does not say that it went on.
 const LOOK_MS: i64 = 2_000;
@@ -152,13 +152,23 @@ impl Daemon {
             self.resume.insert(c, e);
             return goes;
         }
-        let Some(end) = self.end_of(&c) else {
-            // Claude Code writes a copy's transcript a moment after its session started.
-            if now - s.last_turn.ended_at_ms.unwrap_or(0) < WRITTEN_MS {
-                self.handled_limits.remove(&s.session);
-            }
+        let said = s.last_turn.ended_at_ms.unwrap_or(0);
+        let end = self.end_of(&c);
+        // A copy has no transcript before its first turn (`--fork-session`), and one that is moved
+        // here is named by the one it left: at once, or a moment later.
+        let unwritten = end.is_none() && s.last_turn.before;
+        if unwritten && now - said < WRITTEN_MS {
+            self.handled_limits.remove(&s.session);
             return false;
-        };
+        }
+        let end = end.unwrap_or_else(|| End {
+            stop: unwritten.then(|| Stop {
+                at_ms: said,
+                message: s.last_turn.message.clone().unwrap_or_default(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
         let Some(stop) = end.stop.filter(|_| !end.touched) else {
             return false;
         };
@@ -166,7 +176,7 @@ impl Daemon {
         if let Some(e) = self.resume.get(&c).filter(|e| e.is(&stop)) {
             return !e.dismissed() && e.shown.is_none();
         }
-        let copy = self.has_a_copy(&c, &stop);
+        let copy = unwritten || self.has_a_copy(&c, &stop);
         let shown = resume::why_only_shown(stop.at_ms, end.cancelled, copy, now);
         let data = json!({"limit_kind": stop.limit_kind, "at_ms": stop.at_ms, "before": true, "shown": shown});
         let opened = s.last_turn.before;
@@ -176,7 +186,7 @@ impl Daemon {
             title: s.title.clone(),
             cwd: s.cwd.clone(),
             blocked_at_ms: stop.at_ms,
-            stop_id: Some(stop.id),
+            stop_id: Some(stop.id).filter(|id| !id.is_empty()),
             limit_kind: stop.limit_kind,
             resets_at_ms: stop.resets_at_ms,
             message: Some(stop.message),
@@ -516,7 +526,8 @@ impl Daemon {
                 _ => false,
             };
         let every = match e.state {
-            _ if due => 0,
+            // Claude may have answered before the API failed.
+            _ if due || l.error.is_some() => 0,
             _ if l.went_on || e.state == EntryState::Sent => LOOK_MS,
             _ if older => OLDER_LOOK_MS,
             _ => i64::MAX,
