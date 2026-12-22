@@ -93,8 +93,7 @@ def weekly_limit(w):
     each_in_its_place(w, w.two)
 
 
-@scenario("No account left, then one comes back: the session goes on by itself",
-          known=("goes on by itself", "rules-06, the account waited for is not the first one that comes back"))
+@scenario("No account left, then one comes back: the session goes on by itself")
 def no_account_left(w):
     s = w.ready()
     w.two.limit("five_hour", 30)
@@ -106,17 +105,38 @@ def no_account_left(w):
     s.goes_on("two", 70)
 
 
-@scenario("No account left, one comes back while the service is down: the session goes on by itself once it starts again")
-def restart_while_waiting(w):
+def waits(w, window="seven_day", resets_in=3 * DAY):
+    """A session at work that a limit stops, with no account left."""
     s = w.ready()
     w.two.limit("five_hour", 4 * HOUR)
     w.three.limit("seven_day", 4 * DAY)
-    w.restart_service()
-    w.one.limit("seven_day", 3 * DAY)
+    w.restart_service()  # it reads every account's quotas again: only the first is left
+    w.one.limit(window, resets_in)
     s.refused("Do the next step.", "one")
     s.rests()
+    return s
+
+
+def two_is_back(w):
     w.two.comes_back()
     w.restart_service()
+
+
+def nothing_goes(w, seconds=25):
+    """The account has room again, and nobody is sent anything."""
+    time.sleep(seconds)
+    if w.api.prompts(RESUME):
+        raise Failed("Claude Bascule's message went out")
+
+
+def on_the_list(w):
+    return [(e["title"], e["state"]) for e in w.state()["resume"]]
+
+
+@scenario("No account left, one comes back while the service is down: the session goes on by itself once it starts again")
+def restart_while_waiting(w):
+    s = waits(w)
+    two_is_back(w)
     s.goes_on("two", 50)
 
 
@@ -148,19 +168,172 @@ def typing(w):
 
 @scenario("A stopped session is closed, then opened again with --resume: it goes on there, with no menu in the way")
 def opened_again(w):
-    s = w.ready()
-    for a in (w.two, w.three):
-        a.limit("seven_day", 4 * DAY)
-    w.restart_service()
-    w.one.limit("seven_day", 3 * DAY)
-    s.refused("Do the next step.", "one")
-    s.rests()
+    s = waits(w)
     s.close()
     s = w.open(resume=s)
     s.rests()
-    w.two.comes_back()
-    w.restart_service()
+    two_is_back(w)
     s.goes_on("two", 50)
+
+
+@scenario("A stopped conversation is opened with /resume in a session already open: the same")
+def opened_inside(w):
+    s = waits(w)
+    s.close()
+    other = w.open()
+    other.type("/resume " + s.id)
+    w.wait("it shows the stopped conversation", lambda: other.shows("Do the next step."), 20)
+    other.rests()
+    two_is_back(w)
+    other.goes_on("two", 50)
+
+
+@scenario("The same conversation in two terminals: the first one gets the message, and only that one")
+def two_terminals(w):
+    s = waits(w)
+    second = w.open(resume=s)
+    second.rests()
+    two_is_back(w)
+    s.goes_on("two", 50)
+    if second.shows(RESUME):
+        raise Failed("the second terminal got the message")
+
+
+@scenario("A copy of a stopped conversation (--fork-session) waits for the person, and the original goes on")
+def a_copy(w):
+    s = waits(w)
+    copy = w.open(resume=s, fork=True)
+    w.wait("Claude Code opens its menu there, as without Claude Bascule", copy.open_dialog, 30)
+    copy.escape()
+    copy.rests()
+    two_is_back(w)
+    s.goes_on("two", 50)
+    if copy.shows(RESUME) or on_the_list(w)[-1][1] != "ready":
+        raise Failed(f"the copy is not left to the person: {on_the_list(w)}")
+
+
+@scenario("A stopped session moved to the background (the agents view) goes on there, under its own title")
+def to_the_background(w):
+    s = waits(w)
+    other = w.open()
+    other.type("Another task.")  # stopped by the same limit, with the same words
+    w.wait("both are on the list", lambda: len(on_the_list(w)) == 2, 20)
+    s.key("Left")
+    w.wait("the other process says it", lambda: [e for e in w.state()["resume"] if not e["session"].startswith((s.id, other.id))], 40)
+    titles = sorted(t for t, _ in on_the_list(w))
+    if titles != ["Another task.", "Start the task."]:
+        raise Failed(f"the list names {titles}")
+    two_is_back(w)
+    w.wait("both go on", lambda: len(w.api.prompts(RESUME, "two", ok=True)) == 2, 60)
+    time.sleep(5)
+    if len(w.api.prompts(RESUME)) != 2:
+        raise Failed("a message went out twice")
+
+
+# ---- the person's hand -----------------------------------------------------------------------------------
+
+
+@scenario("A session dismissed in the window stays dismissed: the service restarts, the mod loads again, it is opened again")
+def dismissed(w):
+    s = waits(w)
+    w.call("resume.dismiss", {"sessions": [s.info()["session"]]})
+    w.say("lab", "the person dismisses it")
+    two_is_back(w)
+    s.type("/reload-plugins")
+    nothing_goes(w)
+    s.close()
+    w.open(resume=s)
+    nothing_goes(w)
+
+
+@scenario("Escape on Claude Bascule's message: opened again later, the conversation is left alone")
+def interrupted(w):
+    s = w.ready()
+    w.api.slow = 20
+    w.one.limit("seven_day", 3 * DAY)
+    s.refused("Do the next step.", "one")
+    w.wait("the message goes", lambda: w.api.prompts(RESUME), 40)
+    time.sleep(1)
+    s.escape()
+    w.wait("the turn is interrupted", lambda: s.shows("Interrupted"), 15)
+    w.api.slow = 0
+    s.close()
+    s = w.open(resume=s)
+    time.sleep(25)
+    if len(w.api.prompts(RESUME)) != 1:
+        raise Failed("the message went out again")
+
+
+@scenario("Escape on « set to continue automatically »: shown as ready, and sent nothing when the account is back")
+def cancelled(w):
+    s = waits(w, "five_hour", 2 * HOUR)
+    w.wait("Claude Code says it continues by itself", lambda: s.shows("set to continue automatically"), 15)
+    s.escape()
+    w.wait("it does not any more", lambda: s.shows("Automatic continue cancelled"), 15)
+    two_is_back(w)
+    nothing_goes(w)
+    if [state for _, state in on_the_list(w)] != ["ready"]:
+        raise Failed(f"the list says {on_the_list(w)}")
+
+
+# ---- refusals that are not the account's -----------------------------------------------------------------
+
+
+def nobody_else_is_out(w, *out):
+    marked = sorted(a["name"] for a in w.state()["accounts"] if a["exhausted"])
+    if marked != sorted(out):
+        raise Failed(f"marked as out: {marked}")
+
+
+@scenario("Anthropic refuses for a moment, with no limit reached: no account is out, and the session goes on")
+def throttled(w):
+    s = w.ready()
+    w.api.trouble = "throttled"
+    s.type("Do the next step.")
+    w.wait("it is refused", lambda: w.api.prompts("Do the next step.", ok=False), 30)
+    time.sleep(10)
+    nobody_else_is_out(w)
+    w.api.trouble = None
+    s.goes_on("one", 40)
+    nobody_else_is_out(w)
+
+
+@scenario("Twelve agents and their session meet the limit together: only that account is out")
+def agents(w):
+    write(f"{HOME}/.claude/settings.json", {"permissions": {"allow": ["Agent"], "defaultMode": "default"}})
+    s = w.ready()
+    w.api.agents, w.api.slow = 12, 2
+    s.type("Start the agents.")
+    w.wait("the agents are at work", lambda: len(w.api.prompts("Agent work number")) >= 6, 30)
+    w.one.limit("seven_day", 3 * DAY)
+    w.wait("they are refused", lambda: len([c for c in w.api.calls if c["status"] == 429]) >= 2, 30)
+    time.sleep(25)
+    nobody_else_is_out(w, "one")
+
+
+@scenario("The session keeps its sign-in for 30 seconds after a switch, as on macOS: only the first account is out")
+def old_sign_in(w):
+    s = w.ready()
+    w.api.keeps = 30
+    s.ask("And this one.", "one")
+    w.one.limit("seven_day", 3 * DAY)
+    s.refused("Do the next step.", "one")
+    w.wait("it goes on", lambda: w.api.prompts(RESUME, "two", ok=True), 120)
+    nobody_else_is_out(w, "one")
+
+
+@scenario("The API is down for minutes right after the switch: the session is tried again until Claude answers")
+def outage(w):
+    s = w.ready()
+    w.one.limit("seven_day", 3 * DAY)
+    w.api.trouble = None
+    s.type("Do the next step.")
+    w.wait("it is refused", lambda: w.api.prompts("Do the next step.", "one", ok=False), 30)
+    w.api.trouble = "overloaded"
+    # Claude Code tries again by itself, for about three minutes.
+    w.wait("the turn fails for good", lambda: s.shows("API Error") and (s.info() or {}).get("status") == "idle", 400)
+    w.api.trouble = None
+    w.wait("Claude answers", lambda: w.api.prompts(RESUME, "two", ok=True), 120)
 
 
 # ---- switches ------------------------------------------------------------------------------------------
