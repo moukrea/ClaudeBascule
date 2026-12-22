@@ -77,7 +77,8 @@ class Session:
     def info(self):
         """The session as the service knows it from the mod (by the id of its conversation, whatever it puts after
         it); None while it is not connected."""
-        return next((s for s in self.world.state().get("sessions", []) if s["session"].startswith(self.id)), None)
+        return next((s for s in self.world.state().get("sessions", [])
+                     if s["session"].startswith(self.id) and s["session"] not in self.world.closed), None)
 
     def open_dialog(self):
         """The dialog that waits for the person, if one is open."""
@@ -101,6 +102,7 @@ class Session:
     def close(self):
         """The person closes the terminal."""
         self.world.say("lab", f"{self.name} is closed")
+        self.world.closed.add(self.info()["session"])  # the service keeps it a minute
         self.world.tmux("kill-window", "-t", f"lab:{self.name}")
         self.world.sessions.remove(self)
 
@@ -146,7 +148,7 @@ class World:
     trace of what happened."""
 
     def __init__(self, flags):
-        self.lines, self.sessions, self.service = [], [], None
+        self.lines, self.sessions, self.closed, self.service = [], [], set(), None
         # The second is the least used: the one Claude Bascule picks after the first.
         self.accounts = [api.Account("one", "1", 50), api.Account("two", "3", 10), api.Account("three", "5", 30)]
         self.one, self.two, self.three = self.accounts
