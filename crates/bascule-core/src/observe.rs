@@ -1,5 +1,5 @@
 //! Shared observation helpers: the event log and account quota reads. The observing loop itself
-//! is the daemon (`daemon.rs`); `bascule observe` runs it without acting.
+//! is the daemon (`daemon/`); `bascule observe` runs it without acting.
 
 use crate::config::AccountList;
 use crate::paths::Paths;

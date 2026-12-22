@@ -1,0 +1,169 @@
+//! The service's tests, by subject; here, the two throwaway accounts and the helpers they share.
+
+mod accounts;
+mod limits;
+mod renewal;
+mod resume;
+mod updates;
+
+use super::*;
+use crate::usage::{Usage, Window};
+use std::path::PathBuf;
+
+/// A scratch folder removed at the end of the test.
+struct Tmp(PathBuf);
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn oauth(rt: &str) -> Value {
+    json!({"accessToken": format!("A-{rt}"), "refreshToken": rt, "expiresAt": 4102444800000_i64,
+        "refreshTokenExpiresAt": 4102444800000_i64})
+}
+
+fn usage(ws: &[(&str, f64)]) -> Usage {
+    Usage {
+        fetched_at: now_ms(),
+        windows: ws
+            .iter()
+            .map(|(n, p)| Window {
+                name: n.to_string(),
+                percent: *p,
+                resets_at: None,
+                active: false,
+                severity: None,
+            })
+            .collect(),
+        resets: None,
+    }
+}
+
+/// Two accounts in throwaway folders: perso is active, pro rests in the vault with room.
+/// Nothing reaches the network, the browser, the desktop or the mini-app.
+fn daemon(tag: &str, auto_send: bool) -> (Daemon, Tmp) {
+    let root = std::env::temp_dir().join(format!("bascule-daemon-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let tmp = Tmp(root.clone());
+    let mut p = Paths::from_env();
+    p.home = root.join("home");
+    p.state = root.join("state");
+    p.vault = root.join("state/accounts");
+    p.config_dir = root.join("config");
+    p.files_only = true;
+    p.claude_config = Some(root.join("main"));
+    p.main = crate::store::Slot::config_dir(root.join("main")).files_only();
+    std::fs::create_dir_all(&p.state).unwrap();
+    // The mini-app counts as open: nothing starts it.
+    std::fs::write(p.state.join("app.pid"), std::process::id().to_string()).unwrap();
+    let mut list = AccountList::default();
+    list.add("perso@example.com").unwrap();
+    list.add("pro@example.com").unwrap();
+    list.save(&p.accounts_file()).unwrap();
+    p.main.set_oauth(Some(&oauth("RT-perso"))).unwrap();
+    p.main
+        .set_account(Some(&json!({"emailAddress": "perso@example.com"})))
+        .unwrap();
+    let pro = p.account_slot("pro");
+    pro.set_oauth(Some(&oauth("RT-pro"))).unwrap();
+    pro.set_account(Some(&json!({"emailAddress": "pro@example.com"})))
+        .unwrap();
+    let settings = Settings {
+        notify: false,
+        web_follow: false,
+        cic_follow: false,
+        read_resets: false,
+        auto_send,
+        collect_seconds: 0,
+        spontaneous_restart_seconds: 0,
+        ..Default::default()
+    };
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut d = Daemon::new(
+        p,
+        list,
+        settings,
+        false,
+        Arc::new(Mutex::new(json!({}))),
+        rx,
+    );
+    d.handle(Cmd::Restate);
+    for n in ["perso", "pro"] {
+        d.read_at.insert(n.into(), Instant::now());
+        d.backoff
+            .insert(n.into(), Instant::now() + Duration::from_secs(3600));
+    }
+    d.accounts.get_mut("pro").unwrap().usage =
+        Some(usage(&[("five_hour", 10.0), ("seven_day", 20.0)]));
+    d.accounts.get_mut("perso").unwrap().usage =
+        Some(usage(&[("five_hour", 100.0), ("seven_day", 40.0)]));
+    (d, tmp)
+}
+
+fn hello(d: &Daemon, id: &str, interactive: bool) {
+    let now = now_ms();
+    let mut hub = d.mods.lock().unwrap();
+    hub.report(
+        &json!({"kind": "hello", "session": id, "title": "Fix the login", "cwd": "/w",
+            "interactive": interactive, "status": "busy", "busy_at_ms": now - 60_000}),
+        now,
+    );
+}
+
+fn limit(d: &mut Daemon, id: &str, at: i64) -> Value {
+    let (tx, rx) = std::sync::mpsc::channel();
+    d.handle(Cmd::ModLimit {
+        session: id.into(),
+        claim: Some("five_hour".into()),
+        resets_at_ms: Some(at + 3_600_000),
+        at_ms: at,
+        reply: tx,
+    });
+    rx.recv().unwrap().unwrap()
+}
+
+fn state(d: &Daemon, id: &str) -> EntryState {
+    d.resume[id].state.clone()
+}
+
+/// What Claude Code (2.1.352) leaves once a sign-in's 30 days are over.
+fn ended() -> Value {
+    json!({"expiresAt": 0, "loginEnded": "time_limit", "refreshTokenExpiresAt": 1_700_000_000_000_i64,
+        "subscriptionType": "max", "rateLimitTier": "default_claude_max_20x", "scopes": ["user:inference"],
+        "accountUuid": "u", "organizationUuid": "o"})
+}
+
+fn published(d: &Daemon, name: &str) -> Value {
+    d.publish();
+    let v = d.shared.lock().unwrap().clone();
+    v["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == name)
+        .unwrap()
+        .clone()
+}
+
+fn events_of<'a>(d: &'a Daemon, kind: &str) -> Vec<&'a Value> {
+    d.events.iter().filter(|e| e["kind"] == kind).collect()
+}
+
+fn entry(session: &str, state: EntryState, updated_ms: i64) -> Entry {
+    Entry {
+        session: session.into(),
+        title: format!("title of {session}"),
+        cwd: None,
+        blocked_at_ms: 0,
+        limit_kind: None,
+        state,
+        text: None,
+        ready_at_ms: 0,
+        updated_ms,
+        note: None,
+        sends: 0,
+        request: None,
+        account: None,
+    }
+}
