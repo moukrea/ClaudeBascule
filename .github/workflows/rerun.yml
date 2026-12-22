@@ -1,0 +1,34 @@
+name: Start again
+
+# A job no runner took within 15 minutes is cancelled by GitHub, which never starts it again by
+# itself: a release, or the checks of a pull request, then waited for someone to press "Re-run".
+on:
+  workflow_run:
+    workflows: [CI, Release]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  again:
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 6
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start it again when its jobs only lacked a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          FROM: ${{ github.event.workflow_run.head_repository.full_name }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" > jobs.json
+          tools/lacked-a-runner.py jobs.json || exit 0
+          sleep 600
+          # Superseded meanwhile: the last commit of the branch has a run of its own.
+          [ "$(gh api "repos/$FROM/commits/$BRANCH" -q .sha)" = "$SHA" ] || { echo "a newer commit has its own run"; exit 0; }
+          gh run rerun "$RUN" --failed --repo "$GITHUB_REPOSITORY"
