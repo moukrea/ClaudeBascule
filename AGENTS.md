@@ -53,8 +53,11 @@
 - Session detection and resume go through the Claude Code mod (`mod/`, `claude_mod.rs`,
   `resume.rs`): it says with each report where the session stands, a limit that stopped it
   included, and submits the resume message with the mods API (`$.prompt.submit`): one message per
-  stop, never over a turn of the main loop, an open dialog or a prompt being typed. Only an answer
-  of Claude's ends a stop: never `busy`, nor a turn that merely started. The only Claude Code menu
+  stop and per conversation, never over a turn of the main loop, an open dialog or a prompt being
+  typed. A stop ends with an answer of Claude's (never `busy`, a turn that merely started, or time) or
+  by the person's hand, for good: a prompt of theirs, Escape, « Dismiss ». The transcript says which
+  (`transcript.rs`), and is read before anything is sent; in doubt, the session is only shown. The
+  only Claude Code menu
   it answers is the usage-limit menu Claude Code opens by itself right after a limit Claude Bascule
   takes on (a `command.run` hook answering `/rate-limit-options` in its place); a dialog that is
   open waits for the person, and the resume goes once it is closed. Never simulate keystrokes. The

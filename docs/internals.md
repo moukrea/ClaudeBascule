@@ -195,7 +195,8 @@ nothing else in the file changes. A dialog that was already open stays for the p
 
 Claude Bascule sees the Claude Code sessions through its own mod for Claude Code (`mod/`, a
 [mod](https://code.claude.com/docs/en/plugins/mods/overview) is a plugin whose hooks are a
-JavaScript module). Observed with Claude Code 2.1.337 and 2.1.352; the mod needs 2.1.304 or later.
+JavaScript module). Observed with Claude Code 2.1.337 and 2.1.352; the mod needs 2.1.333 or later
+(2.1.332 has no `session.state` event, and refuses the whole module).
 
 **Install.** The mod's files are embedded in the binary. The service writes them as a local
 marketplace in `<state>/claude-mod` (`.claude-plugin/marketplace.json` and the plugin `bascule/`,
@@ -208,22 +209,24 @@ a switch writes the previous account's name back into `.claude.json`.
 
 The service does it by itself (`claude_mod::look_after`): it looks at `claude plugin list --json`
 at its start, when the file behind `claude` changes (looked at every minute) and once a day, and
-installs the mod when Claude Code can run it (`claude_mod::care`). It says so in one notification.
-Off with the setting `offer_claude_mod` (« Install the mod by itself »), which removing the mod
-turns off, in the app or in Claude Code (its files are there and the list does not have it). A
-refusal (an organization's policy) is said once, and tried again when Claude Code's or the app's
-version changes (`<state>/mod-refused.json`). An entry of the list with `errors` runs in no new
-session, although it reads `enabled` and has its version (seen with its folder deleted: the files
-are then written again). `claude plugin validate` says whether Claude Code would load the module:
-one event name it does not know, and it loads none of it, which otherwise only a session's debug
-log says.
+installs the mod when Claude Code can run it. It says so in one notification. Off with the setting
+`offer_claude_mod` (« Install the mod by itself »), which « Remove » turns off as it is pressed. That
+is the only removal there is: a list without the mod may have been lost, or the Claude Code folder
+made anew, and the mod is installed again. (« Remove » in a version up to 0.18.1 is read once from
+the journal.) A refusal (an organization's policy) is said once, and tried again when Claude Code's
+or the app's version changes (`<state>/mod-refused.json`). An entry of the list with `errors` runs in
+no new session, although it reads `enabled` and has its version (seen with its folder deleted: the
+files are then written again). `claude plugin validate` says whether Claude Code would load the
+module: one event name it does not know, and it loads none of it, which otherwise only a session's
+debug log says.
 
 **Updates.** Claude Code loads a local marketplace's plugin in place, from the folder. When the app
 updates, the service rewrites the files at its start and runs `claude plugin update`. An open
 session goes on with the mod it loaded until `/reload-plugins`: the service asks its mod to run it
-(`{"type": "reload"}`, `$.command.run`), once the session has been idle for a minute with nothing to
-resume, and only when Claude Code would load the files. A session opened with a mod up to 0.18.1
-ignores that request: the app shows « older mod » on it until it is started again.
+(`{"type": "reload"}`, `$.command.run`) when the mod's code changed (`claude_mod::code`, in
+`where.js` and in every report: most releases do not touch it), once the session has been idle for a
+minute with nothing to resume, and only when Claude Code would load the files. A session opened with
+a mod up to 0.18.1 ignores that request: the app shows « older mod » on it until it is started again.
 
 **Transport.** The mod reaches the service through the `bascule` command, never over the network
 and without reading the endpoint's key: `$.process.spawn` keeps one `bascule mod link` child per
@@ -261,26 +264,57 @@ until it does. A report up to 0.18.1 says what its kind names only, and no turn.
   reads the active account and takes the windows at their wall.
 - `StopFailure` comes for a subagent too (`agent_id`): the report says `agent`, the account is
   handled, and the session is left alone, since its main loop works on.
-- A process that starts in a stopped conversation (`claude --resume`, or the agents view, which
-  moves it to a new process under a new id) knows it from `$.session.messages()`: the last answer
-  is « You've hit your … limit », followed by a « No response requested. » Claude Code adds. Its
-  stop says `how: "start"`.
+- A process that comes to show a stopped conversation (`claude --resume`, `/resume`, the agents view,
+  which moves it to a new process under a new id, a reload of the mod) knows it from
+  `$.session.messages()`: the last answer is « You've hit your … limit ». Its stop says
+  `how: "start"`, and the service reads the rest in the transcript.
 
 The answer to a limit comes at once, whatever the service's loop is at (`control::take_limit`: a
 quota read can hold it for minutes): what the loop did when it is quick, else what stands. It
 carries a message the mod shows as a toast, and `menu`, the text it answers Claude Code's
 usage-limit menu with (below), when Claude Bascule takes the session on. `menu` is null for a
-`claude -p` run and when automatic switching or `switch_on_limit` is off: the menu is then Claude
-Code's as usual. Every answer has the same as `standing`, for a limit that comes while the service
+`claude -p` run, for a session that is only shown, and when automatic switching or `switch_on_limit`
+is off: the menu is then Claude Code's as usual. A mod that hears nothing (the service restarts) asks
+again every second, for as long as the menu can wait. Every answer has the same as `standing`, for a limit that comes while the service
 restarts; when it stays away for two minutes the link says so (`{"type": "service", "up": false}`)
 and the mod drops that promise, with a toast in a stopped session.
 
-**Resume** (`resume.rs` decides, `daemon/resume.rs` applies). A stopped session is on the list until
-Claude answers in it, whoever asked. A turn that starts is not enough: a try on an account that is
-still out is refused within a second, which is the same stop (one `session.limit` line). `busy` even
-less: `/usage`, Claude Code's own `/rate-limit-options` and background agents make a session busy.
-A mod up to 0.18.1 tells no turn: a busy of three seconds, or one that asks the person something, is
-taken for one.
+**The account.** A session's word marks no account as out (`limits.rs`): a refusal can pass (« Server
+is temporarily limiting requests (not your usage limit) »), be told late, or be another account's.
+The account's own numbers decide: those read since the refusal, or less than a minute before when they
+show the full window already, else new ones. It is out on the windows they show, until they say. When
+they cannot be had, it is left for ten minutes. When it has room, the session is tried again on it,
+later each time. A limit met before the last switch, or within two minutes after it with the window
+and the reset of the account just left, is that account's: a session goes on for a moment with the
+sign-in it had (30 seconds with macOS's keychain, 2.1.337: the message waits as long there), and a
+dozen agents' reports go one at a time.
+
+**The transcript** (`transcript.rs`). Claude Code writes each row in
+`<claude dir>/projects/*/<conversation>.jsonl` as it happens, whatever mod the session runs. The end of
+it says what became of a stop (rows of 2.1.352; the marks are in 2.1.333 to 2.1.355 too):
+
+- the limit: an `assistant` row with `error: "rate_limit"` and, for a usage limit,
+  `apiErrorParams.rate_limit_info` (window, reset). Its `uuid` is the same in every copy of the
+  conversation;
+- a prompt: a `user` row, with `origin.kind`: `human`, `plugin` (Claude Bascule's), or
+  `auto-continuation` (Claude Code's own). Commands and shell lines are `rowSource: "local"`; Escape
+  leaves « [Request interrupted by user] »;
+- « Automatic continue cancelled · /rate-limit-options to wait again »: a `system` row, when the person
+  presses Escape on the countdown. Claude Code says the same, with other words after it, as it exits,
+  starts again, or moves the conversation to the background;
+- an API error: `isApiErrorMessage`, with its name in `error`;
+- `continued-in`, with `continuedInSessionId`: the agents view moved the conversation there. The new
+  transcript can come much later. A fork (`--fork-session`) leaves nothing in the original.
+
+**Resume** (`resume.rs` decides, `daemon/resume.rs` applies). There is one entry per conversation,
+whatever the number of sessions that show it: the one that told the stop answers for it, and once it
+is closed, the oldest of the others. Its stop ends with an answer of Claude's (a text, or a tool call
+that came back), and nothing less: not a turn that starts, nor one that lasts (Claude Code tries a
+failing request again for about three minutes), nor `busy` (`/usage`, Claude Code's own
+`/rate-limit-options`, background agents). It also ends by the person's hand, for good: a prompt of
+theirs, Escape on the turn that followed, « Dismiss » (kept in the list, unseen, for as long as Claude
+Code keeps a transcript). The transcript is read before anything is sent: the person may have gone on
+from another session.
 
 - With an account free, the message goes as soon as Claude Code moved to it; with none, the session
   waits for the account in use to have room, whether by a switch, its reset or a change by hand.
@@ -288,7 +322,10 @@ taken for one.
   itself (below): the message then waits 5 minutes for that turn.
 - With `auto_send` (on by default) it goes by itself, else when the user clicks Send. A settings
   file up to 0.18.1 has it off with nobody having chosen it: it is turned on once, with a
-  notification, unless `auto_send_chosen`.
+  notification once the mod is there, unless `auto_send_chosen`.
+- In doubt, nothing is sent: the session is shown as ready, with the reason. So it is when the person
+  cancelled Claude Code's own continue, for a copy whose original is open, for a conversation opened
+  again more than a day after its limit, and for a mod up to 0.18.1 whose transcript cannot be read.
 - The service queues `{"type": "resume", "id", "text", "at_ms", "conversation"}` for the session's
   link and gives it again every 5 seconds until the mod says something of it. The mod submits the
   text as the user's own (`$.prompt.submit({ text, asUser: true })`), one message per stop, whatever
@@ -300,21 +337,22 @@ taken for one.
   after three tries ten seconds apart); `gone` (« no session is bound in this process »: the
   conversation went on in another one, whose mod says its stop).
 - A try that came to nothing (no word of the mod for a minute, a refusal, no turn within
-  `confirm_seconds`, a turn that ended on an API error) is made again after 15 seconds, then 1, 5,
-  15, 30 and 60 minutes. Then the session is given up: the card, the journal and one notification
-  say why. A dialog that holds a session for 30 seconds is told too. A mod up to 0.18.1 that took
-  the message is never sent a second one.
+  `confirm_seconds`, a turn the API failed, a refusal although the account has room) is made again
+  after 15 seconds, then 1, 5, 15, 30 and 60 minutes. Tries made with no account left do not count.
+  Then the session is given up: the card, the journal and one notification say why; at once when no
+  try can help (`invalid_request`, `billing_error`). A dialog that holds a session for 30 seconds is
+  told too.
 - Dismissing a session sends its mod `{"type": "cancel", "id", "at_ms"}`: it drops the message it
   may hold, and that stop.
 
 The list is in `<state>/resume.json` and in the mods: a restart, an update, a crash or a sleep loses
-nothing. A service that starts takes the accounts of that list for out until the reset its sessions
-were told, so it waits for the first one back. A session whose mod is silent for two minutes is
-closed: it leaves the app's list and is kept for a day, in case its conversation is opened again.
-The journal has a line for each step (`session.limit`, `resume.asked`, `resume.sent`,
-`resume.resumed` with `by`, `resume.needs_you`, `resume.retry`, `resume.moved`, `resume.dropped`
-with `why`, `resume.failed`), with the session's id: its title is the first line of what the person
-typed, which only the app shows.
+nothing. A session whose mod is up to 0.18.1 told its stop once, to the service that was there: as it
+comes, its transcript is read, so an update finds the sessions the version before left stopped. A
+session silent for two minutes is closed and leaves the list; its transcript is all there is to know
+when it is opened again. The journal has a line for each step (`session.limit`, `resume.asked`,
+`resume.sent`, `resume.resumed` with `by`, `resume.needs_you`, `resume.retry`, `resume.moved`,
+`resume.dropped` with `why`, `resume.failed`), with the session's id: its title is the first line of
+what the person typed, which only the app shows.
 
 **The usage-limit menu** (Claude Code 2.1.352, observed with a throwaway `CLAUDE_CONFIG_DIR` and
 `HOME`, fake credentials and a local stand-in for the Messages API answering 429 with the

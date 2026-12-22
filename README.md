@@ -85,8 +85,8 @@ listed accounts, so a switch never stops a session: **Settings → Switching** t
 Claude Bascule works on its own: it reads every account's quotas from Anthropic (the account in
 use every 5 minutes) and switches before the threshold.
 
-It installs its mod for Claude Code by itself (Claude Code 2.1.304 or later), and tells you so
-once. In each Claude Code session, the mod:
+It installs its mod for Claude Code by itself (Claude Code 2.1.333 or later), and tells you so
+once. In each Claude Code session of a terminal, the mod:
 
 - tells Claude Bascule the moment a usage limit stops the session, so it switches at once instead
   of at the next quota read;
@@ -94,7 +94,9 @@ once. In each Claude Code session, the mod:
 - gets the session going again with your message: as soon as an account has room, be it at once or
   days later, across restarts and updates. **Settings → Resume** has it ask you first instead. The
   message never goes over a running turn, a question Claude Code is asking you, or a prompt you are
-  typing; it is tried again until Claude answers, and Claude Bascule tells you if it gives up;
+  typing; it is tried again until Claude answers, and Claude Bascule tells you if it gives up. A
+  session you went on with, interrupted or dismissed is left alone. One you open again more than a
+  day after its limit waits for your word;
 - keeps Claude Code's usage-limit menu ("What do you want to do?") from holding the session when
   Claude Bascule takes the limit on: the session shows what happens instead, and
   `/rate-limit-options` still opens the menu. A menu that is open waits for you: the session
