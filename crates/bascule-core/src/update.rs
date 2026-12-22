@@ -622,9 +622,12 @@ fn install_dir() -> Option<PathBuf> {
 
 /// This program runs from where the installer puts it: the service updates only that copy on its
 /// own (never a build run from a source tree, which the installer would not replace, nor a test's
-/// service, which would replace the real one).
+/// service, on folders of its own, which would replace the real one).
 pub fn installed_copy() -> bool {
-    if std::env::var_os("BASCULE_STATE").is_some_and(|v| !v.is_empty()) {
+    // The variable may name the usual folder: the mod's programs have it.
+    let named = std::env::var_os("BASCULE_STATE").filter(|v| !v.is_empty());
+    let usual = crate::paths::default_folders(&crate::paths::home_dir()).0;
+    if named.is_some_and(|v| Path::new(&v) != usual) {
         return false;
     }
     let (Some(dir), Ok(exe)) = (install_dir(), std::env::current_exe()) else {

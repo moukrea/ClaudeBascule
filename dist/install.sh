@@ -129,7 +129,9 @@ stop() {
   kill -9 $left 2>/dev/null || true
 }
 
-# One installer at a time: the service's, the window's, one run by hand.
+# One installer at a time: the service's, the window's, one run by hand. This folder is also what
+# says that an install is under way (update.rs, `installer_runs`), to those who would start a
+# service they find stopped: there from the first second to the last, however the install ends.
 lock() {
   waited=0
   until mkdir "$state/update-lock" 2>/dev/null; do
@@ -316,13 +318,14 @@ wait_for_claude() {
 }
 
 # A copy of the service that systemd did not start (an install from before it answered, one
-# started by hand) would keep the place. A test's (BASCULE_STATE) is left alone.
+# started by hand or by a session) would keep the place. A test's, on another state folder, is left
+# alone.
 strays() {
   main=$(service_pid)
   for at in $(running "$program" daemon); do
     if [ "$kind" = systemd ] && [ "$at" = "$main" ]; then continue; fi
-    if tr '\0' '\n' <"/proc/$at/environ" 2>/dev/null | grep -q '^BASCULE_STATE='; then continue; fi
-    echo "$at"
+    named=$(tr '\0' '\n' <"/proc/$at/environ" 2>/dev/null | sed -n 's/^BASCULE_STATE=//p')
+    if [ -z "$named" ] || [ "$named" = "$state" ]; then echo "$at"; fi
   done
 }
 
@@ -591,9 +594,10 @@ write_service() {
         systemctl --user disable --now "$at" >/dev/null 2>&1 || true
         rm -f "$conf/systemd/user/$at"
       done
-      # Started again whatever ended it, however often. KillMode, TimeoutStopSec: only the service
-      # is asked to end, and it has the time to wait for a `claude` it runs. NotifyAccess,
-      # WatchdogSignal: for the watchdog the service asks for itself (alive.rs).
+      # Started again whatever ended it, however often, unless another service has the place (exit
+      # code 4). KillMode, TimeoutStopSec: only the service is asked to end, and it has the time to
+      # wait for a `claude` it runs. NotifyAccess, WatchdogSignal: for the watchdog the service asks
+      # for itself.
       save "$conf/systemd/user/$UNIT" <<EOF || return 1
 [Unit]
 Description=Claude Bascule (switches Claude Code between your accounts)
@@ -604,6 +608,7 @@ StartLimitIntervalSec=0
 ExecStart="$(unit "$program")" daemon
 Restart=always
 RestartSec=5
+RestartPreventExitStatus=4
 NotifyAccess=main
 WatchdogSignal=SIGKILL
 KillMode=mixed
@@ -865,6 +870,9 @@ main() {
   # A version from before this script does not follow its trial: it has passed it.
   [ -n "$knows" ] || end_trial
 
+  if [ "$kind" = plain ]; then
+    say "No systemd session here: the service starts with the desktop, or with the first 'bascule' command, window or Claude Code session (once its mod is installed) that finds it stopped."
+  fi
   if [ "$kind" != launchd ]; then
     # The window needs WebKitGTK 4.1.
     if command -v ldconfig >/dev/null 2>&1 && ! ldconfig -p 2>/dev/null | grep -q 'libwebkit2gtk-4.1'; then

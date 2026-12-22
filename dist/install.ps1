@@ -407,7 +407,8 @@
     # ---- the install -----------------------------------------------------------------------------------
 
     # One installer at a time: the service's, the window's, one run by hand. The open file is the lock:
-    # it ends with this process.
+    # it ends with this process. The folder, with this process's number, also says that an install is
+    # under way (update.rs, `installer_runs`) to those who would start a service they find stopped.
     function Lock {
         $folder = Join-Path $state 'update-lock'
         New-Item -ItemType Directory -Force -Path $folder | Out-Null

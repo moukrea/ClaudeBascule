@@ -687,8 +687,11 @@ chance. Without a service that answers, the window does it itself.
 `install.sh` and `install.ps1` come with each release, and the versions already out update with
 them. In this order:
 
-1. One installer at a time (`<state>/update-lock`). Started by the service for a version listed in
-   `update-bad.txt`, it stops (services up to 0.18.1 do not read that list).
+1. One installer at a time: it holds the folder `<state>/update-lock`, with its process number in
+   `pid`, from its first second to its last, however it ends. That folder is what says that an
+   install is under way (`update::installer_runs`), to whatever would start a service it finds
+   stopped. Started by the service for a version listed in `update-bad.txt`, it stops there (services
+   up to 0.18.1 do not read that list).
 2. The archive is downloaded when it is not given (five tries, a line silent for a minute is given
    up), checked against `SHA256SUMS`, and unpacked beside what is installed, once the disk is seen to
    have the room. The new program must run (`--version`) and be the version asked: one built for a
