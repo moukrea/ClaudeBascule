@@ -26,8 +26,8 @@ vm.createContext(page);
 vm.runInContext(read("app/ui/i18n.js") + ";this.out = { I18N, ERRORS, USAGE_ERRORS };", page);
 const { I18N, ERRORS, USAGE_ERRORS } = page.out;
 const LANGS = Object.keys(I18N), EN = I18N.en;
-const app = read("app/ui/app.js"), popup = read("extension/chrome/popup.js");
-const scripts = app + "\n" + popup;
+const app = read("app/ui/app.js");
+const scripts = [app, ...fs.readdirSync(path.join(ROOT, "extension/chrome")).filter((f) => f.endsWith(".js")).map((f) => read(`extension/chrome/${f}`))].join("\n");
 
 // The service's sources, without their tests.
 const CORE = "crates/bascule-core/src";
