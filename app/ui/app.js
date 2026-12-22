@@ -1403,7 +1403,7 @@ function renderSessions(root) {
 
 // ---------- journal ----------
 let filter = "all";
-const KIND = { switch: "sw", "switch.failed": "lim", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.withdrawn": "warn", "resume.needs_you": "lim", all_exhausted: "lim",
+const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.withdrawn": "warn", "resume.needs_you": "lim", all_exhausted: "lim",
   "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "cic.switched": "sw", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn",
   "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim", "update.error": "lim", "update.waits": "warn", "renew.done": "ok", "renew.failed": "lim",
   "notify.failed": "warn", error: "lim" };
@@ -1420,7 +1420,7 @@ function evText(e) {
   const d = e.data || {};
   const s = d.title || sess(d.session);
   switch (e.kind) {
-    case "switch": return tr("ev_switch", { from: lab(d.from) || "?", to: lab(d.to), why: why(d.reason, d.manual) });
+    case "switch": return tr("ev_switch", { from: lab(d.from) || "?", to: lab(d.to), why: why(d.reason, d.manual) }) + (d.approvals_error ? ` · ${tr("ev_error_approve_moves")}` : "");
     case "limit.reported": return tr("ev_limit_reported", { src: d.source || "?", a: lab(d.account) }) + whichLimit(d.claim);
     case "session.limit": return tr("ev_limit", { s: s + whichLimit((d.lastTurn || {}).limit_kind) });
     case "resume.sent": return tr("ev_resume_sent", { s });
@@ -1435,6 +1435,7 @@ function evText(e) {
     case "login.adopted": return tr(d.ok === false ? "ev_adopt_failed" : "ev_adopted", { a: lab(d.account) });
     case "settings.reloaded": return tr("ev_settings");
     case "daemon.start": return tr("ev_start");
+    case "switch.waits": return tr("ev_switch_waits", { a: lab(d.to) });
     case "switch.failed": return tr("ev_switch_failed", { a: lab(d.to) });
     case "web.account": return tr("ev_web_account", { a: lab(d.account) });
     case "web.switched": return tr("ev_web_switched", { a: lab(d.account) });

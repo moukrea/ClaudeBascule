@@ -185,6 +185,7 @@ const INTERNAL = [
   // Claude Code's own words, quoted as they are (mod_failed), and the numbers of a quota read's refusal.
   /^claude (7|plugin list): |^usage: HTTP/,
   /unexpected sign-in address|the installer is not text|no release published yet|a page without file|supporting file outside/,
+  /^a new sign-in is made in a folder|^there is no new sign-in to move/,
   /no launcher found|browser launcher found|no way to move Claude in Chrome now/,
   // Quoted in the Log, after « A notification could not be shown ».
   /^the desktop did not show the notification|^no notifications on this system/,

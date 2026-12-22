@@ -2,6 +2,7 @@
 
 use super::strings::{hhmm, tr};
 use super::{Daemon, EntryState, SwitchInfo};
+use crate::claude_locks::{Busy, Guards};
 use crate::claude_mod::Session;
 use crate::engine::{self, Candidate, Exhausted};
 use crate::observe::{now_ms, AccountView};
@@ -10,23 +11,30 @@ use crate::vault::{self, Where};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
+/// A token that ends within this is renewed before the account's quotas are read.
+const REFRESH_MARGIN_MS: i64 = 10 * 60 * 1000;
+
 impl Daemon {
     // ---- accounts -------------------------------------------------------------------------
 
     pub(super) fn read_account(&mut self, name: &str) {
-        let states = match vault::states(&self.paths, &self.list) {
-            Ok(s) => s,
-            Err(e) => {
-                self.event(
-                    "error",
-                    json!({"where": "states", "error": format!("{e:#}")}),
-                );
-                return;
-            }
-        };
+        let states = vault::states(&self.paths, &self.list).unwrap_or_default();
         let Some(st) = states.into_iter().find(|s| s.name == name) else {
             return;
         };
+        if let Some(e) = &st.error {
+            // A locked keychain, a disk error: what was known of it holds, until the next read; but
+            // nothing goes to it meanwhile.
+            self.event(
+                "error",
+                json!({"where": "states", "account": name, "error": e}),
+            );
+            if let Some(v) = self.accounts.get_mut(name) {
+                v.state.error = Some(e.clone());
+            }
+            self.read_at.insert(name.to_string(), Instant::now());
+            return;
+        }
         let (usage, usage_error) = match st.place {
             Where::SignedOut => (None, Some("signed out".to_string())),
             ref place => {
@@ -36,12 +44,18 @@ impl Daemon {
                 } else {
                     self.paths.account_slot(name)
                 };
-                match vault::fresh_access(&slot, is_main, 10 * 60 * 1000).and_then(
-                    |tok| match tok {
-                        Some(tok) => usage::fetch(&tok, self.settings.read_resets),
-                        None => anyhow::bail!("no token"),
-                    },
-                ) {
+                // A token to renew first: Claude Code sends the refresh token, which serves no more
+                // from then on. Never where the answer may not come back.
+                let token = match vault::due(&slot, REFRESH_MARGIN_MS) {
+                    Ok(true) if !crate::net::answers() => {
+                        Err(anyhow::anyhow!("network: Anthropic does not answer"))
+                    }
+                    _ => vault::fresh_access(&slot, is_main, REFRESH_MARGIN_MS),
+                };
+                match token.and_then(|tok| match tok {
+                    Some(tok) => usage::fetch(&tok, self.settings.read_resets),
+                    None => anyhow::bail!("no token"),
+                }) {
                     Ok(u) => (Some(u), None),
                     Err(e) => (None, Some(format!("{e:#}"))),
                 }
@@ -169,7 +183,9 @@ impl Daemon {
                 let v = self.accounts.get(n);
                 Candidate {
                     name: n.clone(),
-                    available: v.map(|v| v.state.place == Where::Resting).unwrap_or(false),
+                    available: v.is_some_and(|v| {
+                        v.state.place == Where::Resting && v.state.error.is_none()
+                    }),
                     usage: v.and_then(|v| v.usage.clone()).map(|mut u| {
                         u.expire_resets(now_ms());
                         u
@@ -371,18 +387,40 @@ impl Daemon {
         ceiling: &dyn Fn(&str) -> f64,
         reason: &str,
     ) -> bool {
-        let cands = self.candidates(Duration::from_secs(120));
-        let pick = engine::pick_next(
-            &self.settings,
-            &cands,
-            Some(active),
-            &self.exhausted,
-            needed,
-            ceiling,
-            now_ms(),
-        );
+        let mut cands = self.candidates(Duration::from_secs(120));
+        let mut failed = false;
+        let pick = loop {
+            let pick = engine::pick_next(
+                &self.settings,
+                &cands,
+                Some(active),
+                &self.exhausted,
+                needed,
+                ceiling,
+                now_ms(),
+            );
+            let Some(to) = pick else { break None };
+            match self.do_switch(&to, reason, false) {
+                Ok(_) => break Some(true),
+                // It goes on by itself in a moment.
+                Err(e) if crate::claude_locks::busy(&e) => break Some(false),
+                // Nothing about that account: the approvals cannot be written.
+                Err(_) if self.moves_error.is_some() && reason.starts_with("anticipate") => {
+                    break Some(false)
+                }
+                // Not that one now (its sign-in cannot be read, say): the next best.
+                Err(_) => {
+                    failed = true;
+                    for c in cands.iter_mut().filter(|c| c.name == to) {
+                        c.available = false;
+                    }
+                }
+            }
+        };
         match pick {
-            Some(to) => self.do_switch(&to, reason, false).is_ok(),
+            Some(switched) => switched,
+            // One has room, and could not be taken (`switch_error`).
+            None if failed => false,
             None => {
                 if reason.starts_with("anticipate") {
                     return false;
@@ -439,9 +477,28 @@ impl Daemon {
         manual: bool,
     ) -> anyhow::Result<Value> {
         let from = self.active();
-        // Before the sign-in changes: no session is held by "belongs to another account".
-        self.approve_moves(true);
-        match vault::switch(&self.paths, &self.list, to) {
+        self.switch_error = None;
+        // Before the sign-in changes: no session is held by "belongs to another account". Where that
+        // cannot be written (a link), every open one would be: nothing is touched. At a limit, or once
+        // the sign-in ended, they are stopped already: a question in each is better than an account
+        // that answers nobody.
+        let stopped = !manual && !reason.starts_with("anticipate");
+        let mut asks = None;
+        let approved = self.approve_moves(true).or_else(|e| {
+            // Held just now; or empty, or cut short: the next session that saves anything writes it
+            // whole again.
+            let soon = crate::claude_locks::busy(&e) || crate::store::unreadable(&e);
+            if soon && !(stopped && self.switch_held_for() > Duration::from_secs(10)) {
+                return Err(Busy(Guards::Config).into());
+            }
+            if stopped {
+                asks = Some(format!("{e:#}"));
+                return Ok(());
+            }
+            Err(e.context("open sessions would stop on \"This session belongs to another account\": nothing was changed"))
+        });
+        let patience = self.switch_patience();
+        match approved.and_then(|()| vault::switch_within(&self.paths, &self.list, to, patience)) {
             Ok(report) => {
                 let now = now_ms();
                 if manual {
@@ -455,24 +512,33 @@ impl Daemon {
                     manual,
                 });
                 self.waiting_return = None;
+                // Those of an older switch are about an account Claude Code has left.
+                self.rechecks.clear();
                 self.rechecks
                     .push((Instant::now() + Duration::from_secs(3), to.to_string()));
                 self.rechecks
                     .push((Instant::now() + Duration::from_secs(10), to.to_string()));
-                self.event(
-                    "switch",
-                    json!({"from": from, "to": to, "reason": reason, "manual": manual}),
-                );
+                let mut said = json!({"from": from, "to": to, "reason": reason, "manual": manual});
+                if let Some(e) = &report.name_error {
+                    said["name_error"] = json!(e);
+                }
+                if let Some(e) = &asks {
+                    said["approvals_error"] = json!(e);
+                }
+                self.event("switch", said);
                 self.web_follow(to);
                 if self.settings.republish_artifacts && from.as_deref() != Some(to) {
                     self.queue_artifacts(from.clone(), to);
                 }
                 let lang = self.lang();
-                let body = format!(
+                let mut body = format!(
                     "{} → {} ({reason})",
                     from.as_deref().map(|f| self.label(f)).unwrap_or_default(),
                     self.label(to)
                 );
+                if asks.is_some() {
+                    body = format!("{body}. {}", tr(&lang, "switched_asks"));
+                }
                 self.notify(&tr(&lang, "switched"), &body, false);
                 // Re-read both sides soon; collect the sessions this account change concerns.
                 self.read_at.remove(to);
@@ -495,13 +561,27 @@ impl Daemon {
                         e.ready_at_ms = ready_at;
                     }
                 }
-                Ok(serde_json::to_value(report)?)
+                let report = serde_json::to_value(report)?;
+                let asked = self.switching_to().is_none_or(|n| n == to);
+                self.end_held_switch(if asked {
+                    Ok(report.clone())
+                } else {
+                    Err("another switch was made".into())
+                });
+                Ok(report)
+            }
+            // Nothing changed: it goes on as soon as Claude Code has finished.
+            Err(e) if crate::claude_locks::busy(&e) => {
+                self.hold_switch(to, reason, manual, &format!("{e:#}"));
+                Err(e)
             }
             Err(e) => {
+                let why = format!("{e:#}");
                 self.event(
                     "switch.failed",
-                    json!({"to": to, "reason": reason, "error": format!("{e:#}")}),
+                    json!({"to": to, "reason": reason, "error": why}),
                 );
+                self.switch_error = Some(why);
                 Err(e)
             }
         }
@@ -511,25 +591,28 @@ impl Daemon {
     /// listed accounts (`vault::approve_moves`): at once when `now`, else once a minute, since a
     /// session that rewrites `.claude.json` from an older copy, a new account or a new sign-in
     /// can each leave one missing.
-    pub(super) fn approve_moves(&mut self, now: bool) {
+    pub(super) fn approve_moves(&mut self, now: bool) -> anyhow::Result<()> {
         if !self.settings.continue_sessions || self.observe_only {
-            return;
+            return Ok(());
         }
         if !now
             && self
                 .moves_at
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
         {
-            return;
+            return Ok(());
         }
         self.moves_at = Some(Instant::now());
-        match vault::approve_moves(&self.paths, &self.list) {
+        let done = vault::approve_moves(&self.paths, &self.list);
+        match &done {
             Ok(added) => {
                 self.moves_error = None;
-                if added > 0 {
+                if *added > 0 {
                     self.event("moves.approved", json!({"added": added}));
                 }
             }
+            // At the next look.
+            Err(e) if crate::claude_locks::busy(e) => {}
             Err(e) => {
                 let e = format!("{e:#}");
                 if self.moves_error.as_deref() != Some(e.as_str()) {
@@ -538,5 +621,6 @@ impl Daemon {
                 }
             }
         }
+        done.map(drop)
     }
 }

@@ -62,19 +62,20 @@ fn headless_and_vanished_sessions_are_not_offered() {
     hello(&d, "p1", false);
     hello(&d, "s1", true);
     d.mod_tick();
-    let at = now_ms();
-    let r = limit(&mut d, "p1", at);
+    let r = limit(&mut d, "p1", now_ms());
     // A headless run (claude -p) is not resumed; its limit still counts for the account.
     assert!(!d.resume.contains_key("p1"));
     assert_eq!(d.active().as_deref(), Some("pro"));
     assert_eq!(r["menu"], Value::Null, "{r}");
+    // Stopped before the switch: the limit of the account Claude Bascule left.
+    let before = d.last_switch.as_ref().unwrap().at_ms - 1;
     // A limit from a session the mod never introduced: handled, nothing to resume.
-    let r = limit(&mut d, "unknown", at + 1);
+    let r = limit(&mut d, "unknown", before);
     assert!(!d.resume.contains_key("unknown"));
     assert_eq!(r["menu"], Value::Null, "{r}");
     // s1 stopped later, as a straggler of the old account: listed, no second switch, and
     // told where Claude Bascule went.
-    let r = limit(&mut d, "s1", at + 2);
+    let r = limit(&mut d, "s1", before);
     assert!(d.resume.contains_key("s1"));
     assert_eq!(r["reason"], "already_switched", "{r}");
     assert!(

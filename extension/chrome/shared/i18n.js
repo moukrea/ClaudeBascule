@@ -163,6 +163,9 @@ const I18N = {
     web_silent_tip: "The extension does not answer in {b}: put it back, and claude.ai and Claude in Chrome follow again.", b_mute: "The Claude Bascule service runs, but does not answer.",
     e_no_restart: "The session did not restart.", e_not_connected: "The session is no longer connected.", e_window: "The window did not open.",
     e_login_page: "Claude's sign-in page did not open. Try again.",
+    ev_switch_waits: "Switch to {a} waits", ev_error_custody: "A sign-in could not be put in its place", e_claude_saves: "Claude Code is saving its sign-in. Try again in a moment.",
+    e_kept: "The sign-in could not be moved safely: it stays where it was.",
+    e_other_switch: "Another switch was asked for meanwhile.",
   },
   fr: {
     tab_accounts: "Comptes", tab_sessions: "Sessions", tab_journal: "Journal",
@@ -331,6 +334,9 @@ const I18N = {
     web_silent_tip: "L'extension ne répond pas dans {b} : remettez-la, et claude.ai et Claude in Chrome suivront de nouveau.", b_mute: "Le service Claude Bascule tourne, mais ne répond pas.",
     e_no_restart: "La session n'est pas repartie.", e_not_connected: "La session n'est plus connectée.", e_window: "La fenêtre ne s'est pas ouverte.",
     e_login_page: "La page de connexion de Claude ne s'est pas ouverte. Réessayez.",
+    ev_switch_waits: "Bascule vers {a} en attente", ev_error_custody: "Une connexion n'a pas pu être remise à sa place",
+    e_claude_saves: "Claude Code est en train d'enregistrer sa connexion. Réessayez dans un instant.", e_kept: "La connexion n'a pas pu être déplacée sans risque : elle reste où elle était.",
+    e_other_switch: "Une autre bascule a été demandée entre-temps.",
   },
   de: {
     tab_accounts: "Konten", tab_sessions: "Sitzungen", tab_journal: "Protokoll",
@@ -504,6 +510,9 @@ const I18N = {
     web_silent_tip: "Die Erweiterung antwortet in {b} nicht: Richten Sie sie wieder ein, dann folgen claude.ai und Claude in Chrome wieder.",
     b_mute: "Der Claude-Bascule-Dienst läuft, antwortet aber nicht.", e_no_restart: "Die Sitzung lief nicht weiter.", e_not_connected: "Die Sitzung ist nicht mehr verbunden.",
     e_window: "Das Fenster hat sich nicht geöffnet.", e_login_page: "Die Anmeldeseite von Claude hat sich nicht geöffnet. Versuchen Sie es noch einmal.",
+    ev_switch_waits: "Wechsel zu {a} wartet", ev_error_custody: "Eine Anmeldung ließ sich nicht an ihren Platz bringen",
+    e_claude_saves: "Claude Code speichert gerade seine Anmeldung. Versuchen Sie es gleich noch einmal.", e_kept: "Die Anmeldung ließ sich nicht sicher verschieben: Sie bleibt, wo sie war.",
+    e_other_switch: "Inzwischen wurde ein anderer Wechsel verlangt.",
   },
   es: {
     tab_accounts: "Cuentas", tab_sessions: "Sesiones", tab_journal: "Registro",
@@ -670,6 +679,9 @@ const I18N = {
     web_silent_tip: "La extensión no responde en {b}: vuelve a ponerla, y claude.ai y Claude in Chrome seguirán de nuevo.", b_mute: "El servicio de Claude Bascule está en marcha, pero no responde.",
     e_no_restart: "La sesión no se reanudó.", e_not_connected: "La sesión ya no está conectada.", e_window: "La ventana no se abrió.",
     e_login_page: "La página de inicio de sesión de Claude no se abrió. Vuelve a intentarlo.",
+    ev_switch_waits: "Cambio a {a} en espera", ev_error_custody: "Una sesión no se pudo poner en su sitio", e_claude_saves: "Claude Code está guardando su sesión. Vuelve a intentarlo en un momento.",
+    e_kept: "La sesión no se pudo mover con seguridad: sigue donde estaba.",
+    e_other_switch: "Mientras tanto se pidió otro cambio.",
   },
   it: {
     tab_accounts: "Account", tab_sessions: "Sessioni", tab_journal: "Registro",
@@ -836,6 +848,9 @@ const I18N = {
     web_silent_tip: "L'estensione non risponde in {b}: rimettila, e claude.ai e Claude in Chrome seguiranno di nuovo.", b_mute: "Il servizio Claude Bascule è in esecuzione, ma non risponde.",
     e_no_restart: "La sessione non è ripartita.", e_not_connected: "La sessione non è più collegata.", e_window: "La finestra non si è aperta.",
     e_login_page: "La pagina di accesso di Claude non si è aperta. Riprova.",
+    ev_switch_waits: "Passaggio a {a} in attesa", ev_error_custody: "Un accesso non si è potuto rimettere al suo posto",
+    e_claude_saves: "Claude Code sta salvando il suo accesso. Riprova tra un momento.", e_kept: "L'accesso non si è potuto spostare in sicurezza: resta dov'era.",
+    e_other_switch: "Nel frattempo è stato chiesto un altro passaggio.",
   },
   pt: {
     tab_accounts: "Contas", tab_sessions: "Sessões", tab_journal: "Registo",
@@ -1003,6 +1018,9 @@ const I18N = {
     web_silent_tip: "A extensão não responde no {b}: volte a pô-la, e o claude.ai e o Claude in Chrome acompanham de novo.", b_mute: "O serviço do Claude Bascule está em execução, mas não responde.",
     e_no_restart: "A sessão não retomou.", e_not_connected: "A sessão já não está ligada.", e_window: "A janela não abriu.",
     e_login_page: "A página de início de sessão do Claude não abriu. Tente de novo.",
+    ev_switch_waits: "Troca para {a} em espera", ev_error_custody: "Uma sessão não pôde ser posta no seu lugar",
+    e_claude_saves: "O Claude Code está a guardar a sua sessão. Tente de novo dentro de momentos.", e_kept: "A sessão não pôde ser movida com segurança: fica onde estava.",
+    e_other_switch: "Entretanto foi pedida outra troca.",
   },
 };
 const LANG_NAMES = { en: "English", fr: "Français", de: "Deutsch", es: "Español", it: "Italiano", pt: "Português" };
@@ -1021,7 +1039,10 @@ const ERRORS = [
   [/no tokens in the vault|sign-in ended/, "e_signed_out"],
   [/is the active one: switch/, "e_in_use"],
   [/is already the active account/, "e_already"],
-  [/verification failed|main slot|did not stay in place|holds another account's sign-in/, "e_moved"],
+  [/renewing this account's token|is saving (its credentials|\.claude\.json)|Claude Code's lock|the lock's folder/, "e_claude_saves"],
+  [/nothing was changed|kept in its vault entry|undone at the next try|holds the sign-in of|^it is gone/, "e_kept"],
+  [/another switch was/, "e_other_switch"],
+  [/signed in meanwhile|changed account meanwhile|verification failed|main slot|did not stay in place|holds another account's sign-in/, "e_moved"],
   [/no claude\.ai session|saved session has expired|is not signed in with|did not accept the saved session|account_session_invalid|was not signed in to/, "e_web_session"],
   [/browser (extension )?is not connected|not connected to Chrome|connection to Chrome closed/, "e_browser"],
   [/remote debugging is off|did not allow the connection|refused the connection|connect to Chrome/, "e_debug"],
@@ -1054,7 +1075,7 @@ const ERRORS = [
   [/newer Claude Bascule/, "import_newer"],
   [/published nothing|Claude Code stopped/, "e_pages"],
   [/no Chromium-based browser|browser not found/, "guide_none"],
-  [/^(?:parse|read|write|copy|bind) |could not be deleted|through a symlink|Permission denied|Access is denied|os error (?:5|13|32)\b|keychain|generic-password|is not a JSON object/, "e_files"],
+  [/^(?:parse|read|write|copy|bind) |could not be deleted|nothing can be saved|through a symlink|Permission denied|Access is denied|os error (?:5|13|32)\b|keychain|generic-password|is not a JSON object/, "e_files"],
 ];
 // The same for a quota read (`usage_error`), whose text is on the account's card.
 const USAGE_ERRORS = [
@@ -1064,6 +1085,6 @@ const USAGE_ERRORS = [
   [/blocked|HTTP 403/, "err_blocked"],
   [/^run claude|^claude .* did not finish/, "err_claude"],
   [/HTTP 5\d\d|bad JSON/, "err_server"],
-  [/request failed/, "err_network"],
+  [/request failed|^network:/, "err_network"],
   [/./, "err_other"],
 ];
