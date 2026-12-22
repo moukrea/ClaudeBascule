@@ -548,6 +548,12 @@ test('a process that starts in a stopped conversation says so, and answers the m
   expect(s.commands).toEqual([])
 })
 
+test('a run with nobody at the prompt has nothing to go on with', async ($, on) => {
+  const s = stubs(on, { rows: STOPPED })
+  await start($, s.clock, false)
+  expect(s.reports[0]).toMatchObject({ kind: 'hello', interactive: false, stop: null })
+})
+
 test('a conversation that went on since is not stopped', async ($, on) => {
   const s = stubs(on, { rows: [...STOPPED, { role: 'user', text: 'Continue.' }, { role: 'assistant', text: 'Done.' }] })
   await start($, s.clock)

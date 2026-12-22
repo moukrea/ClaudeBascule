@@ -241,7 +241,7 @@ async function start($) {
       claude_version: version && version.version ? version.version : null,
       mod_version: VERSION,
     }
-    stop = await stoppedBefore($, at)
+    if (me.interactive) stop = await stoppedBefore($, at)
   } catch {
     void $.clock.sleep(START_AGAIN_MS).then(
       () => start($),
