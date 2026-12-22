@@ -1196,6 +1196,7 @@ function openSettings(startTab = "switch", focusKeys = []) {
   const order = rotationOf(d).concat(S.accounts.map((a) => a.name).filter((n) => !rotationOf(d).includes(n)));
   const included = new Set(rotationOf(d));
   let perWindow = Object.keys(d.thresholds).length > 0;
+  let offered = d.offer_claude_mod;
   let tab = startTab;
   let flashKeys = focusKeys; // highlighted at the first paint only
   let modChecked = false;
@@ -1333,6 +1334,8 @@ function openSettings(startTab = "switch", focusKeys = []) {
     },
     // The Claude Code mod: installed through Claude Code's own CLI, updated with the app.
     claude_code: () => {
+      // « Remove » and « Install » change this setting by themselves: a later « Save » keeps it so.
+      if (S.settings.offer_claude_mod !== offered) offered = d.offer_claude_mod = S.settings.offer_claude_mod;
       if (!modChecked) { modChecked = true; call("mod.status", { refresh: true }).then(() => refresh()).catch(() => {}); }
       const cm = S.claude_mod || {};
       const ms = cm.status || {};
