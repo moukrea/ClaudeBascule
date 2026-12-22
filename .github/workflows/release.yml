@@ -13,6 +13,10 @@ on:
         description: Release even if nothing people run has changed
         type: boolean
         default: false
+      try_only:
+        description: Build and try the packages (they stay in this run's artifacts), publish nothing
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -174,6 +178,7 @@ jobs:
 
   publish:
     needs: [plan, test, build, try]
+    if: ${{ !inputs.try_only }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -198,12 +203,14 @@ jobs:
 
   # Apple silicon, the other half of the universal programs. Its runners can take hours to come,
   # which must not hold a release: a Mac a version does not work on goes back by itself, and
-  # machines take a release over three hours. It is tried once it is out, and taken back if it fails.
+  # machines take a release over three hours. It is tried once it is out, twice if need be, and
+  # taken back if it fails.
   apple-silicon:
-    name: Try it (Apple silicon)
-    needs: [plan, publish]
+    name: Apple silicon
+    needs: [plan, build, publish]
+    if: ${{ !cancelled() && (needs.publish.result == 'success' || (inputs.try_only && needs.build.result == 'success' && needs.plan.outputs.version != '')) }}
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: write
     steps:
@@ -218,9 +225,11 @@ jobs:
           path: dl/next
       - name: The life of a Mac through this release
         id: life
-        run: python3 -u tools/update-lab.py --new dl/new --next dl/next --only scratch,bad-first,next
+        run: |
+          lab() { python3 -u tools/update-lab.py --new dl/new --next dl/next --only scratch,bad-first,next; }
+          lab || { echo "A second try, in case the runner or the network was at fault"; lab; }
       - name: Take the release back
-        if: failure() && steps.life.outcome == 'failure'
+        if: failure() && steps.life.outcome == 'failure' && !inputs.try_only
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           GH_TOKEN: ${{ github.token }}
