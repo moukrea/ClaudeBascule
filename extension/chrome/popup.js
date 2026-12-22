@@ -155,10 +155,13 @@ let shown = "";
 let confirming = null; // the account asked "Switch to …?"
 let busy = new Set(); // actions in flight: "switch:<name>", "resume:<id>"…
 let firstTry = true;
+let asked = null; // { v, until }: the automatic switch as set here, until the service says it too
 
 async function refresh(force) {
   try {
     S = await call("state");
+    if (asked && (S.auto_switch === asked.v || Date.now() > asked.until)) asked = null;
+    if (asked) S.auto_switch = asked.v;
     down = null;
     if (S.language) lang = pickLang(S.language);
   } catch (e) {
@@ -187,7 +190,6 @@ function paint() {
   }
   if (down && !S) { draw(page); return; }
   page.classList.toggle("away", !!down);
-  page.inert = !!down;
   const kids = [];
   const resume = S.resume || [];
   if (resume.length) kids.push(resumeList(resume));
@@ -199,6 +201,8 @@ function paint() {
     for (const a of S.accounts) kids.push(card(a));
   }
   draw(page, kids);
+  // Without the service it can be read, not used.
+  for (const e of page.children) e.inert = !!down;
 }
 
 function paintBar() {
@@ -208,8 +212,7 @@ function paintBar() {
     const on = !!S.auto_switch;
     draw(autoEl, el("label", { class: "toggle", "data-tip": on ? tr("auto_on") : tr("auto_off") },
       el("input", { type: "checkbox", role: "switch", checked: on, "aria-label": on ? tr("auto_on") : tr("auto_off"),
-        // Shown at once; what the service says next decides.
-        onchange: (ev) => { const v = ev.currentTarget.checked; S.auto_switch = v; act(() => call("settings", { settings: { auto_switch: v } }), null, { key: "auto" }); } }),
+        onchange: (ev) => { const v = ev.currentTarget.checked; S.auto_switch = v; asked = { v, until: Date.now() + 60000 }; act(() => call("settings", { settings: { auto_switch: v } }).catch((e) => { asked = null; throw e; }), null, { key: "auto" }); } }),
       el("span", { class: "tg" }, el("span", { class: "knob" }, icon("bolt")))));
   } else draw(autoEl);
   const updEl = document.getElementById("upd");
@@ -241,7 +244,7 @@ function meter(name, w, offText) {
   }
   const h = levelHue(w.percent);
   const th = thresholdFor(w.name);
-  const tip = [w.resets_at ? tr("resets_on", { t: fmtWhen(w.resets_at) }) : null, S.anticipate ? tr("threshold_tip", { p: th }) : null].filter(Boolean).join(" · ");
+  const tip = [w.resets_at && new Date(w.resets_at) > Date.now() ? tr("resets_on", { t: fmtWhen(w.resets_at) }) : null, S.anticipate ? tr("threshold_tip", { p: th }) : null].filter(Boolean).join(" · ");
   return el("div", { class: "meter", "data-k": name, "data-tip": tip || null },
     el("div", { class: "m-top" }, el("span", { class: "m-name ellipsis", text: name }),
       el("span", { class: "m-val", style: w.percent >= 70 ? `color:oklch(var(--lvl-tl) var(--lvl-c) ${h})` : null }, String(Math.round(w.percent)), el("small", { text: " %" }))),
@@ -267,7 +270,7 @@ function card(a) {
   let action;
   if (active) action = el("span", { class: "badge", text: tr("in_service") });
   else if (a.place === "resting") {
-    action = el("button", { class: "btn go", type: "button", disabled: switching(), onclick: () => { confirming = confirming === a.name ? null : a.name; paint(); } },
+    action = el("button", { class: "btn go", type: "button", disabled: switching(), onclick: () => { confirming = confirming === a.name ? null : a.name; paint(); const q = page.querySelector(".confirm"); if (q) q.scrollIntoView({ block: "nearest" }); } },
       busy.has(sw) ? el("span", { class: "spinner" }) : icon("swap"), tr("switch_here"));
   } else if (a.place === "signed_out") { // else its place is not known yet: the service has just started
     action = el("button", { class: "btn", type: "button", "data-tip": tr("popup_in_app"), onclick: openApp }, icon("key"), tr(a.ended ? "sign_in_again" : "sign_in"));

@@ -10,7 +10,8 @@ use bascule_core::platform;
 use bascule_core::window::{self, Place, Silence};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use tauri::Manager;
 
 /// Seconds since the page last asked for something (`watch`).
@@ -108,7 +109,11 @@ const AGAIN: &str = "CLAUDE_BASCULE_WINDOW_AGAIN";
 
 fn start_again(app: &tauri::AppHandle, why: &str) {
     std::env::set_var(AGAIN, why);
-    app.request_restart();
+    if platform::window_again() {
+        app.exit(0);
+    } else {
+        app.request_restart();
+    }
 }
 
 /// In front of the others, and in the taskbar where the system keeps it behind.
@@ -176,11 +181,24 @@ fn place(w: &tauri::WebviewWindow, before: Option<Place>) -> Option<Place> {
 }
 
 /// Load the page again: its process ended or hangs, and its last picture stayed on the screen with
-/// numbers that no longer move.
+/// numbers that no longer move. A process that ends as soon as it starts (WebKit replaced under an
+/// open window, no memory left) is not started again at once, over and over: `watch` does it later.
 fn reload(w: &tauri::WebviewWindow, why: &str) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
     let data = json!({ "why": why });
     bascule_core::observe::log(&Paths::from_env(), "window.reloaded", data);
-    let _ = w.reload();
+    // By its address: one that ended before it was loaded has nothing to load again.
+    let _ = match w.url() {
+        Ok(at) if at.scheme() != "about" => w.navigate(at),
+        _ => w.reload(),
+    };
 }
 
 /// Every second, for as long as the window lives: it comes forward when another program asks for it,
@@ -247,7 +265,8 @@ fn main() {
     let by_itself =
         std::env::args().any(|a| a == window::AFTER_UPDATE) || std::env::var_os(AGAIN).is_some();
     // One window: started again (from the menu, a terminal), the one that runs comes forward.
-    let Some(held) = window::claim(&paths) else {
+    let patience = Duration::from_secs(if by_itself { 15 } else { 1 });
+    let Some(held) = window::claim(&paths, patience) else {
         if !by_itself {
             window::ask_forward(&paths);
         }

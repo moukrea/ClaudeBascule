@@ -70,27 +70,180 @@ fn hidden_addresses_are_hidden_in_errors_too() {
 #[test]
 fn a_browser_that_is_closed_is_not_one_that_never_had_the_connector() {
     let (d, _t) = daemon("known", false);
+    let hub = || d.web.lock().unwrap();
     assert_eq!(d.web_view()["known"], false);
     let left = now_ms() - 3_600_000;
-    d.web.lock().unwrap().seen_ms = left;
-    let closed = |v: &Value| {
-        (
-            v["connected"] == false,
-            v["known"] == true,
-            v["seen_ms"] == left,
-        )
+    hub().here(&d.paths, None, left - 60_000);
+    // It asked for its commands until then.
+    hub().seen_ms = left;
+    let away = |v: &Value| {
+        assert_eq!(
+            (&v["connected"], &v["known"]),
+            (&json!(false), &json!(true))
+        );
+        assert_eq!(v["seen_ms"], left);
+        v["silent"].clone()
     };
-    assert_eq!(closed(&d.web_view()), (true, true, true));
+    assert_eq!(away(&d.web_view()), false);
     // The next service knows it too.
-    *d.web.lock().unwrap() = Default::default();
-    assert_eq!(closed(&d.web_view()), (true, true, true));
-    // Open, its time moves all the while: nothing the window has to hear of.
-    d.web.lock().unwrap().seen_ms = now_ms();
+    *hub() = Default::default();
+    assert_eq!(away(&d.web_view()), false);
+    // Its browser is open for minutes and it says nothing: its extension is off, or was removed.
+    hub().open_since_ms = Some(now_ms() - 60_000);
+    assert_eq!(away(&d.web_view()), false, "it is starting");
+    hub().open_since_ms = Some(now_ms() - 600_000);
+    assert_eq!(away(&d.web_view()), true);
+    // There, its time moves all the while: nothing the window has to hear of.
+    hub().seen_ms = now_ms();
     let v = d.web_view();
     assert_eq!(
-        (&v["connected"], &v["seen_ms"]),
-        (&json!(true), &json!(null))
+        (&v["connected"], &v["silent"]),
+        (&json!(true), &json!(false))
     );
+    assert_eq!(v["seen_ms"], Value::Null);
+}
+
+#[test]
+fn a_browser_is_known_to_have_the_connector_and_not_the_others() {
+    let (d, _t) = daemon("which", false);
+    let mut hub = d.web.lock().unwrap();
+    hub.here(&d.paths, Some("chrome".into()), 5_000);
+    let known =
+        |hub: &mut crate::web::WebHub, id| hub.absent(&d.paths, Some(id), true, 9_000).known;
+    assert!(known(&mut hub, "chrome"));
+    assert!(!known(&mut hub, "brave"), "it never had it");
+    // A service that kept no such file: its saved sessions came through the Connector.
+    let _ = std::fs::remove_file(d.paths.state.join("web-seen.json"));
+    hub.seen_before = None;
+    assert!(known(&mut hub, "chrome"));
+}
+
+/// What is told in a test: title, body, whether it waits for the person.
+fn told(d: &Daemon) -> Vec<(String, String, bool)> {
+    let all = d.told.borrow_mut().drain(..).collect::<Vec<_>>();
+    all.into_iter()
+        .map(|n| (n.title, n.body, n.for_you))
+        .collect()
+}
+
+#[test]
+fn notices_turned_off_are_news_never_what_needs_the_person() {
+    let (mut d, _t) = daemon("off", false);
+    d.settings.notify = false;
+    d.notify("News", "a switch", false);
+    d.notify_you("For you", "a sign-in", true);
+    assert_eq!(told(&d), [("For you".into(), "a sign-in".into(), true)]);
+    // A session a limit stopped, ready to go on: the person has to say so.
+    hello(&d, "s1", true);
+    d.mod_tick();
+    limit(&mut d, "s1", now_ms());
+    d.resume.get_mut("s1").unwrap().ready_at_ms = 0;
+    d.process_resume();
+    let all = told(&d);
+    assert!(all.iter().any(|(_, _, for_you)| *for_you), "{all:?}");
+    d.settings.notify = true;
+    d.settings.hide_emails = true;
+    d.notify("pro@example.com", "and perso@example.com", false);
+    let (title, body, for_you) = told(&d).remove(0);
+    assert!(
+        !title.contains("pro@") && !body.contains("perso@"),
+        "{title} {body}"
+    );
+    assert!(!for_you);
+}
+
+#[test]
+fn a_notice_the_desktop_did_not_show_is_tried_again_and_journaled_once() {
+    let (d, _t) = daemon("again", false);
+    let notice = |for_you| crate::platform::Notice {
+        title: "Title".into(),
+        body: "Body".into(),
+        action: None,
+        for_you,
+    };
+    let tries = std::cell::Cell::new(0);
+    let fails = |n: i32| {
+        tries.set(0);
+        let tries = &tries;
+        move |_: &crate::platform::Notice| {
+            tries.set(tries.get() + 1);
+            anyhow::ensure!(tries.get() > n, "no desktop yet {n}");
+            Ok(false)
+        }
+    };
+    deliver(&notice(true), &d.paths, &d.web, fails(3), Duration::ZERO);
+    assert_eq!(tries.get(), 4);
+    let notes: Vec<_> = d.web.lock().unwrap().notes.drain(..).collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].1["error"], "no desktop yet 3");
+    let journal = std::fs::read_to_string(d.paths.log_file()).unwrap();
+    assert_eq!(journal.matches("\"notified\"").count(), 1);
+    // News is not worth an hour.
+    deliver(&notice(false), &d.paths, &d.web, fails(99), Duration::ZERO);
+    assert_eq!(tries.get(), 5);
+}
+
+#[test]
+fn a_changed_setting_shows_in_the_next_state() {
+    let (mut d, _t) = daemon("restate", false);
+    d.publish();
+    assert_eq!(d.shared.lock().unwrap()["settings"]["auto_switch"], true);
+    std::thread::sleep(Duration::from_millis(20));
+    let off = Settings {
+        auto_switch: false,
+        ..d.settings.clone()
+    };
+    off.save(&d.paths.settings_file()).unwrap();
+    // What settings.set sends once it has written them.
+    d.handle(Cmd::Restate);
+    assert_eq!(d.shared.lock().unwrap()["settings"]["auto_switch"], false);
+}
+
+#[test]
+fn what_only_the_journal_has_is_news_for_who_waits() {
+    let (d, _t) = daemon("journal", false);
+    d.publish();
+    let rev = d.shared.lock().unwrap()["rev"].clone();
+    d.publish();
+    assert_eq!(d.shared.lock().unwrap()["rev"], rev);
+    log(&d.paths, "accounts.add", json!({"name": "new"}));
+    d.publish();
+    assert_ne!(d.shared.lock().unwrap()["rev"], rev);
+}
+
+/// Who asked draws the state as soon as it has the answer.
+#[test]
+fn each_command_shows_in_the_state_before_its_answer() {
+    let (mut d, _t) = daemon("before", false);
+    hello(&d, "s1", true);
+    d.mod_tick();
+    let mut ask = |make: &dyn Fn(Reply) -> Cmd| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        d.handle(make(tx));
+        rx.recv().unwrap().unwrap();
+        let state = d.shared.lock().unwrap();
+        let all = state["resume"].as_array().cloned().unwrap_or_default();
+        all.iter()
+            .map(|e| e["state"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let s1 = || vec!["s1".to_string()];
+    let add = |reply| Cmd::Add {
+        sessions: s1(),
+        reply,
+    };
+    assert_eq!(ask(&add), ["ready"]);
+    let send = |reply| Cmd::Send {
+        sessions: s1(),
+        texts: Default::default(),
+        reply,
+    };
+    assert_ne!(ask(&send), ["ready"]);
+    let dismiss = |reply| Cmd::Dismiss {
+        sessions: s1(),
+        reply,
+    };
+    assert_eq!(ask(&dismiss), [""; 0]);
 }
 
 #[test]

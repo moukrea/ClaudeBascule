@@ -70,6 +70,9 @@ impl Daemon {
         };
         self.access_prepared |= prepare;
         let (web, paths, busy) = (self.web.clone(), self.paths.clone(), self.a11y_busy.clone());
+        let family = self
+            .browser()
+            .map(|(id, _)| id.trim_end_matches("-flatpak").to_string());
         std::thread::spawn(move || {
             if prepare {
                 let r = crate::a11y::prepare();
@@ -81,7 +84,9 @@ impl Daemon {
             }
             let st = crate::a11y::state();
             let devtools = crate::web::devtools_ready(&web, &paths);
+            let open = family.and_then(|f| crate::a11y::browser_open(&f)) == Some(true);
             let mut hub = web.lock().unwrap();
+            hub.open_since_ms = open.then(|| hub.open_since_ms.unwrap_or_else(now_ms));
             // Chrome reachable again (started again with its accessibility, the bus back, the
             // permission granted) or DevTools allowed: the move it owes runs now.
             let newly = (st == "ready" && hub.a11y_state != "ready") || (devtools && !hub.devtools);
@@ -298,27 +303,27 @@ impl Daemon {
         }
     }
 
-    /// The name of the browser Claude Bascule works with, for what is asked of the user. Looked up
-    /// again now and then: installing one is rare.
-    fn browser_name(&self) -> Option<String> {
-        type Found = (Instant, String, Option<String>);
-        static NAME: std::sync::Mutex<Option<Found>> = std::sync::Mutex::new(None);
-        let mut name = NAME.lock().unwrap_or_else(|e| e.into_inner());
+    /// The browser Claude Bascule works with: its id and its name, for what is asked of the user.
+    /// Looked up again now and then: installing one is rare.
+    fn browser(&self) -> Option<(String, String)> {
+        type Found = (Instant, String, Option<(String, String)>);
+        static LAST: std::sync::Mutex<Option<Found>> = std::sync::Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let chosen = &self.settings.browser;
-        let fresh = name
+        let fresh = last
             .as_ref()
             .filter(|(at, id, _)| id == chosen && at.elapsed() < Duration::from_secs(60));
-        if let Some((_, _, n)) = fresh {
-            return n.clone();
+        if let Some((_, _, b)) = fresh {
+            return b.clone();
         }
-        let n = crate::platform::chosen_browser(&self.paths).map(|b| b.name);
-        *name = Some((Instant::now(), chosen.clone(), n.clone()));
-        n
+        let b = crate::platform::chosen_browser(&self.paths).map(|b| (b.id, b.name));
+        *last = Some((Instant::now(), chosen.clone(), b.clone()));
+        b
     }
 
     /// A text about an account (`{a}`) in the browser Claude Bascule works with (`{b}`).
     pub(super) fn about_browser(&self, text: &str, account: &str) -> String {
-        let name = self.browser_name().unwrap_or_else(|| "Chrome".into());
+        let name = self.browser().map_or("Chrome".into(), |(_, name)| name);
         let short = ["Google ", "Microsoft "]
             .iter()
             .find_map(|maker| name.strip_prefix(maker))
@@ -338,10 +343,15 @@ impl Daemon {
             .collect();
         // A browser that is closed is not one that never had the Connector.
         let connected = hub.connected(now_ms());
-        let seen = hub.last_seen(&self.paths, connected);
+        let (id, name) = self.browser().unzip();
+        let away = if connected {
+            Default::default()
+        } else {
+            hub.absent(&self.paths, id.as_deref(), !sessions.is_empty(), now_ms())
+        };
         json!({"connected": connected, "browser": hub.browser, "version": hub.version,
-            "known": connected || seen.is_some() || !sessions.is_empty(), "seen_ms": seen,
-            "browser_name": self.browser_name(),
+            "known": connected || away.known, "silent": away.silent, "seen_ms": away.seen_ms,
+            "browser_name": name,
             "cic_account": hub.cic_account, "cic_flow": hub.cic_flow, "cdp": cdp_state(&hub), "a11y": hub.a11y_state,
             "cic_pending": hub.cic_pending, "cic_hold": hub.cic_hold,
             "account": hub.account, "unknown_email": hub.unknown_email, "last_error": hub.last_error,

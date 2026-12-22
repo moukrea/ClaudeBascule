@@ -341,6 +341,31 @@ mod tests {
         assert_eq!(asked.borrow().len(), 3);
     }
 
+    /// An error's text may hold an address: the popup gets names, and whether the window opened.
+    #[test]
+    fn a_re_read_and_a_resume_say_what_was_not_done_without_raw_errors() {
+        let paths = crate::paths::Paths::from_env();
+        let dispatch = |m: &str, _: &Value| {
+            Ok(match m {
+                "reread" => json!({"failed": [{"account": "a", "error": "x@example.com refused"}],
+                    "held": [{"account": "b", "until_ms": 5}]}),
+                _ => json!({"sent": [], "unknown": ["s1"]}),
+            })
+        };
+        let r = call("popup.reread", &json!({}), &paths, dispatch).unwrap();
+        assert_eq!(r["failed"][0]["account"], "a");
+        assert_eq!(r["held"][0]["until_ms"], 5);
+        assert!(!r.to_string().contains("example.com"), "{r}");
+        let r = call(
+            "popup.resume",
+            &json!({"sessions": ["s1"]}),
+            &paths,
+            dispatch,
+        )
+        .unwrap();
+        assert_eq!(r["unknown"], json!(["s1"]));
+    }
+
     #[test]
     fn browsers_reach_neither_tokens_nor_accounts() {
         for m in METHODS {

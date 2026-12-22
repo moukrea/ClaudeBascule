@@ -4,84 +4,137 @@
 use crate::observe::now_ms;
 use crate::paths::Paths;
 use serde_json::{json, Value};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-/// Kinds the Log leaves out: what sessions do all day, and what another line says already.
+/// Kinds the Log has no words for: what sessions do all day, and what another line says already.
+/// Every other kind has some (`evText` in app/ui/app.js; tools/strings-check.js reads this list).
 const LEFT_OUT: &[&str] = &[
+    "claude_mod.status",
+    "daemon.stop",
+    "heal",
+    "moves.approved",
+    "notified",
     "session",
     "settings.set",
-    "moves.approved",
-    "daemon.stop",
-    "notified",
+    "switch.account_rewritten",
 ];
-/// How much of a file is read for one page: a day of a busy computer is a few hundred kilobytes.
-const READ: u64 = 4 * 1024 * 1024;
 
-/// The end of a file, from its first whole line, and whether that is all of it.
-fn end_of(file: &Path) -> (String, bool) {
-    let read = || -> std::io::Result<(Vec<u8>, bool)> {
-        let mut f = std::fs::File::open(file)?;
-        let from = f.metadata()?.len().saturating_sub(READ);
-        f.seek(SeekFrom::Start(from))?;
-        let mut bytes = Vec::new();
-        f.read_to_end(&mut bytes)?;
-        Ok((bytes, from == 0))
-    };
-    let Ok((bytes, whole)) = read() else {
-        return (String::new(), true);
-    };
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    match text.find('\n') {
-        Some(i) if !whole => (text[i + 1..].to_string(), whole),
-        _ => (text, whole),
+/// How large the journal is: another number, another line.
+pub fn size(paths: &Paths) -> u64 {
+    std::fs::metadata(paths.log_file()).map_or(0, |m| m.len())
+}
+
+/// The lines of a file from the last to the first. A page needs its end, a search all of it: it is
+/// read by pieces.
+struct Backwards {
+    file: File,
+    /// What comes before is not read yet.
+    at: u64,
+    read: Vec<u8>,
+}
+
+const PIECE: u64 = 256 * 1024;
+
+impl Backwards {
+    fn open(file: &Path) -> std::io::Result<Self> {
+        let file = File::open(file)?;
+        let at = file.metadata()?.len();
+        let read = Vec::new();
+        Ok(Backwards { file, at, read })
+    }
+
+    fn piece(&mut self) -> std::io::Result<()> {
+        let n = self.at.min(PIECE);
+        self.at -= n;
+        self.file.seek(SeekFrom::Start(self.at))?;
+        let mut more = vec![0; n as usize];
+        self.file.read_exact(&mut more)?;
+        more.append(&mut self.read);
+        self.read = more;
+        Ok(())
     }
 }
 
-/// The events before `before` (ms), `limit` lines at most: `{"events": [{at, kind, data, count}],
-/// "more": bool}`. The same event over and over is one line, at its last time, with how many times
-/// it came (`count`).
-pub fn page(paths: &Paths, limit: usize, before: Option<i64>) -> Value {
+impl Iterator for Backwards {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        let line = loop {
+            if let Some(i) = self.read.iter().rposition(|b| *b == b'\n') {
+                let line = self.read.split_off(i + 1);
+                self.read.pop();
+                break line;
+            }
+            if self.at == 0 {
+                if self.read.is_empty() {
+                    return None;
+                }
+                break std::mem::take(&mut self.read);
+            }
+            self.piece().ok()?;
+        };
+        Some(String::from_utf8_lossy(&line).into_owned())
+    }
+}
+
+/// The part of the Log a kind is in (as `group` in app/ui/app.js).
+fn group_of(kind: &str) -> &'static str {
+    if kind.starts_with("switch") {
+        "switch"
+    } else if kind.contains("limit") || kind == "all_exhausted" || kind.starts_with("anticipate.") {
+        "limit"
+    } else if kind.starts_with("resume") {
+        "resume"
+    } else {
+        "system"
+    }
+}
+
+/// The events before `before` (ms), `limit` lines at most, of one `group` of the Log or of all:
+/// `{"events": [{at, first, kind, data, count}], "more": bool}`. The same event over and over is one
+/// line, at its last time, with how many times it came (`count`) and since when (`first`): the next
+/// page is what came before that.
+pub fn page(paths: &Paths, limit: usize, before: Option<i64>, group: Option<&str>) -> Value {
     let before = before.unwrap_or_else(|| now_ms() + 60_000);
     let mut out: Vec<Value> = vec![];
-    let mut more = false;
     let file = paths.log_file();
-    'files: for f in [file.clone(), file.with_extension("jsonl.1")] {
-        let (text, whole) = end_of(&f);
-        for line in text.lines().rev() {
-            // A line cut short (a full disk, a kill) is no event.
-            let Ok(mut v) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            let at = v["at"]
-                .as_str()
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                .map(|t| t.timestamp_millis());
-            let Some(at) = at.filter(|t| *t < before) else {
-                continue;
-            };
-            let kind = v["kind"].as_str().unwrap_or_default();
-            if LEFT_OUT.contains(&kind) {
-                continue;
-            }
-            if let Some(same) = out.last_mut().filter(|o| repeats(o, &v)) {
-                same["count"] = json!(same["count"].as_u64().unwrap_or(1) + 1);
-                continue;
-            }
-            if out.len() == limit {
-                more = true;
-                break 'files;
-            }
-            v["at"] = json!(at);
-            v["count"] = json!(1);
-            out.push(v);
+    let files = [file.clone(), file.with_extension("jsonl.1")];
+    for line in files
+        .iter()
+        .filter_map(|f| Backwards::open(f).ok())
+        .flatten()
+    {
+        // A line cut short (a full disk, a kill) is no event.
+        let Ok(mut v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let at = v["at"]
+            .as_str()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.timestamp_millis());
+        let Some(at) = at.filter(|t| *t < before) else {
+            continue;
+        };
+        let kind = v["kind"].as_str().unwrap_or_default();
+        if LEFT_OUT.contains(&kind) || group.is_some_and(|g| g != group_of(kind)) {
+            continue;
         }
-        if !whole {
-            more = true;
-            break;
+        if let Some(same) = out.last_mut().filter(|o| repeats(o, &v)) {
+            same["count"] = json!(same["count"].as_u64().unwrap_or(1) + 1);
+            same["first"] = json!(at);
+            continue;
         }
+        if out.len() == limit {
+            return json!({"events": out, "more": true});
+        }
+        v["at"] = json!(at);
+        v["first"] = json!(at);
+        v["count"] = json!(1);
+        out.push(v);
     }
-    json!({"events": out, "more": more})
+    json!({"events": out, "more": false})
 }
 
 /// The same thing said again: a percentage that moved a little is no news.
@@ -166,7 +219,7 @@ mod tests {
         text += "\n";
         text += &lines(900, 1, "daemon.start", json!({"version": "1.0.0"}));
         let t = folder("night", &text, "");
-        let v = page(&t.0, 50, None);
+        let v = page(&t.0, 50, None, None);
         assert_eq!(
             kinds(&v),
             [
@@ -191,14 +244,62 @@ mod tests {
         let mut seen = vec![];
         let mut before = None;
         loop {
-            let v = page(&t.0, 3, before);
+            let v = page(&t.0, 3, before, None);
             let all = v["events"].as_array().unwrap();
             seen.extend(all.iter().map(|e| e["data"]["account"].as_i64().unwrap()));
-            before = all.last().map(|e| e["at"].as_i64().unwrap());
+            before = all.last().map(|e| e["first"].as_i64().unwrap());
             if v["more"] != true {
                 break;
             }
         }
         assert_eq!(seen, [4, 3, 2, 1, 0, 14, 13, 12, 11, 10]);
+    }
+
+    /// A journal is set aside at 10 MB: every line of it can be reached, by pages and by group.
+    #[test]
+    fn a_long_journal_is_read_to_its_first_line() {
+        let mut text = lines(0, 1, "switch", json!({"from": "a", "to": "b"}));
+        let long = "é".repeat(20_000);
+        for i in 0..150 {
+            text += &lines(100 + i, 1, "error", json!({"where": i, "error": long}));
+        }
+        assert!(text.len() as u64 > 20 * PIECE);
+        let t = folder("long", &text, "");
+        let (mut before, mut seen) = (None, 0);
+        loop {
+            let v = page(&t.0, 40, before, None);
+            let all = v["events"].as_array().unwrap();
+            seen += all.len();
+            before = all.last().map(|e| e["first"].as_i64().unwrap());
+            if v["more"] != true {
+                break;
+            }
+        }
+        assert_eq!(seen, 151);
+        // « Switches » finds the only one at once, whatever came since.
+        let v = page(&t.0, 40, None, Some("switch"));
+        assert_eq!(
+            (kinds(&v), &v["more"]),
+            (vec!["switchx1".into()], &json!(false))
+        );
+        assert_eq!(kinds(&page(&t.0, 40, None, Some("resume"))), [""; 0]);
+    }
+
+    /// Forty times the same thing at the end of a page: forty, not forty then thirty-nine.
+    #[test]
+    fn a_repeated_event_is_counted_once_over_two_pages() {
+        let mut text = lines(0, 1, "login", json!({"account": "a"}));
+        text += &lines(
+            100,
+            40,
+            "anticipate.no_room",
+            json!({"over": "seven_day 95%"}),
+        );
+        text += &lines(200, 1, "daemon.start", json!({}));
+        let t = folder("edge", &text, "");
+        let first = page(&t.0, 2, None, None);
+        assert_eq!(kinds(&first), ["daemon.startx1", "anticipate.no_roomx40"]);
+        let next = page(&t.0, 2, first["events"][1]["first"].as_i64(), None);
+        assert_eq!(kinds(&next), ["loginx1"]);
     }
 }

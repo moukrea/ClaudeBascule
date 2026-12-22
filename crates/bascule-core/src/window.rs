@@ -27,8 +27,9 @@ pub struct Held {
     asked: Option<SystemTime>,
 }
 
-/// Become the window. None: another one runs.
-pub fn claim(paths: &Paths) -> Option<Held> {
+/// Become the window. None: another one runs, still after `patience` (one that starts itself again
+/// takes a moment to end).
+pub fn claim(paths: &Paths, patience: Duration) -> Option<Held> {
     let _ = crate::store::private_dir(&paths.state);
     let show = show_file(paths);
     let held = |lock| {
@@ -46,7 +47,7 @@ pub fn claim(paths: &Paths) -> Option<Held> {
     // Without the file (a full disk) there is a window all the same.
     let Ok(file) = open else { return held(None) };
     // Who asks whether a window runs holds the lock for an instant.
-    let until = Instant::now() + Duration::from_secs(1);
+    let until = Instant::now() + patience;
     loop {
         match file.try_lock() {
             Ok(()) => return held(Some(file)),
@@ -204,6 +205,8 @@ pub fn silence(seconds: u32) -> Silence {
 mod tests {
     use super::*;
 
+    const SOON: Duration = Duration::from_secs(1);
+
     struct Tmp(Paths);
     impl Drop for Tmp {
         fn drop(&mut self) {
@@ -225,27 +228,27 @@ mod tests {
         // The number of a program that is alive says nothing: any other may have it now.
         std::fs::write(t.0.state.join("app.pid"), std::process::id().to_string()).unwrap();
         assert!(!running(&t.0));
-        let mut first = claim(&t.0).unwrap();
+        let mut first = claim(&t.0, SOON).unwrap();
         assert!(running(&t.0));
-        assert!(claim(&t.0).is_none(), "a second window");
+        assert!(claim(&t.0, SOON).is_none(), "a second window");
         assert!(!first.asked_forward());
         assert!(open(&t.0), "brought forward");
         assert!(first.asked_forward());
         assert!(!first.asked_forward(), "asked once");
         drop(first);
         assert!(!running(&t.0));
-        let mut next = claim(&t.0).unwrap();
+        let mut next = claim(&t.0, SOON).unwrap();
         assert!(!next.asked_forward(), "asked to the one before");
     }
 
     #[test]
     fn asking_whether_it_runs_does_not_stop_it_from_starting() {
         let t = folder("ask");
-        drop(claim(&t.0));
+        drop(claim(&t.0, SOON));
         let p = t.0.clone();
         let asks = std::thread::spawn(move || (0..2000).filter(|_| running(&p)).count());
         for _ in 0..50 {
-            assert!(claim(&t.0).is_some());
+            assert!(claim(&t.0, SOON).is_some());
         }
         asks.join().unwrap();
     }

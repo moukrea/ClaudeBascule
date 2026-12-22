@@ -32,11 +32,12 @@ The real window is a WebView: WebKitGTK on Linux, WebKit on macOS, WebView2 (Chr
 --webkit measures in WebKitGTK instead (PyGObject and webkit2gtk 4.1, as for building the window,
 and a display: xvfb-run gives one). The fonts are bundled, so both engines measure alike.
 """
-import argparse, asyncio, json, sys, time
+import argparse, asyncio, json, re, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 INDEX = ROOT / "app/ui/index.html"
+STRINGS = ROOT / "crates/bascule-core/src/daemon/strings.rs"
 
 WIDTHS = [560, 640, 760, 900, 1080, 1280, 1600, 1920]
 HEIGHTS = [460, 700, 1000]
@@ -115,6 +116,13 @@ SESSION_TITLES = [("Refactor the billing module and its invoice exports to the n
                   ("Answer review comments", "~/code/site", "busy")]
 
 
+def service_says(key, lang):
+    """A text of the service in the person's language (`tr`, daemon/strings.rs): what its state holds."""
+    row = re.search(rf'"{key}" => \[(.*?)\n        \]', STRINGS.read_text(), re.S)
+    texts = re.findall(r'"((?:[^"\\]|\\.)*)"', row[1])
+    return texts[LANGS.index(lang)]
+
+
 def fake_state(lang, n, variant=""):
     """The service's `state` answer, made up. variant: "" (all in rotation), "hidden" (one account out of
     rotation, shown), "banner" (every account out, waiting for one), "cic" (a Claude in Chrome move),
@@ -149,9 +157,9 @@ def fake_state(lang, n, variant=""):
                               "reason": "limit" if i == 2 else None, "resets_at_ms": NOW + 2 * DAY if i == 2 else None}}
                 for i, (t, c, st) in enumerate(SESSION_TITLES)]
     resume = [{"session": "s0", "title": SESSION_TITLES[0][0], "cwd": SESSION_TITLES[0][1], "state": "ready", "blocked_at_ms": NOW - 2 * HOUR,
-               "note": "limit: seven_day on " + names[0], "text": None},
+               "note": None, "text": None},
               {"session": "s2", "title": SESSION_TITLES[2][0], "cwd": SESSION_TITLES[2][1], "state": "needs_you", "blocked_at_ms": NOW - 3 * HOUR,
-               "note": "a permission dialog is open", "text": None},
+               "note": service_says("limit_menu_open", lang), "text": None},
               {"session": "s3", "title": SESSION_TITLES[3][0], "cwd": SESSION_TITLES[3][1], "state": "resumed", "blocked_at_ms": NOW - 5 * HOUR, "note": None, "text": None}]
     a0, a1 = names[0], names[min(1, n - 1)]
     events = [{"at": NOW - 9 * HOUR, "kind": "daemon.start", "data": {}},
@@ -161,8 +169,8 @@ def fake_state(lang, n, variant=""):
                   {"title": "Quarterly planning board for the platform team", "url": "https://claude.ai/artifacts/0f6c2d8e-made-up-1"},
                   {"title": "Release checklist", "url": "https://claude.ai/artifacts/0f6c2d8e-made-up-2"},
                   {"title": "Incident review: the queue that never drained", "url": "https://claude.ai/artifacts/0f6c2d8e-made-up-3"}]}},
-              {"at": NOW - 5 * HOUR, "kind": "web.switch_failed", "data": {"account": a1, "error": "account_session_invalid: claude.ai refused the session"}},
-              {"at": NOW - 4 * HOUR, "kind": "cic.failed", "data": {"account": a1, "error": "Chrome did not answer within 60 s"}},
+              {"at": NOW - 5 * HOUR, "kind": "web.switch_failed", "data": {"account": a1, "error": "claude.ai did not accept the saved session"}},
+              {"at": NOW - 4 * HOUR, "kind": "cic.failed", "data": {"account": a1, "error": "Claude in Chrome did not offer to sign in"}},
               {"at": NOW - 3 * HOUR, "kind": "session.limit", "data": {"session": "s2", "title": SESSION_TITLES[2][0], "lastTurn": {"limit_kind": "seven_day"}}}]
     events += [{"at": NOW - (2 - i * 0.3) * HOUR, "kind": "usage.rate_limited", "data": {"account": a0, "retry_after_s": 3600}} for i in range(3)]
     web = {"connected": True, "browser": "Mozilla/5.0 (X11; Linux x86_64) Chrome/141.0 Safari/537.36", "version": "1.0.0",

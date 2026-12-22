@@ -184,10 +184,39 @@ pub fn state() -> String {
     "unsupported".into()
 }
 
-/// The main processes of the Chromium-based browsers running (renderers and helpers carry
-/// `--type=...`), sorted.
+/// Linux: whether a browser of this family (`platform::Browser::family`) runs. Elsewhere it is not
+/// looked at: None.
+pub fn browser_open(family: &str) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    return Some(browsers_running().iter().any(|(_, p)| is_of(p, family)));
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = family;
+        None
+    }
+}
+
+/// Whether a browser's program (its path) is of this family: Chrome's is `chrome` in each package, and
+/// so is Chromium's in some.
+#[cfg(any(target_os = "linux", test))]
+fn is_of(program: &str, family: &str) -> bool {
+    let p = program.to_lowercase();
+    match family {
+        "chrome" => p.ends_with("chrome") && !p.contains("chromium"),
+        "edge" => p.contains("msedge"),
+        other => p.contains(other),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn browser_pids() -> Vec<u32> {
+    browsers_running().into_iter().map(|(pid, _)| pid).collect()
+}
+
+/// The main processes of the Chromium-based browsers running (renderers and helpers carry
+/// `--type=...`) and their programs, sorted.
+#[cfg(target_os = "linux")]
+fn browsers_running() -> Vec<(u32, String)> {
     let mut out = Vec::new();
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return out;
@@ -218,7 +247,7 @@ fn browser_pids() -> Vec<u32> {
         if parts.any(|a| a.starts_with(b"--type=")) {
             continue;
         }
-        out.push(pid);
+        out.push((pid, prog.to_string()));
     }
     out.sort_unstable();
     out
@@ -633,6 +662,23 @@ fn open_page(browser: &Browser, url: &str) -> bool {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_browser_is_told_by_its_program() {
+        for (program, family) in [
+            ("/opt/google/chrome/chrome", "chrome"),
+            ("/app/extra/chrome", "chrome"),
+            ("/usr/lib64/chromium-browser/chromium-browser", "chromium"),
+            ("/app/chromium/chrome", "chromium"),
+            ("/opt/brave.com/brave/brave", "brave"),
+            ("/opt/microsoft/msedge/msedge", "edge"),
+            ("/opt/vivaldi/vivaldi-bin", "vivaldi"),
+        ] {
+            for other in ["chrome", "chromium", "brave", "edge", "vivaldi"] {
+                assert_eq!(is_of(program, other), other == family, "{program} {other}");
+            }
+        }
+    }
 
     #[test]
     fn the_launcher_starts_the_browser_with_its_accessibility() {

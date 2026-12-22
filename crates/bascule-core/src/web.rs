@@ -136,8 +136,10 @@ pub struct WebHub {
     pub queue: VecDeque<Value>,
     /// Last time the extension asked for commands (it does so constantly while connected).
     pub seen_ms: i64,
-    /// When the Connector was last there for a service before this one (`web-seen.json`), once read.
-    pub seen_before: Option<Option<i64>>,
+    /// When the Connector was last there, and in which browser, as `web-seen.json` has it, once read.
+    pub seen_before: Option<Option<Seen>>,
+    /// Since when the browser Claude Bascule works with has been open, where that is looked at (Linux).
+    pub open_since_ms: Option<i64>,
     pub browser: Option<String>,
     pub version: Option<String>,
     /// A reload was asked of an extension that polled without saying hello (once per service run).
@@ -223,32 +225,74 @@ pub fn save_cic(paths: &Paths, account: &str) {
     let _ = atomic_write(&cic_file(paths), &json!({"account": account}));
 }
 
-/// The Connector said hello at this moment: a browser that is closed is known to have it.
-pub fn save_seen(paths: &Paths, now_ms: i64) {
-    let v = json!({ "at_ms": now_ms });
-    let _ = crate::store::atomic_write(&paths.state.join("web-seen.json"), &v);
+/// The Connector was there at this moment, in the browser of this id (`web-seen.json`): closed, that
+/// browser is known to have it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Seen {
+    pub at_ms: i64,
+    #[serde(default)]
+    pub browser: Option<String>,
 }
 
-/// When the Connector last said hello to this service or one before it.
-pub fn seen(paths: &Paths) -> Option<i64> {
-    let text = std::fs::read_to_string(paths.state.join("web-seen.json")).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    v["at_ms"].as_i64()
+impl Seen {
+    fn file(paths: &Paths) -> PathBuf {
+        paths.state.join("web-seen.json")
+    }
+
+    pub fn save(&self, paths: &Paths) {
+        let _ = crate::store::atomic_write(&Self::file(paths), &json!(self));
+    }
+
+    pub fn load(paths: &Paths) -> Option<Seen> {
+        let text = std::fs::read_to_string(Self::file(paths)).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+}
+
+/// How long an open browser may be without a word from the Connector: it starts with it, and asks for
+/// its commands all the time.
+const SILENT_MS: i64 = 180_000;
+
+/// Where the browser stands when the Connector is not there, for the window.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Absent {
+    /// This browser had it: it is closed, or its extension is off.
+    pub known: bool,
+    /// It is open: the extension is off, or was removed.
+    pub silent: bool,
+    pub seen_ms: Option<i64>,
 }
 
 impl WebHub {
-    /// When the Connector was last there, once it is not; kept on the disk for the next service.
-    pub fn last_seen(&mut self, paths: &Paths, connected: bool) -> Option<i64> {
-        let before = *self.seen_before.get_or_insert_with(|| seen(paths));
-        if connected {
-            return None;
+    /// The Connector is there, in the browser of this id. Kept on the disk for the next service.
+    pub fn here(&mut self, paths: &Paths, browser: Option<String>, now_ms: i64) {
+        let seen = Seen {
+            at_ms: now_ms,
+            browser,
+        };
+        seen.save(paths);
+        self.seen_before = Some(Some(seen));
+    }
+
+    /// Where the browser of this id stands, the Connector gone. `sessions`: claude.ai sessions are
+    /// saved, which a version that kept nothing else about the browser saved through it.
+    pub fn absent(&mut self, paths: &Paths, id: Option<&str>, sessions: bool, now: i64) -> Absent {
+        let mut last = self.seen_before.take().unwrap_or_else(|| Seen::load(paths));
+        // It was there until this moment.
+        if let Some(s) = last.as_mut().filter(|s| self.seen_ms > s.at_ms) {
+            s.at_ms = self.seen_ms;
+            s.save(paths);
         }
-        let last = before.max((self.seen_ms > 0).then_some(self.seen_ms));
-        if last > before {
-            save_seen(paths, self.seen_ms);
-            self.seen_before = Some(last);
+        self.seen_before = Some(last.clone());
+        let theirs = |s: &Seen| s.browser.is_none() || s.browser.as_deref() == id;
+        let known = last.as_ref().map_or(sessions, theirs);
+        let seen_ms = last.filter(theirs).map(|s| s.at_ms);
+        let since = self.open_since_ms.map(|t| t.max(seen_ms.unwrap_or(0)));
+        Absent {
+            known,
+            silent: known && since.is_some_and(|t| now - t > SILENT_MS),
+            seen_ms,
         }
-        last
     }
 
     pub fn connected(&self, now_ms: i64) -> bool {

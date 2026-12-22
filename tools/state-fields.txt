@@ -45,6 +45,7 @@ default_message
 events[].at
 events[].data
 events[].kind
+journal
 language
 login.account
 login.message
@@ -113,5 +114,6 @@ web.extension_dir
 web.known
 web.seen_ms
 web.sessions
+web.silent
 web.unknown_email
 web.version

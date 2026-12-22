@@ -211,6 +211,9 @@ pub struct Daemon {
     was_connected: bool,
     /// The last time claude.ai, found signed out, was put on the active account's saved session.
     web_tried: Option<(String, i64)>,
+    /// What the user was told, for the tests.
+    #[cfg(test)]
+    told: std::cell::RefCell<Vec<crate::platform::Notice>>,
 }
 
 impl Daemon {
@@ -270,6 +273,8 @@ impl Daemon {
             access_prepared: false,
             was_connected: false,
             web_tried: None,
+            #[cfg(test)]
+            told: Default::default(),
             updates: Arc::new(Mutex::new(crate::update::UpdateState {
                 current: env!("CARGO_PKG_VERSION").into(),
                 ..Default::default()
@@ -317,8 +322,17 @@ impl Daemon {
             action: open_app.then(|| tr(&self.lang(), "open")),
             for_you,
         };
-        let (paths, web) = (self.paths.clone(), self.web.clone());
-        std::thread::spawn(move || deliver(&notice, &paths, &web));
+        // The tests look at what would be shown; nothing of theirs reaches a desktop.
+        #[cfg(test)]
+        self.told.borrow_mut().push(notice);
+        #[cfg(not(test))]
+        {
+            let (paths, web) = (self.paths.clone(), self.web.clone());
+            std::thread::spawn(move || {
+                let minute = Duration::from_secs(60);
+                deliver(&notice, &paths, &web, crate::platform::notify, minute)
+            });
+        }
     }
 
     /// An account as the user wants it shown (display name, email, or masked email).
@@ -354,6 +368,8 @@ impl Daemon {
                 let _ = reply.send(r);
             }
             Cmd::Restate => {
+                // Settings may have changed too: the state shown next has them.
+                self.reload_settings();
                 if let Ok(l) = AccountList::load(&self.paths.accounts_file()) {
                     self.list = l;
                 }
@@ -619,15 +635,21 @@ pub fn launch_app(paths: &Paths) -> bool {
     crate::window::open(paths)
 }
 
-/// Show a notice, and open the window when it is clicked. The desktop may not be there yet (the
-/// service starts before it at login): a notice that could not be shown is tried again every
-/// minute, for an hour when it waits for the user, a few minutes when it is only news. The first
-/// failure is journaled, and what was shown too: nobody could tell later otherwise.
-fn deliver(notice: &crate::platform::Notice, paths: &Paths, web: &Arc<Mutex<crate::web::WebHub>>) {
+/// Show a notice (`show`), and open the window when it is clicked. The desktop may not be there yet
+/// (the service starts before it at login): a notice that could not be shown is tried again every
+/// minute (`pause`), for an hour when it waits for the user, a few minutes when it is only news. The
+/// first failure is journaled, and what was shown too: nobody could tell later otherwise.
+fn deliver(
+    notice: &crate::platform::Notice,
+    paths: &Paths,
+    web: &Arc<Mutex<crate::web::WebHub>>,
+    show: impl Fn(&crate::platform::Notice) -> anyhow::Result<bool>,
+    pause: Duration,
+) {
     static FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let last = || FAILED.lock().unwrap_or_else(|e| e.into_inner());
     for _ in 0..if notice.for_you { 60 } else { 5 } {
-        match crate::platform::notify(notice) {
+        match show(notice) {
             Ok(clicked) => {
                 *last() = None;
                 log(
@@ -649,7 +671,7 @@ fn deliver(notice: &crate::platform::Notice, paths: &Paths, web: &Arc<Mutex<crat
                     hub.notes.push_back(("notify.failed".into(), note));
                     *last() = Some(e);
                 }
-                std::thread::sleep(Duration::from_secs(60));
+                std::thread::sleep(pause);
             }
         }
     }

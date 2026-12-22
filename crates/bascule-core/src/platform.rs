@@ -232,25 +232,56 @@ pub fn launch_app() -> bool {
     {
         let Some(app) = app_path() else { return false };
         // Outside the service's cgroup, so restarting the service does not close the window.
-        let unit = format!(
-            "claude-bascule-app-{}",
-            std::process::id() as u64 * 1000
-                + (chrono::Utc::now().timestamp_millis() % 1000) as u64
-        );
-        let started = detach(
-            Command::new("systemd-run")
-                .args(["--user", "--collect", "--quiet", "--unit", &unit])
-                .arg(&app),
-        )
-        .status()
-        .is_ok_and(|s| s.success());
-        started || detach(&mut Command::new(app)).spawn().is_ok()
+        let started = detach(window_unit().arg(&app)).status();
+        started.is_ok_and(|s| s.success()) || detach(&mut Command::new(app)).spawn().is_ok()
     }
     #[cfg(windows)]
     {
         app_path().is_some_and(|app| detach(&mut Command::new(app)).spawn().is_ok())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    false
+}
+
+/// `systemd-run` for a window in a unit of its own. systemd ends a unit with everything it started,
+/// but for `KillMode=process`: a window that starts itself again must not take the next one along.
+#[cfg(target_os = "linux")]
+fn window_unit() -> Command {
+    let unit = format!(
+        "claude-bascule-app-{}",
+        std::process::id() as u64 * 1000 + (chrono::Utc::now().timestamp_millis() % 1000) as u64
+    );
+    let mut c = Command::new("systemd-run");
+    c.args(["--user", "--collect", "--quiet", "--unit", &unit])
+        .args(["-p", "KillMode=process"]);
+    c
+}
+
+/// The window's program again, in a unit of its own and with this one's environment, for a window that
+/// systemd started (an older version did not ask for `KillMode=process`: what such a window starts by
+/// itself ends with it). False when systemd did not start this one, or does not start the next.
+pub fn window_again() -> bool {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("INVOCATION_ID").is_some() {
+        let Some(app) = app_path() else { return false };
+        let mut c = window_unit();
+        // By their names: the values stay out of the command line, which anyone can read.
+        const OWN: [&str; 6] = [
+            "INVOCATION_ID",
+            "JOURNAL_STREAM",
+            "MANAGERPID",
+            "SYSTEMD_EXEC_PID",
+            "NOTIFY_SOCKET",
+            "LISTEN_FDS",
+        ];
+        for (k, _) in std::env::vars_os() {
+            let plain = |k: &&str| k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if let Some(k) = k.to_str().filter(plain).filter(|k| !OWN.contains(k)) {
+                c.arg(format!("--setenv={k}"));
+            }
+        }
+        return detach(c.arg(&app)).status().is_ok_and(|s| s.success());
+    }
     false
 }
 

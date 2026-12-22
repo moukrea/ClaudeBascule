@@ -28,7 +28,8 @@ window.STATE = %s; window.BROWSERS_ = %s; window.RESULT = {}; window.FAIL = {}; 
 window.ASKED = 0; window.WAITS = %s;
 const answer_ = async (args) => {
   ASKED++;
-  const now = () => { const text = JSON.stringify(STATE); if (text !== window.LAST_) { window.LAST_ = text; window.REV_ = (window.REV_ || 100) + 1; } return REV_; };
+  // As the service: a loop that is stuck shows no new state; that it has been for a minute is news.
+  const now = () => { const text = JSON.stringify({ ...STATE, at: 0, step: 0, busy_ms: STATE.busy_ms > 60000 }); if (text !== window.LAST_) { window.LAST_ = text; window.REV_ = (window.REV_ || 100) + 1; } return REV_; };
   if (!WAITS) return JSON.parse(JSON.stringify(STATE));
   for (const end = Date.now() + (args.wait_ms || 0); args.rev === now() && Date.now() < end && !FAIL.state;) await new Promise((r) => setTimeout(r, 20));
   if (FAIL.state) throw FAIL.state;
@@ -272,6 +273,23 @@ async def update_offline(p):
     return "null" not in text and "1.1.0" in text and "GitHub cannot be reached" in text, text
 
 
+@check("« Sign in again » says at once that it runs, once, and never cuts the sign-in it opened", st=state(5))
+async def sign_in_again_once(p):
+    await p.evaluate("STATE.accounts[0].renew_by = Date.now() + 86400000; DELAY['renew.start'] = 1500; RESULT['renew.start'] = { mode: 'manual' }")
+    await p.wait_for_timeout(POLL)
+    button = ".notice .btn"
+    await p.click(button)
+    await p.wait_for_timeout(700)
+    waits, line = await p.evaluate("[document.querySelector('.notice .btn').disabled, (document.querySelector('.toast') || {}).innerText || '']")
+    # Pressed again while it runs, from the menu, then once its dialog is open.
+    await p.evaluate("renewNow(S.accounts[0])")
+    await p.wait_for_timeout(1600)
+    await p.evaluate("STATE.login = { account: 'alex', status: 'running', url: 'https://claude.ai/x', opened: true, lines: [], message: null }; renewNow(S.accounts[0]); startLogin(S.accounts[0])")
+    await p.wait_for_timeout(2 * POLL)
+    calls = await p.evaluate("LOG.map((c) => c[0]).filter((m) => /renew|login/.test(m))")
+    return waits and "sign-in page" in line and calls == ["renew.start", "login.start"], f"button waits {waits}, line {line!r}, calls {calls}"
+
+
 @check("an update that installed is not called unfinished by the window that saw it install")
 async def update_that_installed(p):
     await p.evaluate("STATE.update.installing = '1.1.0'")
@@ -448,6 +466,82 @@ async def fields_of_the_state(p):
     return not new and len(read) > 60, f"{len(read)} read, not listed: {new}"
 
 
+# ---------- the Log ----------
+def journal(n, kind="usage.rate_limited", first=()):
+    """The service's journal in the page: `n` events, then older ones of other kinds, given by pages as it does."""
+    events = [{"at": uc.NOW - i * 60_000, "first": uc.NOW - i * 60_000, "kind": kind, "data": {"account": "alex", "retry_after_s": 600}, "count": 1} for i in range(n)]
+    events += [{"at": uc.NOW - (n + i) * 60_000, "first": uc.NOW - (n + i) * 60_000, "count": 1, **e} for i, e in enumerate(first)]
+    return """window.JOURNAL = %s; RESULT.journal = null; const real_ = __TAURI__.core.invoke;
+      __TAURI__.core.invoke = async (cmd, args) => { if (cmd !== 'call' || args.method !== 'journal' || FAIL.journal) return real_(cmd, args);
+        const p = args.params; LOG.push(['journal', p]);
+        const all = JOURNAL.filter((e) => (!p.before || e.at < p.before) && (!p.group || group(e.kind) === p.group));
+        return { events: all.slice(0, p.limit), more: all.length > p.limit }; };
+      STATE.journal = 1; go('journal');""" % json.dumps(events)
+
+
+LINES = "document.querySelectorAll('.ev').length"
+OLDER = "[...document.querySelectorAll('.hidden-note .btn')].some((b) => /Older/.test(b.textContent))"
+
+
+@check("the Log goes back page by page, each from where the last one ends")
+async def log_older(p):
+    await p.evaluate(journal(450))
+    await p.wait_for_timeout(600)
+    seen = [await p.evaluate(LINES)]
+    for _ in range(2):
+        await p.click(".hidden-note .btn")
+        await p.wait_for_timeout(500)
+        seen.append(await p.evaluate(LINES))
+    twice = await p.evaluate("new Set(journal.events.map((e) => e.at)).size !== journal.events.length")
+    return seen == [200, 400, 450] and not twice and not await p.evaluate(OLDER), f"{seen} lines, some twice: {twice}"
+
+
+@check("a filter of the Log finds what is older than its last lines, and never says « Nothing yet » while there is more")
+async def log_filter(p):
+    await p.evaluate(journal(450, first=[{"kind": "switch", "data": {"from": "alex", "to": "studio", "reason": "manual", "manual": True}}]))
+    await p.wait_for_timeout(600)
+    await p.click(".seg2 button >> nth=1")
+    await p.wait_for_timeout(600)
+    lines, text = await p.evaluate(f"[{LINES}, document.getElementById('page-in').innerText]")
+    return lines == 1 and "Nothing yet" not in text, f"{lines} line(s): {text[-120:]!r}"
+
+
+@check("« Older » while the service is away keeps the lines and says why; they go on after")
+async def log_older_fails(p):
+    await p.evaluate(journal(450))
+    await p.wait_for_timeout(600)
+    await p.evaluate("FAIL.journal = 'the Claude Bascule service is not running'")
+    await p.click(".hidden-note .btn")
+    await p.wait_for_timeout(600)
+    lines, older, toast = await p.evaluate(f"[{LINES}, {OLDER}, (document.querySelector('.toast.bad') || {{}}).innerText || '']")
+    await p.evaluate("delete FAIL.journal")
+    await p.click(".hidden-note .btn")
+    await p.wait_for_timeout(600)
+    return lines == 200 and older and "not running" in toast and await p.evaluate(LINES) == 400, f"{lines} lines, « Older » {older}, line {toast!r}, then {await p.evaluate(LINES)}"
+
+
+@check("what only the journal's file has (an account added) shows in the Log at once")
+async def log_file_only(p):
+    await p.evaluate(journal(3))
+    await p.wait_for_timeout(600)
+    await p.evaluate("JOURNAL.unshift({ at: Date.now(), first: Date.now(), kind: 'accounts.add', data: { name: 'studio' }, count: 1 }); STATE.journal = 2")
+    await p.wait_for_timeout(POLL)
+    text = await p.evaluate("document.querySelector('.ev').innerText")
+    return "Account added" in text, text
+
+
+@check("no raw code of the service in the Log: a reason has words, or is not shown")
+async def log_words(p):
+    await p.evaluate("""STATE.settings.language = 'fr'; STATE.language = 'fr'; STATE.events = [
+      { kind: 'resume.failed', data: { session: 's0', why: 'no restart' } }, { kind: 'resume.failed', data: { session: 's0', why: 'not connected' } }, { kind: 'window.reloaded', data: { why: 'silent' } },
+      { kind: 'resume.withdrawn', data: { session: 's0', title: 'X', why: 'update', to: '1.1.0' } }, { kind: 'cic.failed', data: { account: 'alex', error: 'Claude in Chrome did not offer to sign in' } },
+      { kind: 'web.switch_failed', data: { account: 'alex', error: 'claude.ai did not accept the saved session' } }].map((e, i) => ({ at: Date.now() - i * 1000, ...e })); FAIL.journal = "unknown method 'journal'"; go('journal')""")
+    await p.wait_for_timeout(POLL)
+    text = await p.evaluate("document.getElementById('page-in').innerText")
+    raw = [w for w in ("no restart", "not connected", "silent", "update", "did not") if w in text]
+    return not raw and "n'a pas affiché la page attendue" in text, f"{raw} in {text!r}"
+
+
 # ---------- dialogs ----------
 @check("Tab stays in the dialog that is open, and closing it gives the focus back to its button")
 async def tab_stays(p):
@@ -477,6 +571,42 @@ async def arrows(p):
     return first != second and "Remove" in last and back, f"{first} → {second} → {last}, back on the button {back}"
 
 
+RING = "getComputedStyle(document.activeElement).outlineStyle !== 'none' && document.activeElement !== document.body"
+
+
+@check("a ring shows where the keyboard is, never after a click nor on what a click opened")
+async def ring(p):
+    await p.evaluate("confirmSwitch(S.accounts[1])")
+    await p.wait_for_timeout(200)
+    alone = await p.evaluate(RING)
+    await p.evaluate("modals[0].close()")
+    await p.click(RESTING)
+    await p.wait_for_timeout(200)
+    opened = await p.evaluate("[document.activeElement.textContent, " + RING + "]")
+    await p.keyboard.press("Shift+Tab")
+    tab = await p.evaluate(RING)
+    await p.keyboard.press("Escape")
+    await p.click("#settings-btn")
+    await p.wait_for_timeout(200)
+    # The class too: other engines guess otherwise when a script moves the focus after a click.
+    clicked = await p.evaluate(RING + " || document.documentElement.classList.contains('keys')")
+    return not alone and opened == ["Switch", False] and tab and not clicked, f"opened by nobody {alone}, by a click {opened}, after Tab {tab}, after another click {clicked}"
+
+
+@check("the button that waited for its action has the keyboard's place again, and an arrow at the end of a list keeps it")
+async def focus_given_back(p):
+    await p.evaluate("DELAY.reread = 700")
+    await p.focus("[aria-label='Re-read quotas']")
+    await p.keyboard.press("Enter")
+    await p.wait_for_timeout(1500)
+    after = await p.evaluate("document.activeElement.getAttribute('aria-label')")
+    await p.evaluate("openSettings('accounts')")
+    await p.focus(".acct-item[data-k=studio] [aria-label='Move up']")
+    await p.keyboard.press("Enter")
+    top = await p.evaluate("[document.activeElement.getAttribute('aria-label'), document.activeElement.closest('.acct-item')?.dataset.k]")
+    return after == "Re-read quotas" and top == ["Move up", "studio"], f"after a re-read: {after}; at the top: {top}"
+
+
 @check("a second click on a menu's button closes the menu")
 async def menu_closes(p):
     await p.click(".card .more >> nth=0")
@@ -496,6 +626,47 @@ async def window_buttons(p):
         await p.mouse.click(*r)
     win = await p.evaluate("WIN.filter((w) => w === 'close' || w === 'minimize')")
     return win == ["minimize", "close"], str(win)
+
+
+@check("the question of a switch follows what happens meanwhile, and promises nothing about sessions nobody sees")
+async def switch_question(p):
+    await p.click(RESTING)
+    await p.wait_for_timeout(200)
+    text = "document.querySelector('.modal').innerText"
+    before = await p.evaluate(text)
+    await p.evaluate("STATE.claude_mod.status.installed = null")
+    await p.wait_for_timeout(POLL)
+    alone = await p.evaluate(text)
+    await p.evaluate(SWITCHED)
+    await p.wait_for_timeout(POLL)
+    chips, note = await p.evaluate("[document.querySelectorAll('.modal .chip.live').length, " + text + "]")
+    return "offered for resuming" in before and "Every Claude Code session" in alone and "resuming" not in alone and chips and "Every Claude Code session" not in note, f"{before!r} / {alone!r} / {note!r}"
+
+
+@check("the cross closes a small form at once; Escape does not lose what was typed in it")
+async def cross_closes(p):
+    await p.evaluate("openRename(S.accounts[0])")
+    await p.keyboard.type("Work")
+    await p.keyboard.press("Escape")
+    stays = await p.evaluate("modals.length")
+    await p.click(".modal .m-head .icon-btn")
+    return stays == 1 and await p.evaluate("modals.length") == 0, f"after Escape {stays}, after the cross {await p.evaluate('modals.length')}"
+
+
+@check("in a small window too, the window's buttons are clear of a wide dialog, and a line is clear of its buttons")
+async def small_window(p):
+    seen = []
+    for w, h in ((720, 480), (900, 700), (980, 700)):
+        await p.set_viewport_size({"width": w, "height": h})
+        await p.evaluate("openSettings('switch')")
+        await p.wait_for_timeout(300)
+        await p.evaluate("complain('no claude.ai session is saved for it', 'studio')")
+        await p.wait_for_timeout(300)
+        hit = await p.evaluate("""() => { const at = (e) => { const r = e.getBoundingClientRect(); return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); };
+          return [[...document.querySelectorAll('.scrim-bar .wc button')].every((b) => b.contains(at(b))), [...document.querySelectorAll('.m-foot .btn')].every((b) => { const r = b.getBoundingClientRect(), t = document.querySelector('.toast').getBoundingClientRect(); return r.left >= t.right || r.top >= t.bottom || r.bottom <= t.top; })]; }""")
+        seen.append((w, h, *hit))
+        await p.evaluate("modals.at(-1).close(); document.querySelectorAll('.toast').forEach((t) => t.remove())")
+    return all(a and b for _, _, a, b in seen), str(seen)
 
 
 @check("the dialog that removes an account opens on « Cancel »")
@@ -571,6 +742,14 @@ async def sign_in_dialog(p):
     return "has just opened" in text and not field and sent == {"code": "a-code#part"}, f"{text!r}, field at first {field}, sent {sent}"
 
 
+@check("what Claude Code says of a sign-in it refuses is told")
+async def login_said(p):
+    await p.evaluate("startLogin(S.accounts[1]); STATE.login = { account: 'studio', status: 'error', url: null, opened: true, said: 'Your organization asks for another sign-in.', message: 'the sign-in did not finish', lines: [] }")
+    await p.wait_for_timeout(2 * POLL)
+    text = await p.evaluate("document.querySelector('.modal').innerText")
+    return "Claude Code says: Your organization asks for another sign-in." in text and "not finished in the browser" in text, text
+
+
 @check("a sign-in cut by a restart of the service says so, and can be started over")
 async def sign_in_cut(p):
     await p.evaluate(f"{RUNNING} startLogin(S.accounts[2])")
@@ -615,6 +794,31 @@ async def service_away(p):
     await p.wait_for_timeout(POLL + 300)
     calls, text = await p.evaluate("[LOG.filter((c) => c[0] === 'start_service').length, document.getElementById('banner').innerText]")
     return "restarting" in first and calls == 1 and "config.toml cannot be read (line 3)" in text and "Start it again" in text, f"{first!r}, asked {calls}: {text!r}"
+
+
+@check("without the service the page can still be read to its end, and not used", st=state(5))
+async def away_scrolls(p):
+    await p.set_viewport_size({"width": 720, "height": 480})
+    await p.evaluate("FAIL.state = 'the Claude Bascule service is not running'; away = { since: Date.now() - 60000, phase: 'down', tried: Date.now(), why: null }")
+    await p.wait_for_timeout(POLL)
+    await p.mouse.move(360, 300)
+    await p.mouse.wheel(0, 600)
+    await p.wait_for_timeout(400)
+    top = await p.evaluate("document.getElementById('page').scrollTop")
+    await p.mouse.click(360, 300)
+    return top > 100 and await p.evaluate("modals.length") == 0 and not await p.evaluate("!!openPop"), f"scrolled to {top}, {await p.evaluate('modals.length')} dialog"
+
+
+@check("a service that takes the question and says nothing is told, with its last numbers", waits=True)
+async def mute_service(p):
+    # Ten seconds of silence are half a second here.
+    await p.evaluate("""() => { const slow = setTimeout; window.setTimeout = (f, ms, ...a) => slow(f, ms >= 10000 ? ms / 20 : ms, ...a); DELAY.state = 1e9; refresh(); }""")
+    await p.wait_for_timeout(1000)
+    first = await p.evaluate("!!away")
+    await p.evaluate("away && (away.since -= 60000)")
+    await p.wait_for_timeout(3000)
+    text, cards = await p.evaluate("[document.getElementById('banner').innerText, document.querySelectorAll('.card').length]")
+    return first and "does not answer" in text and cards == 3, f"away {first}, banner {text!r}, {cards} cards"
 
 
 @check("without a service from the start, the window says so and throws nothing", before="FAIL.state = 'the Claude Bascule service is not running';", silent=True)
@@ -684,7 +888,7 @@ async def older_window(p):
     return used == [0, 1] and after == 1, f"in use: restarts and « used » {used}; later: {after} restart(s)"
 
 
-@check("a service that has been at the same thing for minutes says from when the page is")
+@check("a service that has been at the same thing for minutes says from when the page is", waits=True)
 async def busy_service(p):
     await p.evaluate("STATE.busy_ms = 200000; STATE.at = Date.now() - 200000")
     await p.wait_for_timeout(POLL)
@@ -724,12 +928,26 @@ async def days_are_said(p):
     return day in text, text
 
 
+@check("an extension that is off in an open browser is something to repair", st=state(3, variant="closed"))
+async def silent_browser(p):
+    lamp = "[...document.querySelector('#web .lamp').classList].join(' ')"
+    closed = [await p.evaluate(lamp), await p.evaluate("document.getElementById('web').dataset.tip")]
+    await p.evaluate("STATE.web.silent = true")
+    await p.wait_for_timeout(POLL)
+    silent = [await p.evaluate(lamp), await p.evaluate("document.getElementById('web').dataset.tip")]
+    await p.click("#web")
+    await p.wait_for_timeout(300)
+    guide = await p.evaluate("document.querySelector('.modal h3').textContent")
+    ok = closed[0] == "lamp idle" and "or its extension is off" in closed[1] and silent[0] == "lamp warn" and "does not answer" in silent[1] and guide == "Connect the browser"
+    return ok, f"closed {closed}, silent {silent}, then {guide!r}"
+
+
 @check("a browser that is closed is not one to connect", st=state(3, variant="closed"))
 async def closed_browser(p):
     text, tip, lamp = await p.evaluate("[document.getElementById('web').innerText, document.getElementById('web').dataset.tip, document.querySelector('#web .lamp').className]")
     await p.click("#web")
     pane = await p.evaluate("document.querySelector('.pane').innerText")
-    return text == "browser" and "closed" in tip and "idle" in lamp and "which is closed" in pane and "Not installed" not in pane, f"{text} / {tip} / {lamp} / {pane[:80]!r}"
+    return text == "browser" and "is closed, or its extension is off" in tip and "idle" in lamp and "is closed, or its extension is off" in pane and "Install it again" in pane and "Not installed" not in pane, f"{text} / {tip} / {lamp} / {pane[:80]!r}"
 
 
 @check("without a browser that could have the extension, the guide says which ones would do", st=state(3, variant="offline"), browsers=[])
@@ -739,6 +957,91 @@ async def no_browser(p):
     await p.wait_for_timeout(100)
     text = await p.evaluate("document.querySelector('.modal').innerText")
     return "idle" in lamp and "Vivaldi" in text and "chrome://" not in text and "Waiting" not in text, f"{lamp} / {text!r}"
+
+
+@check("an action says how it ended: done, done in part, or not", st=state(3, resume=[ready(0), ready(1)]))
+async def result_lines(p):
+    said = "[...document.querySelectorAll('.toast')].map((t) => (t.classList.contains('bad') ? '! ' : '') + t.innerText.trim())"
+    out = []
+
+    async def after(js):
+        await p.evaluate("document.querySelectorAll('.toast').forEach((t) => t.remove()); " + js)
+        await p.wait_for_timeout(700)
+        out.append(" ".join(await p.evaluate(said)))
+    await after("switchTo(S.accounts[1])")
+    await after("RESULT.reread = { ok: true, failed: [], held: [] }; reread()")
+    await after("RESULT.reread = { ok: true, failed: [{ account: 'studio', error: 'refresh: Claude Code did not refresh the token' }], held: [] }; reread()")
+    await after("RESULT.reread = { ok: false, failed: ['alex', 'studio'] }; STATE.accounts[0].usage_error = STATE.accounts[1].usage_error = 'usage: request failed'; S.accounts[0].usage_error = S.accounts[1].usage_error = 'usage: request failed'; reread()")
+    await after("RESULT['resume.send'] = { sent: ['s0'], unknown: ['s1'] }; sendResume(S.resume, 'send')")
+    await after("FAIL['settings.set'] = 'write /x/config.toml: No space left on device (os error 28)'; setting({ notify: false }, tr('saved'))")
+    want = ["Switched to Studio", "Quotas re-read", "! Not read: Studio", "! Not read: alex@example.com, Studio", "! No longer waiting to be resumed", "! The disk is full"]
+    return all(o.startswith(w) for o, w in zip(out, want)) and "never" not in out[2], str(out)
+
+
+@check("a typed message stays when it could not be sent", st=state(resume=[ready(0)]))
+async def failed_send_keeps_the_text(p):
+    await p.evaluate("FAIL['resume.send'] = 'the Claude Bascule service is not running'")
+    await p.fill(".composer input", "Go on with step 3")
+    await p.click(".composer .btn")
+    await p.wait_for_timeout(600)
+    text, line = await p.evaluate("[document.querySelector('.composer input').value, (document.querySelector('.toast.bad') || {}).innerText || '']")
+    await p.evaluate("delete FAIL['resume.send']")
+    await p.click(".composer .btn")
+    await p.wait_for_timeout(400)
+    sent = await p.evaluate("LOG.filter((c) => c[0] === 'resume.send').map((c) => c[1].texts.s0)")
+    return text == "Go on with step 3" and "not running" in line and sent == [text] * 2, f"{text!r}, line {line!r}, sent {sent}"
+
+
+@check("a switch of claude.ai is done once the browser says so")
+async def web_switch_waits(p):
+    await p.evaluate("switchWeb(S.accounts[1])")
+    await p.wait_for_timeout(1200)
+    line = "[...document.querySelectorAll('.toast')].map((t) => (t.querySelector('.spinner') ? '… ' : '') + t.innerText.trim()).join(' | ')"
+    during = await p.evaluate(line)
+    await p.evaluate("STATE.web.account = 'studio'")
+    await p.wait_for_timeout(POLL)
+    after = await p.evaluate(line)
+    await p.evaluate("document.querySelectorAll('.toast').forEach((t) => t.remove()); switchWeb(S.accounts[0])")
+    await p.wait_for_timeout(200)
+    await p.evaluate("STATE.events.push({ at: Date.now(), kind: 'web.switch_failed', data: { account: 'alex', error: 'claude.ai did not accept the saved session' } })")
+    await p.wait_for_timeout(POLL)
+    failed = await p.evaluate(line)
+    return during == "… Switching the browser…" and after.startswith("Browser switched to Studio") and "must be signed in to claude.ai once" in failed, f"{during!r}, then {after!r}; one that fails: {failed!r}"
+
+
+@check("a backup names the accounts it holds no Claude Code sign-in of")
+async def backup_without(p):
+    await p.evaluate("RESULT['accounts.export'] = { path: '/home/user/Downloads/b.json', dir: '/home/user/Downloads', accounts: 3, with_web: 2, without_cli: ['studio'] }; exportAccounts([])")
+    await p.wait_for_timeout(500)
+    text = await p.evaluate("document.querySelector('.modal').innerText")
+    return "3 accounts saved" in text and "Without a Claude Code sign-in" in text and "Studio Nordlicht" in text, text
+
+
+@check("each failure of a quota read has its own words on the card", st=state(5))
+async def quota_errors(p):
+    await p.evaluate("""['refresh: Claude Code did not refresh the token', 'usage: HTTP 429, retry after 600s', 'usage: refused (HTTP 401)', 'usage: request failed', 'run claude mcp list: No such file or directory']
+      .forEach((e, i) => { STATE.accounts[i].usage_error = e; STATE.accounts[i].place = i ? 'resting' : 'active'; })""")
+    await p.wait_for_timeout(POLL)
+    said = await p.evaluate("[...document.querySelectorAll('.card .err')].map((e) => e.innerText)")
+    want = ["did not renew", "refusing quota reads", "sign in again", "network", "Claude Code was not found"]
+    return len(said) == 5 and all(any(w in t for t in said) for w in want), str(said)
+
+
+@check("a message left blank is the usual one", st=state(resume=[ready(0)]))
+async def blank_message(p):
+    await p.fill(".composer input", "  ")
+    await p.click(".composer .btn")
+    await p.wait_for_timeout(400)
+    texts = await p.evaluate("LOG.filter((c) => c[0] === 'resume.send')[0][1].texts")
+    return texts == {}, str(texts)
+
+
+@check("nobody left: the banner says it, who comes back first and when; a reset that has passed is not announced")
+async def nobody_left(p):
+    await p.evaluate("STATE.waiting_return = ['studio', Date.now() + 86400000]; STATE.accounts[0].usage.windows[0].resets_at = new Date(Date.now() - 3600000).toISOString()")
+    await p.wait_for_timeout(POLL)
+    text, foot = await p.evaluate("[document.getElementById('banner').innerText, document.querySelector('.card .mt-foot').innerText]")
+    return "No account left" in text and "Studio" in text and not foot, f"{text!r}, under the bar {foot!r}"
 
 
 @check("a switch that failed says why in the person's words, and what the service said in its tooltip")
@@ -778,11 +1081,39 @@ async def popup_errors(p):
     return "Der Dienst liest gerade" in text and day in since, f"{text!r} / {since!r}"
 
 
+@check("the popup: the automatic switch stays where it was put, and a question opens in view", popup=popup_view(5))
+async def popup_stays(p):
+    seen = []
+    await p.click("#auto .tg")
+    for _ in range(4):
+        seen.append(await p.evaluate("document.querySelector('#auto input').checked"))
+        await p.wait_for_timeout(700)
+    await p.evaluate("VIEW.auto_switch = false")
+    await p.wait_for_timeout(2300)
+    seen.append(await p.evaluate("document.querySelector('#auto input').checked"))
+    await p.set_viewport_size({"width": 380, "height": 420})
+    last = p.locator(".card .btn.go").last
+    await last.click()
+    await p.wait_for_timeout(200)
+    r = await p.evaluate("(() => { const q = document.querySelector('.confirm').getBoundingClientRect(), m = document.getElementById('page').getBoundingClientRect(); return [q.top >= m.top - 1, q.bottom <= m.bottom + 1]; })()")
+    return seen == [False] * 5 and r == [True, True], f"shown {seen}, question in view {r}"
+
+
+@check("the popup: it stays when no window opened, and says so", popup=popup_view())
+async def popup_open(p):
+    await p.evaluate("window.CLOSED = 0; window.close = () => { CLOSED++; }; RESULT.open = { ok: true, opened: false }; document.getElementById('open').click()")
+    await p.wait_for_timeout(400)
+    closed, line = await p.evaluate("[CLOSED, (document.querySelector('.toast.bad') || {}).innerText || '']")
+    await p.evaluate("RESULT.open = { ok: true, opened: true }; document.getElementById('open').click()")
+    await p.wait_for_timeout(400)
+    return closed == 0 and "did not open" in line and "Details" not in line and await p.evaluate("CLOSED") == 1, f"closed {closed}, line {line!r}"
+
+
 @check("the popup: what it shows of a service that stopped cannot be pressed", popup=popup_view())
 async def popup_down(p):
     await p.evaluate("FAIL.state = 'the Claude Bascule service is not running'; refresh()")
     await p.wait_for_timeout(200)
-    text, inert = await p.evaluate("[document.getElementById('banner').innerText, page.inert]")
+    text, inert = await p.evaluate("[document.getElementById('banner').innerText, page.children.length > 0 && [...page.children].every((e) => e.inert)]")
     return "is not running" in text and inert, f"{text!r}, inert {inert}"
 
 

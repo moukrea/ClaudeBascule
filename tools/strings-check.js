@@ -188,13 +188,11 @@ const INTERNAL = [
   /no launcher found|browser launcher found|no way to move Claude in Chrome now/,
   // Quoted in the Log, after « A notification could not be shown ».
   /^the desktop did not show the notification|^no notifications on this system/,
-  // The accessibility's steps, which a move that failed tells with its cause (cic.rs).
-  /^Claude in Chrome (did not|does not|'s options)|^Claude in Chrome's options|^the (sign-in|connection)/,
 ];
 const text = (s) => s.replace(/\\\s*\n\s*/g, "").replace(/\\"/g, '"').replace(/\{[^{}]*\}/g, "7");
 const said = [];
 for (const [f, t] of Object.entries(core)) {
-  for (const re of [/(?:bail!|anyhow!)\(\s*"((?:[^"\\]|\\.|\\\n)*)"/g, /\.context\(\s*"((?:[^"\\]|\\.)*)"/g, /with_context\(\|\|[\s{]*format!\(\s*"((?:[^"\\]|\\.|\\\n)*)"/g]) {
+  for (const re of [/(?:bail!|anyhow!|\b(?:Err|Failed)\(\s*format!)\(\s*"((?:[^"\\]|\\.|\\\n)*)"/g, /\b(?:Err|Failed)\(\s*"((?:[^"\\]|\\.)*)"/g, /\.context\(\s*"((?:[^"\\]|\\.)*)"/g, /with_context\(\|\|[\s{]*format!\(\s*"((?:[^"\\]|\\.|\\\n)*)"/g]) {
     for (const m of t.matchAll(re)) said.push([path.basename(f), text(m[1])]);
   }
 }
@@ -207,13 +205,13 @@ for (const [f, e] of said) {
   if (!words(ERRORS, e) && !words(quota, e) && !INTERNAL.some((re) => re.test(e))) wrong(`${f}: « ${e} » has no words of its own: ERRORS in app/ui/i18n.js, or INTERNAL here when nobody can meet it`);
 }
 // ---------- the Log ----------
-// Each event the service journals has words in the Log, or is here: what only its file keeps.
-const FILE_ONLY = ["accounts.adopted", "claude_mod.status", "daemon.stop", "heal", "moves.approved", "notified", "session", "settings.set", "switch.account_rewritten"];
+// Each event the service journals has words in the Log, or is one that `journal.rs` leaves out.
+const FILE_ONLY = every((core[`${CORE}/journal.rs`].match(/const LEFT_OUT: &\[&str\] = &\[(.*?)\];/s) || ["", ""])[1], /"([a-z_.]+)"/g);
 const kinds = new Set(every(all, /(?:\b\w*(?:event|note|log)\(\s*(?:&?[\w.]*paths\w*(?:\(\))?,\s*)?|push(?:_back)?\(\s*\(?\s*)"([a-z_]+(?:\.[a-z_]+)*)"/g));
 for (const [, a, b] of all.matchAll(/let kind = if \w+ \{\s*"([a-z_.]+)"\s*\} else \{\s*"([a-z_.]+)"/g)) kinds.add(a).add(b);
 if (kinds.size < 30) wrong("tools/strings-check.js cannot read the service's events any more");
 const told = new Set(every(body(app, "function evText("), /case "([a-z_.]+)"/g));
-for (const k of kinds) if (!told.has(k) && !FILE_ONLY.includes(k)) wrong(`the event ${k} has no words in the Log: evText in app/ui/app.js, or FILE_ONLY here`);
+for (const k of kinds) if (!told.has(k) && !FILE_ONLY.includes(k)) wrong(`the event ${k} has no words in the Log: evText in app/ui/app.js, or LEFT_OUT in journal.rs`);
 
 // Claude in Chrome's buttons, as the guided move names them: they are the ones Claude Bascule presses.
 const cdp = core[`${CORE}/cdp.rs`];

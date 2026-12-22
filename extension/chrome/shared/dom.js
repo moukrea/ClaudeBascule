@@ -31,6 +31,15 @@ function listen(e, type, fn) {
 // `node` holds these and nothing else, all new.
 const fill = (node, ...kids) => node.replaceChildren(...nodes(kids));
 
+// A ring shows where the keyboard is, for whoever moves with it (`keys`, style.css): never after a
+// click, nor on what a click opened.
+const MOVES = ["Tab", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"];
+document.addEventListener("keydown", (e) => {
+  const types = /^(INPUT|TEXTAREA)$/.test(e.target.nodeName) && !/^(checkbox|range)$/.test(e.target.type);
+  if (e.key === "Tab" || (MOVES.includes(e.key) && !types)) document.documentElement.classList.add("keys");
+}, true);
+document.addEventListener("pointerdown", () => document.documentElement.classList.remove("keys"), true);
+
 // A page is described anew each time the state changes, then draw() changes what is on screen into
 // that description and leaves alone what is right already. The elements stay the same ones: the
 // focus, the caret, the text being typed, a button held down and a bar on its way all survive what
@@ -59,13 +68,17 @@ function change(node, next) {
 }
 const focusIn = (from, to) => { for (let e = from; e !== to; e = e.nextSibling) if (e.contains(document.activeElement)) return true; return false; };
 
+// A button that waits for its action loses the focus: it has it again after, if nothing else took it.
+let waits = null;
 function become(e, next) {
   if (e.nodeType !== 1) { if (e.data !== next.data) e.data = next.data; return; }
   if (!next._a) return;
   const was = e._a;
   e._a = next._a;
+  if ("disabled" in e._a && !("disabled" in was) && e === document.activeElement) waits = e;
   for (const k of Object.keys(was)) if (!(k in e._a)) e.removeAttribute(k);
   for (const [k, v] of Object.entries(e._a)) if (was[k] !== v) e.setAttribute(k, v);
+  if (waits === e && !e.disabled) { waits = null; if (document.activeElement === document.body) e.focus({ preventScroll: true }); }
   if (e.type === "checkbox") e.checked = "checked" in e._a;
   else if ("value" in e && e._a.value !== was.value && e.value !== (e._a.value || "")) e.value = e._a.value || "";
   for (const type of Object.keys(e._on)) if (!next._on[type]) e._on[type] = null;

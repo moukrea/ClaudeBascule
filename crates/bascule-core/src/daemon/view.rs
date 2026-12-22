@@ -81,6 +81,8 @@ impl Daemon {
             "at": now_ms(), "version": env!("CARGO_PKG_VERSION"), "observe_only": self.observe_only,
             "language": self.lang(), "system_language": crate::config::system_language(), "default_message": self.settings.resume_text(),
             "settings": self.settings, "active": active, "last_switch": self.last_switch,
+            // What only the file has (a sign-in, an account added) is news for the Log too.
+            "journal": crate::journal::size(&self.paths),
             "waiting_return": self.waiting_return, "accounts": accounts, "sessions": sessions,
             "resume": self.resume.values().collect::<Vec<_>>(), "events": self.events, "claude_mod": claude_mod,
             "update": *self.updates.lock().unwrap(), "platform": std::env::consts::OS, "web": self.web_view(),
@@ -97,6 +99,7 @@ impl Daemon {
         if let Ok(mut g) = self.shared.lock() {
             crate::live::put(&mut g, v.clone());
         }
+        crate::live::wake();
         let _ = crate::store::atomic_write(&self.paths.snapshot_file(), &v);
     }
 

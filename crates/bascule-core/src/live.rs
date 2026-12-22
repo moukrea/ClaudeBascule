@@ -1,12 +1,12 @@
 //! The state the service shows, handed over when it changes: who asks says which one it has (`rev`)
 //! and how long it waits, and hears of the next one at once. At rest nobody asks and nothing is
-//! written out for nothing.
+//! written out for nothing. Whoever changes something `rev` is made of calls `wake` after it.
 
 use serde_json::{json, Value};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Told each time a state is put in place, for all who wait.
+/// Told at each change, for all who wait.
 static TURN: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 /// Put the state of now in place of `held`: its `rev` changes when something else than the time does.
@@ -20,6 +20,12 @@ pub fn put(held: &mut Value, mut new: Value) {
         new["rev"] = json!(crate::observe::now_ms().max(rev + 1));
     }
     *held = new;
+}
+
+/// Something changed: whoever waits looks again. Call it without holding what `now` reads: a waiter
+/// reads it under this lock, which is what makes sure that none misses the change.
+pub fn wake() {
+    drop(TURN.0.lock().unwrap_or_else(PoisonError::into_inner));
     TURN.1.notify_all();
 }
 
@@ -75,6 +81,7 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(200));
         put(&mut held.lock().unwrap(), json!({"active": "b"}));
+        wake();
         let (heard, after) = waits.join().unwrap();
         assert!(heard);
         assert!(after < Duration::from_secs(5), "{after:?}");

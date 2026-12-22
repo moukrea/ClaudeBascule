@@ -331,8 +331,9 @@ let modals = [];
 // A dialog. Its own buttons close it; so do its cross, Escape and a click beside it, unless `stays`
 // (asked with "cross", "escape" or "beside") says that something would be lost or cut short: the
 // dialog then stays, with a nod. The focus goes to a field, else to the button that is safe to press:
-// never one that deletes (`danger`) or ends what is under way (`ends`).
-function modal({ title, body, actions = [], wide, onClose, stays }) {
+// never one that deletes (`danger`) or ends what is under way (`ends`). `follow`: draws it again from
+// the state, at each change.
+function modal({ title, body, actions = [], wide, onClose, stays, follow }) {
   closePop();
   const from = document.activeElement;
   const api = { closable: true };
@@ -368,7 +369,7 @@ function modal({ title, body, actions = [], wide, onClose, stays }) {
     bodyBox, foot);
   const scrim = el("div", { class: "scrim", onmousedown: (e) => { if (e.target === scrim) leave("beside"); } }, titleStrip(), box);
   document.getElementById("layer").append(scrim);
-  Object.assign(api, { close, leave, scrim, setBody: (...b) => draw(bodyBox, ...b), setActions, box, setTitle: (t) => { box.querySelector(".m-head h3").textContent = t; box.setAttribute("aria-label", t); },
+  Object.assign(api, { close, leave, scrim, follow, setBody: (...b) => draw(bodyBox, ...b), setActions, box, setTitle: (t) => { box.querySelector(".m-head h3").textContent = t; box.setAttribute("aria-label", t); },
     setClosable: (v) => { api.closable = v; xBtn.hidden = !v; } });
   modals.push(api);
   holdPage();
@@ -386,6 +387,7 @@ function modal({ title, body, actions = [], wide, onClose, stays }) {
 function holdPage() {
   const top = modals[modals.length - 1];
   frame.inert = !!top;
+  document.body.classList.toggle("asks", !!top); // the lines below go above the dialog's buttons
   for (const m of modals) m.scrim.inert = m !== top;
 }
 // A line at the bottom of the window. One about something under way (`run`) stays until it is told
@@ -535,9 +537,9 @@ function renderBar() {
   const w = S.web || {};
   const webEl = document.getElementById("web");
   const b = browserState();
-  draw(webEl, el("span", { class: "lamp" + { on: "", closed: " idle", none: " idle", new: " warn" }[b] }), el("span", { class: "lt", text: tr(b === "new" ? "web_link_off" : "web_link") }));
+  draw(webEl, el("span", { class: "lamp" + { on: "", closed: " idle", none: " idle", silent: " warn", new: " warn" }[b] }), el("span", { class: "lt", text: tr(b === "new" ? "web_link_off" : "web_link") }));
   webEl.dataset.tip = b === "on" ? tr("web_link_tip", { w: w.account ? lab(w.account) : tr("web_signed_out_short"), c: w.cic_account ? lab(w.cic_account) : tr("unknown") })
-    : b === "closed" ? tr("web_closed_tip", { b: theBrowser() }) : tr(b === "none" ? "web_none_tip" : "web_link_off_tip");
+    : tr({ closed: "web_closed_tip", silent: "web_silent_tip", none: "web_none_tip", new: "web_link_off_tip" }[b]);
   webEl.classList.add("clickable");
   webEl.onclick = () => (b === "on" || b === "closed" ? openSettings("browser") : openBrowserGuide());
   const up = S.update || {};
@@ -620,7 +622,7 @@ function meter(name, w, th, offText) {
       el("span", { class: "m-val", style: w.percent >= 70 ? `color:oklch(var(--lvl-tl) var(--lvl-c) ${h})` : null }, String(Math.round(w.percent)), el("small", { text: " %" }))),
     el("div", { class: "track" }, el("div", { class: "fill", style: `width:${Math.min(100, Math.max(w.percent, 1.5))}%;--h:${h}` }),
       el("span", { class: "cut", style: `left:${Math.min(99.5, th)}%`, "data-tip": tr("threshold_tip", { p: th }) })),
-    el("div", { class: "mt-foot" }, el("span", { text: w.resets_at ? tr("resets_on", { t: fmtWhen(w.resets_at) }) : "" })));
+    el("div", { class: "mt-foot" }, el("span", { text: w.resets_at && new Date(w.resets_at) > Date.now() ? tr("resets_on", { t: fmtWhen(w.resets_at) }) : "" })));
 }
 let cardZ = 2;
 const reread = () => act(() => call("reread"), rereadSaid, { key: "reread", doing: tr("doing_reread") });
@@ -628,7 +630,11 @@ const reread = () => act(() => call("reread"), rereadSaid, { key: "reread", doin
 function rereadSaid(r) {
   // An account with its error, or its name alone: its card then has the error.
   const bad = ((r && r.failed) || []).map((x) => (x.account ? x : { account: x, error: (acct(x) || {}).usage_error || "" })), held = (r && r.held) || [];
-  if (bad.length) return { bad: tr("reread_failed", { a: bad.map((x) => lab(x.account)).join(", ") }) + " " + usageError(bad[0].error), detail: bad.map((x) => x.error).join("\n") };
+  if (bad.length) {
+    const why = new Map();
+    for (const x of bad) { const t = usageError(x.error, ((acct(x.account) || {}).usage || {}).fetched_at); why.set(t, [...(why.get(t) || []), lab(x.account)]); }
+    return { bad: [...why].map(([t, who]) => tr("reread_failed", { a: who.join(", ") }) + " " + t).join(" "), detail: bad.map((x) => x.error).join("\n") };
+  }
   if (held.length) return { bad: tr("reread_held", { a: held.map((x) => lab(x.account)).join(", "), t: fmtWhen(held[0].until_ms) }) };
   return tr("reread_ok");
 }
@@ -699,7 +705,7 @@ function renderAccounts(root) {
       { icon: "download", label: tr("export_account"), onClick: () => exportAccounts([a.name]) },
       webCan(a) ? { icon: "globe", label: tr("web_switch"), onClick: () => switchWeb(a) } : null,
       cicCan(a) ? { icon: "puzzle", label: tr("cic_switch"), onClick: () => startCic(a) } : null,
-      { icon: "key", label: a.place === "signed_out" && !a.ended ? tr("sign_in") : tr("sign_in_again"), onClick: () => (a.place === "signed_out" && !a.ended ? startLogin(a) : renewNow(a)) },
+      { icon: "key", label: a.place === "signed_out" && !a.ended ? tr("sign_in") : tr("sign_in_again"), disabled: runs("signin"), onClick: () => (a.place === "signed_out" && !a.ended ? startLogin(a) : renewNow(a)) },
       "sep",
       { icon: "rotate", label: inRot ? tr("from_rot") : tr("to_rot"), onClick: () => {
         let next = inRot ? rotationOf(S.settings).filter((n) => n !== a.name) : [...rotationOf(S.settings), a.name];
@@ -723,7 +729,7 @@ function renderAccounts(root) {
     const action = active ? el("span", { class: "muted", text: trn("active", sessions) })
       : a.place === "resting" ? el("button", { class: "btn ink", type: "button", disabled: runs("switch"), onclick: () => confirmSwitch(a) }, runs("switch:" + a.name) ? el("span", { class: "spinner" }) : icon("swap"), tr("switch_here"))
       : a.place !== "signed_out" ? null // not known yet: the service has just started
-      : el("button", { class: "btn ink", type: "button", onclick: () => (a.ended ? renewNow(a) : startLogin(a)) }, icon("key"), tr(a.ended ? "sign_in_again" : "sign_in"));
+      : el("button", { class: "btn ink", type: "button", disabled: runs("signin"), onclick: () => (a.ended ? renewNow(a) : startLogin(a)) }, runs("signin:" + a.name) ? el("span", { class: "spinner" }) : icon("key"), tr(a.ended ? "sign_in_again" : "sign_in"));
     const err = a.usage_error && a.place !== "signed_out" ? el("div", { class: "err", text: usageError(a.usage_error, a.usage && a.usage.fetched_at), "data-tip": a.usage_error })
       : a.usage && isOld(a) ? el("div", { class: "err old", text: tr("numbers_read", { t: fmtSeen(a.usage.fetched_at) }) }) : null;
     // Claude Bascule renews a sign-in by itself (a.renew): running, or what it waits for.
@@ -733,7 +739,7 @@ function renderAccounts(root) {
       : null;
     const notice = a.ended ? el("div", { class: "notice" }, el("span", { text: tr(a.ended === "time_limit" ? "ended_time_limit" : "ended_other") }), renewLine)
       : a.renew_by && a.place !== "signed_out" ? el("div", { class: "notice" }, el("span", { text: tr("renew_before", { d: fmtDeadline(a.renew_by) }) }), renewLine,
-        renewing ? null : el("button", { class: "btn", type: "button", onclick: () => renewNow(a) }, icon("key"), tr("sign_in_again")))
+        renewing ? null : el("button", { class: "btn", type: "button", disabled: runs("signin"), onclick: () => renewNow(a) }, runs("signin:" + a.name) ? el("span", { class: "spinner" }) : icon("key"), tr("sign_in_again")))
       : null;
     // The card hovered last is on top; the one left behind finishes shrinking underneath it.
     cards.append(el("article", { class: "card" + (active ? " active" : ""), "data-k": a.name, style: `--hue:${hueOf(a.name)}`, onmouseenter: (ev) => { ev.currentTarget.style.zIndex = String(++cardZ); } },
@@ -787,31 +793,37 @@ function whereIcons(a) {
 }
 // Switching to an account by hand: Claude Code, claude.ai and Claude in Chrome, each on or off.
 function confirmSwitch(a) {
-  const w = S.web || {};
-  const rows = [{ key: "cli", mark: icon("terminal"), label: tr("sw_cli"), here: a.place === "active", can: a.place === "resting" }];
-  if (webOn() && webHas(a.name)) {
-    rows.push({ key: "web", mark: brandIcon("claude"), label: "claude.ai", here: w.account === a.name, can: webCan(a) });
-    rows.push({ key: "cic", mark: icon("puzzle"), label: "Claude in Chrome", here: w.cic_account === a.name, can: cicCan(a) });
-  }
-  const on = Object.fromEntries(rows.map((r) => [r.key, r.can]));
+  // Where each of them is may change while the question is open: another switch, the browser.
+  const rows = () => {
+    const w = S.web || {}, now = acct(a.name) || a;
+    return [{ key: "cli", mark: icon("terminal"), label: tr("sw_cli"), here: now.place === "active", can: now.place === "resting" },
+      ...(webOn() && webHas(a.name) ? [{ key: "web", mark: brandIcon("claude"), label: "claude.ai", here: w.account === a.name, can: webCan(a) },
+        { key: "cic", mark: icon("puzzle"), label: "Claude in Chrome", here: w.cic_account === a.name, can: cicCan(a) }] : [])];
+  };
+  const no = new Set(); // turned off here
+  const on = () => rows().filter((r) => r.can && !no.has(r.key)).map((r) => r.key);
+  // What becomes of the sessions a limit stopped: only the mod's are known, and resumed.
+  const stopped = () => (["ok", "outdated"].includes(modState()) ? " " + tr(S.settings.auto_send ? "switch_body_auto" : "switch_body_ask") : "");
   // What the switch does to the sessions, only while Claude Code is part of it.
-  const body = () => el("div", { class: "form" }, on.cli ? el("p", { text: tr("switch_body") + " " + tr(S.settings.auto_send ? "switch_body_auto" : "switch_body_ask") }) : null,
-    el("div", { class: "sw-list" }, rows.map((r) => el("div", { class: "sw-row" + (r.can || r.here ? "" : " off"), "data-k": r.key },
+  const body = () => el("div", { class: "form" }, on().includes("cli") ? el("p", { text: tr("switch_body") + stopped() }) : null,
+    el("div", { class: "sw-list" }, rows().map((r) => el("div", { class: "sw-row" + (r.can || r.here ? "" : " off"), "data-k": r.key },
       el("span", { class: "sw-mark" }, r.mark), el("span", { class: "sw-label", text: r.label }),
       r.here ? el("span", { class: "chip live", text: tr("sw_here") })
-        : toggle({ checked: on[r.key], disabled: !r.can, onChange: (v) => { on[r.key] = v; m.setBody(body()); m.setActions(actions()); } })))));
+        : toggle({ checked: r.can && !no.has(r.key), disabled: !r.can, onChange: (v) => { if (v) no.delete(r.key); else no.add(r.key); paint(); } })))));
   const actions = () => [
     { label: tr("cancel"), onClick: () => m.close() },
-    { label: tr("switch_go"), primary: true, icon: "swap", disabled: !Object.values(on).some(Boolean), onClick: () => {
+    { label: tr("switch_go"), primary: true, icon: "swap", disabled: !on().length, onClick: () => {
+      const go = on();
       m.close();
-      if (on.cli) switchTo(a, { web: !!on.web, cic: !!on.cic });
+      if (go.includes("cli")) switchTo(a, { web: go.includes("web"), cic: go.includes("cic") });
       else {
-        if (on.web) switchWeb(a);
-        if (on.cic) startCic(a);
+        if (go.includes("web")) switchWeb(a);
+        if (go.includes("cic")) startCic(a);
       }
     } },
   ];
-  const m = modal({ title: tr("switch_title", { a: a.label }), body: body(), actions: actions() });
+  const paint = () => { m.setBody(body()); m.setActions(actions()); };
+  const m = modal({ title: tr("switch_title", { a: a.label }), body: body(), actions: actions(), follow: () => (acct(a.name) ? paint() : m.close()) });
 }
 // A display name for an account (shown instead of its address); empty = the address.
 function openRename(a) {
@@ -824,7 +836,7 @@ function openRename(a) {
     m.close();
     setting({ display_names: next });
   };
-  const m = modal({ title: tr("rename_title"), stays: () => input.value.trim() !== (names[a.name] || ""),
+  const m = modal({ title: tr("rename_title"), stays: (how) => how !== "cross" && input.value.trim() !== (names[a.name] || ""),
     body: el("div", { class: "form" }, el("p", { class: "muted", text: tr("rename_help", { e: a.email }) }), input), actions: [
       { label: tr("cancel"), onClick: (mm) => mm.close() },
       { label: tr("save"), primary: true, onClick: save },
@@ -856,15 +868,17 @@ const webOn = () => !!(S.web && (S.web.connected || S.web.cdp === "connected" ||
 const webCan = (a) => !!(webOn() && webHas(a.name) && S.web.account !== a.name);
 const cicMoving = (f) => !!f && ["waiting", "working", "sign_in"].includes(f.stage);
 const cicCan = (a) => !!(webOn() && webHas(a.name) && S.web.cic_account !== a.name && !cicMoving(S.web.cic_flow));
-// Where the browser stands: "on" (reachable now), "closed" (the Connector was there before), "new"
-// (one that never had it), "none" (no browser that could have it).
+// Where the browser stands: "on" (reachable now), "silent" (open, and its extension does not answer),
+// "closed" (the Connector was there before: the browser is closed, or its extension is off), "new" (one
+// that never had it), "none" (no browser that could have it).
 function browserState() {
   const w = S.web || {};
   if (w.connected || w.cdp === "connected") return "on";
+  if (w.silent) return "silent";
   if (w.known ?? !!(w.version || (w.sessions || []).length)) return "closed";
   return BROWSERS && !BROWSERS.some((b) => b.works !== false) ? "none" : "new";
 }
-const webKnown = () => webOn() || browserState() === "closed";
+const webKnown = () => webOn() || ["closed", "silent"].includes(browserState());
 // The browser Claude Bascule works with, by its name.
 const theBrowser = () => ((S && S.web && S.web.browser_name) || (BROWSERS && BROWSERS.length ? BROWSERS[0].name : "Chrome")).replace(/^(Google|Microsoft) /, "");
 const OS_TIP = { linux: "guide_tip_linux", macos: "guide_tip_macos", windows: "guide_tip_windows" };
@@ -1061,7 +1075,7 @@ function openAddAccount() {
     startLogin({ name: r.name, label: email });
   };
   input.addEventListener("input", () => bad(false));
-  const m = modal({ title: tr("add_title"), stays: () => !!input.value.trim(), body: el("div", { class: "form" }, el("p", { class: "muted", text: tr("add_body") }), input, wrong,
+  const m = modal({ title: tr("add_title"), stays: (how) => how !== "cross" && !!input.value.trim(), body: el("div", { class: "form" }, el("p", { class: "muted", text: tr("add_body") }), input, wrong,
     el("button", { class: "btn flat add-import", type: "button", onclick: () => { m.close(); importBackup(); } }, icon("upload"), tr("import_backup"))), actions: [
     { label: tr("cancel"), onClick: (mm) => mm.close() },
     { label: tr("add_go"), primary: true, onClick: go },
@@ -1234,16 +1248,19 @@ function openResets(a) {
 // Sign an account in again: Claude Bascule renews it by itself in the browser when it can (its
 // card shows the progress), else the user signs in by hand.
 async function renewNow(a) {
-  let r = null;
-  try { r = await call("renew.start", { account: a.name }); } catch (e) { r = null; }
-  if (r && r.mode === "auto") { toast(tr("renew_running")); refresh(); return; }
-  startLogin(a);
+  const key = "signin:" + a.name;
+  if (runs(key) || signingIn(a)) return;
+  const r = await act(() => call("renew.start", { account: a.name }).catch(() => ({})), (r) => (r && r.mode === "auto" ? tr("renew_running") : null), { key, doing: tr("login_opening") });
+  if (!r || r.mode !== "auto") startLogin(a);
 }
+// The dialog of a sign-in of this account is open, and the sign-in under way.
+const signingIn = (a) => !!login && login.account === a.name && ["starting", "running"].includes(login.stage);
 // The dialog of a sign-in by hand. Claude Code opens its page in the browser and finishes by itself
 // once the person signed in there: the dialog says so and waits. The page's address and the field
 // for a code are for when that page did not open.
 let login = null; // { m, account, label, stage: starting, running, done or failed, code, more, why, said }
 function startLogin(a) {
+  if (signingIn(a)) return; // a second press would cut it
   if (login) login.m.close();
   const me = login = { account: a.name, label: a.label, stage: "starting", code: "", more: false };
   const under = () => me.stage === "starting" || me.stage === "running";
@@ -1322,12 +1339,13 @@ const stopOf = (e) => e.session + "@" + e.blocked_at_ms;
 const draft = (e, text) => { if (text === undefined) delete drafts[stopOf(e)]; else drafts[stopOf(e)] = text; store.set("drafts", JSON.stringify(drafts)); };
 const canSend = (e) => ["ready", "needs_you", "failed"].includes(e.state);
 async function sendResume(entries, key) {
-  const texts = Object.fromEntries(entries.filter((e) => drafts[stopOf(e)] !== undefined).map((e) => [e.session, drafts[stopOf(e)]]));
+  // A field left blank is the usual message, as in the settings.
+  const texts = Object.fromEntries(entries.filter((e) => (drafts[stopOf(e)] || "").trim()).map((e) => [e.session, drafts[stopOf(e)]]));
   const r = await act(() => call("resume.send", { sessions: entries.map((e) => e.session), texts }), goneSaid(entries), { key, doing: tr("st_sending") });
   if (r !== undefined) for (const e of entries) draft(e);
 }
 // What the service adds about it, but for what its state says already.
-const noteOf = (e) => (e.note && e.note !== "dialog open" ? e.note : null);
+const noteOf = (e) => (e.note && !["dialog open", "permission prompt"].includes(e.note) ? sayError(e.note, null, true) : null);
 // The sessions that had left the list when the service was asked.
 const goneSaid = (entries) => (r) => {
   const gone = ((r && r.unknown) || []).map((id) => (entries.find((e) => e.session === id) || {}).title || id);
@@ -1449,31 +1467,38 @@ function evText(e) {
     default: return null;
   }
 }
-// Why, for an event that is a failure: the service's own error.
-const evWhy = (e) => ((e.data || {}).error || (e.data || {}).why || "") && String(e.data.error || e.data.why);
+// Why, for an event that is a failure: the service's own error (`why` is one for the updates only: it
+// is a code elsewhere).
+const evWhy = (e) => { const d = e.data || {}; return String(d.error || (e.kind.startsWith("update.") && d.why) || ""); };
 // The Log comes from the journal's file: the service holds the last events only, since its start.
-let journal = null; // { events, more, seen }: read up to the event `seen` tells
+let journal = null; // { events, more, seen, filter }: its part `filter`, read when the journal was `seen`
 let reading = false;
 async function readJournal(older) {
   if (reading) return;
   reading = true;
-  const seen = lastEvent();
+  const seen = journalNow(), part = filter, have = (journal && journal.filter === part && journal.events) || [];
+  const last = have[have.length - 1];
   try {
-    const have = (journal && journal.events) || [];
-    const r = await call("journal", { limit: older ? 200 : Math.max(200, have.length), before: older && have.length ? have[have.length - 1].at : undefined });
-    journal = { events: older ? [...have, ...r.events] : r.events, more: r.more, seen };
-  } catch (e) { journal = { events: null, more: false, seen }; } // a service without it: what it holds
+    const r = await call("journal", { limit: older ? 200 : Math.max(200, have.length), before: older && last ? last.first ?? last.at : undefined, group: part === "all" ? undefined : part });
+    journal = { events: older ? [...have, ...r.events] : r.events, more: r.more, seen: older ? journal.seen : seen, filter: part };
+  } catch (e) {
+    // A service without it shows what it holds; one that is away keeps what is on the page.
+    if (/unknown method/.test(String(e))) journal = { events: null, more: false, seen, filter: part };
+    else { if (older) complain(e); journal = { ...(journal || { events: null, more: false, filter: part }), seen }; }
+  }
   reading = false;
   if (S && page === "journal") render(true);
 }
-const lastEvent = () => JSON.stringify((S.events || []).slice(-1)[0] || null);
+// What changes with each line of the journal; a service without it: its last event.
+const journalNow = () => S.journal ?? JSON.stringify((S.events || []).slice(-1)[0] || null);
 function renderJournal(root) {
-  if (!journal || journal.seen !== lastEvent()) readJournal();
+  if (!journal || journal.seen !== journalNow() || journal.filter !== filter) readJournal();
   root.append(el("div", { class: "head" }, el("h1", { text: tr("tab_journal") }),
     segmented({ value: filter, options: ["all", "switch", "limit", "resume", "system"].map((k) => ({ value: k, label: tr("f_" + k) })), onChange: (v) => { filter = v; render(true); } })));
   const all = (journal && journal.events) || S.events || [];
   const evs = all.filter((e) => evText(e) && (filter === "all" || group(e.kind) === filter)).sort((x, y) => y.at - x.at);
-  if (!evs.length) { root.append(el("div", { class: "calm", text: tr("no_events") })); return; }
+  const more = journal && journal.more;
+  if (!evs.length && !more && !reading) root.append(el("div", { class: "calm", text: tr("no_events") }));
   // Another filter is another list: it comes in, rather than changing line by line.
   const panel = el("div", { class: "panel fade-in", "data-k": filter });
   let day = "";
@@ -1485,8 +1510,8 @@ function renderJournal(root) {
     panel.append(el("div", { class: "ev", "data-k": e.at + e.kind }, el("time", { text: fmtTime(e.at) }), el("span", { class: "k " + (KIND[e.kind] || "") }),
       el("span", { text, "data-tip": why || (e.data || {}).cwd || null }, e.count > 1 ? el("span", { class: "times", text: "× " + e.count }) : null), evLinks(e)));
   }
-  root.append(panel);
-  if (journal && journal.more) root.append(el("div", { class: "hidden-note" }, el("button", { class: "btn flat", type: "button", disabled: reading, onclick: () => readJournal(true) }, icon("down"), tr("older"))));
+  if (evs.length) root.append(panel);
+  if (more) root.append(el("div", { class: "hidden-note" }, el("button", { class: "btn flat", type: "button", disabled: reading, onclick: () => readJournal(true) }, icon("down"), tr("older"))));
 }
 
 // ---------- settings ----------
@@ -1563,8 +1588,8 @@ function openSettings(startTab = "switch", focusKeys = []) {
             d.display_names = names;
             touch("display_names");
           } }),
-          el("button", { class: "icon-btn", type: "button", "aria-label": tr("up"), disabled: i === 0, onclick: () => swap(i - 1, i) }, icon("up")),
-          el("button", { class: "icon-btn", type: "button", "aria-label": tr("down"), disabled: i === order.length - 1, onclick: () => swap(i, i + 1) }, icon("down")),
+          el("button", { class: "icon-btn", type: "button", "aria-label": tr("up"), "aria-disabled": i === 0 ? "true" : null, onclick: () => i > 0 && swap(i - 1, i) }, icon("up")),
+          el("button", { class: "icon-btn", type: "button", "aria-label": tr("down"), "aria-disabled": i === order.length - 1 ? "true" : null, onclick: () => i < order.length - 1 && swap(i, i + 1) }, icon("down")),
           el("button", { class: "icon-btn danger", type: "button", "aria-label": tr("remove_account"), "data-tip": tr("remove_account"), disabled: a.place === "active", onclick: () => elsewhere(() => confirmRemove(a)) }, icon("trash"))));
       });
       list.append(el("button", { class: "btn flat add-row", type: "button", onclick: () => elsewhere(openAddAccount) }, icon("plus"), tr("add_account")));
@@ -1577,14 +1602,14 @@ function openSettings(startTab = "switch", focusKeys = []) {
     browser: () => {
       const w = S.web || {};
       const seen = webKnown();
+      const guide = (label, cls) => el("button", { class: "btn " + cls, type: "button", onclick: () => elsewhere(openBrowserGuide) }, icon("globe"), label);
       const status = w.connected
         ? [tr("web_connected", { b: browserName(w) }), w.account ? tr("web_on", { a: lab(w.account) }) : w.unknown_email ? tr("web_unknown", { e: w.unknown_email }) : tr("web_signed_out")].join(" · ")
-        : seen ? tr("web_closed", { b: theBrowser() }) + (w.seen_ms ? " · " + tr("web_seen", { t: fmtSeen(w.seen_ms) }) : "") : tr("web_not_connected");
-      const guide = (label, cls) => el("button", { class: "btn " + cls, type: "button", onclick: () => elsewhere(openBrowserGuide) }, icon("globe"), label);
+        : seen ? tr(w.silent ? "web_silent" : "web_closed") + (w.seen_ms ? " · " + tr("web_seen", { t: fmtSeen(w.seen_ms) }) : "") : tr("web_not_connected");
       const out = [el("div", { class: "about" },
         el("div", { class: "web-ico" + (w.connected ? " on" : "") }, icon("globe")),
         el("div", {}, el("div", { class: "about-name", text: "Claude Bascule Connector" }), el("div", { class: "about-st" + (w.connected ? " hot" : ""), text: status })),
-        el("div", { class: "about-act" }, w.connected || !seen ? null : guide(tr("web_reinstall"), "flat")))];
+        el("div", { class: "about-act" }, w.connected || !seen ? null : guide(tr("web_reinstall"), w.silent ? "ink" : "")))];
       if (!w.connected && !seen) out.push(el("div", {}, guide(tr("guide_title"), "ink")));
       // Which browser Claude Bascule works with, when there is a choice.
       const all = (BROWSERS || []).filter((b) => b.works !== false);
@@ -1744,8 +1769,8 @@ function showBanner() {
   };
   const down = !!away && away.phase !== "back";
   frame.classList.toggle("away", down);
-  for (const id of ["page", "auto", "upd"]) document.getElementById(id).inert = down;
-  if (away && away.phase === "down") say("bad", [tr("b_down"), away.why ? sayError(away.why) : null, S && S.at ? tr("b_last", { t: fmtSeen(S.at) }) : null].filter(Boolean).join(" "), el("button", { class: "btn", type: "button", onclick: startService }, icon("refresh"), tr("b_start")));
+  for (const id of ["page-in", "auto", "upd"]) { const e = document.getElementById(id); if (e) e.inert = down; }
+  if (away && away.phase === "down") say("bad", [tr(away.mute ? "b_mute" : "b_down"), away.why ? sayError(away.why) : null, S && S.at ? tr("b_last", { t: fmtSeen(S.at) }) : null].filter(Boolean).join(" "), el("button", { class: "btn", type: "button", onclick: startService }, icon("refresh"), tr("b_start")));
   else if (away) say("calm", tr(updating ? "b_updating" : away.phase === "back" ? "b_restarting" : "b_starting"));
   else if (!S) say("", "");
   else if (busy(S)) say("", tr("b_busy", { t: fmtTime(S.at) }));
@@ -1778,7 +1803,7 @@ function render(force, pageChanged) {
   if (langChanged) { moveTabIndicator(false); document.getElementById("legal").textContent = tr("disclaimer"); }
   showBanner();
   const main = document.getElementById("page");
-  const root = el("div", { id: "page-in", class: pageChanged === true ? "enter" : null, "data-k": page });
+  const root = el("div", { id: "page-in", class: pageChanged === true ? "enter" : null, "data-k": page, inert: !!away && away.phase !== "back" });
   ({ accounts: renderAccounts, sessions: renderSessions, journal: renderJournal })[page](root);
   draw(main, root);
   if (pageChanged === true) main.scrollTop = 0;
@@ -1787,6 +1812,7 @@ function render(force, pageChanged) {
   paintGuideStatus();
   syncCic();
   if (settingsRepaint) settingsRepaint();
+  for (const m of [...modals]) if (m.follow) m.follow();
   const ready = (S.resume || []).filter((e) => e.state === "ready").length, more = ready > lastReady;
   lastReady = ready;
   if (more) {
@@ -1800,7 +1826,7 @@ function render(force, pageChanged) {
 // It answers `state` once something changed since `rev`, or with nothing after a while: the window
 // hears of each change at once, and asks three times a minute at rest. An older service answers at
 // once each time: it is asked every 1.5 s.
-const WAIT_MS = 20000, POLL_MS = 1500;
+const WAIT_MS = 20000, POLL_MS = 1500, SILENT_MS = 10000;
 let lastJson = "", everOk = false;
 let poke = () => {}, waiting = [];
 // Ask now; done once the window shows the answer.
@@ -1810,17 +1836,21 @@ async function follow() {
   for (;;) {
     const due = waiting.splice(0), wait = !due.length && rev !== null;
     const poked = new Promise((r) => { poke = () => r(null); });
+    // One that takes the question and says nothing is no better than one that is away.
+    let mute;
+    const silence = new Promise((ok) => { mute = setTimeout(() => ok({ e: "the service did not answer" }), (wait ? WAIT_MS : 0) + SILENT_MS); });
     const answer = call("state", wait ? { rev, wait_ms: WAIT_MS } : {}).then((st) => ({ st }), (e) => ({ e }));
-    const r = wait ? await Promise.race([answer, poked]) : await answer;
+    const r = await Promise.race([answer, silence, ...(wait ? [poked] : [])]);
+    clearTimeout(mute);
     if (!r) continue;
-    if (!(wait && r.st === null)) take(r.st, !!due.length);
+    if (!(wait && r.st === null)) take(r.st, !!due.length, r.e);
     rev = r.st && r.st.rev !== undefined ? r.st.rev : r.st === null && wait ? rev : null;
     for (const done of due) done();
     if (rev === null && !waiting.length) await Promise.race([new Promise((ok) => setTimeout(ok, POLL_MS)), poked]);
   }
 }
-function take(st, always) {
-  if (!st || !st.accounts || !st.settings) { lost(); return; }
+function take(st, always, e) {
+  if (!st || !st.accounts || !st.settings) { lost(/did not answer/.test(String(e))); return; }
   const back = !!away;
   away = null;
   if (!everOk) {
@@ -1854,10 +1884,11 @@ function until(seen, ms) {
 }
 // The service does not answer. An update or a crash repairs itself within seconds; past that, the
 // window starts it, and tries again every minute.
-let away = null; // { since, phase: "back", "starting" or "down", tried, why }
-function lost() {
+let away = null; // { since, phase: "back", "starting" or "down", tried, why, mute: it runs, and says nothing }
+function lost(mute) {
   const now = Date.now();
   if (!away) away = { since: now, phase: "back", tried: 0, why: null };
+  away.mute = !!mute;
   const patience = updating ? 120000 : everOk ? 12000 : 5000;
   if (away.phase !== "starting" && now - away.since > patience && now - away.tried > 60000) startService();
   if (!everOk) booting();

@@ -134,7 +134,7 @@ pub(super) fn tr(lang: &str, key: &str) -> String {
         ],
         "offered" => [
             "Offered reset available: {a}.",
-            "Réinitialisation offerte disponible : {a}.",
+            "Remise à zéro offerte disponible : {a}.",
             "Angebotener Reset verfügbar: {a}.",
             "Reinicio ofrecido disponible: {a}.",
             "Reset offerto disponibile: {a}.",
