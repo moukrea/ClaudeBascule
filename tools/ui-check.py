@@ -143,7 +143,7 @@ def fake_state(lang, n, variant=""):
     for a in accts:
         a["in_rotation"] = not rotation or a["name"] in rotation
     sessions = [{"session": f"s{i}", "title": t, "cwd": c, "model": "claude-fable-5-2", "status": st, "dialog": None,
-                 "interactive": True, "mod_version": "1.0.0",
+                 "interactive": True, "mod_version": "1.0.0", "old_mod": i == 1,
                  "lastTurn": {"ended_at_ms": NOW - 300_000 if i == 2 else None, "limit_kind": "seven_day" if i == 2 else None,
                               "reason": "limit" if i == 2 else None, "resets_at_ms": NOW + 2 * DAY if i == 2 else None}}
                 for i, (t, c, st) in enumerate(SESSION_TITLES)]
@@ -162,6 +162,7 @@ def fake_state(lang, n, variant=""):
                   {"title": "Incident review: the queue that never drained", "url": "https://claude.ai/artifacts/0f6c2d8e-made-up-3"}]}},
               {"at": NOW - 5 * HOUR, "kind": "web.switch_failed", "data": {"account": a1, "error": "account_session_invalid: claude.ai refused the session"}},
               {"at": NOW - 4 * HOUR, "kind": "cic.failed", "data": {"account": a1, "error": "Chrome did not answer within 60 s"}},
+              {"at": NOW - 3.5 * HOUR, "kind": "resume.retry", "data": {"session": "s1", "title": SESSION_TITLES[1][0], "next_ms": NOW}},
               {"at": NOW - 3 * HOUR, "kind": "session.limit", "data": {"session": "s2", "title": SESSION_TITLES[2][0], "lastTurn": {"limit_kind": "seven_day"}}}]
     events += [{"at": NOW - (2 - i * 0.3) * HOUR, "kind": "usage.rate_limited", "data": {"account": a0, "retry_after_s": 3600}} for i in range(3)]
     web = {"connected": True, "browser": "Mozilla/5.0 (X11; Linux x86_64) Chrome/141.0 Safari/537.36", "version": "1.0.0",
