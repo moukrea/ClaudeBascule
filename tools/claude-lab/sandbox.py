@@ -61,11 +61,11 @@ def isolate(real_home, claude, claude_here):
 class Session:
     """An interactive Claude Code, at a terminal of its own (a tmux window)."""
 
-    def __init__(self, world, name):
-        self.world, self.name, self.id = world, name, str(uuid.uuid4())
-        world.say("lab", f"{name} opens")
+    def __init__(self, world, name, resume=None):
+        self.world, self.name, self.id = world, name, resume.id if resume else str(uuid.uuid4())
+        world.say("lab", f"{name} opens" + (f" the conversation of {resume.name}" if resume else ""))
         world.tmux("new-window", "-d", "-n", name, "-c", WORK, shlex.join(
-            ["claude", "--session-id", self.id, "--debug-file", f"{ROOT}/logs/{name}.debug"]))
+            ["claude", "--resume" if resume else "--session-id", self.id, "--debug-file", f"{ROOT}/logs/{name}.debug"]))
 
     def screen(self):
         text = self.world.tmux("capture-pane", "-p", "-t", f"lab:{self.name}", check=False)
@@ -90,6 +90,19 @@ class Session:
         self.world.tmux("send-keys", "-t", f"lab:{self.name}", "-l", "--", text)
         self.world.wait(f"{self.name} shows what was typed", lambda: self.shows(text), 15)
         self.world.tmux("send-keys", "-t", f"lab:{self.name}", "Enter")
+
+    def write(self, text, enter=False):
+        """Keys, whatever the session is doing."""
+        self.world.tmux("send-keys", "-t", f"lab:{self.name}", "-l", "--", text)
+        if enter:
+            time.sleep(0.5)
+            self.world.tmux("send-keys", "-t", f"lab:{self.name}", "Enter")
+
+    def close(self):
+        """The person closes the terminal."""
+        self.world.say("lab", f"{self.name} is closed")
+        self.world.tmux("kill-window", "-t", f"lab:{self.name}")
+        self.world.sessions.remove(self)
 
     def ask(self, text, account):
         """A prompt that this account answers."""
@@ -211,9 +224,9 @@ class World:
         self.wait("the mod is installed", lambda: self.run("bascule", "mod", "install", check=False).returncode == 0, 60)
         self.say("lab", "the mod is installed")
 
-    def open(self, connected=True):
-        """A new session; the mod connects it."""
-        s = Session(self, f"s{len(self.sessions) + 1}")
+    def open(self, connected=True, resume=None):
+        """A new session, or the conversation of a closed one; the mod connects it."""
+        s = Session(self, f"s{len(self.sessions) + (2 if resume else 1)}", resume)
         self.sessions.append(s)
         if connected:
             self.wait(f"{s.name} is connected to the service", s.info, 60)

@@ -16,7 +16,7 @@ import time
 
 import browser
 from api import DAY, HOUR
-from sandbox import HOME, ROOT, Failed, write
+from sandbox import HOME, RESUME, ROOT, Failed, write
 
 SCENARIOS = {}
 
@@ -84,8 +84,7 @@ def five_hour_limit(w):
     each_in_its_place(w, w.two)
 
 
-@scenario("A weekly limit with another account free: the same, and Claude Code's usage-limit menu stays closed",
-          known=("goes on by itself", "modjs-01, Claude Code's own /rate-limit-options is taken for a new turn"))
+@scenario("A weekly limit with another account free: the same, and Claude Code's usage-limit menu stays closed")
 def weekly_limit(w):
     s = w.ready()
     w.one.limit("seven_day", 3 * DAY)
@@ -107,8 +106,7 @@ def no_account_left(w):
     s.goes_on("two", 70)
 
 
-@scenario("No account left, one comes back while the service is down: the session goes on by itself once it starts again",
-          known=("goes on by itself", "modjs-02, a service that restarts forgets the sessions a limit stopped"))
+@scenario("No account left, one comes back while the service is down: the session goes on by itself once it starts again")
 def restart_while_waiting(w):
     s = w.ready()
     w.two.limit("five_hour", 4 * HOUR)
@@ -122,14 +120,47 @@ def restart_while_waiting(w):
     s.goes_on("two", 50)
 
 
-@scenario("A weekly limit in the seconds after the service restarted: the session goes on by itself all the same",
-          known=("goes on by itself", "modjs-02, a service that has just started does not know the session yet"))
+@scenario("A weekly limit in the seconds after the service restarted: the session goes on by itself all the same")
 def limit_after_a_restart(w):
     s = w.ready()
     w.restart_service(connected=False)
     w.one.limit("seven_day", 3 * DAY)
     s.refused("Do the next step.", "one")
     s.goes_on("two")
+
+
+@scenario("Someone types as the session could go on: nothing is sent over them, and what they send is enough")
+def typing(w):
+    s = w.ready()
+    w.one.limit("seven_day", 3 * DAY)
+    s.type("Do the next step.")
+    for word in "And look at the tests too, all of them, one after the other.".split(" "):
+        s.write(word + " ")
+        time.sleep(1)
+    if not w.api.prompts("Do the next step.", "one", ok=False) or w.api.prompts(RESUME):
+        raise Failed("Claude Bascule's message went out while someone was typing, or no limit stopped the session")
+    s.write("Thanks.", enter=True)
+    s.answered("Thanks.", "two")
+    time.sleep(8)
+    if w.api.prompts(RESUME):
+        raise Failed("Claude Bascule's message went out after theirs")
+
+
+@scenario("A stopped session is closed, then opened again with --resume: it goes on there, with no menu in the way")
+def opened_again(w):
+    s = w.ready()
+    for a in (w.two, w.three):
+        a.limit("seven_day", 4 * DAY)
+    w.restart_service()
+    w.one.limit("seven_day", 3 * DAY)
+    s.refused("Do the next step.", "one")
+    s.rests()
+    s.close()
+    s = w.open(resume=s)
+    s.rests()
+    w.two.comes_back()
+    w.restart_service()
+    s.goes_on("two", 50)
 
 
 # ---- switches ------------------------------------------------------------------------------------------
