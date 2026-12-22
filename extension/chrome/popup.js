@@ -3,7 +3,7 @@
 // not (the service runs on its own). Every value comes from the service (`popup.state`, a view
 // made for the browser: no token), every action is one of the few the service allows a browser
 // (control::POPUP_METHODS), relayed by background.js through the native messaging host.
-// Strings: shared/i18n.js, the app's own (tools/sync-extension.sh). DOM built with textContent only.
+// Strings: shared/i18n.js; drawing: shared/dom.js, both the app's own (tools/sync-extension.sh).
 "use strict";
 
 // ---------- strings ----------
@@ -11,9 +11,17 @@ const pickLang = (l) => { const k = String(l || "").slice(0, 2).toLowerCase(); r
 let S = null, lang = pickLang(navigator.language);
 function tr(key, vars = {}) {
   const s = (I18N[lang] && I18N[lang][key]) ?? I18N.en[key] ?? key;
-  return s.replace(/\{(\w+)\}/g, (_, k) => (vars[k] ?? ""));
+  return spaced(s.replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? (k === "b" ? theBrowser() : "")), lang);
 }
-const trn = (base, n, vars = {}) => tr(n === 1 ? base + "_one" : base + "_other", { n, ...vars });
+const trn = (base, n, vars = {}) => tr(base + (new Intl.PluralRules(lang === "pt" ? "pt-PT" : lang).select(n) === "one" ? "_one" : "_other"), { n, ...vars });
+const theBrowser = () => ((S && S.browser_name) || "Chrome").replace(/^(Google|Microsoft) /, "");
+// An error in the person's words (ERRORS, shared/i18n.js), as the app has them.
+function sayError(raw, account) {
+  const found = ERRORS.find(([re]) => re.test(raw));
+  if (!found) return tr("e_other", { m: raw });
+  const [, x, y] = raw.match(found[0]);
+  return tr(found[1], { a: account || tr("this_account"), x, y });
+}
 
 // ---------- the service, through background.js ----------
 function call(method, params = {}) {
@@ -64,19 +72,6 @@ function avatar(a) {
 }
 
 // ---------- helpers ----------
-function el(tag, attrs = {}, ...kids) {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs || {})) {
-    if (v === undefined || v === null || v === false) continue;
-    if (k === "class") e.className = v;
-    else if (k === "text") e.textContent = v;
-    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
-    else e.setAttribute(k, v === true ? "" : v);
-  }
-  for (const c of kids.flat(Infinity)) if (c !== null && c !== undefined && c !== false) e.append(c.nodeType ? c : document.createTextNode(String(c)));
-  return e;
-}
-const fill = (node, ...kids) => node.replaceChildren(...kids.flat(Infinity).filter((k) => k !== null && k !== undefined && k !== false));
 const fmtTime = (ms) => new Date(ms).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" });
 // A time: the hour today, the weekday and hour within a week, else the date and hour (as the app).
 function fmtWhen(when) {
@@ -105,10 +100,11 @@ function thresholdFor(name) {
   const k = name.startsWith("model:") || name === "seven_day_opus" || name === "seven_day_sonnet" ? "model" : name;
   return (S.thresholds || {})[k] ?? S.threshold_percent ?? 95;
 }
-const winName = (w) => (w.startsWith("model:") ? w.slice(6) : tr("w_" + w));
+const winName = (w) => (w.startsWith("model:") ? w.slice(6) : I18N.en["w_" + w] ? tr("w_" + w) : w.replace(/_/g, " "));
 function usageError(a) {
   const t = a.read_at ? fmtWhen(a.read_at) : tr("read_never");
-  return { refresh: tr("err_refresh", { t }), rate_limited: tr("err429", { t }), auth: tr("err_auth") }[a.error] || tr("err_network");
+  const key = a.error === "rate_limited" ? "err429" : "err_" + a.error;
+  return tr(I18N.en[key] ? key : "err_other", { t });
 }
 
 // ---------- tooltip, toasts ----------
@@ -125,22 +121,32 @@ document.addEventListener("mouseover", (e) => {
   tipEl.style.top = (below ? r.bottom + 8 : r.top - h - 8) + "px";
 });
 document.addEventListener("mouseleave", () => { tipEl.hidden = true; });
-function toast(text, bad) {
-  const t = el("div", { class: "toast" + (bad ? " bad" : "") }, icon(bad ? "alert" : "check"), el("span", { text }));
-  document.getElementById("toasts").append(t);
-  setTimeout(() => t.remove(), bad ? 6000 : 2600);
+// A line at the bottom; an error stays until its cross is pressed.
+function toast(text, bad, detail) {
+  const t = el("div", { class: "toast" + (bad ? " bad" : ""), role: bad ? "alert" : null, "data-tip": detail && detail !== text ? detail : null }, icon(bad ? "alert" : "check"), el("span", { text }),
+    bad ? el("button", { class: "icon-btn", type: "button", "aria-label": tr("close"), onclick: () => t.remove() }, icon("x")) : null);
+  const box = document.getElementById("toasts");
+  for (const o of box.querySelectorAll(".bad")) if (o.querySelector("span").textContent === text) o.remove();
+  box.append(t);
+  if (!bad) setTimeout(() => t.remove(), 2600);
 }
-async function act(fn, ok) {
+// Do something the person asked for: its buttons wait meanwhile (`key` in `busy`), and a line says how
+// it ended (`ok`: a text, or a function of the answer that gives one).
+async function act(fn, ok, { key, account } = {}) {
+  if (key && busy.has(key)) return;
+  if (key) { busy.add(key); paint(); }
   try {
-    await fn();
-    if (ok) toast(ok);
-    await refresh(true);
+    const r = await fn();
+    const said = typeof ok === "function" ? ok(r) : ok;
+    if (said && said.bad) toast(said.bad, true); else if (said) toast(said);
   } catch (e) {
     if (e && e.kind === "host") down = "host";
     else if (notRunning(e)) down = "service";
-    else toast(String((e && e.detail) || e), true);
-    paint();
+    else { const raw = String((e && e.detail) || e); toast(sayError(raw, account), true, raw); }
   }
+  if (key) busy.delete(key);
+  if (!down) await refresh(true);
+  paint();
 }
 
 // ---------- state ----------
@@ -157,7 +163,7 @@ async function refresh(force) {
     if (S.language) lang = pickLang(S.language);
   } catch (e) {
     down = e && e.kind === "host" ? "host" : notRunning(e) ? "service" : down;
-    if (!down) toast(String((e && e.detail) || e), true);
+    if (!down) { const raw = String((e && e.detail) || e); toast(sayError(raw), true, raw); }
   }
   firstTry = false;
   const key = JSON.stringify([S && { ...S, at: 0 }, down, lang, confirming, [...busy]]);
@@ -173,13 +179,15 @@ function paint() {
   // The app opens through the service: not when it cannot be reached.
   const open = document.getElementById("open");
   open.hidden = !!down;
-  fill(open, icon("open"), tr("popup_open"));
+  draw(open, icon("open"), tr("popup_open"));
   document.getElementById("ver").textContent = S && S.version && !down ? "v" + S.version : "";
   if (!S && !down) {
-    fill(page, firstTry ? null : el("div", { class: "loading" }, el("span", { class: "spinner" }), tr("b_connecting")));
+    draw(page, firstTry ? null : el("div", { class: "loading" }, el("span", { class: "spinner" }), tr("b_connecting")));
     return;
   }
-  if (down && !S) { fill(page); return; }
+  if (down && !S) { draw(page); return; }
+  page.classList.toggle("away", !!down);
+  page.inert = !!down;
   const kids = [];
   const resume = S.resume || [];
   if (resume.length) kids.push(resumeList(resume));
@@ -190,7 +198,7 @@ function paint() {
     if (resume.length) kids.push(el("div", { class: "sec" }, el("span", { text: tr("tab_accounts") })));
     for (const a of S.accounts) kids.push(card(a));
   }
-  fill(page, kids);
+  draw(page, kids);
 }
 
 function paintBar() {
@@ -198,41 +206,43 @@ function paintBar() {
   const autoEl = document.getElementById("auto");
   if (live) {
     const on = !!S.auto_switch;
-    const input = el("input", { type: "checkbox", role: "switch", "aria-label": on ? tr("auto_on") : tr("auto_off") });
-    input.checked = on;
-    input.addEventListener("change", () => act(() => call("settings", { settings: { auto_switch: input.checked } })));
-    fill(autoEl, el("label", { class: "toggle", "data-tip": on ? tr("auto_on") : tr("auto_off") }, input,
+    draw(autoEl, el("label", { class: "toggle", "data-tip": on ? tr("auto_on") : tr("auto_off") },
+      el("input", { type: "checkbox", role: "switch", checked: on, "aria-label": on ? tr("auto_on") : tr("auto_off"),
+        // Shown at once; what the service says next decides.
+        onchange: (ev) => { const v = ev.currentTarget.checked; S.auto_switch = v; act(() => call("settings", { settings: { auto_switch: v } }), null, { key: "auto" }); } }),
       el("span", { class: "tg" }, el("span", { class: "knob" }, icon("bolt")))));
-  } else fill(autoEl);
+  } else draw(autoEl);
   const updEl = document.getElementById("upd");
-  fill(updEl, live && S.update ? el("button", { class: "upd-pill", type: "button", "data-tip": tr("update_tip", { v: S.update }),
+  draw(updEl, live && S.update ? el("button", { class: "upd-pill", type: "button", "data-tip": tr("update_tip", { v: S.update }),
     onclick: openApp }, icon("download"), el("span", { text: tr("update_pill") })) : null);
   const rr = document.getElementById("reread");
   rr.hidden = !(live && (S.accounts || []).length);
   rr.dataset.tip = tr("reread");
   rr.setAttribute("aria-label", tr("reread"));
   rr.classList.toggle("spin", busy.has("reread"));
+  rr.disabled = busy.has("reread");
   if (!rr.firstChild) rr.append(icon("refresh"));
 }
 
 function paintBanner() {
   const b = document.getElementById("banner");
-  const text = down === "host" ? tr("popup_no_host") : down === "service" ? tr("b_daemon") : S && S.observe_only ? tr("b_observe") : "";
+  const text = down === "host" ? tr("popup_no_host") : down === "service" ? tr("popup_down")
+    : S && S.busy_since ? tr("b_busy", { t: fmtTime(S.busy_since) }) : S && S.observe_only ? tr("b_observe") : "";
   b.hidden = !text;
   b.className = "banner" + (down ? " bad" : "");
-  if (text) fill(b, icon("alert"), el("span", { text }));
+  if (text) draw(b, icon("alert"), el("span", { text }));
 }
 
 function meter(name, w, offText) {
   if (!w) {
-    return el("div", { class: "meter off", "data-tip": offText },
+    return el("div", { class: "meter off", "data-k": name, "data-tip": offText },
       el("div", { class: "m-top" }, el("span", { class: "m-name ellipsis", text: name }), el("span", { class: "m-val", text: "—" })),
       el("div", { class: "track" }));
   }
   const h = levelHue(w.percent);
   const th = thresholdFor(w.name);
   const tip = [w.resets_at ? tr("resets_on", { t: fmtWhen(w.resets_at) }) : null, S.anticipate ? tr("threshold_tip", { p: th }) : null].filter(Boolean).join(" · ");
-  return el("div", { class: "meter", "data-tip": tip || null },
+  return el("div", { class: "meter", "data-k": name, "data-tip": tip || null },
     el("div", { class: "m-top" }, el("span", { class: "m-name ellipsis", text: name }),
       el("span", { class: "m-val", style: w.percent >= 70 ? `color:oklch(var(--lvl-tl) var(--lvl-c) ${h})` : null }, String(Math.round(w.percent)), el("small", { text: " %" }))),
     el("div", { class: "track" }, el("div", { class: "fill", style: `width:${Math.min(100, Math.max(w.percent, 1.5))}%;--h:${h}` }),
@@ -257,9 +267,9 @@ function card(a) {
   let action;
   if (active) action = el("span", { class: "badge", text: tr("in_service") });
   else if (a.place === "resting") {
-    action = el("button", { class: "btn go", type: "button", disabled: busy.has(sw) || null, onclick: () => { confirming = confirming === a.name ? null : a.name; paint(); } },
+    action = el("button", { class: "btn go", type: "button", disabled: switching(), onclick: () => { confirming = confirming === a.name ? null : a.name; paint(); } },
       busy.has(sw) ? el("span", { class: "spinner" }) : icon("swap"), tr("switch_here"));
-  } else {
+  } else if (a.place === "signed_out") { // else its place is not known yet: the service has just started
     action = el("button", { class: "btn", type: "button", "data-tip": tr("popup_in_app"), onclick: openApp }, icon("key"), tr(a.ended ? "sign_in_again" : "sign_in"));
   }
   const web = S.web_account === a.name ? el("span", { class: "where", "data-tip": tr("where_web_on") }, icon("claude", CLAUDE, "brand")) : null;
@@ -277,51 +287,56 @@ function card(a) {
     el("span", { text: tr("switch_title", { a: a.label || a.name }) }),
     el("button", { class: "btn flat", type: "button", onclick: () => { confirming = null; paint(); } }, tr("cancel")),
     el("button", { class: "btn ink", type: "button", onclick: () => switchTo(a) }, tr("switch_go"))) : null;
-  return el("article", { class: "card" + (active ? " active" : "") + (a.place === "signed_out" ? " off" : ""), style: `--hue:${hueOf(a)}` }, head, meters, err, ask);
+  return el("article", { class: "card" + (active ? " active" : "") + (a.place === "signed_out" ? " off" : ""), "data-k": a.name, style: `--hue:${hueOf(a)}` }, head, meters, err, ask);
 }
 
-async function switchTo(a) {
+const switching = () => [...busy].some((k) => k.startsWith("switch:"));
+function switchTo(a) {
   confirming = null;
-  const key = "switch:" + a.name;
-  busy.add(key);
-  paint();
-  await act(() => call("switch", { to: a.name }), tr("switched", { a: a.label || a.name }));
-  busy.delete(key);
-  paint();
+  act(() => call("switch", { to: a.name }), tr("switched", { a: a.label || a.name }), { key: "switch:" + a.name, account: a.label || a.name });
 }
+// The sessions that had left the list when the service was asked.
+const goneSaid = (entries) => (r) => {
+  const gone = ((r && r.unknown) || []).map((id) => (entries.find((e) => e.session === id) || {}).title || id);
+  return gone.length ? { bad: tr("resume_gone", { s: gone.join(", ") }) } : null;
+};
 
 function resumeList(entries) {
   const sendable = entries.filter((e) => ["ready", "needs_you", "failed"].includes(e.state));
   const head = el("div", { class: "sec" }, el("span", {}, tr("to_resume"), el("span", { class: "n", text: String(entries.length) })),
-    sendable.length >= 2 ? el("button", { class: "btn ink", type: "button", onclick: () => act(() => call("resume", { sessions: sendable.map((e) => e.session) })) },
+    sendable.length >= 2 ? el("button", { class: "btn ink", type: "button", disabled: busy.has("send"), onclick: () => act(() => call("resume", { sessions: sendable.map((e) => e.session) }), goneSaid(sendable), { key: "send" }) },
       icon("send"), trn("send_all", sendable.length)) : null);
   const rows = entries.map((e) => {
     const can = ["ready", "needs_you", "failed"].includes(e.state);
     const cls = { resumed: "go", ready: "caution", failed: "stop", needs_you: "stop" }[e.state] || "";
-    return el("div", { class: "tile" },
+    const key = "send:" + e.session, going = busy.has(key) || busy.has("send");
+    return el("div", { class: "tile", "data-k": e.session },
       el("div", { style: "min-width:0;display:grid;gap:1px" },
         el("div", { class: "t" }, el("span", { class: "ellipsis", text: e.title || e.session, "data-tip": e.title || e.session }), el("span", { class: "state " + cls, text: tr("st_" + e.state) })),
-        e.blocked_at_ms ? el("div", { class: "s ellipsis", text: tr("blocked", { t: fmtTime(e.blocked_at_ms) }) }) : null),
+        e.blocked_at_ms ? el("div", { class: "s ellipsis", text: tr("blocked", { t: fmtWhen(e.blocked_at_ms) }) }) : null),
       can ? el("button", { class: "icon-btn", type: "button", "data-tip": tr("popup_resume"), "aria-label": tr("popup_resume"),
-        onclick: () => act(() => call("resume", { sessions: [e.session] })) }, icon("send")) : el("span"),
+        disabled: going, onclick: () => act(() => call("resume", { sessions: [e.session] }), goneSaid([e]), { key }) }, going ? el("span", { class: "spinner" }) : icon("send")) : el("span"),
       el("button", { class: "icon-btn", type: "button", "data-tip": tr("dismiss"), "aria-label": tr("dismiss"),
-        onclick: () => act(() => call("dismiss", { sessions: [e.session] })) }, icon("x")));
+        onclick: () => act(() => call("dismiss", { sessions: [e.session] }), null, { key: "dismiss:" + e.session }) }, icon("x")));
   });
   return el("div", { style: "display:grid;gap:6px" }, head, rows);
 }
 
+// The popup goes once the window shows or comes forward.
 function openApp() {
-  call("open").then(() => window.close(), (e) => toast(String((e && e.detail) || e), true));
+  act(async () => { const r = await call("open"); if (!r || r.opened !== false) window.close(); else throw { detail: "the window did not open" }; }, null, { key: "open" });
 }
 
 document.getElementById("open").addEventListener("click", openApp);
-document.getElementById("reread").addEventListener("click", async () => {
-  busy.add("reread");
-  paintBar();
-  await act(() => call("reread"), tr("reread_ok"));
-  busy.delete("reread");
-  paintBar();
-});
+document.getElementById("reread").addEventListener("click", () => act(() => call("reread"), rereadSaid, { key: "reread" }));
+// How a re-read went, for the accounts that could not be read.
+function rereadSaid(r) {
+  const name = (x) => (((S && S.accounts) || []).find((a) => a.name === x.account) || {}).label || x.account;
+  const bad = (r && r.failed) || [], held = (r && r.held) || [];
+  if (bad.length) return { bad: tr("reread_failed", { a: bad.map(name).join(", ") }) };
+  if (held.length) return { bad: tr("reread_held", { a: held.map(name).join(", "), t: fmtWhen(held[0].until_ms) }) };
+  return tr("reread_ok");
+}
 
 paint();
 refresh(true);

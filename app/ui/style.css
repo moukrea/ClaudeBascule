@@ -101,6 +101,15 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .banner { flex: none; margin: 0 22px 6px; padding: 12px 18px; border-radius: 16px; background: var(--caution-soft); color: var(--caution); display: flex; gap: 10px; align-items: center; font-weight: 500; }
 .banner.bad { background: var(--stop-soft); color: var(--stop); }
 .banner svg { width: 17px; height: 17px; }
+.banner .grow { flex: 1; min-width: 0; }
+/* The service is on its way back: nothing to do, nothing wrong. */
+.banner.calm { background: var(--card); color: var(--ink-2); box-shadow: var(--lift); }
+.banner .btn { flex: none; height: 32px; margin: -6px -8px -6px 0; padding: 0 14px; background: color-mix(in srgb, currentColor 12%, transparent); color: inherit; }
+.banner .btn:hover { background: color-mix(in srgb, currentColor 20%, transparent); }
+.banner .btn svg { width: 15px; height: 15px; }
+/* The service does not run: what is on the page is the last it said. */
+main, #auto, #upd { transition: opacity .25s; }
+.frame.away main, .frame.away #auto, .frame.away #upd { opacity: .4; }
 
 main { flex: 1; overflow: auto; }
 #page-in { max-width: 1180px; margin: 0 auto; padding: 14px 28px 96px; display: grid; gap: 32px; }
@@ -126,6 +135,8 @@ main { flex: 1; overflow: auto; }
 .icon-btn:hover { color: var(--ink); background: var(--soft); }
 .icon-btn svg { width: 18px; height: 18px; }
 .icon-btn:disabled { opacity: .25; cursor: default; background: none; }
+.icon-btn.spin:disabled { opacity: 1; }
+.icon-btn.spin svg { animation: spin .9s linear infinite; }
 
 /* Toggle: a modern switch */
 .toggle { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; user-select: none; position: relative; font-size: 13.5px; font-weight: 500; color: var(--ink-2); }
@@ -199,6 +210,7 @@ main { flex: 1; overflow: auto; }
 .resets.has { background: var(--go-soft); color: var(--go); }
 .resets svg { width: 15px; height: 15px; }
 .err { font-size: 12.5px; color: var(--caution); margin-top: -12px; }
+.err.old { color: var(--ink-3); }
 /* A sign-in that ended or must be renewed: what to do, and the button that does it. */
 .notice { display: grid; justify-items: start; gap: 10px; margin-top: -12px; font-size: 12.5px; line-height: 1.45; color: var(--caution); }
 .notice .btn { height: 32px; padding: 0 14px; font-size: 13px; }
@@ -238,6 +250,7 @@ main { flex: 1; overflow: auto; }
 .ev time { font-size: 13px; color: var(--ink-3); }
 .ev .k { width: 8px; height: 8px; border-radius: 50%; background: var(--soft-2); }
 .ev .k.sw { background: var(--accent); } .ev .k.lim { background: var(--stop); } .ev .k.ok { background: var(--go); } .ev .k.warn { background: var(--caution); }
+.ev .times { margin-left: 8px; font-size: 12.5px; color: var(--ink-3); white-space: nowrap; }
 .ev .ev-links { grid-column: 3; display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 13px; margin-top: -6px; }
 .ev .ev-links a { color: var(--accent); text-decoration: none; } .ev .ev-links a:hover { text-decoration: underline; }
 
@@ -268,6 +281,14 @@ main { flex: 1; overflow: auto; }
 .m-body p { margin: 0; color: var(--ink-2); }
 .m-foot { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; padding: 18px 24px 24px; }
 .m-foot .left { margin-right: auto; font-size: 13px; color: var(--ink-3); align-self: center; }
+/* A dialog that will not close by a click beside it says no, and stays. */
+.modal.nod { animation: nod .32s ease-in-out; }
+@keyframes nod { 25% { transform: translateX(-7px); } 60% { transform: translateX(5px); } 85% { transform: translateX(-2px); } }
+.modal:focus { outline: none; }
+/* Over a dialog: the window's own buttons, and the top of the window to move it by. */
+.scrim-bar { position: absolute; top: 0; left: 0; right: 0; height: 64px; }
+.scrim-bar .wc { position: absolute; }
+.scrim .modal { position: relative; }
 @keyframes fade { from { opacity: 0; } }
 @keyframes rise { from { opacity: 0; transform: translateY(12px) scale(.97); } }
 
@@ -329,8 +350,16 @@ input[type=text]:focus, input[type=email]:focus, textarea:focus { outline: none;
 .step .sn { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; font-size: 13px; font-weight: 600; background: var(--soft); }
 .step .st { font-weight: 500; margin: 3px 0 10px; }
 .wait { display: flex; gap: 10px; align-items: center; font-size: 13px; color: var(--ink-3); }
+.more-btn { justify-self: start; height: 34px; margin-left: -12px; padding: 0 14px 0 12px; }
+.more-box { display: grid; justify-items: start; gap: 12px; padding: 16px 18px; border-radius: 18px; background: var(--soft); }
+.more-box .btn:not(.ink) { background: var(--card); }
+.more-box .composer { width: 100%; }
+.more-box input[type=text] { background: var(--card); }
+.bad-text { color: var(--stop) !important; font-size: 13px; }
 .spinner { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--soft-2); border-top-color: var(--accent); animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+.btn .spinner { width: 13px; height: 13px; border-color: color-mix(in srgb, currentColor 30%, transparent); border-top-color: currentColor; }
+.sn .spinner { margin: 0; }
 .grants { display: grid; gap: 8px; }
 .grant { display: grid; grid-template-columns: 44px 1fr; gap: 12px; padding: 14px 16px; border-radius: 18px; background: var(--soft); }
 .grant .gn { font-weight: 600; color: var(--ink-3); }
@@ -343,24 +372,29 @@ input[type=text]:focus, input[type=email]:focus, textarea:focus { outline: none;
 /* Toasts */
 .toasts { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); z-index: 60; display: grid; gap: 8px; justify-items: center; pointer-events: none; }
 .toast { display: flex; align-items: center; gap: 10px; padding: 11px 18px; border-radius: 999px; background: var(--ink); color: var(--on-ink); font-size: 13.5px; font-weight: 500; box-shadow: var(--pop); animation: rise .22s ease-out; max-width: min(480px, calc(100vw - 32px)); }
-.toast.bad { background: var(--stop); color: #fff; }
-.toast svg { width: 16px; height: 16px; }
+.toast > span:not(.spinner) { min-width: 0; overflow-wrap: anywhere; }
+.toast .spinner { flex: none; border-color: color-mix(in srgb, currentColor 30%, transparent); border-top-color: currentColor; }
+/* An error stays until its cross is pressed. */
+.toast.bad { background: var(--stop); color: #fff; pointer-events: auto; border-radius: 22px; padding: 8px 8px 8px 18px; line-height: 1.4; }
+.toast.bad .icon-btn { flex: none; width: 30px; height: 30px; color: inherit; }
+.toast.bad .icon-btn:hover { background: rgba(255, 255, 255, .18); color: inherit; }
+.toast svg { width: 16px; height: 16px; flex: none; }
 
 /* Window buttons: colored circles; side (wc-left / wc-right) and order (wc-classic / wc-mac) are separate settings. */
 .wc { display: flex; gap: 8px; align-items: center; }
-.frame.wc-left .wc { padding-right: 6px; }
-.frame.wc-right .wc { order: 3; padding-left: 6px; }
-.frame.wc-right .bar-right { order: 2; }
+.wc-left .bar .wc { padding-right: 6px; }
+.wc-right .bar .wc { order: 3; padding-left: 6px; }
+.wc-right .bar-right { order: 2; }
 .wc button { width: 14px; height: 14px; border-radius: 50%; border: 0; padding: 0; cursor: pointer; display: grid; place-items: center; line-height: 0;
   color: rgba(0, 0, 0, .62); box-shadow: inset 0 0 0 .5px rgba(0, 0, 0, .2); transition: filter .12s; }
 .wc button:hover { filter: brightness(1.05); }
 .wc .c { background: #ff5f57; } .wc .n { background: #febc2e; } .wc .x { background: #28c840; }
 .wc svg { display: block; width: 10px; height: 10px; stroke-width: 1.7; opacity: 0; transition: opacity .12s; }
 .wc:hover svg { opacity: 1; }
-.frame.wc-classic .wc svg { opacity: .55; }
-.frame.wc-classic .wc:hover svg { opacity: 1; }
-.frame.unfocused .wc button:not(:hover) { background: var(--soft-2); box-shadow: none; }
-.frame.unfocused .wc:not(:hover) svg { opacity: 0; }
+.wc-classic .wc svg { opacity: .55; }
+.wc-classic .wc:hover svg { opacity: 1; }
+.unfocused .wc button:not(:hover) { background: var(--soft-2); box-shadow: none; }
+.unfocused .wc:not(:hover) svg { opacity: 0; }
 /* Resize handles at the window's edges (no system frame). */
 .rz span { position: fixed; z-index: 90; }
 .rz-n, .rz-s { left: 12px; right: 12px; height: 5px; cursor: ns-resize; } .rz-n { top: 0; } .rz-s { bottom: 0; }
@@ -466,7 +500,7 @@ input.bad { box-shadow: 0 0 0 2px var(--stop) !important; }
 .small a:hover { text-decoration: underline; }
 
 /* Before the service first answers */
-.frame.booting #tabs, .frame.booting #link, .frame.booting #auto, .frame.booting #upd { visibility: hidden; }
+.frame.booting #tabs, .frame.booting .bar-right { visibility: hidden; }
 .boot { height: 100%; min-height: 300px; display: flex; gap: 12px; align-items: center; justify-content: center; color: var(--ink-3); font-size: 14px; }
 
 /* Modals without actions keep their bottom breathing room */
