@@ -164,10 +164,7 @@ fn load() -> Result<(Paths, AccountList, Settings)> {
     let paths = Paths::from_env();
     let list = AccountList::load(&paths.accounts_file())?;
     if list.accounts.is_empty() {
-        bail!(
-            "no accounts: list them in {}",
-            paths.accounts_file().display()
-        );
+        bail!("no account yet: open Claude Bascule and add one, or start its service, which takes the account Claude Code is signed in with");
     }
     let settings = Settings::load(&paths.settings_file())?;
     Ok((paths, list, settings))
@@ -378,6 +375,7 @@ fn run() -> Result<()> {
                 let web = match i.web {
                     "restored" => "claude.ai restored",
                     "here" => "claude.ai already saved",
+                    "other_machine" => "claude.ai: sign in once in this computer's browser",
                     _ => "no claude.ai session",
                 };
                 println!("{:<10} {:<12} {cli}; {web}", i.status, i.name);
