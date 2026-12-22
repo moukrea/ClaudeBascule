@@ -1015,7 +1015,7 @@ const ERRORS = [
   [/newer Claude Bascule/, "import_newer"],
   [/published nothing|Claude Code stopped/, "e_pages"],
   [/no Chromium-based browser|browser not found/, "guide_none"],
-  [/^(?:parse|read|write|copy|bind) |through a symlink|Permission denied|Access is denied|os error (?:5|13|32)\b|keychain|generic-password|is not a JSON object/, "e_files"],
+  [/^(?:parse|read|write|copy|bind) |could not be deleted|through a symlink|Permission denied|Access is denied|os error (?:5|13|32)\b|keychain|generic-password|is not a JSON object/, "e_files"],
 ];
 // The same for a quota read (`usage_error`), whose text is on the account's card.
 const USAGE_ERRORS = [

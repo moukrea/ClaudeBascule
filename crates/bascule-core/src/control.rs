@@ -501,6 +501,12 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 crate::platform::keychain_delete(service, acc);
             }
             let _ = std::fs::remove_dir_all(&slot.dir);
+            // One that could not be deleted would stay on the disk with nothing to show it.
+            if slot.dir.exists() || slot.oauth().ok().flatten().is_some() {
+                bail!(
+                    "the sign-in of '{name}' could not be deleted: the account stays in the list"
+                );
+            }
             list.remove(name);
             list.save(&ctx.paths.accounts_file())?;
             log(&ctx.paths, "accounts.remove", json!({"name": name}));

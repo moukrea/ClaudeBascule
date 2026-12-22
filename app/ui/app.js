@@ -1778,13 +1778,13 @@ function render(force, pageChanged) {
   paintGuideStatus();
   syncCic();
   if (settingsRepaint) settingsRepaint();
-  const ready = (S.resume || []).filter((e) => e.state === "ready").length;
-  if (ready > lastReady) {
+  const ready = (S.resume || []).filter((e) => e.state === "ready").length, more = ready > lastReady;
+  lastReady = ready;
+  if (more) {
     if (page !== "sessions") go("sessions");
     raise();
     win().requestUserAttention(2).catch(() => {});
   }
-  lastReady = ready;
 }
 
 // ---------- the service ----------

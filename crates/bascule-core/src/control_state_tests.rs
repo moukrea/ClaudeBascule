@@ -8,6 +8,8 @@ fn endpoint(tag: &str, state: Value) -> Arc<Ctx> {
     let mut paths = Paths::from_env();
     paths.state = root.join("state");
     paths.vault = root.join("vault");
+    paths.files_only = true;
+    paths.main = crate::store::Slot::config_dir(root.join("claude")).files_only();
     paths.config_dir = root.join("config");
     std::fs::create_dir_all(&paths.state).unwrap();
     let mut shared = Value::Null;
@@ -91,4 +93,35 @@ fn a_service_that_ends_before_it_answers_is_said_to_be_away() {
     assert!(said("").unwrap_err().contains("not running"));
     assert_eq!(said("{\"ok\":true,\"result\":1}\n"), Ok(json!(1)));
     assert_eq!(said("{\"ok\":false,\"error\":\"no\"}\n"), Err("no".into()));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_account_whose_sign_in_cannot_be_deleted_stays_in_the_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let ctx = endpoint("remove", json!({"settings": {}}));
+    std::fs::create_dir_all(&ctx.paths.config_dir).unwrap();
+    let mut list = AccountList::default();
+    let name = list.add("a@example.com").unwrap();
+    list.save(&ctx.paths.accounts_file()).unwrap();
+    let dir = ctx.paths.account_slot(&name).dir;
+    std::fs::create_dir_all(&dir).unwrap();
+    let vault = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&ctx.paths.vault, mode).unwrap();
+    };
+    vault(0o500);
+    let r = dispatch(&ctx, "accounts.remove", &json!({"name": name}));
+    let (kept, listed) = (dir.exists(), || {
+        AccountList::load(&ctx.paths.accounts_file())
+            .unwrap()
+            .accounts
+            .len()
+    });
+    vault(0o700);
+    // Whoever runs the tests as root deletes it all the same.
+    assert_eq!((r.is_err(), listed()), (kept, kept as usize));
+    dispatch(&ctx, "accounts.remove", &json!({"name": name})).unwrap_or_default();
+    assert_eq!((dir.exists(), listed()), (false, 0));
+    let _ = std::fs::remove_dir_all(ctx.paths.state.parent().unwrap());
 }
