@@ -262,10 +262,14 @@ class World:
     def journal(self):
         """What the service wrote in its journal: (time, kind, data without what is empty or known)."""
         try:
-            lines = open(f"{STATE}/events.jsonl").read().split("\n")[:-1]  # without a line it is writing
+            lines = open(f"{STATE}/events.jsonl", errors="replace").read().split("\n")[:-1]  # without a line it is writing
         except FileNotFoundError:
             return
-        for e in map(json.loads, lines):
+        for line in lines:
+            try:
+                e = json.loads(line)
+            except ValueError:  # the service was killed while it wrote it
+                continue
             at = datetime.fromisoformat(re.sub(r"(\.\d{6})\d*", r"\1", e["at"])).timestamp()
             yield at, e["kind"], bare(e["data"])
 
