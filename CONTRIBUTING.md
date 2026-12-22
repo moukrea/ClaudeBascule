@@ -51,7 +51,8 @@ Linux needs `libwebkit2gtk-4.1-dev` (Debian/Ubuntu) or `webkit2gtk4.1-devel` (Fe
   (running the Release workflow by hand with `force` does not wait).
 - Every machine installs a release by itself within about four hours of its publication. The release
   workflow publishes it only once its packages were installed, started and updated on the three
-  systems; a job no runner took is started again by itself (`rerun.yml`).
+  systems (on Apple silicon, whose runners are scarce, just after: it is taken back if that fails); a
+  job no runner took is started again by itself (`rerun.yml`).
 - **To take a release back**, mark it as a pre-release: `gh release edit v1.2.3 --prerelease`.
   Machines that have not installed it leave it alone, from their next look at GitHub on; those that
   have keep it until a newer one. Never delete its tag, and never publish the same version twice: a

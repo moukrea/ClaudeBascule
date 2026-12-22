@@ -2,6 +2,8 @@ name: Start again
 
 # A job no runner took within 15 minutes is cancelled by GitHub, which never starts it again by
 # itself: a release, or the checks of a pull request, then waited for someone to press "Re-run".
+# A release whose packages were tried and failed gets a second try too, in case the runner or the
+# network was at fault; the first one stays red in the run's history.
 on:
   workflow_run:
     workflows: [CI, Release]
@@ -17,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Start it again when its jobs only lacked a runner
+      - name: Start it again when that can help
         env:
           GH_TOKEN: ${{ github.token }}
           RUN: ${{ github.event.workflow_run.id }}
@@ -27,7 +29,7 @@ jobs:
           SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" > jobs.json
-          tools/lacked-a-runner.py jobs.json || exit 0
+          tools/start-again.py jobs.json "$ATTEMPT" || exit 0
           sleep 600
           # Superseded meanwhile: the last commit of the branch has a run of its own.
           [ "$(gh api "repos/$FROM/commits/$BRANCH" -q .sha)" = "$SHA" ] || { echo "a newer commit has its own run"; exit 0; }

@@ -152,10 +152,6 @@ jobs:
             kind: linux
           - os: macos-15-intel
             kind: macos
-          # Apple silicon: the other half of the universal programs, which macOS runs only when they
-          # are signed.
-          - os: macos-latest
-            kind: macos
           - os: windows-latest
             kind: windows
     runs-on: ${{ matrix.os }}
@@ -199,3 +195,35 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "Claude Bascule $VERSION" \
             --notes-file dl/notes/notes.md
+
+  # Apple silicon, the other half of the universal programs. Its runners can take hours to come,
+  # which must not hold a release: a Mac a version does not work on goes back by itself, and
+  # machines take a release over three hours. It is tried once it is out, and taken back if it fails.
+  apple-silicon:
+    name: Try it (Apple silicon)
+    needs: [plan, publish]
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-macos
+          path: dl/new
+      - uses: actions/download-artifact@v4
+        with:
+          name: next-macos
+          path: dl/next
+      - name: The life of a Mac through this release
+        id: life
+        run: python3 -u tools/update-lab.py --new dl/new --next dl/next --only scratch,bad-first,next
+      - name: Take the release back
+        if: failure() && steps.life.outcome == 'failure'
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release edit "v$VERSION" --prerelease --repo "$GITHUB_REPOSITORY"
+          echo "::error::$VERSION does not live through its updates on Apple silicon: it is a pre-release now, no machine installs it any more"

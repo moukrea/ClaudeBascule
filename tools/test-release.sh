@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # What decides of a release, tried on made-up histories (CI runs it): tools/next-version.sh and
-# tools/lacked-a-runner.py.
+# tools/start-again.py.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -44,10 +44,13 @@ git revert --no-edit HEAD >/dev/null
 is "a change and its revert" "$(version)" ""
 
 job() { printf '{"name": "%s", "conclusion": "%s", "steps": [%s]}' "$1" "$2" "$3"; }
-rerun() { printf '[{"jobs": [%s]}]' "$1" > jobs.json; if "$here/lacked-a-runner.py" jobs.json >/dev/null; then echo yes; else echo no; fi; }
+rerun() { printf '[{"jobs": [%s]}]' "$1" > jobs.json; if "$here/start-again.py" jobs.json "${2:-1}" >/dev/null; then echo yes; else echo no; fi; }
 step='{"name": "Test", "conclusion": "failure"}'
 is "a job no runner took" "$(rerun "$(job plan success "$step"),$(job macos cancelled ""),$(job publish skipped "")")" yes
 is "a test that failed" "$(rerun "$(job linux failure "$step"),$(job macos cancelled "")")" no
 is "stopped by a newer commit, half-way" "$(rerun "$(job linux cancelled "$step"),$(job macos cancelled "")")" no
 is "all is well" "$(rerun "$(job linux success "$step")")" no
+is "a release's packages that failed, once" "$(rerun "$(job "Try it (macos)" failure "$step"),$(job publish skipped "")")" yes
+is "the same, twice" "$(rerun "$(job "Try it (macos)" failure "$step"),$(job publish skipped "")" 2)" no
+is "its packages and a test" "$(rerun "$(job "Try it (macos)" failure "$step"),$(job "Test (linux)" failure "$step")")" no
 exit $failed

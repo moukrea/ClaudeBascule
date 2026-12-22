@@ -51,6 +51,8 @@ case "$kind" in
 PLIST
     # Ad-hoc signature: required to run on Apple silicon (no notarisation).
     codesign --force --deep --sign - "$app"
+    # Both halves of the universal programs: only one of them runs on the computer that builds them.
+    codesign --verify --strict --deep --all-architectures "$app"
     tar -czf "$out/claude-bascule-macos-universal.tar.gz" -C "$stage" "Claude Bascule.app"
     ;;
   *) echo "unknown kind $kind" >&2; exit 2 ;;
