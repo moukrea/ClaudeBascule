@@ -103,6 +103,7 @@ fn daemon(tag: &str, auto_send: bool) -> (Daemon, Tmp) {
 }
 
 /// A third account that rests with some room, less than pro.
+#[cfg(unix)]
 fn with_a_third(d: &mut Daemon) {
     d.list.add("third@example.com").unwrap();
     d.list.save(&d.paths.accounts_file()).unwrap();
