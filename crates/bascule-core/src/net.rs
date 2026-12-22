@@ -20,6 +20,15 @@ pub fn address(real: &str) -> String {
     }
 }
 
+/// Whether Anthropic answers now (whatever it says; no token is sent).
+pub fn answers() -> bool {
+    let r = agent()
+        .head(&address("https://api.anthropic.com/api/hello"))
+        .timeout(Duration::from_secs(5))
+        .call();
+    matches!(r, Ok(_) | Err(ureq::Error::Status(..)))
+}
+
 /// For Anthropic.
 pub fn agent() -> ureq::Agent {
     agent_for("api.anthropic.com", false)

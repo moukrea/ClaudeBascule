@@ -94,7 +94,8 @@ impl Paths {
     }
 
     pub fn account_slot(&self, name: &str) -> Slot {
-        let slot = Slot::config_dir(self.vault.join(name));
+        let mut slot = Slot::config_dir(self.vault.join(name));
+        slot.ours = true;
         if self.files_only {
             slot.files_only()
         } else {

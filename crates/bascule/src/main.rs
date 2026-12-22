@@ -446,6 +446,9 @@ fn run() -> Result<()> {
                 report.from.as_deref().unwrap_or("?"),
                 report.to
             );
+            if let Some(e) = &report.name_error {
+                eprintln!("Claude Code's config still names the other account: {e}");
+            }
         }
         Cmd::Login { name } => {
             let (paths, list, _) = load()?;
@@ -713,13 +716,13 @@ fn run() -> Result<()> {
         Cmd::Mod { cmd } => run_mod(cmd)?,
         Cmd::Heal => {
             let (paths, list, _) = load()?;
-            let fixed = vault::heal(&paths, &list)?;
+            let healed = vault::heal(&paths, &list)?;
             println!(
                 "{}",
-                if fixed.is_empty() {
+                if healed.is_empty() {
                     "nothing to heal".to_string()
                 } else {
-                    format!("removed duplicate copies: {}", fixed.join(", "))
+                    format!("put right: {}", json!(healed))
                 }
             );
         }

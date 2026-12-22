@@ -147,14 +147,13 @@ pub fn export(
                 };
                 // A sign-in that ended holds nothing to restore.
                 let now_ms = now.timestamp_millis();
-                match (slot.oauth().ok().flatten(), slot.account().ok().flatten()) {
-                    (Some(oauth), Some(account))
-                        if crate::store::sign_in_ended(&oauth, now_ms).is_none() =>
-                    {
-                        Some(CliPart { oauth, account })
-                    }
-                    _ => None,
-                }
+                let oauth = slot.oauth().ok().flatten();
+                oauth
+                    .filter(|o| crate::store::sign_in_ended(o, now_ms).is_none())
+                    .map(|oauth| CliPart {
+                        account: crate::vault::account_object(paths, a, &oauth),
+                        oauth,
+                    })
             },
         })
         .collect();

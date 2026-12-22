@@ -36,13 +36,20 @@ def tokens(folder):
         return {}
 
 
-def each_in_its_place(w, active):
-    """Every account's sign-in is in one place: Claude Code's own for the active account, its entry for the others."""
+def each_in_its_place(w, active, but=()):
+    """Every account's sign-in is in one place: Claude Code's own for the active account, its entry for the others
+    (`but` those not signed in)."""
     places = {"Claude Code": f"{HOME}/.claude", **{f"{a.name}'s entry": w.place(a) for a in w.accounts}}
     held = {a.name: [p for p, folder in places.items() if tokens(folder).get("refreshToken") == a.refresh()]
-            for a in w.accounts}
-    if held != {a.name: ["Claude Code" if a is active else f"{a.name}'s entry"] for a in w.accounts}:
+            for a in w.accounts if a not in but}
+    if held != {a.name: ["Claude Code" if a is active else f"{a.name}'s entry"] for a in w.accounts if a not in but}:
         raise Failed(f"the sign-ins are held by {held}")
+
+
+def config_names(w, account):
+    """Claude Code's config names the account whose sign-in is in place: at once, or when a session let it be."""
+    w.wait(f"Claude Code's config names {account.name}", lambda: json.load(open(f"{HOME}/.claude.json"))
+           .get("oauthAccount", {}).get("emailAddress") == account.email, 15)
 
 
 # ---- the mod -----------------------------------------------------------------------------------------
@@ -153,8 +160,7 @@ def other_account(w):
     s.ask("And its next step.", "one")
 
 
-@scenario("Two switches in a row, with a session that writes Claude Code's config from an older copy: no sign-in is lost",
-          known=("the sign-ins are held by", "crash-03, tokens are filed under the account the config names"))
+@scenario("Two switches in a row, with a session that writes Claude Code's config from an older copy: no sign-in is lost")
 def switches_in_a_row(w):
     for a in w.accounts:
         w.sign_in(a)
@@ -168,8 +174,7 @@ def switches_in_a_row(w):
     each_in_its_place(w, w.three)
 
 
-@scenario("A switch while Claude Code waits for new tokens leaves them time to arrive: no sign-in is lost",
-          known=("the sign-ins are held by", "custody-01, the switch keeps the tokens that were just replaced"))
+@scenario("A switch while Claude Code waits for new tokens leaves them time to arrive: no sign-in is lost")
 def switch_in_a_refresh(w):
     s = w.ready()
     w.token_ends(f"{HOME}/.claude")
@@ -179,6 +184,123 @@ def switch_in_a_refresh(w):
     w.run("bascule", "switch", "two", "--yes")
     w.wait("the prompt is answered", lambda: w.api.prompts("Do the next step.", ok=True), 40)
     each_in_its_place(w, w.two)
+
+
+@scenario("The computer does not run a session for 16 s in the middle of its renewal: a switch leaves it its lock")
+def stalled_in_a_refresh(w):
+    s = w.ready()
+    w.set(auto_switch=False, active_poll_seconds=3600)
+    # Twice: the time a Claude Code gives its first lock is not like the others'.
+    for prompt in ("Do the next step.", "And the one after."):
+        w.token_ends(f"{HOME}/.claude")
+        before, w.one.slow = w.one.serial, 2
+        s.type(prompt)
+        w.wait("Claude Code asks for new tokens", lambda: w.one.serial > before, 30)
+        if prompt.startswith("Do"):
+            w.wait("the prompt is answered", lambda: w.api.prompts(prompt, ok=True), 40)
+            s.rests()
+    with s.stopped():
+        switch = w.start("bascule", "switch", "two", "--yes")
+        time.sleep(16)
+    switch.wait(60)
+    w.wait("the prompt is answered", lambda: w.api.prompts(prompt, ok=True), 40)
+    each_in_its_place(w, w.two)
+
+
+@scenario("Switches 100 ms apart under a session at work, five times: every sign-in in its place, the session on the last")
+def switches_under_a_session(w):
+    s, active = w.ready(), w.one
+    w.set(auto_switch=False)
+    for i in range(5):
+        passing, last = (a for a in w.accounts if a is not active)
+        s.type(f"Step {i}.")  # its turn writes Claude Code's config, around the switches
+        w.run("bascule", "switch", passing.name, "--yes")
+        time.sleep(0.1)
+        w.run("bascule", "switch", last.name, "--yes")
+        each_in_its_place(w, last)
+        s.ask(f"Step {i}, second half.", last.name)
+        config_names(w, last)
+        each_in_its_place(w, last)
+        active = last
+
+
+@scenario("A second switch a few seconds after the first: nothing puts the first one's name back over the second one's sign-in")
+def switch_again_soon(w):
+    for a in w.accounts:
+        w.sign_in(a)
+    w.start_service()
+    w.set(auto_switch=False)
+    w.run("bascule", "switch", "two", "--yes")
+    time.sleep(5)
+    w.run("bascule", "switch", "three", "--yes")
+    config_names(w, w.three)
+    end = time.time() + 9  # what the first switch still had to look at came within these seconds
+    while time.time() < end:
+        config_names(w, w.three)
+        time.sleep(0.3)
+        if json.load(open(f"{HOME}/.claude.json"))["oauthAccount"]["emailAddress"] != w.three.email:
+            raise Failed("Claude Code's config names the first switch's account again")
+    w.run("bascule", "switch", "one", "--yes")
+    each_in_its_place(w, w.one)
+
+
+@scenario("The service is killed in the middle of switches: the next start finds every sign-in, and frees Claude Code's locks")
+def killed_in_a_switch(w):
+    s = w.ready()
+    w.set(auto_switch=False)
+    for i in range(8):
+        to = next(a for a in w.accounts if a.name != w.state()["active"])
+        asked = w.start("bascule", "switch", to.name, "--yes")
+        time.sleep(0.005 * (i + 1))
+        w.service.kill()
+        w.service.wait()
+        asked.wait()
+        w.start_service()
+        active = next(a for a in w.accounts if a.name == w.state()["active"])
+        # One left behind stops every session's refresh for a minute.
+        w.wait("no lock is left", lambda: not [f for f in os.listdir(f"{HOME}/.claude") if f.endswith(".lock")], 25)
+        each_in_its_place(w, active)
+        config_names(w, active)
+    w.wait("the session is connected again", s.info, 60)
+    s.ask("Do the next step.", active.name)
+
+
+@scenario("~/.claude.json is a link, as with dotfiles kept in a repository: a switch says so and touches nothing")
+def linked_config(w):
+    # Claude Bascule writes through no link: without its approvals in there, a switch would leave every open session
+    # on « This session belongs to another account ».
+    config = f"{HOME}/.claude.json"
+    os.rename(config, f"{HOME}/dotfiles.json")
+    os.symlink(f"{HOME}/dotfiles.json", config)
+    s = w.ready()
+    r = w.run("bascule", "switch", "two", "--yes", check=False)
+    if r.returncode == 0 or "symlink" not in r.stderr:
+        raise Failed(f"bascule switch ended with {r.returncode}: {(r.stdout + r.stderr).strip()}")
+    each_in_its_place(w, w.one)
+    s.ask("Go on.", "one")
+    # At a limit the session is stopped already: the switch is made all the same, and the session will ask.
+    w.one.limit("five_hour", 2 * HOUR)
+    s.refused("Go further.", "one")
+    w.wait("two is in use", lambda: w.state().get("active") == "two", 20)
+    each_in_its_place(w, w.two)
+    w.one.comes_back()
+    w.run("bascule", "switch", "one", "--yes", check=False)  # refused again: by hand, nothing is changed
+    each_in_its_place(w, w.two)
+
+
+@scenario("~/.claude.json was a link and is a plain file again, as the message asks: switches work, sessions follow")
+def unlinked_config(w):
+    config = f"{HOME}/.claude.json"
+    os.rename(config, f"{HOME}/dotfiles.json")
+    os.symlink(f"{HOME}/dotfiles.json", config)
+    s = w.ready()
+    if not w.run("bascule", "switch", "two", "--yes", check=False).returncode:
+        raise Failed("the switch was made")
+    os.replace(f"{HOME}/dotfiles.json", config)
+    w.run("bascule", "switch", "two", "--yes")
+    each_in_its_place(w, w.two)
+    time.sleep(3)  # the approvals were written just before the switch: an open session looks once a second
+    s.ask("And over there.", "two")
 
 
 # ---- sign-ins ------------------------------------------------------------------------------------------
@@ -243,6 +365,35 @@ def refresh(w):
     status = json.loads(w.run("claude", "auth", "status", env={"CLAUDE_CONFIG_DIR": folder}).stdout)
     if not status["loggedIn"] or status["email"] != w.two.email:
         raise Failed(f"claude auth status says {status}")
+
+
+@scenario("The service starts on a slow network, the active account's token over since the night: its sign-in stays good")
+def slow_start(w):
+    w.sign_in(w.one)
+    w.sign_in(w.two)
+    w.token_ends(f"{HOME}/.claude")
+    # Longer than Claude Code waits for new tokens behind most of its commands (8 s).
+    before, w.one.slow = w.one.serial, 12
+    w.start("bascule", "daemon", cwd=HOME)
+    w.wait("Claude Code asks for new tokens", lambda: w.one.serial > before, 30)
+    w.wait("they are in place", lambda: tokens(f"{HOME}/.claude").get("refreshToken") == w.one.refresh(), 30)
+    each_in_its_place(w, w.one, but=[w.three])
+
+
+@scenario("The service is stopped while Claude Code waits for a resting account's new tokens: they arrive all the same")
+def stopped_in_a_refresh(w):
+    w.sign_in(w.one)
+    w.sign_in(w.two)
+    w.start_service()
+    w.token_ends(w.place(w.two))
+    before, w.two.slow = w.two.serial, 6
+    refresh = w.start("bascule", "refresh", "two")  # as the service does for each account every 8 hours
+    w.wait("Claude Code asks for new tokens", lambda: w.two.serial > before, 30)
+    refresh.terminate()
+    w.service.terminate()
+    w.service.wait(70)
+    w.wait("they are in place", lambda: tokens(w.place(w.two)).get("refreshToken") == w.two.refresh(), 20)
+    each_in_its_place(w, w.one, but=[w.three])
 
 
 @scenario("A headless run with the options Claude Bascule publishes pages with has the Artifact tool")

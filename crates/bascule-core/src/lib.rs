@@ -5,6 +5,7 @@ pub mod artifacts;
 pub mod backup;
 pub mod cdp;
 pub mod cic;
+pub mod claude_locks;
 pub mod claude_mod;
 pub mod config;
 pub mod control;

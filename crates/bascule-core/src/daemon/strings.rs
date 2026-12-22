@@ -11,6 +11,14 @@ pub(super) fn tr(lang: &str, key: &str) -> String {
             "Account Claude cambiato",
             "Conta Claude trocada",
         ],
+        "switched_asks" => [
+            "Each open session asks before it goes on with this account.",
+            "Chaque session ouverte demande avant de continuer avec ce compte.",
+            "Jede offene Sitzung fragt nach, bevor sie mit diesem Konto weitermacht.",
+            "Cada sesión abierta pregunta antes de seguir con esta cuenta.",
+            "Ogni sessione aperta chiede prima di continuare con questo account.",
+            "Cada sessão aberta pergunta antes de continuar com esta conta.",
+        ],
         "open" => ["Open", "Ouvrir", "Öffnen", "Abrir", "Apri", "Abrir"],
         "cic_sign_in_once_body" => [
             "Sign {a} in to claude.ai once in Chrome (its saved session is missing or no longer accepted). Claude Bascule then moves Claude in Chrome by itself.",
