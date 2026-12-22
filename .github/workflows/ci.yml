@@ -96,6 +96,10 @@ jobs:
         # It adds throwaway items there and removes them: never on somebody's computer, hence `ignore`.
         # One test at a time: one of them changes the list of keychains.
         run: cargo test -p bascule-core --lib on_a_mac -- --ignored --test-threads=1
+      - name: An update keeps the Accessibility permission (macOS)
+        # Once the releases have a certificate (docs/internals.md, "Signing the macOS app").
+        if: runner.os == 'macOS' && hashFiles('dist/macos-certificate.pem') != ''
+        run: tools/macos-permission-test.sh
       - name: The window starts (Linux)
         if: runner.os == 'Linux'
         run: |

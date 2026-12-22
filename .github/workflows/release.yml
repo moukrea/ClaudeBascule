@@ -88,7 +88,13 @@ jobs:
             lipo -create -output universal/$b target/aarch64-apple-darwin/release/$b target/x86_64-apple-darwin/release/$b
           done
           test "$(universal/bascule --version)" = "bascule $VERSION"
-          dist/package.sh macos universal out "$VERSION"
+      # Apart: what is built (each crate's build script) never sees the key.
+      - name: Package and sign (macOS)
+        if: matrix.kind == 'macos'
+        env:
+          # Made by tools/macos-certificate.sh.
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+        run: dist/package.sh macos universal out "$VERSION"
       - name: Build (Windows)
         if: matrix.kind == 'windows'
         shell: pwsh
