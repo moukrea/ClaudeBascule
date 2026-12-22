@@ -1080,6 +1080,21 @@ mod tests {
         }
     }
 
+    fn context(paths: &Paths) -> Arc<Ctx> {
+        let (tx, _) = channel();
+        Arc::new(Ctx {
+            paths: paths.clone(),
+            shared: Default::default(),
+            tx: Mutex::new(tx),
+            login: Default::default(),
+            child: Default::default(),
+            key: None,
+            updates: Default::default(),
+            web: Default::default(),
+            mods: Default::default(),
+        })
+    }
+
     fn served(tag: &str) -> Served {
         let root = std::env::temp_dir().join(format!("bascule-ctl-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1178,7 +1193,7 @@ mod tests {
             panic!("no command for the loop");
         };
         assert_eq!(session, "s1");
-        // Its answer comes too late for the mod: the loop is told, and says it in the session.
+        // Its answer comes too late for the mod: nobody waits for it.
         assert!(reply.send(Ok(json!({}))).is_err());
     }
 
@@ -1196,6 +1211,53 @@ mod tests {
         let r = session.join().unwrap();
         assert_eq!(r["menu"], "Switched to b.");
         assert!(r["standing"]["menu"].as_str().is_some());
+    }
+
+    /// « Remove » in the window stays: the service does not install the mod again by itself, until
+    /// « Install ». Through the real `claude`, in throwaway folders; skipped where there is none.
+    #[test]
+    fn installs_updates_and_removals_by_hand_are_what_the_person_chose() {
+        let mut p = Paths::from_env();
+        let root = std::env::temp_dir().join(format!("bascule-ctl-chosen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        (p.home, p.state) = (root.join("home"), root.join("state"));
+        p.config_dir = root.join("config");
+        p.claude_config = Some(root.join("claude"));
+        p.files_only = true;
+        std::fs::create_dir_all(&p.home).unwrap();
+        std::fs::create_dir_all(&p.state).unwrap();
+        if !claude_mod::status(&p).supported {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let ctx = context(&p);
+        let wanted = || Settings::load(&p.settings_file()).unwrap().offer_claude_mod;
+        for (method, chosen) in [
+            ("mod.install", true),
+            ("mod.remove", false),
+            ("mod.install", true),
+        ] {
+            dispatch(&ctx, method, &json!({})).unwrap();
+            assert_eq!(wanted(), chosen, "{method}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The window sends every setting: « Resume without asking » was chosen when it changes.
+    #[test]
+    fn resume_without_asking_turned_off_stays_off() {
+        let s = served("chosen");
+        let ctx = context(&s.paths);
+        let set = |auto: bool| {
+            let mut all = json!(Settings::load(&s.paths.settings_file()).unwrap());
+            all["auto_send"] = json!(auto);
+            dispatch(&ctx, "settings.set", &json!({"settings": all})).unwrap();
+            Settings::load(&s.paths.settings_file()).unwrap()
+        };
+        assert!(!set(true).auto_send_chosen);
+        let off = set(false);
+        assert!(!off.auto_send && off.auto_send_chosen);
+        assert!(set(false).auto_send_chosen);
     }
 
     #[test]

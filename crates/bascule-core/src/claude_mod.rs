@@ -25,18 +25,18 @@ use std::time::Duration;
 /// The plugin's id in Claude Code: plugin `bascule` from marketplace `bascule`.
 pub const PLUGIN: &str = "bascule@bascule";
 pub const MARKETPLACE: &str = "bascule";
-/// The oldest Claude Code that has every call the mod makes (`turn.start`'s `agentId` and the
-/// handling of calls after an interruption came in 2.1.299 and 2.1.304).
-pub const MIN_CLAUDE: &str = "2.1.304";
+/// The oldest Claude Code that loads the mod: 2.1.332 has no `session.state` event, and refuses it
+/// whole (`claude plugin validate`).
+pub const MIN_CLAUDE: &str = "2.1.333";
 /// A session whose link has not polled for this long is gone (the link polls every 20 s).
 pub const SESSION_TTL_MS: i64 = 60_000;
 /// What the mod's reports say (`protocol`, docs/internals.md). 1, up to 0.18.1 (nothing said): a
 /// limit once, states, no turn. 2: every report says where the session stands, the stop included.
 pub const PROTOCOL: u32 = 2;
-/// A mod of protocol 1 does not say that a turn started: a session busy for longer than this is
-/// taken for one. A command makes it busy too (Claude Code's own /rate-limit-options after a
-/// limit, /usage), for less.
-pub const TURN_MS: i64 = 3_000;
+/// A mod of protocol 1 does not say that a turn started: its session, busy later than this after a
+/// limit, no longer shows it as stopped (Claude Code's own menu comes at once). Nothing is resumed
+/// nor left on that word.
+const TURN_MS: i64 = 3_000;
 /// Claude Code's CLI has this long to answer: it can wait for a keychain or a slow disk.
 const CLAUDE_LIMIT: Duration = Duration::from_secs(60);
 
@@ -65,6 +65,13 @@ pub fn dir(paths: &Paths) -> PathBuf {
     paths.state.join("claude-mod")
 }
 
+/// What the mod's code is, whatever version of the app wrote it: an open session loads it again
+/// only when it changed.
+pub fn code() -> String {
+    let code = FILES.iter().filter(|(name, _)| name.contains("/hooks/"));
+    crate::store::fp(&code.map(|(_, text)| *text).collect::<String>())
+}
+
 /// The files to write, with this app's version and this machine's `bascule`. `where.js` comes
 /// first: a session that starts in between finds what the other files read from it.
 fn files(paths: &Paths, version: &str, cli: Option<&Path>) -> Vec<(String, String)> {
@@ -79,11 +86,11 @@ fn files(paths: &Paths, version: &str, cli: Option<&Path>) -> Vec<(String, Strin
         format!(
             "// Written by the Claude Bascule service for this machine: do not edit.\n\
              export const BASCULE = {}\nexport const STATE = {}\nexport const VERSION = {}\n\
-             export const DIR = {}\n",
+             export const CODE = {}\n",
             lit(cli.map(|p| p.display().to_string())),
             lit(state),
             json!(version),
-            json!(dir(paths).display().to_string()),
+            json!(code()),
         ),
     )];
     out.extend(FILES.iter().map(|(name, text)| {
@@ -187,10 +194,6 @@ fn read_version(paths: &Paths) -> Result<Option<String>> {
         .next()
         .is_some_and(|c| c.is_ascii_digit())
         .then_some(v))
-}
-
-pub fn claude_version(paths: &Paths) -> Option<String> {
-    read_version(paths).ok().flatten()
 }
 
 /// Whether `version` is at least `min` (dotted numbers).
@@ -336,22 +339,13 @@ pub fn install(paths: &Paths) -> Result<ModStatus> {
         bail!("Claude Code {v} is too old for the mod: {MIN_CLAUDE} or later is needed");
     }
     let there = dir(paths).is_dir();
-    let mark = installing(paths);
-    crate::store::atomic_write_text(&mark, "", 0o600)?;
     let r = install_from_folder(paths);
-    let _ = std::fs::remove_file(&mark);
     // Refused: nothing of it stays behind.
     if r.is_err() && !there {
         let _ = plugin_cmd(paths, &["plugin", "marketplace", "remove", MARKETPLACE]);
         let _ = std::fs::remove_dir_all(dir(paths));
     }
     r
-}
-
-/// There while an install runs: one that was cut short (the computer turned off) is made again,
-/// not taken for a removal.
-fn installing(paths: &Paths) -> PathBuf {
-    dir(paths).join(".installing")
 }
 
 fn install_from_folder(paths: &Paths) -> Result<ModStatus> {
@@ -402,28 +396,10 @@ pub fn sync(paths: &Paths) -> ModStatus {
 
 // ---- looking after it -----------------------------------------------------------------------
 
-/// What the service does about the mod when it looks at it.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Care {
-    Nothing,
-    /// Claude Code can run it, and nobody removed it.
-    Install,
-    /// The person removed it: never installed again by itself.
-    Removed,
-}
-
-/// `wanted`: the setting « install the mod by itself ». `was_there`: its files are, or the journal
-/// has its removal. `refused`: this Claude Code already refused this version of it.
-pub fn care(st: &ModStatus, wanted: bool, was_there: bool, refused: bool) -> Care {
-    if !wanted || !st.supported || st.error.is_some() || st.installed.is_some() {
-        Care::Nothing
-    } else if was_there {
-        Care::Removed
-    } else if refused {
-        Care::Nothing
-    } else {
-        Care::Install
-    }
+/// Whether the service installs the mod by itself: it is not there, this Claude Code can run it,
+/// and the setting says so. `refused`: this Claude Code already refused this version of it.
+pub fn installs(st: &ModStatus, wanted: bool, refused: bool) -> bool {
+    wanted && !refused && st.supported && st.error.is_none() && st.installed.is_none()
 }
 
 /// Bring the mod to where it should be: at this version, installed when it should be (`may`: this
@@ -440,31 +416,27 @@ pub fn look_after(paths: &Paths, may: bool) -> (ModStatus, Option<(&'static str,
     let refused = said
         .as_ref()
         .is_some_and(|v| v[0] == json!(st.claude) && v[1] == env!("CARGO_PKG_VERSION"));
-    // A version up to 0.18.1 removed it on the person's word without changing the setting.
-    let last = crate::observe::last_event(paths, &["mod.install", "mod.remove", "mod.removed"]);
-    let removed = last.is_some_and(|e| e["kind"] == "mod.remove" && e["data"]["kept"].is_null());
-    let files = dir(paths).join("bascule").is_dir() && !installing(paths).exists();
-    let was_there = removed || files;
+    let mut note = None;
+    // « Remove » turns the setting off as it is pressed; pressed in a version up to 0.18.1, it is
+    // in the journal. A list without the mod says nothing of the kind: it may have been lost.
+    let last = crate::observe::last_event(paths, &["mod.install", "mod.remove"]);
+    if last.is_some_and(|e| {
+        e["kind"] == "mod.remove" && e["data"]["ok"] == true && e["data"]["kept"].is_null()
+    }) {
+        want(paths, false);
+        note = Some(("mod.remove", json!({"ok": true, "kept": true})));
+    }
     let wanted = crate::config::Settings::load(&paths.settings_file())
         .is_ok_and(|s| s.offer_claude_mod && may);
-    let mut note = None;
-    match care(&st, wanted, was_there, refused) {
-        Care::Nothing => {}
-        Care::Removed => {
-            want(paths, false);
-            let _ = std::fs::remove_dir_all(dir(paths));
-            note = Some(("mod.removed", json!({})));
-        }
-        Care::Install => {
-            let r = install(paths);
-            let error = r.as_ref().err().map(|e| format!("{e:#}"));
-            let data = json!({"auto": true, "ok": r.is_ok(), "error": error, "claude": st.claude});
-            note = Some(("mod.install", data));
-            match r {
-                Ok(now) => st = now,
-                Err(e) => {
-                    let _ = crate::store::atomic_write(&file, &refusal(&st, &format!("{e:#}")));
-                }
+    if installs(&st, wanted, refused) {
+        let r = install(paths);
+        let error = r.as_ref().err().map(|e| format!("{e:#}"));
+        let data = json!({"auto": true, "ok": r.is_ok(), "error": error, "claude": st.claude});
+        note = Some(("mod.install", data));
+        match r {
+            Ok(now) => st = now,
+            Err(e) => {
+                let _ = crate::store::atomic_write(&file, &refusal(&st, &format!("{e:#}")));
             }
         }
     }
@@ -563,6 +535,11 @@ pub struct Session {
     pub turn_end: Option<String>,
     pub claude_version: Option<String>,
     pub mod_version: Option<String>,
+    /// The mod's code it runs (`code`).
+    pub code: Option<String>,
+    /// Its process, and when the mod started in it.
+    pub pid: Option<u32>,
+    pub started_ms: i64,
     /// What its mod's reports say (`PROTOCOL`).
     pub protocol: u32,
     #[serde(skip)]
@@ -573,9 +550,6 @@ pub struct Session {
     /// The last answer of its mod to a resume request.
     #[serde(skip)]
     pub answered: Option<Value>,
-    /// An older mod's introduction names a busy nobody saw: a turn, as far as one can tell.
-    #[serde(skip)]
-    pub(crate) unseen_busy: bool,
     pub last_turn: LastTurn,
 }
 
@@ -590,16 +564,15 @@ impl Session {
         self.protocol < PROTOCOL
     }
 
-    /// A turn of the main loop started after `at`.
-    pub fn turn_since(&self, at: i64, now: i64) -> bool {
-        if self.turn_at_ms.is_some_and(|t| t > at) {
-            return true;
-        }
-        let Some(busy) = self.busy_at_ms.filter(|_| self.older_mod()) else {
-            return false;
-        };
-        (self.status == "busy" && busy > at && now - busy >= TURN_MS)
-            || (self.unseen_busy && busy > at + TURN_MS)
+    /// Whether its process still runs: a closed session stays in the hub for a minute.
+    pub fn is_alive(&self) -> bool {
+        self.pid.is_none_or(crate::platform::pid_alive)
+    }
+
+    /// A turn of the main loop started after `at`, as far as its mod says.
+    fn turn_since(&self, at: i64) -> bool {
+        let busy = self.busy_at_ms.filter(|_| self.older_mod());
+        self.turn_at_ms.is_some_and(|t| t > at) || busy.is_some_and(|b| b > at + TURN_MS)
     }
 
     /// A usage limit stopped its last turn and no turn started since.
@@ -610,15 +583,14 @@ impl Session {
     /// When the usage limit that still holds it stopped its turn.
     pub fn stopped_at(&self) -> Option<i64> {
         let at = self.last_turn.ended_at_ms?;
-        (self.last_turn.reason.as_deref() == Some("limit") && !self.turn_since(at, now_ms()))
-            .then_some(at)
+        (self.last_turn.reason.as_deref() == Some("limit") && !self.turn_since(at)).then_some(at)
     }
 
     /// A limit stopped its turn, unless one started since or a later limit is known.
-    fn stopped(&mut self, by: LastTurn, now: i64) {
+    fn stopped(&mut self, by: LastTurn) {
         let at = by.ended_at_ms.unwrap_or(0);
         let known = self.last_turn.ended_at_ms.unwrap_or(i64::MIN);
-        if self.turn_since(at, now) || known > at {
+        if self.turn_since(at) || known > at {
             return;
         }
         let menu = by.menu || (known == at && self.last_turn.menu);
@@ -626,11 +598,10 @@ impl Session {
     }
 
     /// A turn started since the limit: the session no longer shows it.
-    fn settle(&mut self, now: i64) {
-        if let Some(at) = self.last_turn.ended_at_ms {
-            if self.turn_since(at, now) {
-                self.last_turn = LastTurn::default();
-            }
+    fn settle(&mut self) {
+        let ended = self.last_turn.ended_at_ms;
+        if ended.is_some_and(|at| self.turn_since(at)) {
+            self.last_turn = LastTurn::default();
         }
     }
 
@@ -721,29 +692,18 @@ impl ModHub {
         match kind {
             "state" => {
                 let at = r.get("at_ms").and_then(Value::as_i64).unwrap_or(now);
-                let was = std::mem::take(&mut s.status);
                 s.is(text(r, "status", 20), text(r, "waiting_for", 40), now);
                 if s.status == "busy" {
                     s.busy_at_ms = Some(at.max(s.busy_at_ms.unwrap_or(0)));
-                    s.unseen_busy = false;
-                } else if was == "busy" {
-                    // It was a turn when it lasted, or asked the person something. Claude Code's
-                    // menus and a command (`dialog open`, a moment) are not.
-                    let asks = s.waiting_for.as_deref().is_some_and(|w| w != "dialog open");
-                    if let Some(began) = s.busy_at_ms {
-                        if at - began >= TURN_MS || asks {
-                            s.turn_at_ms = Some(began.max(s.turn_at_ms.unwrap_or(0)));
-                        }
-                    }
                 }
-                s.settle(now);
+                s.settle();
             }
             "title" => {
                 if let Some(t) = text(r, "title", 80).filter(|t| !t.is_empty()) {
                     s.title = t;
                 }
             }
-            "limit" => s.stopped(limit_of(r, now), now),
+            "limit" => s.stopped(limit_of(r, now)),
             "resume" => self.answers.push(json!({
                 "session": id, "id": text(r, "id", 80), "outcome": text(r, "outcome", 20),
                 "note": text(r, "note", 200),
@@ -772,21 +732,22 @@ impl ModHub {
         s.protocol = protocol;
         s.claude_version = text(r, "claude_version", 40);
         s.mod_version = text(r, "mod_version", 40);
+        s.code = text(r, "code", 40);
         s.is(text(r, "status", 20), text(r, "waiting_for", 40), now);
         s.seen_ms = now;
-        let later = |key: &str, was: Option<i64>| was.max(r.get(key).and_then(Value::as_i64));
-        s.busy_at_ms = later("busy_at_ms", s.busy_at_ms);
-        s.unseen_busy |= !known;
-        s.turn_at_ms = later("turn_at_ms", s.turn_at_ms);
-        s.turn_end = text(r, "turn_end", 20);
-        // What stopped in the conversation it left is not there to go on.
-        if moved {
-            s.last_turn = LastTurn::default();
+        let said = |key: &str| r.get(key).and_then(Value::as_i64);
+        s.started_ms = said("started_ms").unwrap_or(now);
+        s.pid = said("pid").and_then(|p| u32::try_from(p).ok());
+        if protocol >= 2 {
+            // All there is to know, whatever was said before: its clock can be set back.
+            s.busy_at_ms = said("busy_at_ms");
+            s.turn_at_ms = said("turn_at_ms");
+            s.turn_end = text(r, "turn_end", 20);
+            s.last_turn = r.get("stop").and_then(LastTurn::read).unwrap_or_default();
+        } else {
+            s.busy_at_ms = s.busy_at_ms.max(said("busy_at_ms"));
+            s.settle();
         }
-        if let Some(stop) = r.get("stop").and_then(LastTurn::read) {
-            s.stopped(stop, now);
-        }
-        s.settle(now);
         let request = r.get("request").filter(|q| q.is_object());
         if let Some(q) = request.filter(|q| s.answered.as_ref() != Some(*q)) {
             s.answered = Some(q.clone());
@@ -853,7 +814,8 @@ mod tests {
     #[test]
     fn versions_compare_by_number() {
         assert!(at_least("2.1.337", MIN_CLAUDE));
-        assert!(at_least("2.1.304", "2.1.304"));
+        assert!(at_least("2.1.333", MIN_CLAUDE));
+        assert!(!at_least("2.1.332", MIN_CLAUDE));
         assert!(at_least("2.10.0", "2.9.9"));
         assert!(!at_least("2.1.299", MIN_CLAUDE));
         assert!(!at_least("1.0.0", MIN_CLAUDE));
@@ -956,16 +918,8 @@ mod tests {
         assert_eq!(h.next("a", 1).unwrap()["type"], "hello");
     }
 
-    /// The states a mod up to 0.18.1 reports, on the service's clock.
-    fn busy(h: &mut ModHub, from: i64, to: i64, then: &str, on: Option<&str>) {
-        for (status, at, on) in [("busy", from, None), (then, to, on)] {
-            let r = json!({"kind": "state", "session": "a", "status": status, "waiting_for": on, "at_ms": at});
-            assert!(h.report(&r, at));
-        }
-    }
-
     #[test]
-    fn an_older_mods_limit_holds_until_a_busy_that_is_a_turn() {
+    fn an_older_mods_session_shows_its_limit_until_it_is_busy_again() {
         let t = now_ms() - 600_000;
         let mut h = ModHub::default();
         h.report(&hello("a"), t);
@@ -974,27 +928,18 @@ mod tests {
             assert!(h.report(&r, at));
             h.sessions["a"].hit_limit()
         };
+        let busy = |h: &mut ModHub, at: i64| {
+            let r = json!({"kind": "state", "session": "a", "status": "busy", "at_ms": at});
+            h.report(&r, at);
+            h.sessions["a"].hit_limit()
+        };
         assert!(limit(&mut h, t + 8_900));
-        // Claude Code's own /rate-limit-options, or /usage: a moment, and its panel.
-        busy(&mut h, t + 9_100, t + 9_200, "idle", None);
-        busy(
-            &mut h,
-            t + 20_000,
-            t + 20_300,
-            "waiting",
-            Some("dialog open"),
-        );
-        h.report(&hello("a"), t + 30_000);
-        assert_eq!(h.sessions["a"].stopped_at(), Some(t + 8_900));
-        // A busy that lasts is a turn, and so is one that asks the person something.
-        busy(&mut h, t + 40_000, t + 43_000, "idle", None);
-        assert!(!h.sessions["a"].hit_limit());
+        // Claude Code's own /rate-limit-options comes at once.
+        assert!(busy(&mut h, t + 9_100));
+        assert!(!busy(&mut h, t + 40_000));
+        // A limit older than that is not one any more.
+        assert!(!limit(&mut h, t + 30_000));
         assert!(limit(&mut h, t + 50_000));
-        let asks = Some("permission prompt");
-        busy(&mut h, t + 51_000, t + 51_500, "waiting", asks);
-        assert!(!h.sessions["a"].hit_limit());
-        // A limit older than that turn is not one any more.
-        assert!(!limit(&mut h, t + 50_500));
     }
 
     /// Any report since protocol 2.
@@ -1028,6 +973,12 @@ mod tests {
         assert_eq!(h.sessions["c1.7"].turn_end.as_deref(), Some("answer"));
         h.report(&stands(json!({"stop": stop, "turn_at_ms": 3_000})), 3_100);
         assert!(!h.sessions["c1.7"].hit_limit());
+        // Its clock went back an hour: what it says now holds.
+        let mut earlier = stop.clone();
+        earlier["at_ms"] = json!(500);
+        let back = json!({"stop": earlier, "turn_at_ms": 400});
+        h.report(&stands(back), 3_200);
+        assert_eq!(h.sessions["c1.7"].stopped_at(), Some(500));
         // /clear: another conversation, and its own title.
         let cleared = json!({"conversation": "c2", "title": "w", "titled": false});
         h.report(&stands(cleared), 5_000);
@@ -1078,29 +1029,34 @@ mod tests {
     // ---- looking after it -------------------------------------------------------------------
 
     #[test]
-    fn installs_itself_and_never_after_a_removal() {
+    fn installs_itself_when_it_should() {
         let absent = ModStatus {
             claude: Some("2.1.352".into()),
             supported: true,
             ..Default::default()
         };
-        assert_eq!(care(&absent, true, false, false), Care::Install);
+        assert!(installs(&absent, true, false));
         // The setting off, or this Claude Code refused this version of it already.
-        assert_eq!(care(&absent, false, false, false), Care::Nothing);
-        assert_eq!(care(&absent, true, false, true), Care::Nothing);
-        // It was there: the person removed it.
-        assert_eq!(care(&absent, true, true, false), Care::Removed);
+        assert!(!installs(&absent, false, false));
+        assert!(!installs(&absent, true, true));
         // A Claude Code too old, or one that did not answer; the mod there already.
         let with = |change: &dyn Fn(&mut ModStatus)| {
             let mut st = absent.clone();
             change(&mut st);
-            care(&st, true, true, false)
+            installs(&st, true, false)
         };
-        assert_eq!(with(&|st| st.supported = false), Care::Nothing);
-        let silent = |st: &mut ModStatus| st.error = Some("no answer after 60 s".into());
-        assert_eq!(with(&silent), Care::Nothing);
-        let there = |st: &mut ModStatus| st.installed = Some("1.0.0".into());
-        assert_eq!(with(&there), Care::Nothing);
+        assert!(!with(&|st| st.supported = false));
+        assert!(!with(&|st| st.error = Some("no answer after 60 s".into())));
+        assert!(!with(&|st| st.installed = Some("1.0.0".into())));
+    }
+
+    #[test]
+    fn the_mods_code_has_a_name_of_its_own() {
+        let p = Paths::from_env();
+        let where_js = |version: &str| files(&p, version, None)[0].1.clone();
+        let line = format!("export const CODE = \"{}\"\n", code());
+        assert!(!code().is_empty());
+        assert!(where_js("1.0.0").contains(&line) && where_js("2.0.0").contains(&line));
     }
 
     #[test]
@@ -1153,8 +1109,8 @@ mod tests {
         p.claude_config = Some(root.join("claude"));
         p.main = crate::store::Slot::config_dir(root.join("claude")).files_only();
         std::fs::create_dir_all(&p.home).unwrap();
-        match claude_version(&p) {
-            Some(v) if at_least(&v, MIN_CLAUDE) => {}
+        match read_version(&p) {
+            Ok(Some(v)) if at_least(&v, MIN_CLAUDE) => {}
             other => {
                 eprintln!("skipped: Claude Code {other:?} cannot run the mod here");
                 let _ = std::fs::remove_dir_all(&root);
@@ -1206,22 +1162,38 @@ mod tests {
         assert!(!settings.contains(PLUGIN));
         // Removing again is not an error.
         assert_eq!(remove(&p).unwrap().installed, None);
-        // An install that was cut short leaves its files and its mark: made again, and said once.
-        write_files(&p).unwrap();
-        std::fs::write(installing(&p), "").unwrap();
+        // The files an install left when Claude Code refused it: no removal, it is tried again.
         let kind = |note: &Option<(&'static str, Value)>| note.as_ref().map(|(k, _)| *k);
+        let there = |what: &str| {
+            let (st, note) = look_after(&p, true);
+            assert!(st.current, "{what}: {st:?}");
+            assert_eq!(kind(&note), Some("mod.install"), "{what}");
+            assert_eq!(kind(&look_after(&p, true).1), None, "{what}");
+        };
+        write_files(&p).unwrap();
+        there("files left there");
+        // Nor is a list that lost it, or a Claude Code folder made anew.
+        std::fs::write(root.join("claude/plugins/installed_plugins.json"), "").unwrap();
+        there("an empty list");
+        std::fs::remove_dir_all(root.join("claude")).unwrap();
+        there("a folder made anew");
+        // The person removed it with a version up to 0.18.1: it stays removed, until they say so.
+        let wanted = || {
+            let s = crate::config::Settings::load(&p.settings_file()).unwrap();
+            s.offer_claude_mod
+        };
+        remove(&p).unwrap();
+        let said = |data: Value| crate::observe::log(&p, "mod.remove", data);
+        said(json!({"ok": false, "error": "busy"}));
+        assert!(look_after(&p, true).0.installed.is_some() && wanted());
+        remove(&p).unwrap();
+        said(json!({"ok": true, "error": null}));
         let (st, note) = look_after(&p, true);
-        assert!(st.current, "{st:?}");
-        assert_eq!(kind(&note), Some("mod.install"));
-        assert_eq!(kind(&look_after(&p, true).1), None);
-        // The person removes it in Claude Code: it stays removed.
-        plugin_cmd(&p, &["plugin", "uninstall", PLUGIN, "--scope", "user"]).unwrap();
-        let (st, note) = look_after(&p, true);
-        assert_eq!(st.installed, None);
-        assert_eq!(kind(&note), Some("mod.removed"));
-        let settings = crate::config::Settings::load(&p.settings_file()).unwrap();
-        assert!(!settings.offer_claude_mod);
-        assert_eq!(look_after(&p, true).0.installed, None);
+        assert_eq!((st.installed, wanted()), (None, false));
+        let (kind, data) = note.unwrap();
+        crate::observe::log(&p, kind, data);
+        want(&p, true);
+        assert!(look_after(&p, true).0.installed.is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 

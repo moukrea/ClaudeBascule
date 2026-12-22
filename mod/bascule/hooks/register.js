@@ -18,7 +18,7 @@
 // It never reads credentials: the service and `bascule` own them, and no token passes here. The
 // prompt box is read only to see whether its text changes (someone is typing); the text is not
 // sent anywhere.
-import { BASCULE, STATE, VERSION } from './where.js'
+import { BASCULE, CODE, STATE, VERSION } from './where.js'
 
 /** What the reports say (docs/internals.md): since 2, each one says where the session stands. */
 const PROTOCOL = 2
@@ -42,6 +42,8 @@ const START_WAIT_MS = 3000
 const LIMIT_MENU = 'rate-limit-options'
 /** How long the usage-limit menu waits for the service's answer to the limit before it opens. */
 const MENU_WAIT_MS = 8000
+/** A stop the service did not hear (it restarts) is told again after this, for as long. */
+const TELL_AGAIN_MS = 1000
 /** /rate-limit-options run this soon after a turn of the main loop is Claude Code's own. */
 const OWN_MENU_MS = 2000
 /** A submit still pending after this is held behind a dialog: the service is told. */
@@ -89,8 +91,11 @@ let current = null
 let landing = null
 /** Resume requests already taken, by id. */
 const taken = new Set()
-/** What the service does with a limit, from its last answer: `{ menu, away }`; null: nothing. */
-let standing = null
+/**
+ * What the service does with a limit, from its last answer: `{ menu, away }`; null: nothing;
+ * undefined: it has not answered yet.
+ */
+let standing
 /** Reports go one at a time, in the order of the events. */
 let reports = Promise.resolve(null)
 /** The service did not hear the last report; whether the loop that says it again runs. */
@@ -171,7 +176,7 @@ export function register(on) {
 }
 
 function newTurn(id) {
-  return { id, began: null, ended: null, awaited: false, error: null, limited: false, check: null, answer: null, menu: false }
+  return { id, began: null, ended: null, awaited: false, error: null, limited: false, check: null, again: null, answer: null, menu: false }
 }
 
 // ---- small helpers --------------------------------------------------------------------------
@@ -240,6 +245,7 @@ async function start($) {
       pid,
       claude_version: version && version.version ? version.version : null,
       mod_version: VERSION,
+      code: CODE,
     }
     if (me.interactive) stop = await stoppedBefore($, at)
   } catch {
@@ -253,15 +259,15 @@ async function start($) {
   }
   // Told as any limit: Claude Code may open its menu for it again as the conversation opens.
   if (stop) turn.check = tellStop($, turn)
-  else void report($, hello())
+  else void report($, { kind: 'hello' })
   started()
   void link($).catch(() => {})
 }
 
 /**
- * The conversation this process starts with (`--resume`, the agents view moving it to the
- * background, a reload of this mod) may have stopped on a limit in another one: its last answer
- * says so. Claude Code does not continue it by itself any more.
+ * The conversation this process shows from now on (`--resume`, `/resume`, the agents view moving it
+ * to the background, a reload of this mod) may have stopped on a limit before: its last answer says
+ * so. The service reads what came after it. Claude Code does not continue it by itself any more.
  */
 async function stoppedBefore($, at) {
   const rows = await maybe(() => $.session.messages({ last: 5 }), [])
@@ -332,7 +338,8 @@ async function turnEnded($, e) {
 
 /**
  * The conversation the session shows now: /clear and /resume change it in the same process, with
- * no `session.start`. What a limit stopped in the one before is not there to be resumed.
+ * no `session.start`. What a limit stopped in the one before is not there to be resumed; the new one
+ * may have stopped before too.
  */
 async function follow($) {
   const id = await maybe(() => $.session.id(), null)
@@ -342,11 +349,12 @@ async function follow($) {
   me.title = titleOf('', me.cwd)
   stop = null
   wake()
-}
-
-/** What the service shows of the session; `titled: false` keeps the title the service knows (a reload). */
-function hello() {
-  return { kind: 'hello' }
+  if (!me.interactive) return
+  const before = await stoppedBefore($, await now($))
+  if (!before || me.conversation !== id || running) return
+  stop = before
+  turn = newTurn(null)
+  turn.check = tellStop($, turn)
 }
 
 /** A short title: the first line of the first prompt, cut between two characters, else the folder's name. */
@@ -396,8 +404,21 @@ async function limitCheck($, t, how, message) {
 async function tellStop($, t) {
   const { how, claim, resets_at_ms, at_ms } = stop
   t.limited = true
-  t.answer = await report($, { kind: 'limit', how, claim, resets_at_ms, at_ms })
-  if (t.answer && typeof t.answer.message === 'string' && t.answer.message) $.ui.toast(t.answer.message)
+  const tell = async () => {
+    t.answer = await report($, { kind: 'limit', how, claim, resets_at_ms, at_ms })
+    if (t.answer && typeof t.answer.message === 'string' && t.answer.message) $.ui.toast(t.answer.message)
+  }
+  await tell()
+  if (!t.answer) t.again = tellAgain($, t, tell).catch(() => {})
+}
+
+/** The service restarts: it is told again, for as long as a menu can wait for what it does. */
+async function tellAgain($, t, tell) {
+  for (let waited = 0; !t.answer && waited < MENU_WAIT_MS; waited += TELL_AGAIN_MS) {
+    await $.clock.sleep(TELL_AGAIN_MS)
+    if (turn !== t || !stop) return
+    await tell()
+  }
 }
 
 /**
@@ -433,8 +454,10 @@ function windowOf(full) {
 
 /** What answers Claude Code's usage-limit menu in its place; null lets it open. */
 async function menuAnswer($, e) {
-  // A stopped conversation opens (`--resume`): its menu comes with it, before the mod started.
+  // A stopped conversation opens (`--resume`, `/resume`): its menu comes with it, before the mod
+  // started or saw that it changed.
   if (!me) await within($, ready, MENU_WAIT_MS)
+  await follow($)
   const t = turn
   if (t.menu || !e.origin || e.origin.kind !== 'composer') return null
   const own = t.ended !== null && (t.endedAt === undefined || (await now($)) - t.endedAt < OWN_MENU_MS)
@@ -452,6 +475,8 @@ async function menuAnswer($, e) {
   if (!t.limited && own && t.ended === 'error' && (!t.error || t.error === 'rate_limit')) {
     await within($, limitHit($, 'menu'), MENU_WAIT_MS)
   }
+  // Nothing stands yet for a service that restarts: the mod just started.
+  if (!t.answer && standing === undefined) await within($, t.again, MENU_WAIT_MS)
   if (!t.limited || turn !== t) return null
   // Its menu ran: Claude Code does not continue the session by itself at the reset.
   if (stop) stop.menu = true
@@ -510,7 +535,6 @@ async function deliver($, req) {
   let steady = true
   for (let tries = 0; ; ) {
     await follow($)
-    if (current !== req) return
     if (req.conversation && req.conversation !== me.conversation) return answer($, req, 'gone', null)
     if (wentOn(req)) return answer($, req, 'busy', null)
     const held = await holds($, req)
@@ -532,7 +556,10 @@ async function deliver($, req) {
     req.submitted = true
     const drop = await submit($, req)
     // The conversation went on in another process, whose mod says what stopped it.
-    if (drop && drop.includes('no session is bound')) return answer($, req, 'gone', null)
+    if (drop && drop.includes('no session is bound')) {
+      stop = null
+      return answer($, req, 'gone', null)
+    }
     // Withdrawn while Claude Code held it: what became of it concerns nobody any more.
     if (current !== req) return
     if (drop === null) return answer($, req, 'sent', null)
@@ -632,7 +659,7 @@ async function order($, line) {
     // The service does not know the session (it started again): introduce it again.
     case 'hello':
       await follow($)
-      return report($, hello())
+      return report($, { kind: 'hello' })
     // Its first outcome is reported before the next command is read.
     case 'resume':
       if (typeof c.text !== 'string' || !c.text.trim() || !c.id) return
@@ -735,7 +762,7 @@ async function sayAgain($) {
   try {
     for (let wait = AGAIN_MS; unheard; wait = Math.min(wait * 2, AGAIN_MAX_MS)) {
       await $.clock.sleep(wait)
-      if (unheard) await report($, hello())
+      if (unheard) await report($, { kind: 'hello' })
     }
   } finally {
     sayingAgain = false

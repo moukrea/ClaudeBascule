@@ -24,11 +24,15 @@ type Opts = {
   /** What `bascule mod report` answers to anything but a limit. */
   says?: string
   /** What `$.session.messages()` answers. */
-  rows?: { role: string; text: string }[]
+  rows?: { role: string; text: string }[] | (() => { role: string; text: string }[])
   /** What stands in the prompt box. */
   draft?: () => string
   /** Claude Code takes a submitted prompt without starting a turn. */
   noTurn?: boolean
+  /** The call that fails now, by its name. */
+  broken?: () => string | null
+  /** Holds what `$.session.info()` or `$.session.usage()` answers until it settles. */
+  slow?: { [call: string]: Promise<void> }
 }
 
 /** A promise the test settles. */
@@ -59,21 +63,27 @@ function stubs(on: any, o: Opts = {}, engine: any = null) {
   const toasts: string[] = []
   let state = o.state ?? { status: 'idle' }
   let turn = 0
+  const call = (name: string, f: (...a: any[]) => any) =>
+    on(name, async (...a: any[]) => {
+      if (o.broken && o.broken() === name) throw new Error('not in this build')
+      if (o.slow && o.slow[name]) await o.slow[name]
+      return f(...a)
+    })
   on('session.start', () => ({ cwd: '/work/project' }))
   on('session.state', ($: any, e: any) => ({ status: e.status }))
   on('turn.start', ($: any, e: any) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
   on('classic.StopFailure', () => ({}))
-  on('session.id', () => ({ value: o.id ? o.id() : 'conv-1' }))
-  on('session.info', () => ({ value: { transcriptPath: '/t.jsonl', state } }))
+  call('session.id', () => ({ value: o.id ? o.id() : 'conv-1' }))
+  call('session.info', () => ({ value: { transcriptPath: '/t.jsonl', state } }))
   on('session.version', () => {
     if (o.noVersion) throw new Error('no such call')
     return { value: { version: '2.1.337', base: '2.1.337' } }
   })
-  on('session.usage', () => ({ value: { startedAt: 0, context: {}, rateLimits: o.limits ?? [] } }))
-  on('session.messages', () => ({ value: o.rows ?? [] }))
-  on('process.hookEnv', () => ({ value: { CLAUDE_PID: '4242' } }))
-  on('process.run', async ($: any, e: any) => {
+  call('session.usage', () => ({ value: { startedAt: 0, context: {}, rateLimits: o.limits ?? [] } }))
+  call('session.messages', () => ({ value: typeof o.rows === 'function' ? o.rows() : (o.rows ?? []) }))
+  call('process.hookEnv', () => ({ value: { CLAUDE_PID: '4242' } }))
+  call('process.run', async ($: any, e: any) => {
     runs.push(e)
     const body = JSON.parse(e.init.stdin)
     if (o.down && o.down()) return { value: { exitCode: 1, stdout: '', stderr: 'bascule: the Claude Bascule service is not running' } }
@@ -83,12 +93,13 @@ function stubs(on: any, o: Opts = {}, engine: any = null) {
     return { value: { exitCode: 0, stdout: out + '\n', stderr: '' } }
   })
   on('process.spawn', async function* ($: any, e: any) {
+    if (o.broken && o.broken() === 'process.spawn') throw new Error('not in this build')
     spawns.push(e)
     const lines = spawns.length === 1 ? o.link : spawns.length === 2 ? o.later : []
     for (const line of lines ?? []) yield { stream: 'stdout', text: line + '\n' }
     return { value: { code: 0, signal: null } }
   })
-  on('prompt.read', () => ({ value: { text: o.draft ? o.draft() : '', cursor: 0 } }))
+  call('prompt.read', () => ({ value: { text: o.draft ? o.draft() : '', cursor: 0 } }))
   on('prompt.submit', async ($: any, e: any) => {
     prompts.push(e)
     const all = o.submits ?? []
@@ -111,7 +122,7 @@ function stubs(on: any, o: Opts = {}, engine: any = null) {
     }
     return { text: '' }
   })
-  on('ui.toast', ($: any, e: any) => {
+  call('ui.toast', ($: any, e: any) => {
     toasts.push(e.text)
     return { value: undefined }
   })
@@ -189,6 +200,7 @@ test('registers the session and starts the link', async ($, on) => {
     pid: 4242,
     claude_version: '2.1.337',
     mod_version: '0.0.0',
+    code: '',
     stop: null,
     request: null,
   })
@@ -554,6 +566,39 @@ test('a run with nobody at the prompt has nothing to go on with', async ($, on) 
   expect(s.reports[0]).toMatchObject({ kind: 'hello', interactive: false, stop: null })
 })
 
+test('a stopped conversation that opens while the service restarts is answered for once it is back', async ($, on) => {
+  let down = true
+  const s = stubs(on, { rows: STOPPED, answer: '{"menu":"Claude Bascule takes this session on."}', down: () => down })
+  await start($, s.clock)
+  const run = $.command.run(typed('rate-limit-options'))
+  await s.clock.advance(3000)
+  expect(s.reports).toEqual([])
+  down = false
+  await s.clock.advance(1000)
+  expect((await run).text).toBe('Claude Bascule takes this session on.')
+  expect(s.commands).toEqual([])
+})
+
+test('a stopped conversation opened with /resume is told like one opened with --resume', async ($, on) => {
+  let id = 'conv-1'
+  let rows: any[] = []
+  const s = stubs(on, { id: () => id, rows: () => rows, answer: '{"menu":"Claude Bascule takes this session on."}' })
+  await start($, s.clock)
+  expect(s.reports.map((r) => r.kind)).toEqual(['hello'])
+  // No session.start: Claude Code runs its menu for the conversation the process shows now.
+  id = 'conv-2'
+  rows = STOPPED
+  const r = await $.command.run(typed('rate-limit-options'))
+  expect(r.text).toBe('Claude Bascule takes this session on.')
+  expect(last(s)).toMatchObject({ kind: 'limit', how: 'start', session: 'conv-1.4242', conversation: 'conv-2', stop: { how: 'start' } })
+  // One that did not stop.
+  id = 'conv-3'
+  rows = []
+  await $.session.state({ status: 'idle' })
+  await s.clock.settle()
+  expect(last(s)).toMatchObject({ conversation: 'conv-3', stop: null })
+})
+
 test('a conversation that went on since is not stopped', async ($, on) => {
   const s = stubs(on, { rows: [...STOPPED, { role: 'user', text: 'Continue.' }, { role: 'assistant', text: 'Done.' }] })
   await start($, s.clock)
@@ -643,6 +688,32 @@ test("the menu Claude Code opens after a subagent's limit is answered too", asyn
   expect(s.commands).toEqual([])
   // The session itself is not stopped.
   expect(last(s).stop).toBe(null)
+  // The one the person opens then is theirs, and so is one after a later turn.
+  const again = $.command.run(typed('rate-limit-options'))
+  await s.clock.settle()
+  expect(s.commands).toHaveLength(1)
+  s.closeMenu()
+  await again
+  await $.turn.start({ text: 'more', turnId: 't2' })
+  await $.classic.StopFailure({ error: 'rate_limit', agent_id: 'a2', agent_type: 'general-purpose' })
+  await $.turn.start({ text: 'more', turnId: 't3' })
+  await $.turn.complete({ turnId: 't3', reason: 'answer', answer: 'Done.', durationMs: 5, isAborted: false })
+  const later = $.command.run(typed('rate-limit-options'))
+  await s.clock.settle()
+  expect(s.commands).toHaveLength(2)
+  s.closeMenu()
+  await later
+})
+
+test('a menu another mod asks for after a limit is its own business', async ($, on) => {
+  const s = stubs(on, { limits: WEEK, answer: TAKEN })
+  await start($, s.clock)
+  await limited($, s.clock)
+  const run = $.command.run({ ...typed('rate-limit-options'), origin: { kind: 'plugin', name: 'other' } })
+  await s.clock.settle()
+  expect(s.commands).toHaveLength(1)
+  s.closeMenu()
+  await run
 })
 
 test('the menu opens when the service does not answer in time', async ($, on) => {
@@ -675,8 +746,8 @@ test('a service that restarts at that moment still takes the session on', async 
   expect(s.commands).toEqual([])
   // Back within seconds, it hears the stop.
   down = false
-  await s.clock.advance(10000)
-  expect(last(s)).toMatchObject({ kind: 'hello', stop: { claim: 'seven_day', menu: true } })
+  await s.clock.advance(1000)
+  expect(last(s)).toMatchObject({ kind: 'limit', stop: { claim: 'seven_day', menu: true } })
 })
 
 test('with the service gone for good the menu opens, and a session it took on is told', async ($, on) => {
@@ -696,7 +767,23 @@ test('with the service gone for good the menu opens, and a session it took on is
   await run
 })
 
+test('a service that is gone is no news to a session it did not take on', async ($, on) => {
+  const s = stubs(on, { says: STANDING, link: [line('service', { up: false })] })
+  await start($, s.clock)
+  await s.clock.settle()
+  expect(s.toasts).toEqual([])
+})
+
 // ---- the resume -----------------------------------------------------------------------------
+
+test('an idle session is free, even if the end of its turn was not told', async ($, on) => {
+  const s = stubs(on, { link: [], later: [resumeLine('r1')] })
+  await start($, s.clock)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.session.state({ status: 'idle' })
+  await s.clock.advance(10000)
+  expect(s.prompts).toHaveLength(1)
+})
 
 test('resumes an idle session as the user, once per request', async ($, on) => {
   const s = stubs(on, { link: [resumeLine('r1'), resumeLine('r1')] }, $)
@@ -847,11 +934,13 @@ test('a resume waits while the usage-limit menu is open, then goes once it close
   await s.clock.advance(10000)
   expect(s.prompts).toEqual([])
   expect(outcomes(s)).toEqual([['needs_you', 'limit_menu']])
-  // The person closes the menu: the session is idle again and the message goes.
+  // The person closes the menu: the session is idle again and the message goes, a moment later.
   s.closeMenu()
   await run
   await $.session.state({ status: 'idle' })
-  await s.clock.advance(1500)
+  await s.clock.advance(1400)
+  expect(s.prompts).toEqual([])
+  await s.clock.advance(100)
   expect(s.prompts.map((p) => p.text)).toEqual(['Continue.'])
   expect(outcomes(s)).toEqual([
     ['needs_you', 'limit_menu'],
@@ -987,6 +1076,7 @@ test('while Claude Code holds one message, a second one is not submitted', async
     ['needs_you', 'dialog open'],
   ])
   s.setState({ status: 'idle' })
+  await s.clock.advance(20000)
   expect(s.prompts).toHaveLength(1)
   // The first one lands after all: its turn is the one the second asked for.
   gate.resolve({ text: 'Continue.' })
@@ -1011,8 +1101,67 @@ test('does not reload over a stop, a turn or a held resume', async ($, on) => {
   expect(s.commands).toEqual([])
 })
 
+test('does not reload over a message it holds', async ($, on) => {
+  let typed = 0
+  const s = stubs(on, { draft: () => `one more word ${typed++}`, link: [resumeLine('r1')], later: [line('reload')] })
+  await start($, s.clock)
+  await s.clock.advance(13000)
+  expect(s.spawns).toHaveLength(2)
+  expect(s.prompts).toEqual([])
+  expect(s.commands).toEqual([])
+})
+
+test('does not reload a run with nobody at the prompt', async ($, on) => {
+  const s = stubs(on, { link: [line('reload')] })
+  await start($, s.clock, false)
+  await s.clock.settle()
+  expect(s.commands).toEqual([])
+})
+
 test('does not reload a busy session', async ($, on) => {
   const s = stubs(on, { state: { status: 'busy' }, link: [line('reload')] })
   await start($, s.clock)
   expect(s.commands).toEqual([])
 })
+
+// ---- the session comes first ----------------------------------------------------------------
+
+test('a limit whose check ends after the next turn began is not told', async ($, on) => {
+  const gate = deferred()
+  const s = stubs(on, { answer: TAKEN, limits: WEEK, slow: { 'session.usage': gate.promise } })
+  await start($, s.clock)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  const failed = $.classic.StopFailure({ error: 'rate_limit' })
+  await s.clock.settle()
+  await $.turn.start({ text: 'again', turnId: 't2' })
+  gate.resolve()
+  await failed
+  await s.clock.settle()
+  expect(s.reports.filter((r) => r.kind === 'limit')).toEqual([])
+  expect(last(s).stop).toBe(null)
+})
+
+test('a start that hangs holds the session three seconds at most', async ($, on) => {
+  const s = stubs(on, { slow: { 'session.info': new Promise(() => {}) } })
+  let started = false
+  const run = $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work/project' }).then(() => (started = true))
+  await s.clock.advance(2900)
+  expect(started).toBe(false)
+  await s.clock.advance(200)
+  await run
+})
+
+for (const broken of ['session.info', 'session.usage', 'session.messages', 'process.run', 'process.spawn', 'process.hookEnv', 'prompt.read', 'ui.toast', 'session.id']) {
+  test(`Claude Code goes on whatever fails in the mod: ${broken}`, async ($, on) => {
+    let armed = false
+    const s = stubs(on, { limits: WEEK, answer: TAKEN, link: [resumeLine('r1')], broken: () => (armed ? broken : null) })
+    await start($, s.clock)
+    armed = true
+    expect(await $.turn.start({ text: 'go', turnId: 't1' })).toEqual({ turnId: 't1' })
+    expect(await $.session.state({ status: 'busy' })).toEqual({ status: 'busy' })
+    await $.classic.StopFailure({ error: 'rate_limit' })
+    expect(await $.turn.complete({ turnId: 't1', reason: 'error', answer: '', durationMs: 5, isAborted: false })).toEqual({ text: '' })
+    expect(await $.prompt.submit({ text: 'hello', origin: { kind: 'composer' } })).toMatchObject({ text: 'hello' })
+    expect(await $.command.run({ command: 'usage', args: '', origin: { kind: 'composer' } })).toEqual({ text: '' })
+  })
+}
