@@ -110,7 +110,8 @@ impl Daemon {
             return json!({"switched": false, "reason": "duplicate"});
         }
         if s.last_turn.before {
-            let listed = self.stopped_before(s);
+            // A script that goes on from the conversation (`claude -p --resume`) takes nothing.
+            let listed = s.interactive && self.stopped_before(s);
             let menu = listed.then(|| limit_taken(&self.settings).1);
             return json!({"switched": false, "reason": "before", "menu": menu});
         }
@@ -500,7 +501,7 @@ impl Daemon {
     /// session is idle, and answers (`resume_answer`); the turn it starts confirms it.
     fn ask(&mut self, k: &str, e: &mut Entry) {
         let now = now_ms();
-        e.request = Some(format!("{}.{now:x}", e.blocked_at_ms));
+        e.request = Some(format!("{}.{}.{now:x}", e.blocked_at_ms, e.tries));
         e.state = EntryState::Sending;
         e.held = false;
         e.taken = false;

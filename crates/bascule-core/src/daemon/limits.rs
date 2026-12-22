@@ -183,6 +183,9 @@ impl Daemon {
             let data = json!({"lastTurn": s.last_turn});
             self.session_event("session.limit", &s.session, data);
         }
+        // On disk before the reads and the switch, which can take long: a mod up to 0.18.1 does not
+        // tell its stop again to a service that starts in the place of this one.
+        self.save_resume();
         let Some(active) = active else {
             return json!({"switched": false, "reason": "no_account"});
         };

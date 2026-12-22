@@ -291,6 +291,21 @@ fn a_session_stopped_on_a_limit_is_known_again_after_a_restart() {
 
 /// Seen in a sandbox: perso's week comes back in two minutes, Claude Code is on pro, which is out
 /// for hours. A service that restarted waited for pro.
+/// The service dies while it reads the accounts or switches: a mod up to 0.18.1 tells its stop once.
+#[test]
+fn a_stop_is_on_disk_before_anything_else_is_done_about_it() {
+    let (mut d, _t) = daemon("on-disk", true);
+    hello(&d, "s1", true);
+    d.mod_tick();
+    limit(&mut d, "s1", now_ms());
+    let mut d = restarted(d);
+    assert_eq!(d.resume.keys().collect::<Vec<_>>(), ["s1"]);
+    hello(&d, "s1", true);
+    turn(&mut d);
+    due(&mut d, "s1");
+    assert_eq!(asked(&d, "s1")["type"], "resume");
+}
+
 #[test]
 fn after_a_restart_the_first_account_to_come_back_is_still_known() {
     let (mut d, _t) = daemon("restart-return", true);
@@ -407,6 +422,11 @@ fn a_stopped_conversation_is_resumed_in_the_process_it_goes_on_in() {
     starts_stopped(&d, "s2", "c-s2", &words);
     // `--resume` of the same conversation, whose terminal was closed.
     starts_stopped(&d, "s3", "c-s1", &words);
+    // A script that goes on from the first one (`claude -p --resume`) takes nothing.
+    starts_stopped(&d, "z1", "c-s1", &words);
+    let mut hub = d.mods.lock().unwrap();
+    hub.sessions.get_mut("z1").unwrap().interactive = false;
+    drop(hub);
     // An old conversation, stopped by a limit nobody waits for.
     starts_stopped(
         &d,
@@ -506,10 +526,12 @@ fn a_message_that_comes_to_nothing_is_tried_again_then_told() {
     let (mut d, _t) = daemon("retries", true);
     stands(&d, "s1", json!({"stop": week(now_ms() - 10_000)}));
     turn(&mut d);
-    let mut waits = vec![];
+    let (mut waits, mut ids) = (vec![], vec![]);
     // Refused, then gone nowhere, then a turn the API failed.
     for round in 0..6 {
         let id = asked(&d, "s1")["id"].clone();
+        // Never the last one's, even at the same millisecond: its answer would pass for that one's.
+        ids.push(id.as_str().unwrap().rsplit_once('.').unwrap().0.to_string());
         match round {
             0 => {
                 answers(&mut d, "s1", &id, "sent", None);
@@ -530,6 +552,7 @@ fn a_message_that_comes_to_nothing_is_tried_again_then_told() {
         due(&mut d, "s1");
     }
     assert!(waits.windows(2).all(|w| w[0] < w[1]), "{waits:?}");
+    assert!(ids.windows(2).all(|w| w[0] != w[1]), "{ids:?}");
     let id = asked(&d, "s1")["id"].clone();
     answers(&mut d, "s1", &id, "refused", Some("blocked by a hook"));
     assert_eq!(state(&d, "s1"), EntryState::Failed);
