@@ -61,6 +61,45 @@ and its holder goes on.
 Without these locks, a switch during a refresh lost the outgoing account's sign-in (the answer was
 dropped), and a credentials save under way put the old account back over the new one.
 
+**The macOS keychain** (`keychain.rs`). Claude Code reads and writes its item with the system's
+`security` program (2.1.337 for macOS), and macOS lets that program alone read it: any other has macOS
+ask the person for their password. An item another program writes (through the system's framework)
+becomes that program's: `security`, so Claude Code, can then no longer read it without the person (tried
+on macOS 26). So Claude Bascule goes through `security` both ways, with a deadline, and not at all while
+the keychain is locked, which macOS says without a question.
+
+A sign-in goes to `security` on its standard input (`security -i`), as Claude Code gives it: a command
+line shows to every user of the computer, and stays in the logs of some companies' tools. `security -i`
+reads 4095 bytes of a line, then takes the rest for another command and leaves half the text in the
+item: Claude Code keeps to 4032, in hexadecimal; Claude Bascule keeps to 4032 too, and gives the text
+itself with its quotes escaped, so that nearly twice as much fits. An item longer than that (a sign-in
+kept with the logins of several MCP servers) goes on the command line, by Claude Code at each token
+refresh (unless the servers' flag `tengu_sorted_hippo` has it keep the rest sealed in a second item) and
+by Claude Bascule at each switch: nothing else writes it so that Claude Code can read it.
+
+**Windows' Credential Manager** (`credman.rs`). Claude Code for Windows has a second place for its
+sign-in. Tried with 2.1.352 on Windows Server 2025, with made-up accounts and a stand-in for
+Anthropic's servers:
+
+- It is turned on by the servers' flag `tengu_windows_credman`, which a session learns as it starts and
+  keeps in `.claude.json` (`cachedGrowthBookFeatures`; `cachedFeatureFlags` in older versions), and
+  which counts from the next start of Claude Code; or by the person, with
+  `CLAUDE_CODE_FORCE_WINDOWS_CREDMAN=1` in the environment or in the `env` of its settings.
+- Claude Code then reads the Credential Manager first, the file only when nothing is there. Its next
+  token refresh writes the Credential Manager and removes `.credentials.json`.
+- From then on another account written to `.credentials.json` changes nothing: sessions go on with the
+  first one.
+- The item is `Claude Code-credentials/claude-code-user` (`Claude Code-credentials-<8 hex>/…` with
+  `CLAUDE_CONFIG_DIR`), a generic one; a long sign-in is cut in parts (`…#0`, `…#1`, counted in `…#m`:
+  2.1.337's code).
+- `claude mcp list` learns no flag: an account's vault entry, where nothing else runs, keeps its file.
+
+No sign of it in use for ordinary accounts: the public reports that name the flag say it is off (August
+and September 2026), and one person who turned it on by hand lost a sign-in to it (October 2026). So
+Claude Bascule does not write there: while it is turned on, it moves nothing, does not run Claude Code
+in that folder, says so once, and shows the account as out of reach (`credential_manager` in the
+journal and in `AccountState::ended`).
+
 ## The vault
 
 Each account has its own `CLAUDE_CONFIG_DIR` under the state folder (`accounts/<id>`). The active
@@ -619,7 +658,9 @@ buttons' names are Claude in Chrome's and claude.ai's in all their languages (`c
   other ways in turn until it reports its menu open. No window is brought forward.
 - **macOS** (`a11y_mac.rs`, the Accessibility API): Claude Bascule's service needs the
   Accessibility permission, which only the user grants (`AXIsProcessTrustedWithOptions` shows
-  macOS's prompt; Settings → Browser shows its state). For a move, the service sets
+  macOS's prompt; Settings → Browser shows its state, and its **Allow** opens the page of System
+  Settings too), and grants again after each update (see
+  [Updates](#what-an-update-leaves-alone-and-what-it-takes-away)). For a move, the service sets
   `AXEnhancedUserInterface` (what VoiceOver sets) on the browser's application element, which
   makes Chrome build its pages' tree without a launcher flag; AppKit answers that the attribute is
   not implemented, but Chrome acts on it. `AXManualAccessibility` (Electron's) is tried first;
@@ -765,6 +806,22 @@ the app then shows « updated to <version> » once. An installer that stops with
 downloaded or does not match its checksum, or a service still on the old version 10 minutes later,
 is journaled as `update.failed` with the reason. The service does not install that version again
 on its own for a day; a newer release goes at once.
+
+### What an update leaves alone, and what it takes away
+
+- **The connection to Chrome stays** (`cdp.rs`). Chrome asks for each new DevTools connection, so one
+  is kept open by a small process, `bascule cdp-keeper`, for as long as Chrome runs. No update stops it:
+  it has a systemd unit of its own on Linux and a process group of its own on macOS (launchd stops the
+  service's); on Windows the installer stops `bascule-app.exe` only, and renames the file of a
+  `bascule.exe` that runs. The next service finds it where it was; what it relays does not change with
+  versions.
+- **The Accessibility permission on a Mac is lost.** macOS gives it to a program it knows by its
+  signature: it keeps the app's designated requirement as it was when the person allowed it, and the app
+  must still meet it. The service runs from inside the app and counts as the app
+  (`io.github.moukrea.bascule` in macOS 26's own list). The requirement of an ad-hoc signature is the
+  hash of that very build, so each update is another program for macOS. The old line stays ticked, gives
+  nothing, and ticking it again is not enough: it has to be removed (**−**) and Claude Bascule allowed
+  again, which the notification and the window say.
 
 ## For other programs
 

@@ -32,6 +32,10 @@
   On Windows and macOS (`a11y_win.rs`, `a11y_mac.rs`) too, only the browser's windows are walked,
   down to the pages they show, never into the tab strip. Never change a macOS privacy setting:
   only the user grants the Accessibility permission.
+- **Only `security` writes Claude Code's keychain items** (`keychain.rs`), their text on its standard
+  input: written by any other program, Claude Code can no longer read them.
+- **On Windows, Claude Code is started by `platform::claude`, never through `cmd`**: an argument would
+  run as a command, and giving up on it would leave Claude Code running behind.
 - **Run the Linux end-to-end test only through `tools/cic-e2e-linux.sh`**: it gives the test a
   runtime folder, D-Bus session and accessibility bus of its own. `at-spi-bus-launcher` binds
   `$XDG_RUNTIME_DIR/at-spi/bus` in any session: started with the desktop's runtime folder, it
