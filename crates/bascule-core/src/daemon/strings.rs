@@ -76,8 +76,16 @@ pub(super) fn tr(lang: &str, key: &str) -> String {
             "Artefatti ripubblicati",
             "Artefactos republicados",
         ],
-        "art_body" => [
-            "{n} of the open sessions' pages are now on {a} too.",
+        "art_body_one" => [
+            "{n} page of the open sessions is now on {a} too.",
+            "{n} page des sessions ouvertes est aussi sur {a}.",
+            "{n} Seite der offenen Sitzungen ist jetzt auch auf {a}.",
+            "{n} página de las sesiones abiertas está ahora también en {a}.",
+            "{n} pagina delle sessioni aperte è ora anche su {a}.",
+            "{n} página das sessões abertas está agora também em {a}.",
+        ],
+        "art_body_other" => [
+            "{n} pages of the open sessions are now on {a} too.",
             "{n} pages des sessions ouvertes sont aussi sur {a}.",
             "{n} Seiten der offenen Sitzungen sind jetzt auch auf {a}.",
             "{n} páginas de las sesiones abiertas están ahora también en {a}.",

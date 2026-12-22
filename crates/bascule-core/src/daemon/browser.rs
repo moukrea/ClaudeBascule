@@ -407,9 +407,14 @@ impl Daemon {
                     )
                 } else {
                     let n = data["items"].as_array().map(Vec::len).unwrap_or(0);
+                    let pages = if n == 1 {
+                        "art_body_one"
+                    } else {
+                        "art_body_other"
+                    };
                     (
                         tr(&lang, "art_title"),
-                        tr(&lang, "art_body")
+                        tr(&lang, pages)
                             .replace("{n}", &n.to_string())
                             .replace("{a}", &self.label(&to)),
                     )

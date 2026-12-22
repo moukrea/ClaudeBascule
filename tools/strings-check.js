@@ -138,7 +138,9 @@ for (const [, k, row] of strings.matchAll(/"([a-z_]+)" => \[((?:\s*"(?:[^"\\]|\\
 }
 if (Object.keys(service).length < 10) wrong("tools/strings-check.js cannot read daemon/strings.rs any more");
 const outside = Object.entries(core).map(([f, t]) => (f.endsWith("daemon/strings.rs") ? t.replace(/"[a-z_]+" => \[/g, "") : t)).join("\n");
-for (const k of Object.keys(service)) if (!new RegExp(`"${k}"`).test(outside)) wrong(`the service's ${k}: nothing asks for this text`);
+// format!("update_{what}_title"): a text named on the way.
+const named = every(outside, /format!\(\s*"([a-z_]*\{\w*\}[a-z_{}]*)"/g).filter((f) => f.replace(/\{\w*\}/g, "").length > 3).map((f) => new RegExp(`^${f.replace(/\{\w*\}/g, "\\w+")}$`));
+for (const k of Object.keys(service)) if (!new RegExp(`"${k}"`).test(outside) && !named.some((n) => n.test(k))) wrong(`the service's ${k}: nothing asks for this text`);
 for (const k of every(outside, /\btr\(\s*&?[\w.()]+\s*,\s*"([a-z_]+)"/g)) if (!service[k]) wrong(`the service asks for its text ${k}, which it does not have`);
 
 // ---------- the form of address, the words, the times ----------
@@ -204,6 +206,15 @@ for (const [f, e] of said) {
   if (/^7*$/.test(e.replace(/[\s:]/g, ""))) continue; // another error, passed on
   if (!words(ERRORS, e) && !words(quota, e) && !INTERNAL.some((re) => re.test(e))) wrong(`${f}: « ${e} » has no words of its own: ERRORS in app/ui/i18n.js, or INTERNAL here when nobody can meet it`);
 }
+// ---------- the Log ----------
+// Each event the service journals has words in the Log, or is here: what only its file keeps.
+const FILE_ONLY = ["accounts.adopted", "claude_mod.status", "daemon.stop", "heal", "moves.approved", "notified", "session", "settings.set", "switch.account_rewritten"];
+const kinds = new Set(every(all, /(?:\b\w*(?:event|note|log)\(\s*(?:&?[\w.]*paths\w*(?:\(\))?,\s*)?|push(?:_back)?\(\s*\(?\s*)"([a-z_]+(?:\.[a-z_]+)*)"/g));
+for (const [, a, b] of all.matchAll(/let kind = if \w+ \{\s*"([a-z_.]+)"\s*\} else \{\s*"([a-z_.]+)"/g)) kinds.add(a).add(b);
+if (kinds.size < 30) wrong("tools/strings-check.js cannot read the service's events any more");
+const told = new Set(every(body(app, "function evText("), /case "([a-z_.]+)"/g));
+for (const k of kinds) if (!told.has(k) && !FILE_ONLY.includes(k)) wrong(`the event ${k} has no words in the Log: evText in app/ui/app.js, or FILE_ONLY here`);
+
 // Claude in Chrome's buttons, as the guided move names them: they are the ones Claude Bascule presses.
 const cdp = core[`${CORE}/cdp.rs`];
 for (const [k, name] of [["cic_out", "LOGOUT"], ["cic_in", "SIGNIN"], ["cic_allow", "APPROVE"]]) {
