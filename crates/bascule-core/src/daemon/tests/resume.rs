@@ -468,7 +468,11 @@ fn nothing_goes_on_an_account_that_is_out_again() {
 #[test]
 fn a_limit_on_an_account_that_is_not_listed_does_not_loop() {
     let (mut d, _t) = daemon("unlisted", true);
+    // /login in a session, to an account Claude Bascule does not have.
     let other = json!({"emailAddress": "other@example.com"});
+    let mut tokens = oauth("RT-other");
+    tokens["refreshTokenExpiresAt"] = json!(4_102_444_800_000_i64 - DAY_MS);
+    d.paths.main.set_oauth(Some(&tokens)).unwrap();
     d.paths.main.set_account(Some(&other)).unwrap();
     d.handle(Cmd::Restate);
     assert_eq!(d.active(), None);
