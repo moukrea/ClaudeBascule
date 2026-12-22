@@ -10,7 +10,7 @@ use bascule_core::platform;
 use bascule_core::window::{self, Place, Silence};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use tauri::Manager;
 
@@ -194,11 +194,28 @@ fn reload(w: &tauri::WebviewWindow, why: &str) {
     }
     let data = json!({ "why": why });
     bascule_core::observe::log(&Paths::from_env(), "window.reloaded", data);
+    // One that hangs would not even hear of it, and would outlive the window.
+    #[cfg(target_os = "linux")]
+    if why == "silent" {
+        let _ = w.with_webview(|view| end_page(&view.inner()));
+    }
     // By its address: one that ended before it was loaded has nothing to load again.
-    let _ = match w.url() {
-        Ok(at) if at.scheme() != "about" => w.navigate(at),
-        _ => w.reload(),
+    let _ = match PAGE.get() {
+        Some(at) => w.navigate(at.clone()),
+        None => w.reload(),
     };
+}
+/// The page's address, as the window was created with it.
+static PAGE: OnceLock<tauri::Url> = OnceLock::new();
+
+/// Kill the page's process (WebKitGTK since 2.34, older than what the window needs).
+#[cfg(target_os = "linux")]
+fn end_page(view: &impl gtk::glib::prelude::ObjectType) {
+    extern "C" {
+        fn webkit_web_view_terminate_web_process(view: *mut std::ffi::c_void);
+    }
+    // The view lives for the call, and this is its own library's function, already linked.
+    unsafe { webkit_web_view_terminate_web_process(view.as_ptr().cast()) };
 }
 
 /// Every second, for as long as the window lives: it comes forward when another program asks for it,
@@ -296,6 +313,9 @@ fn main() {
         })
         .setup(move |app| {
             let w = app.get_webview_window("main").ok_or("no window")?;
+            if let Ok(at) = w.url() {
+                let _ = PAGE.set(at);
+            }
             let mut was = Place::load(&paths);
             // Opened by hand, it is to be seen.
             if let Some(p) = was.as_mut().filter(|p| p.minimized && !by_itself) {

@@ -61,7 +61,8 @@
   page from the state and let `draw()` (`dom.js`) change what differs; name repeated elements with
   `data-k`; take the element from `ev.currentTarget` in a handler. An action goes through `act()` with a
   `key` (its button waits meanwhile), a dialog that would lose something has `stays`. A new error of the
-  service gets words in `ERRORS` (`i18n.js`), a new field the page reads goes in `tools/state-fields.txt`.
+  service gets words in `ERRORS` (`i18n.js`), a new event words in `evText`, a new field the page reads goes in
+  `tools/state-fields.txt`. The ring around a button is for whoever moves with the keyboard only (`.keys`).
   After a change there: `node tools/strings-check.js`, `tools/ui-behaviour.py`, `tools/ui-check.py --quick`,
   and `tools/sync-extension.sh` for the popup's copies.
 - PR titles follow Conventional Commits; every merge on `main` is released (CONTRIBUTING.md).

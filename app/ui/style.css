@@ -111,7 +111,8 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .banner .btn svg { width: 15px; height: 15px; }
 /* The service does not run: what is on the page is the last it said. */
 main, #auto, #upd { transition: opacity .25s, filter .25s; }
-.frame.away main, .frame.away #auto, .frame.away #upd { filter: grayscale(1); opacity: .75; }
+.frame.away main { filter: grayscale(1); opacity: .75; }
+.frame.away #auto, .frame.away #upd { opacity: .4; }
 
 main { flex: 1; overflow: auto; }
 #page-in { max-width: 1180px; margin: 0 auto; padding: 14px 28px 96px; display: grid; gap: 32px; }

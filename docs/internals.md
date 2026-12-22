@@ -732,7 +732,8 @@ limit is offered for resume as usual (the Claude Code mod).
 **It follows the service.** `state` with `{rev, wait_ms}` is answered once the state is another one than
 `rev`, or with `null` after `wait_ms` (`live.rs`: `rev` changes when something else than the time does):
 each change shows at once, and at rest the window asks three times a minute. A service without `rev`
-answers at once, and is asked every 1.5 s. After a command (`switch`, `resume.send`, `reread`…) the
+answers at once, and is asked every 1.5 s. A sign-in under way and a line of the journal move `rev` too
+(`live::wake` after each change of what it is made of). After a command (`switch`, `resume.send`, `reread`…) the
 service publishes its state before it answers. The page reads the fields listed in
 `tools/state-fields.txt`: a test of the service publishes every one, a check of the page reads no other.
 
@@ -745,9 +746,15 @@ handler takes its element from `ev.currentTarget`.
 longer than a moment, an error stays until it is closed, in words (`ERRORS` in `i18n.js`: the first
 pattern that matches the service's text; that text is in the tooltip).
 
-**Without the service**, the page keeps the last numbers, greyed, and says since when. After 12 s (2
-minutes during an update) the window starts the service as the system does at login
+**Without the service**, the page keeps the last numbers, greyed (they can be scrolled, not used), and
+says since when. A service that takes a question and does not answer it within 10 s counts as one that is
+away. After 12 s (2 minutes during an update) the window starts the service as the system does at login
 (`platform::start_service`), again every minute, and has a button for it.
+
+**The browser**: `web-seen.json` keeps when the Connector was last there, and in which browser. Without it,
+the window says that the browser is closed or its extension is off: it cannot tell. On Linux, where the
+browser's processes can be seen, one that has been open for three minutes without a word from the
+Connector (`web.silent`) is something to repair: an orange lamp, and the guide.
 
 **One window per state folder** (`window.rs`). It holds a lock on `app.lock` for as long as it lives;
 whoever wants it in front (a notification, the popup, a second start of the app) touches `app.show`,
@@ -759,21 +766,29 @@ updates wait for a pause.
 
 **A page that died comes back.** WebKit and WebView2 run the page in a process of its own: when it
 ends (no memory left, a crash) the window keeps its last picture, with dead buttons. The page is
-loaded again when the system says that its process ended (Linux, macOS), or when it has asked for
-nothing for 90 s; the program starts itself again at 150 s, once. The journal has
-`window.reloaded`. A window older than its service (an update that could not close it) starts again on
-the program that is there, once per version, when nobody has used it for a minute.
+loaded again when the system says that its process ended (Linux, macOS), not twice within 10 s (one that
+ends as soon as it starts would end the whole program), or when it has asked for nothing for 90 s (on
+Linux its process is killed first: one that hangs hears of nothing). The program starts itself again at
+150 s, once. The journal has `window.reloaded`. A window older than its service (an update that could
+not close it) starts again on the program that is there, once per version, when nobody has used it for a
+minute. On Linux the service and the installers open the window in a systemd unit of its own, with
+`KillMode=process`: a unit ends with everything it started, the next window too. A window whose unit does
+not have it starts the next one in a unit of its own (`platform::window_again`).
 
-**The Log** reads the journal's files (`journal`, newest first, `{limit, before}`): the state only has
-the last events since the service started. The same event over and over is one line with its count.
+**The Log** reads the journal's files (`journal`, newest first, `{limit, before, group}`): the state only
+has the last events since the service started. The same event over and over is one line, with its count
+and its first time (`first`), before which the next page starts. A filter is asked of the service, which
+looks through the whole journal for it. The state has the size of the file (`journal`): another size,
+another line. Kinds the Log has no words for are left out there (`journal.rs`, `LEFT_OUT`).
 
 **Notices.** News (a switch, nobody left, artifacts) can be turned off (**Settings → Advanced**).
 What only the person can do (a sign-in, a permission, a session to resume) is always said, and stays
 until it is closed (`Daemon::notify_you`). A notice the desktop could not show is tried again every
 minute, for an hour when it waits for the person; the first failure is journaled (`notify.failed`).
 
-**Hidden addresses** (`hide_emails`) are masked in everything the service sends, errors and titles
-included (`config::mask_value`); only the settings go as they are, since the window sends them back.
+**Hidden addresses** (`hide_emails`) are masked in the published state and in every answer, errors
+included (`control::answered`); only the settings, which the window sends back, and what the Connector and
+the mod need go as they are.
 
 What runs without a desktop: `tools/ui-check.py` (nothing overflows, in every language and size),
 `tools/ui-behaviour.py` (what the page does while the service moves, waits, fails or restarts),

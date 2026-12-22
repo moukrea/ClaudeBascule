@@ -55,30 +55,6 @@ class Service:
         return False
 
 
-def children(pid):
-    """Every process below `pid`: {pid: name}."""
-    all_, out = {}, {}
-    for p in Path("/proc").glob("[0-9]*"):
-        try:
-            stat = (p / "stat").read_text().rsplit(")", 1)
-            all_[int(p.name)] = (int(stat[1].split()[1]), stat[0].split("(", 1)[1])
-        except (OSError, IndexError, ValueError):
-            pass
-    todo = [pid]
-    while todo:
-        up = todo.pop()
-        for p, (parent, name) in all_.items():
-            if parent == up and p not in out:
-                out[p] = name
-                todo.append(p)
-    return out
-
-
-def web_process(pid):
-    # The page's own process; its name is cut at 15 letters. Nested in WebKit's sandbox launcher or not.
-    return next((p for p, name in children(pid).items() if name.startswith("WebKitWebProces")), None)
-
-
 def on_screen(title):
     """Where the window of that title is, as the X server says: (x, y, width, height)."""
     x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
@@ -99,94 +75,155 @@ def on_screen(title):
     return found
 
 
-def windows(root, program):
-    """The window programs of this test: a window that starts itself again is not our child any more."""
-    out = []
-    for p in Path("/proc").glob("[0-9]*"):
+failed = []
+
+
+def check(ok, says):
+    print(("ok   " if ok else "FAIL ") + says, flush=True)
+    if not ok:
+        failed.append(says)
+
+
+class Folders:
+    """Throwaway folders, a service in them, and the environment that points the window there. At the
+    end, everything that has it goes: a window that started itself again is not our child any more."""
+
+    def __enter__(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="bascule-window-")
+        root = self.root = Path(self.tmp.name)
+        for d in ("home", "run", "state", "config", "claude"):
+            (root / d).mkdir(mode=0o700)
+        self.env = {"HOME": str(root / "home"), "PATH": "/usr/bin:/bin", "DISPLAY": os.environ["DISPLAY"], "GDK_BACKEND": "x11", "NO_AT_BRIDGE": "1", "LANG": "C.UTF-8",
+                    "XDG_RUNTIME_DIR": str(root / "run"), "BASCULE_STATE": str(root / "state"), "BASCULE_CONFIG": str(root / "config"), "BASCULE_CLAUDE_DIR": str(root / "claude"),
+                    "BASCULE_VAULT": str(root / "state/accounts"), "LIBGL_ALWAYS_SOFTWARE": "1", "WEBKIT_DISABLE_DMABUF_RENDERER": "1",
+                    # A second of `watch` is a tenth: 90 s of silence are 9.
+                    "BASCULE_TEST_WATCH_MS": "100"}
+        if "XAUTHORITY" in os.environ:
+            self.env["XAUTHORITY"] = os.environ["XAUTHORITY"]
+        self.service = Service(root / "state")
+        return self
+
+    def __exit__(self, *_):
+        for p in self.ours():
+            try:
+                os.kill(p, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.3)
+        self.tmp.cleanup()
+
+    def ours(self):
+        """{pid: program} of what runs with these folders."""
+        out = {}
+        for p in Path("/proc").glob("[0-9]*"):
+            try:
+                if str(self.root / "home").encode() in (p / "environ").read_bytes():
+                    out[int(p.name)] = os.readlink(p / "exe")
+            except OSError:
+                pass
+        return out
+
+    def windows(self, program):
+        return [p for p, exe in self.ours().items() if exe == program]
+
+    def web(self):
+        """The page's own processes."""
+        return [p for p, exe in self.ours().items() if exe.endswith("WebKitWebProcess")]
+
+    def reloads(self):
+        file = self.root / "state/events.jsonl"
+        lines = file.read_text().splitlines() if file.exists() else []
+        return [e["data"]["why"] for e in map(json.loads, lines) if e["kind"] == "window.reloaded"]
+
+
+def kill(pids, sig=signal.SIGKILL):
+    for p in pids:
         try:
-            if os.readlink(p / "exe") == program and str(root / "home").encode() in (p / "environ").read_bytes():
-                out.append(int(p.name))
-        except OSError:
+            os.kill(p, sig)
+        except ProcessLookupError:
             pass
-    return out
+    return bool(pids)
+
+
+def one_window(program):
+    with Folders() as f:
+        start = lambda: subprocess.Popen([program], env=f.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
+        place = {"x": 60, "y": 40, "width": 900, "height": 600}
+        (f.root / "state/window.json").write_text(json.dumps(place))
+        window = start()
+        began = time.time()
+        check(f.service.heard_after(began, 60), "the window opens and asks for the state")
+        time.sleep(4)
+        check(len(f.service.asked) >= 3, f"it goes on asking ({len(f.service.asked)} times)")
+        where = on_screen("Claude Bascule")
+        check(where == tuple(place.values()), f"it is where it was, at its size ({where})")
+
+        second = start()
+        try:
+            code = second.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            os.killpg(second.pid, signal.SIGKILL)
+            code = "still there"
+        check(code == 0 and window.poll() is None, f"a second start leaves one window, the first (the second: {code})")
+        check((f.root / "state/app.show").exists(), "and asks it to come forward")
+
+        now = time.time()
+        check(kill(f.web()) and f.service.heard_after(now + 0.5, 15), "a page whose process was killed comes back")
+        check(f.reloads() == ["ended"], f"and the journal says so ({f.reloads()})")
+
+        # Its process ends as soon as it starts, for a while (no memory left, WebKit replaced).
+        time.sleep(11)
+        until, before = time.time() + 6, len(f.reloads())
+        while time.time() < until:
+            kill(f.web())
+            time.sleep(0.05)
+        tried = len(f.reloads()) - before
+        check(tried == 1 and window.poll() is None, f"a page that cannot start is not started over and over ({tried} time(s) in 6 s)")
+        check(f.service.heard_after(time.time(), 30), "it comes back once it can")
+
+        time.sleep(3)
+        kill(f.web(), signal.SIGSTOP)
+        time.sleep(2)
+        check(f.service.heard_after(time.time(), 60), "a page that hangs comes back")
+        time.sleep(3)
+        left = f.windows(program)
+        how = "the page was loaded again" if left == [window.pid] else "the program started itself again"
+        check(len(left) == 1, f"and there is one window ({how}; {len(left)} run)")
+        if failed:
+            kill(f.ours())
+            print("the window said:\n" + window.stderr.read().decode(errors="replace")[-3000:])
+
+
+def by_systemd(program):
+    """Opened in a unit, as the service and the installers do: systemd ends a unit with everything it
+    started, but the window that starts itself again is there after it."""
+    manager = Path(f"/run/user/{os.getuid()}/systemd")
+    if not (manager / "private").exists():
+        print("skip a window that systemd started: no systemd session here")
+        return
+    with Folders() as f:
+        # systemd-run finds the session in these folders too; nothing else of it is there.
+        (f.root / "run/systemd").symlink_to(manager)
+        unit = f"bascule-window-e2e-{os.getpid()}"
+        inside = ["/usr/bin/env", "-i", *[f"{k}={v}" for k, v in f.env.items()], "INVOCATION_ID=e2e", program]
+        began = time.time()
+        r = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--unit", unit, *inside], env={"PATH": "/usr/bin", "XDG_RUNTIME_DIR": str(manager.parent)}, capture_output=True, text=True)
+        check(r.returncode == 0 and f.service.heard_after(began, 60), f"a window that systemd started asks for the state {r.stderr[:200]}")
+        time.sleep(3)
+        first, until = f.windows(program), time.time() + 60
+        while f.windows(program) == first and time.time() < until:
+            kill(f.web(), signal.SIGSTOP)
+            time.sleep(0.05)
+        now = time.time()
+        check(f.service.heard_after(now, 30), "started again by itself, it asks for the state")
+        time.sleep(4)
+        left = f.windows(program)
+        check(len(left) == 1 and left != first, f"and it is there after the unit ended ({len(left)} run)")
 
 
 def main(program):
-    failed = []
-
-    def check(ok, says):
-        print(("ok   " if ok else "FAIL ") + says, flush=True)
-        if not ok:
-            failed.append(says)
-
-    with tempfile.TemporaryDirectory(prefix="bascule-window-") as tmp:
-        root = Path(tmp)
-        for d in ("home", "run", "state", "config", "claude"):
-            (root / d).mkdir(mode=0o700)
-        env = {"HOME": str(root / "home"), "PATH": "/usr/bin:/bin", "DISPLAY": os.environ["DISPLAY"], "GDK_BACKEND": "x11", "NO_AT_BRIDGE": "1", "LANG": "C.UTF-8",
-               "XDG_RUNTIME_DIR": str(root / "run"), "BASCULE_STATE": str(root / "state"), "BASCULE_CONFIG": str(root / "config"), "BASCULE_CLAUDE_DIR": str(root / "claude"),
-               "BASCULE_VAULT": str(root / "state/accounts"), "LIBGL_ALWAYS_SOFTWARE": "1", "WEBKIT_DISABLE_DMABUF_RENDERER": "1",
-               # A second of `watch` is a tenth: 90 s of silence are 9.
-               "BASCULE_TEST_WATCH_MS": "100"}
-        if "XAUTHORITY" in os.environ:
-            env["XAUTHORITY"] = os.environ["XAUTHORITY"]
-        service = Service(root / "state")
-        start = lambda: subprocess.Popen([program], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
-        events = lambda: [json.loads(line) for line in (root / "state/events.jsonl").read_text().splitlines()] if (root / "state/events.jsonl").exists() else []
-        place = {"x": 60, "y": 40, "width": 900, "height": 600}
-        (root / "state/window.json").write_text(json.dumps(place))
-        window = start()
-        try:
-            began = time.time()
-            check(service.heard_after(began, 60), "the window opens and asks for the state")
-            time.sleep(4)
-            check(len(service.asked) >= 3, f"it goes on asking ({len(service.asked)} times)")
-            where = on_screen("Claude Bascule")
-            check(where == tuple(place.values()), f"it is where it was, at its size ({where})")
-
-            second = start()
-            try:
-                code = second.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                os.killpg(second.pid, signal.SIGKILL)
-                code = "still there"
-            check(code == 0 and window.poll() is None, f"a second start leaves one window, the first (the second: {code})")
-            check((root / "state/app.show").exists(), "and asks it to come forward")
-
-            web = web_process(window.pid)
-            now = time.time()
-            if web:
-                os.kill(web, signal.SIGKILL)
-            time.sleep(0.5)
-            check(bool(web) and service.heard_after(now + 0.5, 15), "a page whose process was killed comes back")
-            check(any(e["kind"] == "window.reloaded" and e["data"]["why"] == "ended" for e in events()), "and the journal says so")
-
-            time.sleep(3)
-            web = web_process(window.pid)
-            if web:
-                os.kill(web, signal.SIGSTOP)
-            time.sleep(2)
-            now = time.time()
-            check(bool(web) and service.heard_after(now, 60), "a page that hangs comes back")
-            time.sleep(3)
-            left = windows(root, program)
-            how = "the page was loaded again" if left == [window.pid] else "the program started itself again"
-            check(len(left) == 1, f"and there is one window ({how}; {len(left)} run)")
-        finally:
-            # The window may have started itself again: everything of this session goes.
-            for p in {window.pid, *children(window.pid)}:
-                try:
-                    os.kill(p, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            for p in Path("/proc").glob("[0-9]*"):
-                try:
-                    if str(root / "home").encode() in (p / "environ").read_bytes():
-                        os.kill(int(p.name), signal.SIGKILL)
-                except (OSError, ProcessLookupError):
-                    pass
-            if failed:
-                print("the window said:\n" + window.stderr.read().decode(errors="replace")[-3000:])
+    one_window(program)
+    by_systemd(program)
     print(f"{len(failed)} failed" if failed else "OK")
     return 1 if failed else 0
 
