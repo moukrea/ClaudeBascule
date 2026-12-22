@@ -7,11 +7,11 @@ the program around it, in throwaway folders and with no network needed:
     cargo build -p bascule-app
     xvfb-run -a python3 tools/window-e2e.py target/debug/bascule-app
 
-It checks that the window follows the service, that a second start leaves one window, and that the
-page comes back by itself when its process ends or hangs (the last picture would stay on screen with
-its old numbers and dead buttons).
+It checks that the window opens where it was, that it follows the service, that a second start leaves
+one window, and that the page comes back by itself when its process ends or hangs (the last picture
+would stay on screen with its old numbers and dead buttons).
 """
-import importlib.util, json, os, signal, socket, subprocess, sys, tempfile, threading, time
+import ctypes, importlib.util, json, os, signal, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -79,6 +79,26 @@ def web_process(pid):
     return next((p for p, name in children(pid).items() if name.startswith("WebKitWebProces")), None)
 
 
+def on_screen(title):
+    """Where the window of that title is, as the X server says: (x, y, width, height)."""
+    x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+    x11.XOpenDisplay.restype, x11.XDefaultRootWindow.restype = ctypes.c_void_p, ctypes.c_ulong
+    screen, ref, num = ctypes.c_void_p(x11.XOpenDisplay(None)), ctypes.byref, ctypes.c_int
+    todo, found = [x11.XDefaultRootWindow(screen)], None
+    while todo:
+        w = ctypes.c_ulong(todo.pop())
+        name, kids, n, any_ = ctypes.c_char_p(), ctypes.POINTER(ctypes.c_ulong)(), ctypes.c_uint(), ctypes.c_ulong()
+        x11.XFetchName(screen, w, ref(name))
+        if name.value == title.encode():
+            at = [num() for _ in range(6)]
+            x11.XGetGeometry(screen, w, ref(any_), *map(ref, at))
+            found = tuple(v.value for v in at[:4])
+        x11.XQueryTree(screen, w, ref(any_), ref(any_), ref(kids), ref(n))
+        todo += [kids[i] for i in range(n.value)]
+    x11.XCloseDisplay(screen)
+    return found
+
+
 def windows(root, program):
     """The window programs of this test: a window that starts itself again is not our child any more."""
     out = []
@@ -113,12 +133,16 @@ def main(program):
         service = Service(root / "state")
         start = lambda: subprocess.Popen([program], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
         events = lambda: [json.loads(line) for line in (root / "state/events.jsonl").read_text().splitlines()] if (root / "state/events.jsonl").exists() else []
+        place = {"x": 60, "y": 40, "width": 900, "height": 600}
+        (root / "state/window.json").write_text(json.dumps(place))
         window = start()
         try:
             began = time.time()
             check(service.heard_after(began, 60), "the window opens and asks for the state")
             time.sleep(4)
             check(len(service.asked) >= 3, f"it goes on asking ({len(service.asked)} times)")
+            where = on_screen("Claude Bascule")
+            check(where == tuple(place.values()), f"it is where it was, at its size ({where})")
 
             second = start()
             try:

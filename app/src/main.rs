@@ -121,10 +121,11 @@ fn raise(w: &tauri::WebviewWindow) {
 
 /// Put the window where it was, at its size.
 fn put_back(w: &tauri::WebviewWindow, was: Place) {
-    let screens: Vec<window::Screen> = w
-        .available_monitors()
-        .unwrap_or_default()
-        .iter()
+    // The main one first: where a window whose screen is gone goes.
+    let main = w.primary_monitor().ok().flatten();
+    let screens: Vec<window::Screen> = main
+        .into_iter()
+        .chain(w.available_monitors().unwrap_or_default())
         .map(|m| {
             (
                 m.position().x,
@@ -136,10 +137,9 @@ fn put_back(w: &tauri::WebviewWindow, was: Place) {
         .collect();
     let p = was.on(&screens, w.scale_factor().unwrap_or(1.0));
     let _ = w.set_size(tauri::LogicalSize::new(p.width, p.height));
-    let _ = match (p.x, p.y) {
-        (Some(x), Some(y)) => w.set_position(tauri::PhysicalPosition::new(x, y)),
-        _ => w.center(),
-    };
+    if let (Some(x), Some(y)) = (p.x, p.y) {
+        let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
+    }
     if p.maximized {
         let _ = w.maximize();
     }

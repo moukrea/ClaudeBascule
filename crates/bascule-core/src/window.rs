@@ -140,8 +140,8 @@ impl Place {
         (fair(p.width) && fair(p.height)).then_some(p)
     }
 
-    /// The same without its place when no screen shows the window's top any more (a screen that
-    /// was unplugged): it then opens in the middle.
+    /// The same, in the middle of the first screen when none shows the window's top any more (a screen
+    /// that was unplugged), and no larger than it.
     pub fn on(self, screens: &[Screen], scale: f64) -> Place {
         let seen = |x: i32, y: i32| {
             let right = x.saturating_add((self.width * scale) as i32);
@@ -155,10 +155,24 @@ impl Place {
         };
         match (self.x, self.y) {
             (Some(x), Some(y)) if seen(x, y) => self,
-            _ => Place {
-                x: None,
-                y: None,
-                ..self
+            _ => match screens.first() {
+                Some((left, top, w, h)) => {
+                    let (w, h) = (*w as f64, *h as f64);
+                    let width = self.width.min(w / scale);
+                    let height = self.height.min(h / scale);
+                    Place {
+                        width,
+                        height,
+                        x: Some(left + ((w - width * scale) / 2.0) as i32),
+                        y: Some(top + ((h - height * scale) / 2.0) as i32),
+                        ..self
+                    }
+                }
+                None => Place {
+                    x: None,
+                    y: None,
+                    ..self
+                },
             },
         }
     }
@@ -252,16 +266,20 @@ mod tests {
         assert_eq!(Place::load(&t.0), Some(p));
         let (left, right) = ((0, 0, 1920, 1080), (1920, 0, 1920, 1080));
         assert_eq!(p.on(&[left, right], 1.0), p);
-        // The right screen is gone: the size stays, the place does not.
+        // The right screen is gone: in the middle of the left one, no larger than it.
         let away = p.on(&[left], 1.0);
-        assert_eq!((away.x, away.y, away.width), (None, None, 900.0));
+        assert_eq!((away.x, away.y, away.width), (Some(510), Some(240), 900.0));
+        let small = p.on(&[(0, 0, 1200, 800)], 2.0);
+        assert_eq!((small.width, small.height), (600.0, 400.0));
+        assert_eq!((small.x, small.y), (Some(0), Some(0)));
+        assert_eq!(p.on(&[], 1.0).x, None, "the system chooses");
         // Above the screen, its bar cannot be reached; half out on the left, it can.
         let at = |x, y| Place {
             x: Some(x),
             y: Some(y),
             ..p
         };
-        assert_eq!(at(100, -300).on(&[left], 1.0).x, None);
+        assert_eq!(at(100, -300).on(&[left], 1.0).x, Some(510));
         assert_eq!(at(-500, 20).on(&[left], 1.0).x, Some(-500));
         for bad in [
             "",
