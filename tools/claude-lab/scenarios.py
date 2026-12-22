@@ -278,7 +278,25 @@ def linked_config(w):
         raise Failed(f"bascule switch ended with {r.returncode}: {(r.stdout + r.stderr).strip()}")
     each_in_its_place(w, w.one)
     s.ask("Go on.", "one")
-    os.replace(f"{HOME}/dotfiles.json", config)  # a plain file, as the message asks
+    # At a limit the session is stopped already: the switch is made all the same, and the session will ask.
+    w.one.limit("five_hour", 2 * HOUR)
+    s.refused("Go further.", "one")
+    w.wait("two is in use", lambda: w.state().get("active") == "two", 20)
+    each_in_its_place(w, w.two)
+    w.one.comes_back()
+    w.run("bascule", "switch", "one", "--yes", check=False)  # refused again: by hand, nothing is changed
+    each_in_its_place(w, w.two)
+
+
+@scenario("~/.claude.json was a link and is a plain file again, as the message asks: switches work, sessions follow")
+def unlinked_config(w):
+    config = f"{HOME}/.claude.json"
+    os.rename(config, f"{HOME}/dotfiles.json")
+    os.symlink(f"{HOME}/dotfiles.json", config)
+    s = w.ready()
+    if not w.run("bascule", "switch", "two", "--yes", check=False).returncode:
+        raise Failed("the switch was made")
+    os.replace(f"{HOME}/dotfiles.json", config)
     w.run("bascule", "switch", "two", "--yes")
     each_in_its_place(w, w.two)
     time.sleep(3)  # the approvals were written just before the switch: an open session looks once a second
@@ -373,8 +391,7 @@ def stopped_in_a_refresh(w):
     w.wait("Claude Code asks for new tokens", lambda: w.two.serial > before, 30)
     refresh.terminate()
     w.service.terminate()
-    if w.service.wait(70):
-        raise Failed(f"the service ended with {w.service.returncode}")
+    w.service.wait(70)
     w.wait("they are in place", lambda: tokens(w.place(w.two)).get("refreshToken") == w.two.refresh(), 20)
     each_in_its_place(w, w.one, but=[w.three])
 

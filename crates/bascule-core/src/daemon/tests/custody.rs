@@ -62,7 +62,7 @@ fn a_switch_claude_code_holds_up_goes_on_by_itself_and_answers_then() {
     assert!(events_of(&d, "switch.failed").is_empty());
     std::fs::remove_dir(&lock).unwrap();
     d.held_switch_tick();
-    assert_eq!(rx.recv().unwrap().unwrap()["to"], "pro");
+    assert_eq!(rx.try_recv().unwrap().unwrap()["to"], "pro");
     assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
     assert!(d.held_switch.is_none());
 }
@@ -85,8 +85,8 @@ fn all_who_ask_for_a_switch_that_waits_hear_how_it_ends() {
     let (first, second) = (ask(&mut d), ask(&mut d));
     std::fs::remove_dir(&lock).unwrap();
     d.held_switch_tick();
-    assert_eq!(first.recv().unwrap().unwrap()["to"], "pro");
-    assert_eq!(second.recv().unwrap().unwrap()["to"], "pro");
+    assert_eq!(first.try_recv().unwrap().unwrap()["to"], "pro");
+    assert_eq!(second.try_recv().unwrap().unwrap()["to"], "pro");
 }
 
 #[test]
@@ -229,6 +229,10 @@ fn an_account_that_cannot_be_read_leaves_its_turn_to_the_others() {
     };
     assert_eq!(limit(&mut d)["to"], "third");
     assert_eq!(d.accounts["pro"].state.place, Where::Resting, "still known");
+    // Nobody else: it has room, and that is not said to be no account left.
+    let r = limit(&mut d);
+    assert_eq!(r["reason"], "failed", "{r}");
+    assert!(events_of(&d, "all_exhausted").is_empty());
     // It can be read again: it counts again.
     std::fs::remove_dir(&creds).unwrap();
     std::fs::rename(creds.with_extension("away"), &creds).unwrap();
@@ -308,10 +312,22 @@ fn a_switch_that_would_stop_every_session_touches_nothing() {
     assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
     assert_eq!(events_of(&d, "switch.failed").len(), 1);
     assert_eq!(d.active().as_deref(), Some("perso"));
-    // At a limit it is not said that no account has room.
+    let near = d.switch_away("perso", &[], &|_| 100.0, "anticipate: five_hour 96%");
+    assert!(!near && events_of(&d, "switch.failed").len() == 2);
+    assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
+    // At a limit they are stopped already: it is made, and says that each session asks.
     let claim = Some("five_hour".to_string());
     let r = d.limit_report("test", claim, None, None).unwrap();
-    assert_eq!(r["reason"], "failed");
+    assert_eq!(r["to"], "pro");
+    assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
+    let said = &events_of(&d, "switch")[0]["data"];
+    assert!(said["approvals_error"]
+        .as_str()
+        .unwrap()
+        .contains("symlink"));
+    d.exhausted.clear();
+    let back = d.do_switch("perso", "limit: five_hour", false);
+    assert!(back.is_ok() && places(&d) == ["RT-perso", "", "RT-pro"]);
     // A plain file again: it works. Linked once more, with the answers in it: it goes on working.
     std::fs::rename(&real, &conf).unwrap();
     d.do_switch("pro", "manual", true).unwrap();

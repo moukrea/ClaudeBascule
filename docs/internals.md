@@ -81,8 +81,10 @@ A switch (`vault::switch`) holds the refresh and credentials locks of the three 
    the name follows later: sessions go by the tokens.
 
 Before all that, the approvals of "Sessions keep going on the new account" (below) must be in
-`.claude.json`. Where one is missing and cannot be written (the file is a link, mounted, or empty), a
-switch would stop every open session on a question: it is refused, with nothing touched. Claude Bascule
+`.claude.json`. Where one is missing and cannot be written (the file is a link, or mounted), a switch
+would stop every open session on a question: it is refused, with nothing touched. At a limit, or once the
+sign-in ended, they are stopped already: the switch is made, and each session asks before it goes on. An
+empty file is waited for: the next session that saves anything writes it whole again. Claude Bascule
 never writes through a link.
 
 An error undoes what was begun. When the service is killed in the middle, `vault::heal` finds the note
@@ -111,19 +113,20 @@ less than five minutes are left (earlier it does nothing). What each command doe
   starts no MCP server. This is the one used, in Claude Code's own place too, where no session may
   have worked for hours.
 - `claude mcp list` refreshes it as well, then waits for each connector (a minute with dead ones) and
-  starts the user's servers. Tried once the first changed nothing, in vault entries only.
+  starts the user's servers. Tried once in the vault entry where the first changed nothing, the next
+  time.
 - `claude auth status` ends after 8 seconds or less, answer or not: sent then, the new token is lost.
   Never used.
 - `claude plugin …` does the same behind any of its commands, in Claude Code's own place, at each start
   of the service. Claude Bascule runs them with `CLAUDE_CODE_SIMPLE=1` (`claude_mod.rs`): Claude Code
   then never reads the sign-in, and the commands give the same answers.
 
-A refresh is not asked for when Anthropic does not answer, when the result could not be saved (a full
-disk: Claude Code does not look first), nor a second time right after one that changed nothing. The
-process is in a group and a systemd scope of its own (one that a logout lets finish): neither a restart
-of the service nor a deadline ends it between the answer and the save. Asked to end (SIGTERM), the
-service starts nothing more, waits for a refresh under way, a minute at most, and ends with code 0
-(`stop.rs`).
+A refresh is not asked for when the result could not be saved (a full disk: Claude Code does not look
+first), nor a second time right after one that changed nothing; the service does not ask for one either
+while Anthropic does not answer. It is over once the new token is in place and its locks are given back,
+whatever the command goes on with. The process is in a group and a systemd scope of its own (one that a
+logout lets finish): neither a restart of the service nor a deadline ends it between the answer and the
+save.
 
 Claude Bascule checks that the expiry moved and never reads quotas with an expired token: Anthropic
 answers those with 429s (`Retry-After: 3600`) on every later try, which is how quota reads stalled for
@@ -169,8 +172,8 @@ sign-in is verified, the service moves it into Claude Code's place (`Cmd::AdoptL
 `vault::place`: the same locks, note and checks as a switch), provided the account is still the active
 one; after a switch in between, the new sign-in simply rests in its vault entry (a switch never checks
 an older sign-in in over it). One that nobody moved (`bascule login`, a service stopped before) is
-found there within a minute. Running sessions take the new tokens at their next request, as after a
-switch.
+found there within a minute (ten on macOS). Running sessions take the new tokens at their next request,
+as after a switch.
 
 #### Renewing a sign-in without the user (`renew.rs`)
 

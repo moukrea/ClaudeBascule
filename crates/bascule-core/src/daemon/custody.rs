@@ -56,6 +56,12 @@ impl Daemon {
         });
     }
 
+    /// Since how long a switch waits.
+    pub(super) fn switch_held_for(&self) -> Duration {
+        let held = self.held_switch.as_ref();
+        held.map_or(Duration::ZERO, |h| h.since.elapsed())
+    }
+
     /// The account of the switch that waits.
     pub(super) fn switching_to(&self) -> Option<&str> {
         self.held_switch.as_ref().map(|h| h.to.as_str())

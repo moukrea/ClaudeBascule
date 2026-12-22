@@ -93,6 +93,28 @@ fn a_token_is_renewed_once_and_never_where_it_would_be_lost() {
     }
     assert_eq!(p.calls().len(), 3);
     assert_eq!(p.token(), "R1");
+    // Another entry is asked the quick way, whatever happened in this one; and once its token is there,
+    // what the command goes on with (connectors that do not answer) holds nobody up.
+    let start = Instant::now();
+    let p = Place::new("goes-on", "save; exec sleep 9");
+    vault::refresh(&p.slot, false, 600_000).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(6));
+    assert_eq!(p.calls(), ["mcp get claude-bascule-none"]);
+    assert_eq!(p.token(), "R2");
+
+    // One that lasts is ended, but never between the request and the save: it holds its lock then.
+    let limit = Duration::from_secs(1);
+    let p = Place::new(
+        "long",
+        "mkdir .oauth_refresh.lock; sleep 3; save; rmdir .oauth_refresh.lock",
+    );
+    vault::refresh_within(&p.slot, false, 600_000, limit).unwrap();
+    assert_eq!(p.token(), "R2");
+    let p = Place::new("stuck", "exec sleep 60");
+    let start = Instant::now();
+    let e = vault::refresh_within(&p.slot, false, 600_000, limit).unwrap_err();
+    assert!(e.to_string().contains("did not finish"), "{e:#}");
+    assert!(start.elapsed() < Duration::from_secs(20));
 
     // Anthropic refuses a token its date says good: renewed all the same, once.
     let p = Place::new("refused", "save");

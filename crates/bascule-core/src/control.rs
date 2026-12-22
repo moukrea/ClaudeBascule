@@ -883,14 +883,8 @@ fn login_start(ctx: &Arc<Ctx>, name: &str) -> Result<Value> {
             _ => Err(anyhow::anyhow!("the sign-in did not finish")),
         };
         // Signing the active account in again: its new tokens go to the main slot.
-        if result.is_ok()
-            && ctx2
-                .paths
-                .main
-                .email()
-                .map(|e| e.eq_ignore_ascii_case(&account.email))
-                .unwrap_or(false)
-        {
+        let active = crate::vault::active_account(&ctx2.paths, &list);
+        if result.is_ok() && active.is_some_and(|a| a.name == account.name) {
             result = ask(
                 &ctx2,
                 |reply| Cmd::AdoptLogin {

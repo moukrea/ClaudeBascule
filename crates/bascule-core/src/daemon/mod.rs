@@ -570,10 +570,6 @@ impl Daemon {
             while let Ok(cmd) = self.rx.try_recv() {
                 self.handle(cmd);
             }
-            // Asked to end meanwhile: nothing more starts.
-            if stop() {
-                break;
-            }
             if !self.observe_only {
                 self.custody_tick();
             }
@@ -663,8 +659,7 @@ pub fn run_service(
         daemon.login.clone(),
     )?;
     let mut daemon = daemon;
-    crate::stop::listen();
-    daemon.run(&crate::stop::asked)
+    daemon.run(&|| false)
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! The accounts: their quota reads, the choice of the next one, the switch.
 
 use super::strings::{hhmm, tr};
-use super::{Cmd, Daemon, EntryState, SwitchInfo};
+use super::{Daemon, EntryState, SwitchInfo};
 use crate::claude_locks::{Busy, Guards};
 use crate::claude_mod::Session;
 use crate::engine::{self, Candidate, Exhausted};
@@ -18,9 +18,6 @@ impl Daemon {
     // ---- accounts -------------------------------------------------------------------------
 
     pub(super) fn read_account(&mut self, name: &str) {
-        if crate::stop::asked() {
-            return;
-        }
         let states = vault::states(&self.paths, &self.list).unwrap_or_default();
         let Some(st) = states.into_iter().find(|s| s.name == name) else {
             return;
@@ -390,24 +387,40 @@ impl Daemon {
         ceiling: &dyn Fn(&str) -> f64,
         reason: &str,
     ) -> bool {
-        let cands = self.candidates(Duration::from_secs(120));
-        let pick = engine::pick_next(
-            &self.settings,
-            &cands,
-            Some(active),
-            &self.exhausted,
-            needed,
-            ceiling,
-            now_ms(),
-        );
-        match pick {
-            Some(to) if self.do_switch(&to, reason, false).is_ok() => true,
-            Some(to) => {
-                // It turned out that this one cannot be read just now: another may do.
-                let error = |v: &AccountView| v.state.error.is_some();
-                self.accounts.get(&to).is_some_and(error)
-                    && self.switch_away(active, needed, ceiling, reason)
+        let mut cands = self.candidates(Duration::from_secs(120));
+        let mut failed = false;
+        let pick = loop {
+            let pick = engine::pick_next(
+                &self.settings,
+                &cands,
+                Some(active),
+                &self.exhausted,
+                needed,
+                ceiling,
+                now_ms(),
+            );
+            let Some(to) = pick else { break None };
+            match self.do_switch(&to, reason, false) {
+                Ok(_) => break Some(true),
+                // It goes on by itself in a moment.
+                Err(e) if crate::claude_locks::busy(&e) => break Some(false),
+                // Nothing about that account: the approvals cannot be written.
+                Err(_) if self.moves_error.is_some() && reason.starts_with("anticipate") => {
+                    break Some(false)
+                }
+                // Not that one now (its sign-in cannot be read, say): the next best.
+                Err(_) => {
+                    failed = true;
+                    for c in cands.iter_mut().filter(|c| c.name == to) {
+                        c.available = false;
+                    }
+                }
             }
+        };
+        match pick {
+            Some(switched) => switched,
+            // One has room, and could not be taken (`switch_error`).
+            None if failed => false,
             None => {
                 if reason.starts_with("anticipate") {
                     return false;
@@ -466,13 +479,23 @@ impl Daemon {
         let from = self.active();
         self.switch_error = None;
         // Before the sign-in changes: no session is held by "belongs to another account". Where that
-        // cannot be written (a link), every open one would be: nothing is touched. A file that is empty
-        // or cut short is written whole again by the next session that saves anything: a moment later.
-        let approved = self.approve_moves(true).map_err(|e| {
-            if crate::store::unreadable(&e) {
-                return Busy(Guards::Config).into();
+        // cannot be written (a link), every open one would be: nothing is touched. At a limit, or once
+        // the sign-in ended, they are stopped already: a question in each is better than an account
+        // that answers nobody.
+        let stopped = !manual && !reason.starts_with("anticipate");
+        let mut asks = None;
+        let approved = self.approve_moves(true).or_else(|e| {
+            // Held just now; or empty, or cut short: the next session that saves anything writes it
+            // whole again.
+            let soon = crate::claude_locks::busy(&e) || crate::store::unreadable(&e);
+            if soon && !(stopped && self.switch_held_for() > Duration::from_secs(10)) {
+                return Err(Busy(Guards::Config).into());
             }
-            e.context("open sessions would stop on \"This session belongs to another account\": nothing was changed")
+            if stopped {
+                asks = Some(format!("{e:#}"));
+                return Ok(());
+            }
+            Err(e.context("open sessions would stop on \"This session belongs to another account\": nothing was changed"))
         });
         let patience = self.switch_patience();
         match approved.and_then(|()| vault::switch_within(&self.paths, &self.list, to, patience)) {
@@ -499,17 +522,23 @@ impl Daemon {
                 if let Some(e) = &report.name_error {
                     said["name_error"] = json!(e);
                 }
+                if let Some(e) = &asks {
+                    said["approvals_error"] = json!(e);
+                }
                 self.event("switch", said);
                 self.web_follow(to);
                 if self.settings.republish_artifacts && from.as_deref() != Some(to) {
                     self.queue_artifacts(from.clone(), to);
                 }
                 let lang = self.lang();
-                let body = format!(
+                let mut body = format!(
                     "{} → {} ({reason})",
                     from.as_deref().map(|f| self.label(f)).unwrap_or_default(),
                     self.label(to)
                 );
+                if asks.is_some() {
+                    body = format!("{body}. {}", tr(&lang, "switched_asks"));
+                }
                 self.notify(&tr(&lang, "switched"), &body, false);
                 // Re-read both sides soon; collect the sessions this account change concerns.
                 self.read_at.remove(to);
@@ -553,7 +582,6 @@ impl Daemon {
                     json!({"to": to, "reason": reason, "error": why}),
                 );
                 self.switch_error = Some(why);
-                self.handle(Cmd::Restate);
                 Err(e)
             }
         }

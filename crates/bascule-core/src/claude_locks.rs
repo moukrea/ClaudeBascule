@@ -159,8 +159,9 @@ fn watched_for(ours: bool, guards: Guards) -> Duration {
 
 /// Whether the program that made the folder is gone: it was not touched for its time, and does not
 /// move while it is looked at. The computer's clock can be set back, which makes an old folder look
-/// new: one that has not moved for as long while it was looked at counts too.
-fn abandoned(dir: &Path, guards: Guards) -> std::io::Result<bool> {
+/// new: one that has not moved for as long while it was looked at counts too. Returns the time the folder
+/// had then, None when its program may be at work.
+fn abandoned(dir: &Path, guards: Guards) -> std::io::Result<Option<SystemTime>> {
     static SEEN: Mutex<Option<HashMap<PathBuf, (SystemTime, Instant)>>> = Mutex::new(None);
     let t = std::fs::metadata(dir)?.modified()?;
     let ours = is_ours(t);
@@ -182,7 +183,34 @@ fn abandoned(dir: &Path, guards: Guards) -> std::io::Result<bool> {
             Duration::ZERO
         }
     };
-    Ok(watched > limit || (old && watched >= watched_for(ours, guards)))
+    let gone = watched > limit || (old && watched >= watched_for(ours, guards));
+    Ok(gone.then_some(t))
+}
+
+/// Remove an abandoned lock, or give ours back, unless another program took it over since: it has
+/// another time then.
+fn remove(dir: &Path, known: SystemTime) {
+    let time = std::fs::metadata(dir).and_then(|m| m.modified());
+    if !time.is_ok_and(|t| t == known) {
+        return;
+    }
+    let mut waited = Duration::ZERO;
+    while let Err(e) = std::fs::remove_dir(dir) {
+        // Open for an instant in another program (an index, an antivirus): as `store::replace`.
+        let open = cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33));
+        if !open || waited > Duration::from_secs(2) {
+            break;
+        }
+        waited += pause(Duration::from_millis(50));
+    }
+    // Somebody put a file in it (a sync tool, a file manager): it would count as held for ever. Set
+    // aside, as Claude Code does since 2.1.354.
+    if dir.is_dir() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let mut aside = dir.as_os_str().to_os_string();
+        aside.push(format!(".set-aside-{}", now.map_or(0, |d| d.as_millis())));
+        let _ = std::fs::rename(dir, aside);
+    }
 }
 
 /// One try. None: another program holds it.
@@ -206,10 +234,10 @@ fn try_one(dir: &Path, guards: Guards) -> Result<Option<SystemTime>> {
             break;
         }
         match abandoned(dir, guards) {
-            Ok(false) => return Ok(None),
-            Ok(true) => {
+            Ok(None) => return Ok(None),
+            Ok(Some(t)) => {
                 step(Step::Unlock(dir))?;
-                let _ = std::fs::remove_dir(dir);
+                remove(dir, t);
             }
             // Given back since.
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -337,19 +365,14 @@ impl Drop for Held {
             if step(Step::Unlock(&one.dir)).is_err() {
                 return;
             }
-            let ours = std::fs::metadata(&one.dir)
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| t == one.time);
-            if ours {
-                let _ = std::fs::remove_dir(&one.dir);
-            }
+            remove(&one.dir, one.time);
         }
     }
 }
 
 /// Whether another program holds the lock now (and is alive): it is only looked at.
 pub fn is_held(dir: &Path, guards: Guards) -> bool {
-    abandoned(dir, guards).is_ok_and(|gone| !gone)
+    abandoned(dir, guards).is_ok_and(|gone| gone.is_none())
 }
 
 /// Remove a lock one of Claude Bascule's programs left when it was killed. Returns false while it
@@ -361,11 +384,12 @@ pub fn free_left(dir: &Path) -> bool {
     if !is_ours(t) {
         return true;
     }
-    if abandoned(dir, Guards::Renewal).unwrap_or(true) {
-        let _ = std::fs::remove_dir(dir);
-        return true;
+    match abandoned(dir, Guards::Renewal) {
+        Ok(None) => return false,
+        Ok(Some(t)) => remove(dir, t),
+        Err(_) => {}
     }
-    false
+    true
 }
 
 #[cfg(test)]
@@ -519,6 +543,35 @@ mod tests {
         assert!(busy(&Held::take(&wanted, SOON).err().unwrap()));
         session.join().unwrap();
         assert!(lock.exists());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_lock_with_a_file_in_it_is_set_aside() {
+        let d = tmp("filled");
+        let lock = d.join(".oauth_refresh.lock");
+        let wanted = [(lock.clone(), Guards::Renewal)];
+        let aside = || {
+            let all = std::fs::read_dir(&d).unwrap().flatten();
+            let name = |e: std::fs::DirEntry| e.file_name().to_string_lossy().into_owned();
+            let left = all
+                .map(name)
+                .filter(|n| n.contains(".lock.set-aside-"))
+                .count();
+            (left, lock.exists())
+        };
+        // Left by a Claude Code that was killed, then found by a file manager.
+        std::fs::create_dir(&lock).unwrap();
+        std::fs::write(lock.join(".DS_Store"), "").unwrap();
+        age(&lock, 61, false);
+        let held = Held::take(&wanted, SOON).unwrap();
+        assert_eq!(aside(), (1, true));
+        // Into ours, while it is held: a new file changes the folder's time, which is given back.
+        std::fs::write(lock.join(".DS_Store"), "").unwrap();
+        held.lock().held[0].time = touch(&lock, Duration::ZERO).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        drop(held);
+        assert_eq!(aside(), (2, false));
         std::fs::remove_dir_all(d).unwrap();
     }
 

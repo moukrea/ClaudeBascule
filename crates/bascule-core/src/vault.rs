@@ -19,7 +19,7 @@ pub use moves::{
     clean, heal, place, recheck_account, switch, switch_within, waiting, Cut, Healed, Placed,
     SwitchReport, PATIENCE,
 };
-pub use refresh::{due, fresh_access, refresh, renew_refused};
+pub use refresh::{due, fresh_access, refresh, refresh_within, renew_refused};
 pub use whose::{account_object, active_account, kept_account, misnamed, not_theirs};
 
 use crate::config::AccountList;
@@ -618,6 +618,21 @@ mod tests {
         // There is room again: the name is put right.
         heal(&p, &list).unwrap();
         assert_eq!(custody(&p), ["BR", "b@x.io", "AR", ""]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_sign_in_found_in_the_entry_of_the_account_that_is_left_is_kept() {
+        // b's, in the entry of a: put there by a switch of an older version, under the wrong name.
+        let (p, mut list, root) = setup("found");
+        with_ids(&p);
+        also_c(&p, &mut list);
+        let b = p.account_slot("b");
+        let theirs = b.oauth().unwrap().unwrap();
+        b.set_oauth(None).unwrap();
+        p.account_slot("a").set_oauth(Some(&theirs)).unwrap();
+        switch(&p, &list, "c").unwrap();
+        assert_eq!(custody(&p), ["CR", "c@x.io", "AR", "BR"]);
         std::fs::remove_dir_all(root).unwrap();
     }
 
