@@ -542,6 +542,7 @@ impl Daemon {
             }
             Cmd::AdoptLogin { account, reply } => {
                 let r = self.adopt_login(&account);
+                self.publish();
                 let _ = reply.send(r.map_err(|e| format!("{e:#}")));
             }
             Cmd::Renew { account, reply } => {

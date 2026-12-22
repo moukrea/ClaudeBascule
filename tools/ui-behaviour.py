@@ -643,6 +643,38 @@ async def switch_question(p):
     return "offered for resuming" in before and "Every Claude Code session" in alone and "resuming" not in alone and chips and "Every Claude Code session" not in note, f"{before!r} / {alone!r} / {note!r}"
 
 
+@check("a question about an account follows what becomes of it: in use, it cannot be removed; gone, nothing is asked any more")
+async def account_question(p):
+    await p.evaluate("openRename(S.accounts[1]); confirmRemove(S.accounts[1])")
+    await p.wait_for_timeout(200)
+    last = "[...document.querySelectorAll('.modal')].pop()"
+    can = "!" + last + ".querySelector('.btn.danger').disabled"
+    before = await p.evaluate(can)
+    await p.evaluate(SWITCHED)
+    await p.wait_for_timeout(POLL)
+    after, says = await p.evaluate(f"[{can}, {last}.innerText]")
+    await p.evaluate("STATE.accounts.splice(1, 1); STATE.active = 'alex'; STATE.accounts[0].place = 'active'")
+    await p.wait_for_timeout(POLL)
+    left = await p.evaluate("document.querySelectorAll('.modal').length")
+    return before and not after and "switch to another" in says.lower() and left == 0, f"{before} {after} {says!r} left={left}"
+
+
+@check("the question of an update closes once that update is installed")
+async def update_question(p):
+    await p.evaluate("showUpdate()")
+    # A state of before the check that found the update takes nothing back.
+    await p.evaluate("STATE.update.available = false; STATE.update.latest = null")
+    await p.wait_for_timeout(POLL)
+    asked = await p.evaluate("document.querySelectorAll('.modal').length")
+    await p.evaluate("STATE.update.installing = '1.1.0'")
+    await p.wait_for_timeout(POLL)
+    during = await p.evaluate("document.querySelectorAll('.modal').length")
+    await p.evaluate("Object.assign(STATE.update, { installing: null, available: false, current: '1.1.0', installed: { from: '1.0.0', to: '1.1.0', at_ms: Date.now(), auto: true } })")
+    await p.wait_for_timeout(POLL)
+    left = await p.evaluate("document.querySelectorAll('.modal').length")
+    return (asked, during, left) == (1, 1, 0), f"{asked} {during} {left}"
+
+
 @check("the cross closes a small form at once; Escape does not lose what was typed in it")
 async def cross_closes(p):
     await p.evaluate("openRename(S.accounts[0])")

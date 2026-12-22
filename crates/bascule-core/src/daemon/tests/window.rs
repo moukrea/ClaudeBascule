@@ -247,6 +247,33 @@ fn each_command_shows_in_the_state_before_its_answer() {
 }
 
 #[test]
+fn a_read_a_renewal_and_a_sign_in_show_in_the_state_too() {
+    // Both accounts are held back after a 429, and no browser is there: nothing leaves this test.
+    let (mut d, _t) = daemon("news", false);
+    let account = || "pro".to_string();
+    let read = |reply| Cmd::Reread { reply };
+    let renew = |reply| Cmd::Renew {
+        account: account(),
+        reply,
+    };
+    let adopt = |reply| Cmd::AdoptLogin {
+        account: account(),
+        reply,
+    };
+    let commands: [&dyn Fn(Reply) -> Cmd; 3] = [&read, &renew, &adopt];
+    for (i, make) in commands.into_iter().enumerate() {
+        d.publish();
+        let rev = d.shared.lock().unwrap()["rev"].clone();
+        // News that only a new state brings.
+        log(&d.paths, "accounts.add", json!({"name": "new"}));
+        let (tx, rx) = std::sync::mpsc::channel();
+        d.handle(make(tx));
+        rx.recv().unwrap().unwrap();
+        assert_ne!(d.shared.lock().unwrap()["rev"], rev, "command {i}");
+    }
+}
+
+#[test]
 fn a_notice_names_the_browser_it_is_about() {
     let (d, _t) = daemon("names", false);
     let lang = "en";

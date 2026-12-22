@@ -332,8 +332,8 @@ let modals = [];
 // (asked with "cross", "escape" or "beside") says that something would be lost or cut short: the
 // dialog then stays, with a nod. The focus goes to a field, else to the button that is safe to press:
 // never one that deletes (`danger`) or ends what is under way (`ends`). `follow`: draws it again from
-// the state, at each change.
-function modal({ title, body, actions = [], wide, onClose, stays, follow }) {
+// the state, at each change. `about`: the account it is about; it closes once that one is gone.
+function modal({ title, body, actions = [], wide, onClose, stays, follow, about }) {
   closePop();
   const from = document.activeElement;
   const api = { closable: true };
@@ -369,7 +369,7 @@ function modal({ title, body, actions = [], wide, onClose, stays, follow }) {
     bodyBox, foot);
   const scrim = el("div", { class: "scrim", onmousedown: (e) => { if (e.target === scrim) leave("beside"); } }, titleStrip(), box);
   document.getElementById("layer").append(scrim);
-  Object.assign(api, { close, leave, scrim, follow, setBody: (...b) => draw(bodyBox, ...b), setActions, box, setTitle: (t) => { box.querySelector(".m-head h3").textContent = t; box.setAttribute("aria-label", t); },
+  Object.assign(api, { close, leave, scrim, follow, about, setBody: (...b) => draw(bodyBox, ...b), setActions, box, setTitle: (t) => { box.querySelector(".m-head h3").textContent = t; box.setAttribute("aria-label", t); },
     setClosable: (v) => { api.closable = v; xBtn.hidden = !v; } });
   modals.push(api);
   holdPage();
@@ -823,7 +823,7 @@ function confirmSwitch(a) {
     } },
   ];
   const paint = () => { m.setBody(body()); m.setActions(actions()); };
-  const m = modal({ title: tr("switch_title", { a: a.label }), body: body(), actions: actions(), follow: () => (acct(a.name) ? paint() : m.close()) });
+  const m = modal({ title: tr("switch_title", { a: a.label }), body: body(), actions: actions(), about: a.name, follow: paint });
 }
 // A display name for an account (shown instead of its address); empty = the address.
 function openRename(a) {
@@ -836,7 +836,7 @@ function openRename(a) {
     m.close();
     setting({ display_names: next });
   };
-  const m = modal({ title: tr("rename_title"), stays: (how) => how !== "cross" && input.value.trim() !== (names[a.name] || ""),
+  const m = modal({ title: tr("rename_title"), about: a.name, stays: (how) => how !== "cross" && input.value.trim() !== (names[a.name] || ""),
     body: el("div", { class: "form" }, el("p", { class: "muted", text: tr("rename_help", { e: a.email }) }), input), actions: [
       { label: tr("cancel"), onClick: (mm) => mm.close() },
       { label: tr("save"), primary: true, onClick: save },
@@ -854,7 +854,7 @@ function openIconPicker(a) {
     setting({ avatar_icons: icons });
   };
   const grid = el("div", { class: "icon-grid", role: "radiogroup" });
-  const m = modal({ title: tr("icon_title", { a: a.label }), body: grid, actions: [] });
+  const m = modal({ title: tr("icon_title", { a: a.label }), about: a.name, body: grid, actions: [] });
   const initial = (a.label || "?").replace(/[^\p{L}\p{N}]/gu, "").slice(0, 1).toUpperCase() || "?";
   grid.append(el("button", { class: "icon-tile letter" + (!cur ? " sel" : ""), type: "button", role: "radio", "aria-checked": String(!cur), "data-tip": tr("icon_initial"), onclick: () => pick("", m) }, initial));
   for (const key of Object.keys(AVATAR_ICONS)) {
@@ -1003,10 +1003,14 @@ function browserName(w) {
   return /Edg\//.test(ua) ? "Edge" : /OPR\//.test(ua) ? "Opera" : /Vivaldi/.test(ua) ? "Vivaldi" : /Chrome\//.test(ua) ? "Chrome" : tr("web_browser");
 }
 function confirmRemove(a) {
-  modal({ title: tr("remove_title", { a: a.label }), body: el("p", { text: tr("remove_body") }), actions: [
-    { label: tr("cancel"), onClick: (m) => m.close() },
-    { label: tr("remove_go"), primary: true, danger: true, icon: "trash", onClick: (m) => { m.close(); act(() => call("accounts.remove", { name: a.name }), tr("removed"), { key: "remove:" + a.name, account: a.name }); } },
-  ] });
+  // Claude Code may come to use it while the question is open.
+  const used = () => (acct(a.name) || a).place === "active";
+  const body = () => el("p", { text: tr(used() ? "e_in_use" : "remove_body") });
+  const actions = () => [
+    { label: tr("cancel"), onClick: () => m.close() },
+    { label: tr("remove_go"), primary: true, danger: true, icon: "trash", disabled: used(), onClick: () => { m.close(); act(() => call("accounts.remove", { name: a.name }), tr("removed"), { key: "remove:" + a.name, account: a.name }); } },
+  ];
+  const m = modal({ title: tr("remove_title", { a: a.label }), about: a.name, body: body(), actions: actions(), follow: () => { m.setBody(body()); m.setActions(actions()); } });
 }
 // ---------- backups ----------
 // A JSON file with accounts, their name, icon, rotation and claude.ai session (never Claude
@@ -1181,12 +1185,14 @@ function showUpdate(why) {
   const up = S.update || {};
   // The last try of that very version, when it did not end well.
   why = why || (up.failed && up.failed.to === up.latest && up.failed.failed);
-  modal({ title: tr("update_avail_title"), body: el("div", { class: "upd" },
+  // Closed once there is nothing left to ask: the service installs it, or it is installed.
+  const follow = () => { const { installing: now, installed } = S.update || {}; if (now || (installed && installed.to === up.latest)) m.close(); };
+  const m = modal({ title: tr("update_avail_title"), follow, body: el("div", { class: "upd" },
     updHero(`Claude Bascule ${up.latest}`, why ? tr("update_failed") : tr("update_body", { c: up.current })),
     why ? el("p", { class: "muted small", text: sayError(why), "data-tip": why }) : up.error ? el("p", { class: "muted small", text: sayError(up.error), "data-tip": up.error }) : null,
     up.notes && !why ? el("div", { class: "upd-notes" }, el("div", { class: "upd-h", text: tr("update_notes") }), notesView(up.notes)) : null), actions: [
-    { label: tr("update_later"), onClick: (m) => m.close() },
-    { label: why ? tr("retry") : tr("update_go"), primary: true, icon: "download", onClick: async (m) => {
+    { label: tr("update_later"), onClick: () => m.close() },
+    { label: why ? tr("retry") : tr("update_go"), primary: true, icon: "download", onClick: async () => {
       m.close();
       installing(up.latest);
       try {
@@ -1241,7 +1247,7 @@ function openResets(a) {
       el("div", {}, el("div", { class: "gl", text: g.clears && g.clears.length ? tr("r_clears", { c: g.clears.map(clearName).join(", ") }) : g.label, "data-tip": g.label || null }),
         el("div", { class: "gd", text: [when, g.ends_at ? tr("r_until", { d: fmtDate(g.ends_at) }) : null].filter(Boolean).join(" · ") }))));
   }
-  modal({ title: tr("resets_title", { a: a.label }), body: el("div", { style: "display:grid;gap:16px" }, list, el("p", { class: "muted", text: tr("r_note") })), actions: [{ label: tr("close"), onClick: (m) => m.close() }] });
+  modal({ title: tr("resets_title", { a: a.label }), about: a.name, body: el("div", { style: "display:grid;gap:16px" }, list, el("p", { class: "muted", text: tr("r_note") })), actions: [{ label: tr("close"), onClick: (m) => m.close() }] });
 }
 
 // ---------- sign-in ----------
@@ -1813,7 +1819,7 @@ function render(force, pageChanged) {
   paintGuideStatus();
   syncCic();
   if (settingsRepaint) settingsRepaint();
-  for (const m of [...modals]) if (m.follow) m.follow();
+  for (const m of [...modals]) { if (m.about && !acct(m.about)) m.close(); else if (m.follow) m.follow(); }
   const ready = (S.resume || []).filter((e) => e.state === "ready").length, more = ready > lastReady;
   lastReady = ready;
   if (more) {
