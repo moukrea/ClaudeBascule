@@ -260,6 +260,7 @@ def linked_config(w):
     os.replace(f"{HOME}/dotfiles.json", config)  # a plain file, as the message asks
     w.run("bascule", "switch", "two", "--yes")
     each_in_its_place(w, w.two)
+    time.sleep(3)  # the approvals were written just before the switch: an open session looks once a second
     s.ask("And over there.", "two")
 
 
