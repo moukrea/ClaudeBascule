@@ -690,8 +690,10 @@ them. In this order:
 1. One installer at a time: it holds the folder `<state>/update-lock`, with its process number in
    `pid`, from its first second to its last, however it ends. That folder is what says that an
    install is under way (`update::installer_runs`), to whatever would start a service it finds
-   stopped. Started by the service for a version listed in `update-bad.txt`, it stops there (services
-   up to 0.18.1 do not read that list).
+   stopped. The installer touches it before each step in which the service may be stopped: one left by
+   a computer that was turned off is not believed for longer than ten minutes, even when that number is
+   another program's since. Started by the service for a version listed in `update-bad.txt`, the
+   installer stops there (services up to 0.18.1 do not read that list).
 2. The archive is downloaded when it is not given (five tries, a line silent for a minute is given
    up), checked against `SHA256SUMS`, and unpacked beside what is installed, once the disk is seen to
    have the room. The new program must run (`--version`) and be the version asked: one built for a
@@ -710,7 +712,8 @@ them. In this order:
    end. On macOS, `launchctl bootout` comes back before the service is gone, and `bootstrap` is then
    refused: the script waits, and tries again.
 6. The new service must answer with its version within two minutes, and be the same process, still
-   answering, a minute later. The window opens again in between, when it was open.
+   answering, a minute later. The window opens again in between, when it was open (`--after-update`:
+   as it was, without taking the keyboard).
 7. Otherwise the previous programs come back, the previous service starts and must answer, and the
    version joins `update-bad.txt`: the service never installs it again by itself, only a newer one.
    Going back by hand (`CLAUDE_BASCULE_VERSION=<older>`) lists the version left as well, so it holds.

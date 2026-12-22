@@ -190,7 +190,11 @@
         return 0
     }
 
+    # An install is under way (Lock): not believed when nothing has said it for ten minutes.
+    function Mark { try { [IO.Directory]::SetLastWriteTime((Join-Path $state 'update-lock'), [DateTime]::Now) } catch { } }
+
     function StopApp {
+        Mark
         $run.stopped = $true
         for ($i = 0; $i -lt 50; $i++) {
             # The oldest first: it may be one that starts the other again.
@@ -217,6 +221,7 @@
     }
 
     function Answers($version, $seconds) {
+        Mark
         $until = (Get-Date).AddSeconds($seconds)
         while ((Answer).version -ne $version) {
             if ((Get-Date) -gt $until) { $run.why = "its service did not answer within $seconds seconds"; return $false }
@@ -396,12 +401,14 @@
         elseif (-not $archive) { Remove $file }
     }
 
-    # Open the window on the version in place: again when it was open, or as asked.
+    # Open the window on the version in place: again when it was open, or as asked. Again, it is told so:
+    # it comes back as it was, minimised or not, and takes the keyboard from nobody.
     function OpenWindow {
         if ($byApp) { if (-not $run.shown) { return } } elseif ($noLaunch) { return }
         if (WindowPid) { return }
         $keep = $env:PSModulePath; $env:PSModulePath = $null
-        try { Start-Process -FilePath $app } catch { Say "$_" } finally { $env:PSModulePath = $keep }
+        $how = if ($byApp) { @{ ArgumentList = '--after-update' } } else { @{} }
+        try { Start-Process -FilePath $app @how } catch { Say "$_" } finally { $env:PSModulePath = $keep }
     }
 
     # ---- the install -----------------------------------------------------------------------------------

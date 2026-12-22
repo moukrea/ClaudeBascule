@@ -154,13 +154,21 @@ pub fn spawn_detached(
     .map(Some)
 }
 
-/// Whether an installer is at work now (dist/install.sh and dist/install.ps1 hold this folder, with
-/// their process number, one at a time).
+/// Whether an installer is at work now: dist/install.sh and dist/install.ps1 hold this folder, with
+/// their process number, one at a time, and touch it before each step in which the service may be
+/// stopped. An older one was left by an installer that was ended with the computer: its number may be
+/// another program's since.
 pub fn installer_runs(paths: &Paths) -> bool {
-    std::fs::read_to_string(paths.state.join("update-lock").join("pid"))
-        .ok()
-        .and_then(|t| t.trim().parse::<u32>().ok())
-        .is_some_and(crate::platform::pid_alive)
+    const TOUCHED: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+    let lock = paths.state.join("update-lock");
+    let touched = std::fs::metadata(&lock).and_then(|m| m.modified());
+    let pid = std::fs::read_to_string(lock.join("pid")).unwrap_or_default();
+    touched.is_ok_and(|t| t.elapsed().is_ok_and(|age| age < TOUCHED))
+        && pid
+            .trim()
+            .parse()
+            .ok()
+            .is_none_or(crate::platform::pid_alive)
 }
 
 /// Install a release that was downloaded and checked (`fetch`). `open_window`: the installer opens

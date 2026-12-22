@@ -113,6 +113,14 @@ arguments() {
 
 group() { ps -o pgid= -p "$1" 2>/dev/null | tr -d ' ' || true; }
 
+# Whether process $1 is an installer still at work: a shell. After a power cut, its number may be
+# any other program's.
+at_work() {
+  kill -0 "$1" 2>/dev/null || return 1
+  first=$(arguments "$1"); first=${first%% *}
+  case "${first##*/}" in sh | bash | dash | zsh | ksh | ash | busybox) return 0 ;; *) return 1 ;; esac
+}
+
 # Stop processes: asked first, and given $1 seconds to finish what they do.
 stop() {
   patience=$1; shift
@@ -131,14 +139,15 @@ stop() {
 
 # One installer at a time: the service's, the window's, one run by hand. This folder is also what
 # says that an install is under way (update.rs, `installer_runs`), to those who would start a
-# service they find stopped: there from the first second to the last, however the install ends.
+# service they find stopped: there from the first second to the last, however the install ends, and
+# not believed when `mark` has said nothing for ten minutes.
 lock() {
   waited=0
   until mkdir "$state/update-lock" 2>/dev/null; do
     [ -d "$state/update-lock" ] || fail 1 "nothing can be written in $state"
     holder=$(cat "$state/update-lock/pid" 2>/dev/null || true)
     # Left by an installer that was ended (its number may be another program's since).
-    if { [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; } || { [ -z "$holder" ] && [ "$waited" -ge 10 ]; } \
+    if { [ -n "$holder" ] && ! at_work "$holder"; } || { [ -z "$holder" ] && [ "$waited" -ge 10 ]; } \
       || [ -n "$(find "$state/update-lock" -prune -mmin +30 2>/dev/null)" ]; then
       rm -rf "$state/update-lock"
       continue
@@ -150,6 +159,9 @@ lock() {
   locked=1
   echo $$ >"$state/update-lock/pid"
 }
+
+# (-c: it may be gone, taken by another for a dead one's.)
+mark() { touch -c "$state/update-lock" 2>/dev/null || true; }
 
 # ---- this computer ---------------------------------------------------------------------------
 
@@ -206,6 +218,7 @@ find_system() {
 fetch() {
   try=1
   while :; do
+    mark
     result=0
     if command -v curl >/dev/null 2>&1; then
       http=$(curl -sSL --fail --connect-timeout 20 --speed-limit 1000 --speed-time 60 -o "$2" -w '%{http_code}' "$1") || result=$?
@@ -332,6 +345,7 @@ strays() {
 # Start the program in place as the service, in the place of the one that runs. The old one has
 # up to 100 s to end by itself: it may be waiting for Claude Code.
 restart_service() {
+  mark
   case $kind in
     systemd)
       # shellcheck disable=SC2046
@@ -366,6 +380,7 @@ restart_service() {
 
 # The service answers as version $1 within $2 seconds. When it does not, $why says how.
 answers() {
+  mark
   why=""
   began=$(date +%s)
   until [ "$(answer)" = "$1" ]; do
@@ -703,18 +718,23 @@ EOF
 
 # ---- the window ----------------------------------------------------------------------------------------
 
-# Open the window on the version in place: again when it was open, or as asked.
+# Open the window on the version in place: again when it was open, or as asked. Again, it is told so:
+# it comes back as it was, minimised or not, and takes the keyboard from nobody.
 open_window() {
   shown=$(running "$window")
   if [ -n "$by_app" ]; then [ -n "$shown" ] || return 0
   elif [ -n "$no_launch" ]; then return 0; fi
   # shellcheck disable=SC2086
   stop 5 $shown
-  if [ "$kind" = launchd ]; then open "$app" || true; return 0; fi
+  if [ "$kind" = launchd ]; then
+    if [ -n "$by_app" ]; then open -g "$app" --args --after-update || true; else open "$app" || true; fi
+    return 0
+  fi
   [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ] || return 0
+  set -- "$window" ${by_app:+--after-update}
   if ! { command -v systemd-run >/dev/null 2>&1 \
-    && systemd-run --user --collect --quiet --unit "claude-bascule-app-$$-$(date +%s)" "$window" >/dev/null 2>&1; }; then
-    leave "$window"
+    && systemd-run --user --collect --quiet --unit "claude-bascule-app-$$-$(date +%s)" "$@" >/dev/null 2>&1; }; then
+    leave "$@"
   fi
 }
 
@@ -772,6 +792,9 @@ clean() {
   trap '' INT TERM HUP
   if [ "$code" != 0 ] && [ -z "$said" ]; then paint 31 "Error: the installer stopped (exit code $code)" >&2; fi
   [ -n "$locked" ] || return 0
+  # One that was held for too long: another has taken its place since.
+  holder=$(cat "$state/update-lock/pid" 2>/dev/null || true)
+  [ "${holder:-$$}" = $$ ] || return 0
   # Stopped between the two, by something nothing here foresees: the service does not stay as it was.
   if [ -n "$swapped" ]; then restart_service || true; fi
   rm -rf "$work"

@@ -282,6 +282,18 @@ mod tests {
         // It was ended before it could decide.
         std::fs::write(lock.join("pid"), "4194999\n").unwrap();
         assert_eq!(starts(&p, "0.19.0", 1), 1);
+        // With the computer, which gave its number to another program since.
+        #[cfg(unix)]
+        {
+            std::fs::write(lock.join("pid"), format!("{}\n", std::process::id())).unwrap();
+            assert_eq!(starts(&p, "0.19.0", 1), 0);
+            let then = std::time::SystemTime::now() - Duration::from_secs(11 * 60);
+            std::fs::File::open(&lock)
+                .unwrap()
+                .set_modified(then)
+                .unwrap();
+            assert_eq!(starts(&p, "0.19.0", 1), 1);
+        }
     }
 
     #[test]
