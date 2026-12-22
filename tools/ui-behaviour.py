@@ -531,6 +531,17 @@ async def moved_twice(p):
     return order == ["lab", "alex", "studio"], str(order)
 
 
+@check("with the keyboard too: the button that moved it keeps the focus")
+async def moved_with_the_keyboard(p):
+    await p.evaluate("openSettings('accounts')")
+    await p.focus(".acct-item[data-k=alex] [aria-label='Move down']")
+    await p.keyboard.press("Enter")
+    focus = await p.evaluate("document.activeElement.closest('.acct-item')?.dataset.k")
+    await p.keyboard.press("Enter")
+    order = await p.evaluate("[...document.querySelectorAll('.pane .acct-item')].map((r) => r.dataset.k)")
+    return order == ["studio", "lab", "alex"] and focus == "alex", f"{order}, focus on {focus}"
+
+
 @check("a sign-in says that its page is open, and shows the way with a code only when asked")
 async def sign_in_dialog(p):
     await p.evaluate(f"{RUNNING} startLogin(S.accounts[2])")

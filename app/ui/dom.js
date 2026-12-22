@@ -51,12 +51,13 @@ function change(node, next) {
     let c = at;
     while (c && !fits(c, n)) c = c.nextSibling;
     if (!c) { node.insertBefore(n, at); continue; }
-    drop(c);
-    at = c.nextSibling;
+    // What comes before it on screen is gone, unless the focus is there: it may come further down.
+    if (focusIn(at, c)) node.insertBefore(c, at); else { drop(c); at = c.nextSibling; }
     become(c, n);
   }
   drop(null);
 }
+const focusIn = (from, to) => { for (let e = from; e !== to; e = e.nextSibling) if (e.contains(document.activeElement)) return true; return false; };
 
 function become(e, next) {
   if (e.nodeType !== 1) { if (e.data !== next.data) e.data = next.data; return; }
