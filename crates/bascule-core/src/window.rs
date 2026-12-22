@@ -109,7 +109,14 @@ pub struct Place {
     pub y: Option<i32>,
     #[serde(default)]
     pub maximized: bool,
+    /// For a window that an update, or itself, opens again; one opened by hand is to be seen.
+    #[serde(default)]
+    pub minimized: bool,
 }
+
+/// What the installer of an update opens the window with: it comes back as it was, minimised when it
+/// was minimised.
+pub const AFTER_UPDATE: &str = "--after-update";
 
 /// A screen, in its own pixels: left, top, width, height.
 pub type Screen = (i32, i32, u32, u32);
@@ -239,6 +246,7 @@ mod tests {
             x: Some(2000),
             y: Some(40),
             maximized: false,
+            minimized: false,
         };
         p.save(&t.0);
         assert_eq!(Place::load(&t.0), Some(p));

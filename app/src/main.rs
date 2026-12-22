@@ -15,7 +15,7 @@ use tauri::Manager;
 
 /// Seconds since the page last asked for something (`watch`).
 static QUIET: AtomicU32 = AtomicU32::new(0);
-/// The window was moved or resized since its place was last kept.
+/// The window was moved, resized or left since its place was last kept.
 static MOVED: AtomicBool = AtomicBool::new(false);
 
 /// Any service method (state, switch, resume.*, settings.*, login.*, accounts.*, update.*), off the main thread.
@@ -100,6 +100,14 @@ async fn apply_update(version: String) -> Result<(), String> {
 /// Start this program again: an update replaced it on the disk while the window stayed open.
 #[tauri::command]
 fn restart(app: tauri::AppHandle) {
+    start_again(&app, "older");
+}
+
+/// Why this window started itself again (`start_again`), in the next one's environment.
+const AGAIN: &str = "CLAUDE_BASCULE_WINDOW_AGAIN";
+
+fn start_again(app: &tauri::AppHandle, why: &str) {
+    std::env::set_var(AGAIN, why);
     app.request_restart();
 }
 
@@ -137,14 +145,18 @@ fn put_back(w: &tauri::WebviewWindow, was: Place) {
     }
 }
 
-/// Where the window is now. Maximised, it keeps the size and place it had before.
+/// Where the window is now. Maximised or minimised, it keeps the size and place it had before.
 fn place(w: &tauri::WebviewWindow, before: Option<Place>) -> Option<Place> {
     if w.is_minimized().unwrap_or(false) {
-        return None;
+        return Some(Place {
+            minimized: true,
+            ..before?
+        });
     }
     if w.is_maximized().unwrap_or(false) {
         return Some(Place {
             maximized: true,
+            minimized: false,
             ..before?
         });
     }
@@ -159,6 +171,7 @@ fn place(w: &tauri::WebviewWindow, before: Option<Place>) -> Option<Place> {
         x: at.map(|p| p.x),
         y: at.map(|p| p.y),
         maximized: false,
+        minimized: false,
     })
 }
 
@@ -193,15 +206,11 @@ fn watch(w: tauri::WebviewWindow, mut held: window::Held, paths: Paths) {
             Silence::Fine => {}
             Silence::Reload => reload(&w, "silent"),
             // Once: a page that never comes back is not helped by starting for ever.
-            Silence::Restart if std::env::var_os(RESTARTED).is_none() => {
-                std::env::set_var(RESTARTED, "1");
-                w.app_handle().request_restart();
-            }
-            Silence::Restart => {}
+            Silence::Restart if std::env::var(AGAIN).as_deref() == Ok("silent") => {}
+            Silence::Restart => start_again(w.app_handle(), "silent"),
         }
     }
 }
-const RESTARTED: &str = "CLAUDE_BASCULE_WINDOW_RESTARTED";
 
 fn service() -> anyhow::Result<()> {
     let paths = Paths::from_env();
@@ -234,9 +243,14 @@ fn main() {
         unsafe { gtk::gdk::ffi::gdk_set_program_class(c"claude-bascule".as_ptr()) };
     }
     let paths = Paths::from_env();
+    // Not opened by the person: it comes back as it was, and asks for no attention.
+    let by_itself =
+        std::env::args().any(|a| a == window::AFTER_UPDATE) || std::env::var_os(AGAIN).is_some();
     // One window: started again (from the menu, a terminal), the one that runs comes forward.
     let Some(held) = window::claim(&paths) else {
-        window::ask_forward(&paths);
+        if !by_itself {
+            window::ask_forward(&paths);
+        }
         return;
     };
     // For a service from before the lock, until it is updated.
@@ -255,17 +269,28 @@ fn main() {
             open_remote_debugging
         ])
         .on_window_event(|_, e| {
-            if let tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) = e {
+            use tauri::WindowEvent::{Focused, Moved, Resized};
+            // Minimised, it loses the focus; some systems say nothing else.
+            if let Resized(_) | Moved(_) | Focused(_) = e {
                 MOVED.store(true, Ordering::Relaxed);
             }
         })
         .setup(move |app| {
             let w = app.get_webview_window("main").ok_or("no window")?;
-            if let Some(was) = Place::load(&paths) {
+            let mut was = Place::load(&paths);
+            // Opened by hand, it is to be seen.
+            if let Some(p) = was.as_mut().filter(|p| p.minimized && !by_itself) {
+                p.minimized = false;
+                p.save(&paths);
+            }
+            if let Some(was) = was {
                 put_back(&w, was);
             }
             // Created hidden (tauri.conf.json): it shows once it is where it belongs.
             w.show()?;
+            if was.is_some_and(|p| p.minimized) {
+                let _ = w.minimize();
+            }
             #[cfg(target_os = "linux")]
             {
                 use gtk::glib::prelude::ObjectExt;

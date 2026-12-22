@@ -79,6 +79,18 @@ def web_process(pid):
     return next((p for p, name in children(pid).items() if name.startswith("WebKitWebProces")), None)
 
 
+def windows(root, program):
+    """The window programs of this test: a window that starts itself again is not our child any more."""
+    out = []
+    for p in Path("/proc").glob("[0-9]*"):
+        try:
+            if os.readlink(p / "exe") == program and str(root / "home").encode() in (p / "environ").read_bytes():
+                out.append(int(p.name))
+        except OSError:
+            pass
+    return out
+
+
 def main(program):
     failed = []
 
@@ -132,6 +144,10 @@ def main(program):
             time.sleep(2)
             now = time.time()
             check(bool(web) and service.heard_after(now, 60), "a page that hangs comes back")
+            time.sleep(3)
+            left = windows(root, program)
+            how = "the page was loaded again" if left == [window.pid] else "the program started itself again"
+            check(len(left) == 1, f"and there is one window ({how}; {len(left)} run)")
         finally:
             # The window may have started itself again: everything of this session goes.
             for p in {window.pid, *children(window.pid)}:
