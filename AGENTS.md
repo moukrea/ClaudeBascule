@@ -7,6 +7,13 @@
   not weaken it.
 - **One live copy of each refresh token.** Copying a refresh token creates two holders; the first
   to refresh invalidates the other. Move tokens, never duplicate them.
+- **Tokens move only through `vault::switch` and `vault::place`**, under Claude Code's own locks
+  (`claude_locks.rs`), with their trace in `switch.json`. Whose tokens a place holds is read from the
+  tokens themselves (`vault::active_account`), never from `.claude.json` alone. Never end a Claude Code
+  that may be refreshing a token, never run two refreshes in a row, never hold a lock around a run of
+  Claude Code or a request. A `claude` command run in Claude Code's own place either reads no sign-in
+  (`CLAUDE_CODE_SIMPLE=1`, the plugin commands) or waits for the refresh's answer (`vault::refresh`). A change there runs `vault/sim.rs` with many orders
+  (`BASCULE_SIM_RUNS=50000 cargo test -p bascule-core --lib vault::sim`).
 - **Backups** (`backup.rs`, written 0600 on the user's request) carry the claude.ai session and
   Claude Code's sign-in. An import never overwrites what a machine already has; restoring a
   sign-in on another computer makes a second holder, which the import report says (the owner
@@ -41,7 +48,8 @@
   fingerprint of the real credentials before and after any manual test and report a change.
 - Only `claudeAiOauth` (credentials), `oauthAccount` and `approvedAccountMoves` (`.claude.json`;
   the latter only adds entries between listed accounts, `vault::approve_moves`) are ever written;
-  every other key is preserved. Writes are atomic, private, and never through a symlink.
+  every other key keeps its very text. Writes are atomic, private, under Claude Code's lock for that
+  file, and never through a symlink.
 - The Claude Code mod (`mod/`) is installed, updated and removed through Claude Code's own CLI
   (`claude plugin marketplace add`, `claude plugin install --scope user`, `claude plugin
   uninstall`): never edit Claude Code's settings or plugin files by hand. Install tests use a

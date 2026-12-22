@@ -134,6 +134,81 @@ pub fn claude() -> Command {
     tool("claude")
 }
 
+/// `claude`, in a process that outlives this program: in a group of its own (launchd ends a
+/// service's group, a terminal's Ctrl-C its own), and out of the service's systemd unit, whose
+/// processes a restart ends all together. What it has begun it finishes.
+pub fn claude_apart() -> Command {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("INVOCATION_ID").is_some() && scopes() {
+        use std::os::unix::process::CommandExt;
+        let mut c = Command::new("systemd-run");
+        c.args(SCOPE).arg("claude").process_group(0);
+        return c;
+    }
+    #[allow(unused_mut)]
+    let mut c = claude();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    c
+}
+
+/// At a logout systemd stops the scope too: with a signal that does nothing, so that it has the time
+/// to finish.
+#[cfg(target_os = "linux")]
+const SCOPE: [&str; 9] = [
+    "--user",
+    "--scope",
+    "--quiet",
+    "--collect",
+    "-p",
+    "KillSignal=SIGCONT",
+    "-p",
+    "TimeoutStopSec=90",
+    "--",
+];
+
+/// Whether the user's systemd gives a program a scope of its own here (looked at once).
+#[cfg(target_os = "linux")]
+fn scopes() -> bool {
+    static YES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *YES.get_or_init(|| {
+        let Ok(mut child) = detach(Command::new("systemd-run").args(SCOPE).arg("true")).spawn()
+        else {
+            return false;
+        };
+        for _ in 0..50 {
+            if let Ok(Some(st)) = child.try_wait() {
+                return st.success();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        false
+    })
+}
+
+/// Ask a process to end by itself (Unix: SIGTERM). Windows has no such request for a program
+/// without a window: it is ended, with the ones it started.
+pub fn ask_to_end(pid: u32) {
+    #[cfg(unix)]
+    let mut c = {
+        let mut c = Command::new("kill");
+        c.args(["-TERM", &pid.to_string()]);
+        c
+    };
+    #[cfg(windows)]
+    let mut c = {
+        let mut c = Command::new("taskkill");
+        c.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        c
+    };
+    let _ = detach(&mut c).status();
+}
+
 fn tool(name: &str) -> Command {
     #[cfg(windows)]
     {
@@ -181,6 +256,45 @@ pub fn pid_alive(pid: u32) -> bool {
         c.output()
             .map(|o| String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")))
             .unwrap_or(false)
+    }
+}
+
+/// Rename a file or a folder to a name nobody has: an error of the kind `AlreadyExists` when it is taken,
+/// even by an empty folder. Some disks have no such rename: another error.
+pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let text = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+        let (from, to) = (text(from)?, text(to)?);
+        let (from, to) = (from.as_ptr(), to.as_ptr());
+        // SAFETY: two strings that end with a zero, only read.
+        #[cfg(target_os = "linux")]
+        let r = unsafe {
+            let (here, new) = (libc::AT_FDCWD, libc::RENAME_NOREPLACE);
+            libc::syscall(libc::SYS_renameat2, here, from, here, to, new)
+        };
+        #[cfg(target_os = "macos")]
+        let r = unsafe { libc::renamex_np(from, to, libc::RENAME_EXCL) };
+        if r == 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+    }
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+        let (from, to) = (HSTRING::from(from), HSTRING::from(to));
+        // SAFETY: both strings live for the call. No flag: it never replaces anything.
+        unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }
+            // The code Windows gave, within the one of its components.
+            .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (from, to);
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -359,11 +473,20 @@ pub fn keychain_read(service: &str, account: &str) -> Result<Option<String>> {
     if !out.status.success() {
         bail!("security find-generic-password failed ({})", out.status);
     }
-    Ok(Some(
-        String::from_utf8_lossy(&out.stdout)
-            .trim_end_matches('\n')
-            .to_string(),
-    ))
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(Some(from_hex(text.trim_end_matches('\n'))))
+}
+
+/// An item that holds a character outside plain ASCII is printed in hexadecimal by `security`.
+fn from_hex(text: &str) -> String {
+    let bytes: Option<Vec<u8>> = (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+        .collect();
+    match bytes.map(String::from_utf8) {
+        Some(Ok(t)) if t.starts_with('{') => t,
+        _ => text.to_string(),
+    }
 }
 
 pub fn keychain_write(service: &str, account: &str, text: &str) -> Result<()> {
@@ -783,5 +906,13 @@ mod tests {
             xdg_download_dir("XDG_DOWNLOAD_DIR=\"/data/dl\"", home),
             Some(PathBuf::from("/data/dl"))
         );
+    }
+
+    #[test]
+    fn an_item_printed_in_hexadecimal_is_read_as_the_text_it_is() {
+        assert_eq!(from_hex("7b22c3a9223a317d"), "{\"é\":1}");
+        for text in ["{}", "{\"a\":1}", "", "abc", "7b2", "+1", "deadbeef"] {
+            assert_eq!(from_hex(text), text);
+        }
     }
 }

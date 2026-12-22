@@ -1,6 +1,7 @@
 //! The service's tests, by subject; here, the two throwaway accounts and the helpers they share.
 
 mod accounts;
+mod custody;
 mod limits;
 mod renewal;
 mod resume;
@@ -99,6 +100,22 @@ fn daemon(tag: &str, auto_send: bool) -> (Daemon, Tmp) {
     d.accounts.get_mut("perso").unwrap().usage =
         Some(usage(&[("five_hour", 100.0), ("seven_day", 40.0)]));
     (d, tmp)
+}
+
+/// A third account that rests with some room, less than pro.
+fn with_a_third(d: &mut Daemon) {
+    d.list.add("third@example.com").unwrap();
+    d.list.save(&d.paths.accounts_file()).unwrap();
+    let third = d.paths.account_slot("third");
+    third.set_oauth(Some(&oauth("RT-third"))).unwrap();
+    let object = json!({"emailAddress": "third@example.com"});
+    third.set_account(Some(&object)).unwrap();
+    d.handle(Cmd::Restate);
+    d.read_at.insert("third".into(), Instant::now());
+    d.backoff
+        .insert("third".into(), Instant::now() + Duration::from_secs(3600));
+    d.accounts.get_mut("third").unwrap().usage =
+        Some(usage(&[("five_hour", 50.0), ("seven_day", 50.0)]));
 }
 
 fn hello(d: &Daemon, id: &str, interactive: bool) {
