@@ -351,7 +351,7 @@ input[type=text]:focus, input[type=email]:focus, textarea:focus { outline: none;
 
 /* Sign-in, resets */
 .steps { display: grid; gap: 20px; }
-.step { display: grid; grid-template-columns: 28px 1fr; gap: 14px; }
+.step { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 14px; overflow-wrap: anywhere; }
 .step .sn { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; font-size: 13px; font-weight: 600; background: var(--soft); }
 .step .st { font-weight: 500; margin: 3px 0 10px; }
 .wait { display: flex; gap: 10px; align-items: center; font-size: 13px; color: var(--ink-3); }
