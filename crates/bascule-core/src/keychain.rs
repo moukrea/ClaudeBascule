@@ -42,7 +42,7 @@ pub fn keychain_account() -> String {
 /// The keychain item's text, None when there is none. A locked keychain is an error: read all the same,
 /// it would have macOS ask for its password at each look.
 pub fn keychain_read(service: &str, account: &str) -> Result<Option<String>> {
-    if locked() {
+    if locked(service, account, false) {
         bail!("the login keychain is locked");
     }
     let out = security(
@@ -73,7 +73,7 @@ fn from_hex(text: &str) -> String {
 
 /// Write the item's text, making the item when there is none.
 pub fn keychain_write(service: &str, account: &str, text: &str) -> Result<()> {
-    if locked() {
+    if locked(service, account, true) {
         bail!("the login keychain is locked");
     }
     let out = match put_line(service, account, text) {
@@ -166,98 +166,7 @@ fn security(args: &[&str], input: &str) -> Result<Output> {
 /// to know whether it changed runs a program each time.
 pub fn keychain_stamp(service: &str, account: &str) -> Option<String> {
     #[cfg(target_os = "macos")]
-    {
-        use core_foundation::base::{CFRelease, CFTypeRef};
-        use std::ffi::c_void;
-        use std::ptr::{null, null_mut};
-        #[repr(C)]
-        struct Asked {
-            count: u32,
-            tags: *const u32,
-            formats: *const u32,
-        }
-        #[repr(C)]
-        struct Attribute {
-            tag: u32,
-            len: u32,
-            data: *const u8,
-        }
-        #[repr(C)]
-        struct Attributes {
-            count: u32,
-            all: *const Attribute,
-        }
-        #[link(name = "Security", kind = "framework")]
-        extern "C" {
-            fn SecKeychainFindGenericPassword(
-                keychain: CFTypeRef,
-                service_len: u32,
-                service: *const u8,
-                account_len: u32,
-                account: *const u8,
-                data_len: *mut u32,
-                data: *mut *mut c_void,
-                item: *mut CFTypeRef,
-            ) -> i32;
-            fn SecKeychainItemCopyAttributesAndData(
-                item: CFTypeRef,
-                asked: *const Asked,
-                class: *mut u32,
-                found: *mut *const Attributes,
-                data_len: *mut u32,
-                data: *mut *mut c_void,
-            ) -> i32;
-            fn SecKeychainItemFreeAttributesAndData(
-                found: *const Attributes,
-                data: *mut c_void,
-            ) -> i32;
-        }
-        let written = u32::from_be_bytes(*b"mdat");
-        let asked = Asked {
-            count: 1,
-            tags: &written,
-            formats: null(),
-        };
-        let (mut item, mut found) = (null(), null());
-        unsafe {
-            let (s, a) = (service.as_bytes(), account.as_bytes());
-            let r = SecKeychainFindGenericPassword(
-                null(),
-                s.len() as u32,
-                s.as_ptr(),
-                a.len() as u32,
-                a.as_ptr(),
-                null_mut(),
-                null_mut(),
-                &mut item,
-            );
-            if r != 0 {
-                return None;
-            }
-            let r = SecKeychainItemCopyAttributesAndData(
-                item,
-                &asked,
-                null_mut(),
-                &mut found,
-                null_mut(),
-                null_mut(),
-            );
-            CFRelease(item);
-            if r != 0 || found.is_null() {
-                return None;
-            }
-            let one = (*found).all;
-            let known = (*found).count == 1 && !one.is_null() && !(*one).data.is_null();
-            let text = known.then(|| std::slice::from_raw_parts((*one).data, (*one).len as usize));
-            let text = text.map(|t| {
-                String::from_utf8_lossy(t)
-                    .trim_end_matches('\0')
-                    .to_string()
-            });
-            SecKeychainItemFreeAttributesAndData(found, null_mut());
-            text.filter(|t| !t.is_empty())
-        }
-    }
+    return system::written(service, account);
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (service, account);
@@ -265,32 +174,152 @@ pub fn keychain_stamp(service: &str, account: &str) -> Option<String> {
     }
 }
 
-/// Whether the login keychain is there and locked, asked of the system in this program: `security`
-/// would have macOS ask the person for its password.
-#[cfg(target_os = "macos")]
-fn locked() -> bool {
-    use core_foundation::base::{CFRelease, CFTypeRef};
-    #[link(name = "Security", kind = "framework")]
-    extern "C" {
-        fn SecKeychainCopyDefault(keychain: *mut CFTypeRef) -> i32;
-        fn SecKeychainGetStatus(keychain: CFTypeRef, status: *mut u32) -> i32;
-    }
-    const UNLOCKED: u32 = 1;
-    let mut keychain: CFTypeRef = std::ptr::null();
-    let mut status = 0;
-    unsafe {
-        if SecKeychainCopyDefault(&mut keychain) != 0 || keychain.is_null() {
-            return false;
-        }
-        let known = SecKeychainGetStatus(keychain, &mut status) == 0;
-        CFRelease(keychain);
-        known && status & UNLOCKED == 0
+/// Whether macOS would ask the person for a keychain's password before this item is read or written: the
+/// keychain that holds it is locked or, to make one that is not there (`make`), the default keychain is.
+/// Asked of the system in this program, which asks nobody (`security` would).
+fn locked(service: &str, account: &str, make: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    return system::locked(service, account, make);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (service, account, make);
+        false
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn locked() -> bool {
-    false
+/// What macOS says of an item to any program, with no question to the person: all but its text.
+#[cfg(target_os = "macos")]
+mod system {
+    use core_foundation::base::{CFRelease, CFTypeRef};
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+
+    #[repr(C)]
+    struct Asked {
+        count: u32,
+        tags: *const u32,
+        formats: *const u32,
+    }
+    #[repr(C)]
+    struct Attribute {
+        tag: u32,
+        len: u32,
+        data: *const u8,
+    }
+    #[repr(C)]
+    struct Attributes {
+        count: u32,
+        all: *const Attribute,
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    extern "C" {
+        fn SecKeychainFindGenericPassword(
+            keychain: CFTypeRef,
+            service_len: u32,
+            service: *const u8,
+            account_len: u32,
+            account: *const u8,
+            data_len: *mut u32,
+            data: *mut *mut c_void,
+            item: *mut CFTypeRef,
+        ) -> i32;
+        fn SecKeychainItemCopyAttributesAndData(
+            item: CFTypeRef,
+            asked: *const Asked,
+            class: *mut u32,
+            found: *mut *const Attributes,
+            data_len: *mut u32,
+            data: *mut *mut c_void,
+        ) -> i32;
+        fn SecKeychainItemFreeAttributesAndData(found: *const Attributes, data: *mut c_void)
+            -> i32;
+        fn SecKeychainItemCopyKeychain(item: CFTypeRef, keychain: *mut CFTypeRef) -> i32;
+        fn SecKeychainCopyDefault(keychain: *mut CFTypeRef) -> i32;
+        fn SecKeychainGetStatus(keychain: CFTypeRef, status: *mut u32) -> i32;
+    }
+
+    /// An object the system gave, given back at the end.
+    struct Given(CFTypeRef);
+
+    impl Given {
+        fn by(call: impl FnOnce(*mut CFTypeRef) -> i32) -> Option<Given> {
+            let mut it: CFTypeRef = null();
+            if call(&mut it) != 0 || it.is_null() {
+                return None; // Never a `Given` of nothing: giving it back ends the program.
+            }
+            Some(Given(it))
+        }
+    }
+
+    impl Drop for Given {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0) }
+        }
+    }
+
+    fn item(service: &str, account: &str) -> Option<Given> {
+        let (s, a) = (service.as_bytes(), account.as_bytes());
+        let (s_len, a_len) = (s.len() as u32, a.len() as u32);
+        let (keychain, len, text) = (null(), null_mut(), null_mut());
+        Given::by(|it| unsafe {
+            SecKeychainFindGenericPassword(
+                keychain,
+                s_len,
+                s.as_ptr(),
+                a_len,
+                a.as_ptr(),
+                len,
+                text,
+                it,
+            )
+        })
+    }
+
+    pub fn locked(service: &str, account: &str, make: bool) -> bool {
+        const UNLOCKED: u32 = 1;
+        let keychain = match item(service, account) {
+            Some(i) => Given::by(|it| unsafe { SecKeychainItemCopyKeychain(i.0, it) }),
+            None if make => Given::by(|it| unsafe { SecKeychainCopyDefault(it) }),
+            None => None,
+        };
+        keychain.is_some_and(|k| {
+            let mut status = 0;
+            let known = unsafe { SecKeychainGetStatus(k.0, &mut status) } == 0;
+            known && status & UNLOCKED == 0
+        })
+    }
+
+    pub fn written(service: &str, account: &str) -> Option<String> {
+        let tag = u32::from_be_bytes(*b"mdat");
+        let asked = Asked {
+            count: 1,
+            tags: &tag,
+            formats: null(),
+        };
+        let item = item(service, account)?;
+        let mut found: *const Attributes = null();
+        unsafe {
+            let r = SecKeychainItemCopyAttributesAndData(
+                item.0,
+                &asked,
+                null_mut(),
+                &mut found,
+                null_mut(),
+                null_mut(),
+            );
+            if r != 0 || found.is_null() {
+                return None;
+            }
+            let one = (*found).all;
+            let known = (*found).count == 1 && !one.is_null() && !(*one).data.is_null();
+            let text = known.then(|| std::slice::from_raw_parts((*one).data, (*one).len as usize));
+            let text = text.map(String::from_utf8_lossy);
+            let text = text.map(|t| t.trim_end_matches('\0').to_string());
+            SecKeychainItemFreeAttributesAndData(found, null_mut());
+            text.filter(|t| !t.is_empty())
+        }
+    }
 }
 
 #[cfg(test)]
