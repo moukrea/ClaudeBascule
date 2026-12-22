@@ -179,6 +179,21 @@ async def old_draft(p):
     return all(t in (None, "Continue.") for t in sent), sent
 
 
+@check("a message being typed is there in the next window, until it is sent", st=state(resume=[ready(0), ready(1)]))
+async def draft_survives_an_update(p):
+    await p.click("#tabs .tab >> nth=1")
+    await p.fill(".composer input >> nth=0", "Go on with step 3")
+    await p.reload()
+    await p.wait_for_function("typeof S !== 'undefined' && S && document.querySelector('.composer')")
+    texts = "[...document.querySelectorAll('.composer input')].map((i) => i.value)"
+    kept = await p.evaluate(texts)
+    await p.click(".composer .btn >> nth=0")
+    await p.wait_for_timeout(500)
+    await p.reload()
+    await p.wait_for_function("typeof S !== 'undefined' && S && document.querySelector('.composer')")
+    return kept == ["Go on with step 3", "Continue."] and await p.evaluate(texts) == ["Continue.", "Continue."], f"{kept}, then {await p.evaluate(texts)}"
+
+
 @check("« Sign in again » in a card's menu lets Claude Bascule renew the sign-in by itself, as the card's button does", st=state(5))
 async def menu_signs_in_again(p):
     await p.evaluate("RESULT['renew.start'] = { mode: 'auto' }")
@@ -637,6 +652,26 @@ async def update_failed_in_about(p):
     return all(w in text for w in ("Version 1.1.0 did not install.", "GitHub cannot be reached", "Next try, by itself:")), text
 
 
+@check("the settings say that a version was put back, and that a build from source does not update itself")
+async def update_put_back(p):
+    await p.evaluate("STATE.update = { ...STATE.update, available: false, failed: { from: '1.0.0', to: '1.1.0', at_ms: Date.now(), auto: true, back: true, failed: 'it did not answer' } }; openSettings('about')")
+    await p.wait_for_timeout(POLL)
+    back = await p.evaluate("document.querySelector('.about').innerText")
+    await p.evaluate("STATE.update = { ...STATE.update, available: true, latest: '1.1.0', failed: null, source: true }")
+    await p.wait_for_timeout(POLL)
+    source, buttons, pill = await p.evaluate("[document.querySelector('.about').innerText, document.querySelectorAll('.about .btn').length, !document.getElementById('upd').hidden]")
+    return "version 1.0.0 is back" in back and "Built from source" in source and not buttons and not pill, f"{back!r}; {source!r}, {buttons} button, pill {pill}"
+
+
+@check("an open dialog is a use of the window, without a key or a click")
+async def dialog_is_a_use(p):
+    said = "LOG.filter((c) => c[0] === 'window.used').length"
+    await p.evaluate("usedAt = 0; inDialog()")
+    without = await p.evaluate(said)
+    await p.evaluate("openAddAccount(); inDialog()")
+    return without == 0 and await p.evaluate(said) == 1, f"said {without} time(s) without a dialog, {await p.evaluate(said)} with one"
+
+
 @check("a window older than its service starts again once nobody uses it, once for each version")
 async def older_window(p):
     await p.click("#tabs .tab >> nth=1")
@@ -669,6 +704,15 @@ async def log_says(p):
     text = await p.evaluate("document.getElementById('page').innerText")
     want = ["Fix the flaky tests", "took too long", "settings file cannot be read", "× 40", "changed its sign-in at the same moment", "Older"]
     return all(w in text for w in want), f"missing {[w for w in want if w not in text]} in {text!r}"
+
+
+@check("no language shows a limit by its code, nor empty brackets when it is not known which")
+async def limits_in_words(p):
+    said = await p.evaluate("""() => Object.keys(I18N).flatMap((l) => { lang = l; return ['five_hour', 'seven_day', 'seven_day_overage_included', 'limit:some_kind', 'unknown', null].flatMap((w) => [
+      { kind: 'switch', data: { from: 'alex', to: 'studio', reason: w ? `limit (proxy): ${w}` : 'limit' } }, { kind: 'switch', data: { from: 'alex', to: 'studio', reason: `anticipate: ${w && w !== 'unknown' ? w : 'five_hour'} 95%` } },
+      { kind: 'session.limit', data: { title: 'Work', lastTurn: { limit_kind: w } } }, { kind: 'limit.reported', data: { source: 'proxy', account: 'alex', claim: w } }].map((e) => l + ': ' + evText(e))); })""")
+    bad = [t for t in said if "_" in t or "unknown" in t.lower() or "()" in t or "limit:some" in t]
+    return len(said) == 6 * 6 * 4 and not bad, f"{len(said)} texts, {bad[:5]}"
 
 
 @check("hours of another day come with their day", st=state(resume=[ready(0, blocked_at_ms=uc.NOW - 3 * uc.DAY)]))

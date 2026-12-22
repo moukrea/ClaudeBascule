@@ -752,7 +752,10 @@ minutes during an update) the window starts the service as the system does at lo
 **One window per state folder** (`window.rs`). It holds a lock on `app.lock` for as long as it lives;
 whoever wants it in front (a notification, the popup, a second start of the app) touches `app.show`,
 which it looks at every second. Its size and place are kept in `window.json` and used again unless no
-screen shows them. `app.pid` is written for the services from before the lock.
+screen shows them. `app.pid` is written for the services from before the lock. The page it shows and
+the messages being typed are in its `localStorage`: the next window has them. While someone uses it (a
+key, a click, an open dialog) it says so every half minute at most (`window.used`), for a service whose
+updates wait for a pause.
 
 **A page that died comes back.** WebKit and WebView2 run the page in a process of its own: when it
 ends (no memory left, a crash) the window keeps its last picture, with dead buttons. The page is

@@ -113,8 +113,10 @@ function prettyModel(id) {
 // A text named after a value the service sends (a window, a state…); one this version has no words
 // for shows as it is, never as the name of a missing text.
 const known = (prefix, value, vars) => (I18N.en[prefix + value] ? tr(prefix + value, vars) : String(value || "").replace(/[_.]/g, " "));
-const winName = (w) => (w.startsWith("model:") ? w.slice(6) : known("w_", w));
-const prettyWindows = (s) => String(s || "").replace(/(model:[^,%]+?(?= \d|,|$)|seven_day\w*|five_hour)/g, (m) => winName(m)).replace(/(\d)%/g, "$1 %");
+const winName = (w) => (w.startsWith("model:") ? w.slice(6) : w === "seven_day_overage_included" ? tr("clear_model_week") : known("w_", w.replace(/^limit:/, "")));
+// The limit something is about, in brackets after it; nothing when the service does not know which.
+const whichLimit = (w) => (w && w !== "unknown" ? ` (${prettyWindows(w)})` : "");
+const prettyWindows = (s) => String(s || "").replace(/(model:[^,%]+?(?= \d|,|$)|limit:\w+|seven_day\w*|five_hour)/g, (m) => winName(m)).replace(/(\d)%/g, "$1 %");
 function why(reason, manual) {
   if (manual || reason === "manual") return tr("why_manual");
   const r = String(reason || "");
@@ -540,8 +542,8 @@ function renderBar() {
   webEl.onclick = () => (b === "on" || b === "closed" ? openSettings("browser") : openBrowserGuide());
   const up = S.update || {};
   const updEl = document.getElementById("upd");
-  updEl.hidden = !up.available;
-  if (up.available) {
+  updEl.hidden = !up.available || !!up.source;
+  if (!updEl.hidden) {
     draw(updEl, el("button", { class: "upd-pill", type: "button", "data-tip": tr("update_tip", { v: up.latest }), onclick: openUpdate }, icon("download"), el("span", { text: tr("update_pill") })));
   }
   const on = !!S.settings.auto_switch;
@@ -624,7 +626,8 @@ let cardZ = 2;
 const reread = () => act(() => call("reread"), rereadSaid, { key: "reread", doing: tr("doing_reread") });
 // How a re-read went, account by account when some could not be read.
 function rereadSaid(r) {
-  const bad = (r && r.failed) || [], held = (r && r.held) || [];
+  // An account with its error, or its name alone: its card then has the error.
+  const bad = ((r && r.failed) || []).map((x) => (x.account ? x : { account: x, error: (acct(x) || {}).usage_error || "" })), held = (r && r.held) || [];
   if (bad.length) return { bad: tr("reread_failed", { a: bad.map((x) => lab(x.account)).join(", ") }) + " " + usageError(bad[0].error), detail: bad.map((x) => x.error).join("\n") };
   if (held.length) return { bad: tr("reread_held", { a: held.map((x) => lab(x.account)).join(", "), t: fmtWhen(held[0].until_ms) }) };
   return tr("reread_ok");
@@ -713,8 +716,7 @@ function renderAccounts(root) {
     const body = el("div", { class: "c-body" },
       meter(tr("w_five_hour"), find("five_hour"), thresholdFor("five_hour"), is20x ? tr("na") : a.usage ? tr("not_running") : tr("not_read")),
       meter(tr("w_seven_day"), find("seven_day"), thresholdFor("seven_day"), a.usage ? tr("not_running") : tr("not_read")),
-      wins.filter((w) => w.name === "seven_day_opus" || w.name === "seven_day_sonnet").map((w) => meter(tr("w_" + w.name), w, thresholdFor(w.name))),
-      wins.filter((w) => w.name.startsWith("model:")).map((w) => meter(w.name.slice(6), w, thresholdFor(w.name))));
+      wins.filter((w) => !["five_hour", "seven_day"].includes(w.name)).map((w) => meter(winName(w.name), w, thresholdFor(w.name))));
     const rs = a.usage && a.usage.resets;
     const left = (rs ? (rs.grants || []) : []).reduce((n, g) => n + g.resets_left, 0);
     const resetsBtn = rs ? el("button", { class: "resets" + (left ? " has" : ""), type: "button", onclick: () => openResets(a) }, icon("gift"), left ? trn("resets", left) : tr("resets_none")) : el("span", {});
@@ -1163,6 +1165,8 @@ function openUpdate() {
 }
 function showUpdate(why) {
   const up = S.update || {};
+  // The last try of that very version, when it did not end well.
+  why = why || (up.failed && up.failed.to === up.latest && up.failed.failed);
   modal({ title: tr("update_avail_title"), body: el("div", { class: "upd" },
     updHero(`Claude Bascule ${up.latest}`, why ? tr("update_failed") : tr("update_body", { c: up.current })),
     why ? el("p", { class: "muted small", text: sayError(why), "data-tip": why }) : up.error ? el("p", { class: "muted small", text: sayError(up.error), "data-tip": up.error }) : null,
@@ -1310,15 +1314,20 @@ function paintLogin(me) {
 }
 
 // ---------- sessions ----------
-// What is typed for one stop of a session goes once: the next stop starts from the usual message.
-const drafts = {};
+// What is typed for one stop of a session goes once: the next stop starts from the usual message. It
+// is kept for the next window: an update closes this one.
+const drafts = (() => { try { return JSON.parse(store.get("drafts", "{}")); } catch { return {}; } })();
+for (const k of Object.keys(drafts)) if (Date.now() - k.split("@").pop() > 14 * 86400000) delete drafts[k];
 const stopOf = (e) => e.session + "@" + e.blocked_at_ms;
+const draft = (e, text) => { if (text === undefined) delete drafts[stopOf(e)]; else drafts[stopOf(e)] = text; store.set("drafts", JSON.stringify(drafts)); };
 const canSend = (e) => ["ready", "needs_you", "failed"].includes(e.state);
 async function sendResume(entries, key) {
   const texts = Object.fromEntries(entries.filter((e) => drafts[stopOf(e)] !== undefined).map((e) => [e.session, drafts[stopOf(e)]]));
   const r = await act(() => call("resume.send", { sessions: entries.map((e) => e.session), texts }), goneSaid(entries), { key, doing: tr("st_sending") });
-  if (r !== undefined) for (const e of entries) delete drafts[stopOf(e)];
+  if (r !== undefined) for (const e of entries) draft(e);
 }
+// What the service adds about it, but for what its state says already.
+const noteOf = (e) => (e.note && e.note !== "dialog open" ? e.note : null);
 // The sessions that had left the list when the service was asked.
 const goneSaid = (entries) => (r) => {
   const gone = ((r && r.unknown) || []).map((id) => (entries.find((e) => e.session === id) || {}).title || id);
@@ -1342,11 +1351,11 @@ function renderSessions(root) {
       list.append(el("div", { class: "tile", "data-k": e.session },
         el("div", { style: "min-width:0;display:grid;gap:4px" },
           el("div", { class: "t" }, el("span", { class: "ellipsis", text: e.title || e.session, "data-tip": e.title || e.session, "data-tip-sub": e.cwd || null }), el("span", { class: "state " + cls, text: known("st_", e.state) })),
-          el("div", { class: "s ellipsis", text: [tr("blocked", { t: fmtSeen(e.blocked_at_ms) }), e.note].filter(Boolean).join(" · "), "data-tip": e.note || null })),
+          el("div", { class: "s ellipsis", text: [tr("blocked", { t: fmtSeen(e.blocked_at_ms) }), noteOf(e)].filter(Boolean).join(" · "), "data-tip": noteOf(e) })),
         more,
         canSend(e) ? el("div", { class: "composer" },
           el("input", { type: "text", value: drafts[stopOf(e)] ?? e.text ?? S.default_message, "aria-label": tr("s_resume_message"),
-            oninput: (ev) => { drafts[stopOf(e)] = ev.currentTarget.value; }, onkeydown: (ev) => { if (ev.key === "Enter" && !going) sendResume([e], key); } }),
+            oninput: (ev) => draft(e, ev.currentTarget.value), onkeydown: (ev) => { if (ev.key === "Enter" && !going) sendResume([e], key); } }),
           el("button", { class: "btn ink", type: "button", disabled: going, onclick: () => sendResume([e], key) }, going ? el("span", { class: "spinner" }) : icon("send"), tr("send"))) : null));
     }
     root.append(list);
@@ -1364,7 +1373,7 @@ function renderSessions(root) {
   for (const s of ss) {
     const lt = s.lastTurn || {};
     const more = menuButton("more", () => [{ icon: "plus", label: tr("add_resume"), onClick: () => act(() => call("resume.add", { sessions: [s.session] }), null, { key: "add:" + s.session }) }]);
-    const turn = lt.reason ? known("lt_", lt.reason) + (lt.limit_kind ? ` (${prettyWindows(lt.limit_kind)})` : "") + (lt.ended_at_ms ? ` · ${fmtSeen(lt.ended_at_ms)}` : "") : "—";
+    const turn = lt.reason ? known("lt_", lt.reason) + whichLimit(lt.limit_kind) + (lt.ended_at_ms ? ` · ${fmtSeen(lt.ended_at_ms)}` : "") : "—";
     panel.append(el("div", { class: "prow", "data-k": s.session },
       el("span", { class: "ellipsis", text: s.title || s.session, "data-tip": s.title || s.session, "data-tip-sub": s.cwd || null }),
       el("span", { class: "md muted", text: s.model ? prettyModel(s.model) : "—", "data-tip": s.model || null }),
@@ -1392,11 +1401,10 @@ function evLinks(e) {
 function evText(e) {
   const d = e.data || {};
   const s = d.title || sess(d.session);
-  const window = (w) => (w && w !== "unknown" ? ` (${prettyWindows(w)})` : "");
   switch (e.kind) {
     case "switch": return tr("ev_switch", { from: lab(d.from) || "?", to: lab(d.to), why: why(d.reason, d.manual) });
-    case "limit.reported": return tr("ev_limit_reported", { src: d.source || "?", a: lab(d.account) }) + window(d.claim);
-    case "session.limit": return tr("ev_limit", { s: s + window((d.lastTurn || {}).limit_kind) });
+    case "limit.reported": return tr("ev_limit_reported", { src: d.source || "?", a: lab(d.account) }) + whichLimit(d.claim);
+    case "session.limit": return tr("ev_limit", { s: s + whichLimit((d.lastTurn || {}).limit_kind) });
     case "resume.sent": return tr("ev_resume_sent", { s });
     case "resume.resumed": return tr("ev_resume_resumed", { s });
     case "resume.failed": return tr("ev_resume_failed", { s });
@@ -1680,11 +1688,12 @@ function openSettings(startTab = "switch", focusKeys = []) {
     advanced: () => [tg("notify"), tg("read_resets"), tg("hide_emails")],
     about: () => {
       const up = S.update || {};
-      const status = up.available ? tr("update_avail", { v: up.latest }) : up.error ? sayError(up.error) : up.checked_at ? tr("up_to_date") : "";
-      const when = up.checked_at ? tr("checked_at", { t: fmtSeen(up.checked_at) }) : "";
+      const status = up.source ? tr("update_source") : up.available ? tr("update_avail", { v: up.latest }) : up.error ? sayError(up.error) : up.checked_at ? tr("up_to_date") : "";
+      const when = up.checked_at && !up.source ? tr("checked_at", { t: fmtSeen(up.checked_at) }) : "";
       // The last update that did not install, and what the next one waits for.
       const bad = up.failed && up.failed.failed && !up.installing ? up.failed : null;
-      const more = bad ? [tr("update_failed_v", { v: bad.to }), sayError(bad.failed), bad.again_ms > Date.now() && d.auto_update ? tr("update_again", { t: fmtWhen(bad.again_ms) }) : null]
+      const more = bad && bad.back ? [tr("update_back", { v: bad.to, p: bad.from })]
+        : bad ? [tr("update_failed_v", { v: bad.to }), sayError(bad.failed), bad.again_ms > Date.now() && d.auto_update ? tr("update_again", { t: fmtWhen(bad.again_ms) }) : null]
         : up.waits && d.auto_update ? [tr("ev_update_waits", { v: up.waits.to, w: known("waits_", up.waits.for) }) + "."] : [];
       const checking = runs("check");
       const checkBtn = el("button", { class: "btn", type: "button", disabled: checking, onclick: () => act(async () => { S.update = await call("update.check") || S.update; }, null, { key: "check", doing: tr("update_checking") }) },
@@ -1693,9 +1702,9 @@ function openSettings(startTab = "switch", focusKeys = []) {
         el("div", { class: "about" },
           el("div", { class: "mark big", "aria-hidden": "true" }, el("span", { class: "glyph" })),
           el("div", {}, el("div", { class: "about-name", text: "Claude Bascule" }), el("div", { class: "muted", text: tr("about_version", { v: up.current || "?" }) }),
-            el("div", { class: "about-st" + (up.available ? " hot" : up.error ? " bad" : ""), text: [status, when].filter(Boolean).join(" · "), "data-tip": up.error || null }),
+            el("div", { class: "about-st" + (up.source ? "" : up.available ? " hot" : up.error ? " bad" : ""), text: [status, when].filter(Boolean).join(" · "), "data-tip": up.error || null }),
             more.length ? el("div", { class: "muted small", text: more.filter(Boolean).join(" "), "data-tip": bad ? bad.failed : null }) : null),
-          el("div", { class: "about-act" }, up.available ? el("button", { class: "btn ink", type: "button", onclick: () => elsewhere(openUpdate) }, icon("download"), tr("update_go")) : checkBtn)),
+          el("div", { class: "about-act" }, up.source ? null : up.available ? el("button", { class: "btn ink", type: "button", onclick: () => elsewhere(openUpdate) }, icon("download"), tr("update_go")) : checkBtn)),
         tg("check_updates"),
         tg("auto_update", { disabled: !d.check_updates }),
         el("p", { class: "muted small" }, el("a", { href: "#", onclick: (e) => { e.preventDefault(); invoke("open_url", { url: "https://github.com/moukrea/ClaudeBascule" }).catch(complain); } }, tr("source")), " · ", tr("disclaimer")),
@@ -1880,15 +1889,17 @@ function outdated(st) {
   const newer = version && st.version && version !== "0.0.0" && st.version.localeCompare(version, "en", { numeric: true }) > 0;
   return newer && !updating && !modals.length && !openPop && !running.size && Date.now() - usedAt > 60000 && store.get("restarted_for", "") !== st.version;
 }
-// The person uses the window: an automatic update, which closes it, waits for a pause.
+// The person uses the window (a dialog is open, a key, a click): an automatic update, which closes it,
+// waits for a pause.
 let usedAt = 0;
-for (const t of ["pointerdown", "keydown", "wheel"]) {
-  document.addEventListener(t, () => {
-    if (Date.now() - usedAt < 30000) return;
-    usedAt = Date.now();
-    call("window.used").catch(() => {}); // a service without it has nothing to wait for
-  }, { capture: true, passive: true });
+function used() {
+  if (Date.now() - usedAt < 30000) return;
+  usedAt = Date.now();
+  call("window.used").catch(() => {}); // a service without it has nothing to wait for
 }
+for (const t of ["pointerdown", "keydown", "wheel"]) document.addEventListener(t, used, { capture: true, passive: true });
+const inDialog = () => { if (modals.length && !updating) used(); };
+setInterval(inDialog, 30000);
 // Browsers installed here (Flatpak ones too on Linux), for the browser choice and the guide; null until known.
 let BROWSERS = null;
 invoke("browsers").then((l) => { BROWSERS = l || []; if (S) render(); }).catch(() => {});

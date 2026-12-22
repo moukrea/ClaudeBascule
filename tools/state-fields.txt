@@ -78,12 +78,15 @@ update.current
 update.error
 ?update.failed.again_ms
 ?update.failed.at_ms
+?update.failed.back
 ?update.failed.failed
+?update.failed.from
 ?update.failed.to
 update.installed
 update.installing
 update.latest
 update.notes
+?update.source
 ?update.waits.for
 ?update.waits.to
 version

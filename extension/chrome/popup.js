@@ -100,7 +100,7 @@ function thresholdFor(name) {
   const k = name.startsWith("model:") || name === "seven_day_opus" || name === "seven_day_sonnet" ? "model" : name;
   return (S.thresholds || {})[k] ?? S.threshold_percent ?? 95;
 }
-const winName = (w) => (w.startsWith("model:") ? w.slice(6) : I18N.en["w_" + w] ? tr("w_" + w) : w.replace(/_/g, " "));
+const winName = (w) => (w.startsWith("model:") ? w.slice(6) : w === "seven_day_overage_included" ? tr("clear_model_week") : I18N.en["w_" + w] ? tr("w_" + w) : w.replace(/^limit:/, "").replace(/_/g, " "));
 function usageError(a) {
   const t = a.read_at ? fmtWhen(a.read_at) : tr("read_never");
   const key = a.error === "rate_limited" ? "err429" : "err_" + a.error;
@@ -281,7 +281,7 @@ function card(a) {
   const meters = el("div", { class: "meters" },
     meter(tr("w_five_hour"), find("five_hour"), is20x ? tr("na") : read ? tr("not_running") : tr("not_read")),
     meter(tr("w_seven_day"), find("seven_day"), read ? tr("not_running") : tr("not_read")),
-    wins.filter((w) => w.name === "seven_day_opus" || w.name === "seven_day_sonnet" || w.name.startsWith("model:")).map((w) => meter(winName(w.name), w)));
+    wins.filter((w) => !["five_hour", "seven_day"].includes(w.name)).map((w) => meter(winName(w.name), w)));
   const err = a.error ? el("div", { class: "err", text: usageError(a) }) : null;
   const ask = confirming === a.name && a.place === "resting" ? el("div", { class: "confirm" },
     el("span", { text: tr("switch_title", { a: a.label || a.name }) }),

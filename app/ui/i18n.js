@@ -158,6 +158,7 @@ const I18N = {
     ev_error_approve_moves: "Claude Code could not be told to go on with the new account",
     b_busy: "Claude Bascule is busy; what is shown is from before ({t}). If this lasts, it starts again by itself.", e_reinstall: "Run Claude Bascule's install command again: it sets it up again.",
     update_failed_v: "Version {v} did not install.", update_again: "Next try, by itself: {t}.",
+    update_source: "Built from source: it does not update itself.", update_back: "Version {v} does not work on this computer: version {p} is back. The next version will be tried by itself.",
   },
   fr: {
     tab_accounts: "Comptes", tab_sessions: "Sessions", tab_journal: "Journal",
@@ -320,6 +321,8 @@ const I18N = {
     b_busy: "Claude Bascule est occupé ; ce qui est affiché date d'avant ({t}). Si cela dure, il redémarre tout seul.",
     e_reinstall: "Relancez la commande d'installation de Claude Bascule : elle le remet en place.", update_failed_v: "La version {v} ne s'est pas installée.",
     update_again: "Prochain essai automatique : {t}.",
+    update_source: "Compilée depuis les sources : elle ne se met pas à jour toute seule.",
+    update_back: "La version {v} ne fonctionne pas sur cet ordinateur : la version {p} est revenue. La prochaine version sera essayée toute seule.",
   },
   de: {
     tab_accounts: "Konten", tab_sessions: "Sitzungen", tab_journal: "Protokoll",
@@ -487,6 +490,8 @@ const I18N = {
     b_busy: "Claude Bascule ist beschäftigt; die Anzeige ist von vorher ({t}). Dauert es an, startet es von selbst neu.",
     e_reinstall: "Führen Sie den Installationsbefehl von Claude Bascule erneut aus: Er richtet ihn wieder ein.", update_failed_v: "Version {v} wurde nicht installiert.",
     update_again: "Nächster Versuch, von selbst: {t}.",
+    update_source: "Aus dem Quellcode gebaut: Sie aktualisiert sich nicht selbst.",
+    update_back: "Version {v} läuft auf diesem Computer nicht: Version {p} ist zurück. Die nächste Version wird von selbst versucht.",
   },
   es: {
     tab_accounts: "Cuentas", tab_sessions: "Sesiones", tab_journal: "Registro",
@@ -647,6 +652,8 @@ const I18N = {
     b_busy: "Claude Bascule está ocupado; lo que se muestra es de antes ({t}). Si dura, se reinicia solo.",
     e_reinstall: "Vuelve a ejecutar el comando de instalación de Claude Bascule: lo deja listo de nuevo.", update_failed_v: "La versión {v} no se instaló.",
     update_again: "Próximo intento automático: {t}.",
+    update_source: "Compilada desde el código fuente: no se actualiza sola.",
+    update_back: "La versión {v} no funciona en este ordenador: ha vuelto la versión {p}. La próxima versión se probará sola.",
   },
   it: {
     tab_accounts: "Account", tab_sessions: "Sessioni", tab_journal: "Registro",
@@ -807,6 +814,8 @@ const I18N = {
     b_busy: "Claude Bascule è occupato; ciò che è mostrato è di prima ({t}). Se dura, si riavvia da solo.",
     e_reinstall: "Esegui di nuovo il comando di installazione di Claude Bascule: lo rimette a posto.", update_failed_v: "La versione {v} non è stata installata.",
     update_again: "Prossimo tentativo automatico: {t}.",
+    update_source: "Compilata dai sorgenti: non si aggiorna da sola.",
+    update_back: "La versione {v} non funziona su questo computer: è tornata la versione {p}. La prossima versione verrà provata da sola.",
   },
   pt: {
     tab_accounts: "Contas", tab_sessions: "Sessões", tab_journal: "Registo",
@@ -968,6 +977,8 @@ const I18N = {
     b_busy: "O Claude Bascule está ocupado; o que é mostrado é de antes ({t}). Se durar, reinicia sozinho.",
     e_reinstall: "Execute de novo o comando de instalação do Claude Bascule: volta a pô-lo no lugar.", update_failed_v: "A versão {v} não foi instalada.",
     update_again: "Próxima tentativa automática: {t}.",
+    update_source: "Compilada a partir do código-fonte: não se atualiza sozinha.",
+    update_back: "A versão {v} não funciona neste computador: voltou a versão {p}. A próxima versão será experimentada sozinha.",
   },
 };
 const LANG_NAMES = { en: "English", fr: "Français", de: "Deutsch", es: "Español", it: "Italiano", pt: "Português" };
