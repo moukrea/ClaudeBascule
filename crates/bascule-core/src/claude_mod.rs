@@ -120,6 +120,9 @@ pub fn write_files(paths: &Paths) -> Result<bool> {
 fn claude(paths: &Paths) -> std::process::Command {
     let mut c = crate::platform::claude();
     c.env("DISABLE_AUTOUPDATER", "1");
+    // Claude Code then leaves the sign-in alone. Else (seen in 2.1.352) a command that started up to
+    // half a second before a switch writes the previous account's name back into its config.
+    c.env("CLAUDE_CODE_SIMPLE", "1");
     if let Some(dir) = &paths.claude_config {
         c.env("CLAUDE_CONFIG_DIR", dir);
     }
