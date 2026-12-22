@@ -1,0 +1,51 @@
+name: Claude lab
+description: >
+  Builds this checkout's bascule and tries it with the real Claude Code of a given version, in throwaway sandboxes
+  (tools/claude-lab). The results are in lab.json, the sandboxes' traces and logs in lab/.
+inputs:
+  version:
+    description: The version or the npm tag of Claude Code
+    required: true
+  arguments:
+    description: More arguments for the lab
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Rust
+      shell: bash
+      run: |
+        rustup toolchain install stable --profile minimal
+        rustup default stable
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-claude-lab-${{ hashFiles('Cargo.lock') }}
+    - name: Build bascule
+      shell: bash
+      run: cargo build -p bascule
+    - name: Claude Code from npm, and what the sandboxes need
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        npm install --global --fetch-retries=5 "@anthropic-ai/claude-code@$VERSION"
+        command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
+        # Ubuntu 24.04 keeps the user namespaces a sandbox is made of from most programs: this runner, used once, allows them.
+        sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+    - name: The lab
+      shell: bash
+      env:
+        ARGUMENTS: ${{ inputs.arguments }}
+      run: tools/claude-lab/lab.py --keep lab --json lab.json $ARGUMENTS
+    - name: Keep the traces and logs of a failure
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: claude-lab-${{ inputs.version }}
+        path: lab/*/logs
+        retention-days: 7
+        overwrite: true # the job run again

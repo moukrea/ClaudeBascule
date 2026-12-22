@@ -47,7 +47,9 @@
   uninstall`): never edit Claude Code's settings or plugin files by hand. Install tests use a
   throwaway `CLAUDE_CONFIG_DIR` and `HOME` (`claude_mod.rs`), never the real Claude Code.
 - Facts about Claude Code internals come from reading the installed bundle and change with updates:
-  note the Claude Code version with any new observation in `docs/internals.md`.
+  note the Claude Code version with any new observation in `docs/internals.md`. See for yourself in the
+  lab (`tools/claude-lab/lab.py`): the real Claude Code, made-up accounts, no network, never the real
+  `~/.claude`. What Claude Bascule relies on there gets a scenario.
 - Session detection and resume go through the Claude Code mod (`mod/`, `claude_mod.rs`): it reports
   a limit and submits the resume message with the mods API (`$.prompt.submit`, only while the
   session is idle, once per request). The only Claude Code menu it answers is the usage-limit menu

@@ -1,0 +1,104 @@
+name: Claude Code
+
+# Claude Code changes several times a week, and updates itself on its users' machines. Every six hours the lab
+# (tools/claude-lab) tries the versions npm gives as `latest` and `next`, unless they got through already with the same
+# lab, mod and service. While one does not, an issue says what fails (tools/claude-lab/report.py).
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: Versions or npm tags to try, separated by spaces
+        default: latest next
+
+permissions: {}
+
+concurrency:
+  group: claude-code
+  cancel-in-progress: false
+
+jobs:
+  versions:
+    name: Versions
+    runs-on: ubuntu-latest
+    outputs:
+      versions: ${{ steps.versions.outputs.versions }}
+    steps:
+      - id: versions
+        shell: bash # stops when one of the commands of a pipe fails
+        env:
+          WANTED: ${{ inputs.versions || 'latest next' }}
+        run: |
+          for v in $WANTED; do npm view "@anthropic-ai/claude-code@$v" version; done | sort -u | tee versions
+          test -s versions
+          echo "versions=$(jq -Rnc '[inputs]' versions)" >> "$GITHUB_OUTPUT"
+
+  lab:
+    # Runs Claude Code as npm gives it: nothing here may write to the repository.
+    name: Claude Code ${{ matrix.version }}
+    needs: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.versions.outputs.versions) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Did it get through already?
+        id: passed
+        uses: actions/cache/restore@v4
+        with:
+          path: passed
+          key: claude-code-${{ matrix.version }}-${{ hashFiles('.github/actions/claude-lab/**', 'tools/claude-lab/*.py', 'mod/**', 'crates/**', 'Cargo.lock') }}
+          lookup-only: true
+      - if: steps.passed.outputs.cache-hit == 'true'
+        run: echo '{"scenarios":[]}' > lab.json
+      - if: steps.passed.outputs.cache-hit != 'true'
+        uses: ./.github/actions/claude-lab
+        with:
+          version: ${{ matrix.version }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.version }}
+          path: lab.json
+          if-no-files-found: ignore
+          overwrite: true # the job run again
+      - if: steps.passed.outputs.cache-hit != 'true'
+        run: touch passed
+      - name: Remember that it got through
+        if: steps.passed.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: passed
+          key: ${{ steps.passed.outputs.cache-primary-key }}
+
+  report:
+    name: Report
+    needs: [versions, lab]
+    if: always() && needs.versions.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          path: results
+      - name: Open, complete or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          VERSIONS: ${{ join(fromJSON(needs.versions.outputs.versions), ' ') }}
+        run: tools/claude-lab/report.py results $VERSIONS

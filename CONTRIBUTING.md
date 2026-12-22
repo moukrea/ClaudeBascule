@@ -11,6 +11,7 @@
 | `extension/chrome` | Claude Bascule Connector, the browser extension for claude.ai, and its toolbar popup (loaded unpacked; no build step: `tools/sync-extension.sh` copies the app's strings, icons and fonts into `shared/`, CI checks the copies). |
 | `dist` | Installers and packaging used by the release. |
 | `tools` | Icons, README images, version calculation, local install. |
+| `tools/claude-lab` | The lab: the real Claude Code with the service and the mod of the checkout, on throwaway computers with made-up accounts and a stand-in for Anthropic's servers ([how it works](docs/internals.md#the-lab)). |
 | `docs/internals.md` | How it works: where Claude Code keeps tokens, the switch, quotas, rules. |
 
 ## Build and try
@@ -19,6 +20,7 @@
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 (cd mod/bascule && claude plugin validate . && claude plugin test)   # the Claude Code mod
+tools/claude-lab/lab.py     # Linux: the real Claude Code with this checkout (after cargo build -p bascule)
 tools/dev-install.sh        # Linux: build, package and install like a release
 ```
 
@@ -40,6 +42,7 @@ Linux needs `libwebkit2gtk-4.1-dev` (Debian/Ubuntu) or `webkit2gtk4.1-devel` (Fe
 - The PR title follows [Conventional Commits](https://www.conventionalcommits.org): `feat: …`,
   `fix(app): …`, `docs: …`, `feat!: …` for a breaking change. PRs are squash-merged, so the title
   becomes the commit on `main`.
-- CI runs formatting, lint and tests on Linux, macOS and Windows for every PR.
+- CI runs formatting, lint and tests on Linux, macOS and Windows for every PR, and the lab with the stable Claude
+  Code. A change to how Claude Bascule deals with Claude Code comes with a lab scenario.
 - **Every merge on `main` is released.** The version follows the merged titles since the last
   release: a breaking change bumps the major, `feat` the minor, anything else the patch.

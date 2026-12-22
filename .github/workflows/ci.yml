@@ -103,6 +103,20 @@ jobs:
           # Still running when the timeout stops it (124): it started.
           if [ "$code" -ne 124 ]; then echo "::error::bascule-app exited with $code instead of running"; exit 1; fi
 
+  claude-code:
+    # The real Claude Code (npm's `stable`) with this checkout's service and mod, in throwaway sandboxes with
+    # made-up accounts and a stand-in for Anthropic's servers (tools/claude-lab). Newer versions: claude-code.yml.
+    name: Claude Code
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/claude-lab
+        with:
+          version: stable
+
   cic:
     # The unattended Claude in Chrome move, end to end: a real Chrome (throwaway profile) shows
     # fixture pages that stand in for Claude in Chrome's options and claude.ai's consent, and the

@@ -51,6 +51,10 @@ Observed with Claude Code 2.1.352 (December 2026, four accounts):
   `accessToken` and `refreshToken` removed, `expiresAt: 0`, a new key `loginEnded: "time_limit"`;
   `refreshTokenExpiresAt`, `subscriptionType`, `rateLimitTier`, `scopes`, `accountUuid` and
   `organizationUuid` kept.
+- In the lab (below): that date is the sign-in's answer (`refresh_token_expires_in`). Claude Code acts on
+  the end when the server refuses a refresh (`400 invalid_grant`): it empties both tokens, and adds
+  `loginEnded` only when the date passed. An open session then says "Login reached its time limit · Please
+  run /login" and sends nothing; it works again at its next message once a switch brought another account.
 
 A block with `loginEnded`, without a refresh token, or whose refresh expiry passed is no usable
 sign-in (`store::sign_in_ended`; the reason is `loginEnded`'s value, `time_limit` for an expiry
@@ -168,8 +172,8 @@ when the numbers shown were read.
 
 ### Sessions keep going on the new account
 
-Claude Code (2.1.341 to 2.1.352, turned on by a server flag in December 2026) records which
-sign-in started each session. When the sign-in changed since, the next message is not sent: "This
+Claude Code (2.1.341 to 2.1.355, turned on in December 2026 by the server flag `tengu_serene_hammock`)
+records which sign-in started each session. When the sign-in changed since, the next message is not sent: "This
 session belongs to another account, so nothing was sent", and a dialog asks what to do (exit,
 change login, copy the session to the new account, continue, or "Continue, and don't ask again for
 <from> → <to>"). Continuing sends the session's history to the new account; the dialog says an
@@ -300,6 +304,57 @@ changed or ended »), which is what a switch does, and when the person types a p
 above, but when the account the session stopped on comes back with no switch, it waits up to 5
 minutes for Claude Code's own turn (which marks the session resumed) and sends its message only if
 none came.
+
+## The lab
+
+`tools/claude-lab/lab.py` tries the real Claude Code with this checkout's service and mod. Each scenario
+(`tools/claude-lab/scenarios.py`) gets a computer of its own: an empty home, three made-up accounts, `bascule
+daemon`, the mod installed by `bascule mod install`, and interactive Claude Code sessions in tmux.
+
+```sh
+cargo build -p bascule
+tools/claude-lab/lab.py                       # every scenario, with the `claude` of your PATH
+tools/claude-lab/lab.py --list
+tools/claude-lab/lab.py weekly-limit --keep DIR   # one; DIR keeps its trace, its journal and Claude Code's debug log
+```
+
+That computer is a set of Linux namespaces (`unshare`: user, mount, network, processes). Nothing in it sees your
+home, `/tmp`, `/run`, the network or your programs, so nothing in it can touch or stop them, and it ends with
+everything it started.
+
+A stand-in (`api.py`) answers in the place of Anthropic's servers, under their own names (the sandbox's
+`/etc/hosts`, and a certificate that Claude Code trusts through `NODE_EXTRA_CA_CERTS` and the service through
+`SSL_CERT_FILE`), so both run as they are, with the addresses they have. It serves the Messages API, with the
+`anthropic-ratelimit-unified-*` headers of the limit a scenario sets, the quotas, the sign-ins (`/v1/oauth/token`,
+the profile) and the server's flags. Like the real one, it takes each refresh token once. The accounts sign in with
+`claude auth login` and `bascule login`, a small program standing for the person's browser (`browser.py`): the files
+are the ones this version of Claude Code writes.
+
+**When it runs.** The CI job "Claude Code" runs it for every pull request with npm's `stable`.
+`.github/workflows/claude-code.yml` runs it every six hours with `latest` and `next`, unless that version got
+through already with the same lab, mod and service; while something fails, one issue says what, with the trace
+(`report.py`), and is closed once everything gets through.
+
+**Adding a scenario.** Write a function in `scenarios.py`: it gets the computer (`w`), which `w.ready()` brings to
+a session at work on account `one`, with `two` (the least used) and `three` at rest. `w.one.limit("seven_day",
+3 * DAY)` ends its week, `w.token_ends(…)` its access token, `w.sign_in_ends(…)` its sign-in; `s.type(…)`,
+`s.ask(…)`, `s.refused(…)` and `s.goes_on("two")` drive and check a session, `each_in_its_place(w, w.two)` checks
+where the sign-ins are, `w.wait(what, happened, seconds)` anything else. Check what the person or the servers see,
+not the journal or the mod's messages, which change with the service. Then run it several times (`--times 5`): one
+that fails now and then is worth nothing. A fault with no fix yet is written all the same and marked `known`, with
+its name; the fix removes the mark.
+
+**What it does not see:**
+
+- What Anthropic turns on from its servers. Claude Code asks for its flags as it starts (`/api/eval/…`) and keeps
+  them in its global config (`cachedFeatureFlags`, `cachedGrowthBookFeatures`); the lab's server turns on only
+  those of `sandbox.FLAGS`. A change can sit in the program for weeks before its flag comes: "This session belongs
+  to another account" was in 2.1.341. To find the flag behind something seen for real, put every `tengu_…` name
+  found in the program in a file (`--flags FILE`, a JSON object of `true`), and halve it for as long as the thing
+  shows. `other-account` fails and says so when its flag no longer brings the question.
+- The real pages: claude.ai's sign-in and consent, Claude in Chrome (for those, `tests/cic_e2e.rs`).
+- The real servers: their limits, and whether they still answer what the stand-in does.
+- Windows, and macOS, where Claude Code keeps its sign-in in the keychain.
 
 ## claude.ai in the browser
 
