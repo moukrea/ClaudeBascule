@@ -1,7 +1,7 @@
-//! Updates: release checks, automatic installs, and the Claude Code mod kept at this version.
+//! Updates: release checks and automatic installs.
 
 use super::strings::tr;
-use super::{app_running, Daemon, EntryState, UPDATE_HOLD_MS};
+use super::{app_running, Daemon};
 use crate::alive;
 use crate::observe::{log, now_ms};
 use crate::sync::{Mutex, Raised};
@@ -219,7 +219,6 @@ impl Daemon {
                 Some(what) => despite = what,
             }
         }
-        self.withdraw_stale_resumes(&to);
         let a = match update::begin(&self.paths, &to, asked.is_none()) {
             Ok(a) => a,
             // Nothing can be written: the disk is full.
@@ -380,7 +379,7 @@ impl Daemon {
         let limit = match blocker {
             Some("window") => WINDOW_HOLD_MS,
             // Those that end by themselves or with their own limit are waited for.
-            Some("resume" | "sign_in") => i64::MAX,
+            Some("sign_in") => i64::MAX,
             _ => STUCK_MS,
         };
         let Some(what) = blocker else {
@@ -513,9 +512,9 @@ impl Daemon {
     }
 
     /// What an automatic update waits for. Installing stops the service and the window, and with
-    /// them a switch settling, a Claude in Chrome move, a resume (the sessions to resume, kept in
-    /// memory), a sign-in (by hand or renewed), the Claude Code mod's install, or someone using the
-    /// window.
+    /// them a switch settling, a Claude in Chrome move, a sign-in (by hand or renewed), the Claude
+    /// Code mod's install, or someone using the window. Not the sessions to resume: their mods and
+    /// `resume.json` keep them, and the service that starts goes on with them.
     pub(super) fn update_blocker(&self) -> Option<&'static str> {
         let now = now_ms();
         let settle = (self.settings.collect_seconds as i64 + 60) * 1000;
@@ -528,17 +527,6 @@ impl Daemon {
             || self.art.lock().unwrap().busy
         {
             return Some("switch");
-        }
-        // A resume under way holds the update; one waiting on the person or on an account, for
-        // a day at most (`UPDATE_HOLD_MS`).
-        if self.resume.values().any(|e| match e.state {
-            EntryState::Resumed | EntryState::Failed => false,
-            EntryState::Waiting | EntryState::Ready | EntryState::NeedsYou => {
-                now - e.updated_ms < UPDATE_HOLD_MS
-            }
-            EntryState::Pending | EntryState::Sending | EntryState::Sent => true,
-        }) {
-            return Some("resume");
         }
         if self
             .web
@@ -578,21 +566,6 @@ impl Daemon {
             return Some("window");
         }
         None
-    }
-
-    /// At start: an installed mod follows this version; then its status, for the app.
-    pub(super) fn mod_start(&self) {
-        let paths = self.paths.clone();
-        let mods = self.mods.clone();
-        let Some(working) = crate::claude_mod::working(&mods, std::time::Duration::ZERO) else {
-            return;
-        };
-        let _ = alive::spawn("mod status", move || {
-            let _working = working;
-            let st = crate::claude_mod::sync(&paths);
-            log(&paths, "claude_mod.status", json!(st));
-            mods.lock().unwrap().status = Some(st);
-        });
     }
 }
 

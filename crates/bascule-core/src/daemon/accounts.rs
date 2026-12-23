@@ -1,9 +1,8 @@
 //! The accounts: their quota reads, the choice of the next one, the switch.
 
 use super::strings::{hhmm, tr};
-use super::{Daemon, EntryState, SwitchInfo, Wanted};
+use super::{Daemon, SwitchInfo, Wanted};
 use crate::claude_locks::{Busy, Guards};
-use crate::claude_mod::Session;
 use crate::engine::{self, Candidate, Exhausted};
 use crate::observe::now_ms;
 use crate::usage::Usage;
@@ -128,7 +127,7 @@ impl Daemon {
             .sessions
             .values()
             .filter(|s| matches!(s.status.as_str(), "busy" | "waiting"))
-            .map(|s| s.session.clone())
+            .map(|s| s.conversation().to_string())
             .collect();
         let mut out: Vec<String> = convs.iter().filter_map(|c| self.session_model(c)).collect();
         out.sort();
@@ -436,27 +435,12 @@ impl Daemon {
                     body = format!("{body}. {}", tr(&lang, "switched_asks"));
                 }
                 self.notify(&tr(&lang, "switched"), &body, false);
-                // Re-read both sides soon; collect the sessions this account change concerns.
+                // Re-read both sides soon; the sessions that wait for an account go on this one.
                 self.read_at.remove(to);
                 if let Some(f) = &from {
                     self.read_at.remove(f);
                 }
-                let ready_at = now + self.settings.collect_seconds as i64 * 1000;
-                let blocked: Vec<Session> = self
-                    .sessions
-                    .values()
-                    .filter(|s| s.interactive && s.hit_limit())
-                    .cloned()
-                    .collect();
-                for s in blocked {
-                    self.add_entry(&s, ready_at);
-                }
-                for e in self.resume.values_mut() {
-                    if e.state == EntryState::Waiting {
-                        e.state = EntryState::Pending;
-                        e.ready_at_ms = ready_at;
-                    }
-                }
+                self.collect_after_switch(now);
                 let report = serde_json::to_value(report)?;
                 let asked = self.switching_to().is_none_or(|n| n == to);
                 self.end_held_switch(if asked {

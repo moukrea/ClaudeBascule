@@ -152,9 +152,14 @@ impl Daemon {
             d.web.lock().unwrap().cic_account = crate::web::load_cic(&d.paths);
             d.start_accounts();
         });
-        if !self.observe_only {
-            self.step("mod", |d| d.mod_start());
-        }
+        self.step("last sessions", |d| {
+            if !d.resume.is_empty() {
+                let ids: Vec<String> = d.resume.keys().cloned().collect();
+                d.event("resume.restored", json!({"sessions": ids}));
+            }
+            d.resume_by_default();
+        });
+        self.step("mod", |d| d.look_after_mod());
         // The app can show the accounts at once, before the first (possibly slow) quota reads.
         self.step("state", |d| d.publish());
     }
