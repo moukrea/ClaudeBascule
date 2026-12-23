@@ -29,6 +29,8 @@ pub struct Slot {
     pub creds: PathBuf,
     pub conf: PathBuf,
     pub keychain: Option<(String, String)>,
+    /// Claude Code is told of this folder (`CLAUDE_CONFIG_DIR`); its default one it knows.
+    pub told: bool,
     /// A folder of the vault: nothing of the user's is in its files.
     pub ours: bool,
 }
@@ -52,8 +54,23 @@ impl Slot {
             conf: dir.join(".claude.json"),
             dir,
             keychain,
+            told: true,
             ours: false,
         }
+    }
+
+    /// The same, where Claude Code still keeps its global config in an older version's file: it reads
+    /// `<dir>/.config.json` before any other when it is there (2.1.337).
+    pub fn with_its_config(mut self) -> Self {
+        let old = self.dir.join(".config.json");
+        let size = |p: &Path| {
+            let m = fs::metadata(p).ok().filter(|m| m.is_file());
+            m.map(|m| m.len())
+        };
+        if size(&old).is_some_and(|n| n > 0 || size(&self.conf).is_none()) {
+            self.conf = old;
+        }
+        self
     }
 
     /// A slot that only uses files (tests, and test dirs on any platform).
@@ -84,6 +101,7 @@ impl Slot {
                     crate::platform::keychain_account(),
                 )
             }),
+            told: false,
             ours: false,
         }
     }
@@ -337,11 +355,7 @@ impl Slot {
     /// Whether Claude Code could save here what a refresh gives it: it sends the refresh token,
     /// which ends it, without looking first.
     pub(crate) fn can_save(&self) -> Result<()> {
-        let probe = beside(&self.creds, ".room");
-        // As much as a credentials file with many MCP sign-ins.
-        Ready::file(&probe, &" ".repeat(64 * 1024), 0o600)
-            .map(drop)
-            .context("nothing can be saved in the account's folder")
+        takes(&self.dir).context("nothing can be saved in the account's folder")
     }
 
     /// Claude Code syncs the credentials it saves, not their folder: a power cut just after a refresh
@@ -352,6 +366,11 @@ impl Slot {
             let _ = sync(&dir);
         }
     }
+}
+
+/// Whether a folder takes as much as a credentials file with many MCP sign-ins: known by trying.
+pub(crate) fn takes(dir: &Path) -> Result<()> {
+    Ready::file(&dir.join(".room"), &" ".repeat(64 * 1024), 0o600).map(drop)
 }
 
 /// Remove what a program that was killed left in a folder: a temporary file (`Ready::file`), which may
@@ -869,6 +888,7 @@ pub(crate) mod sim {
     thread_local! {
         static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static STOPPED: Cell<bool> = const { Cell::new(false) };
+        static DEAD: RefCell<Vec<u32>> = const { RefCell::new(vec![]) };
         static CLOCK: Cell<Option<SystemTime>> = const { Cell::new(None) };
     }
 
@@ -887,6 +907,18 @@ pub(crate) mod sim {
             Some(t) => t,
             None => SystemTime::now(),
         }
+    }
+
+    /// The other programs that were killed, by number: one more, or none yet.
+    pub fn died(pid: Option<u32>) {
+        DEAD.with_borrow_mut(|d| match pid {
+            Some(pid) => d.push(pid),
+            None => d.clear(),
+        });
+    }
+
+    pub fn has_died(pid: u32) -> bool {
+        DEAD.with_borrow(|d| d.contains(&pid))
     }
 
     /// The program was killed at a step.

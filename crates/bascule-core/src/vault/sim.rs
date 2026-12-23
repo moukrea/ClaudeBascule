@@ -5,8 +5,9 @@
 //! token in their place, save an MCP sign-in or change `.claude.json` (with the account they knew
 //! before, at times), a `claude` a former service left renewing a resting account's token, a
 //! sign-in, a `/login`. They follow Claude Code's steps and locks as observed in 2.1.337 to 2.1.352
-//! (docs/internals.md, « Claude Code's locks »), in code of their own. The vault's program is killed
-//! at any step, its writes fail from any step on (a full disk), it starts again, or not at once.
+//! (docs/internals.md, « Claude Code's locks »), in code of their own, and are killed in the middle of
+//! a renewal at times. The vault's program is killed at any step, its writes fail from any step on (a
+//! full disk), it starts again, or not at once.
 //!
 //! Whatever the order: the server never refuses a token, each account's last one is in one place,
 //! which is its own, and nobody's change of a file is lost.
@@ -19,7 +20,7 @@
 
 use super::*;
 use crate::claude_locks;
-use crate::store::sim::{clock, kill, run, stop_the_clock};
+use crate::store::sim::{clock, died, kill, run, stop_the_clock};
 use crate::store::Step;
 use serde_json::json;
 use std::cell::RefCell;
@@ -94,6 +95,11 @@ fn time_of(lock: &Path) -> Option<SystemTime> {
     std::fs::metadata(lock).and_then(|m| m.modified()).ok()
 }
 
+/// When it was made, whatever its time says since.
+fn born(lock: &Path) -> Option<SystemTime> {
+    std::fs::metadata(lock).and_then(|m| m.created()).ok()
+}
+
 /// Claude Code's lock library: make the folder, or take over one untouched for `stale` seconds.
 /// `first`: of this process.
 fn take(lock: &Path, stale: u64, first: bool) -> Option<(PathBuf, SystemTime)> {
@@ -134,6 +140,7 @@ enum Does {
 }
 
 struct Program {
+    number: u32,
     does: Does,
     at: Slot,
     step: u32,
@@ -171,6 +178,9 @@ struct Model {
     /// Those made here have them.
     ids: bool,
     programs: Vec<Program>,
+    /// How many there were, and the locks of those that were killed, with the time each has.
+    started: u32,
+    orphans: Vec<(PathBuf, SystemTime)>,
     saved: Vec<String>,
     /// What went wrong, and how it came to that.
     broken: Vec<String>,
@@ -192,6 +202,7 @@ struct Count {
     full: u32,
     renewed: u32,
     repairs: u32,
+    killed_sessions: u32,
 }
 
 impl Model {
@@ -272,7 +283,9 @@ impl Model {
         let account = at.conf_value()["oauthAccount"].clone();
         let access = at.creds_value()["claudeAiOauth"]["accessToken"].clone();
         self.say(format!("   {does:?} begins in {}", self.place(&at.dir)));
+        self.started += 1;
         self.programs.push(Program {
+            number: self.started,
             does,
             at,
             step: 0,
@@ -304,6 +317,10 @@ impl Model {
             self.programs.push(p);
             return;
         }
+        if p.does == Does::Renew && !p.held.is_empty() && self.rng.chance(3) {
+            self.killed(p);
+            return;
+        }
         let more = match p.does {
             Does::Renew => self.renew_step(&mut p),
             Does::SaveMcp => self.save_step(&mut p),
@@ -326,9 +343,12 @@ impl Model {
         }
     }
 
-    /// The programs take their turns until it is so.
+    /// The programs take their turns until it is so; minutes pass meanwhile for the locks of the killed.
     fn until(&mut self, it: impl Fn(&Model) -> bool) {
-        for _ in 0..200_000 {
+        for i in 0..200_000 {
+            if i % 200 == 0 || self.programs.is_empty() {
+                self.a_minute_later();
+            }
             if it(self) {
                 return;
             }
@@ -343,6 +363,66 @@ impl Model {
                 set_time(lock, whole_now());
                 *time = time_of(lock).unwrap();
             }
+        }
+    }
+
+    /// Somebody kills a session in the middle of its renewal: its locks stay, with its note.
+    fn killed(&mut self, p: Program) {
+        self.say(format!(
+            "   {:?} is killed in {}",
+            p.does,
+            self.place(&p.at.dir)
+        ));
+        died(Some(p.number));
+        self.count.killed_sessions += 1;
+        if p.answer.is_some() {
+            // The server's answer goes with it, and the token it sent has served: nobody can help it.
+            let g = self.grant(&p.sent);
+            self.grants[g].over = true;
+        }
+        // Just now, or a few seconds ago.
+        let ago = if self.rng.chance(50) { 8 } else { 0 };
+        for (lock, _) in p.held {
+            aged(&lock, ago);
+            self.orphans.extend(time_of(&lock).map(|t| (lock, t)));
+        }
+    }
+
+    /// A minute passes for the locks of the killed: whoever wants one takes it over then.
+    fn a_minute_later(&mut self) {
+        // One made since has a time of its own, but not always a birth of its own: two made within half
+        // a millisecond have the same one on Windows.
+        self.orphans.retain(|(lock, t)| time_of(lock) == Some(*t));
+        for lock in self.orphans.iter().map(|o| o.0.clone()).collect::<Vec<_>>() {
+            self.left_alone(&lock, 61);
+        }
+    }
+
+    /// So many seconds pass for a lock nobody holds: a killed session's stays the one it was.
+    fn left_alone(&mut self, dir: &Path, by: u64) {
+        // The same folder has two spellings where the temporary one is a link.
+        let real = |d: &Path| std::fs::canonicalize(d).ok();
+        let (before, there) = (time_of(dir), real(dir));
+        aged(dir, by);
+        for (lock, t) in &mut self.orphans {
+            if Some(*t) == before && real(lock) == there {
+                *t = time_of(lock).unwrap_or(*t);
+            }
+        }
+    }
+
+    /// Who holds the renewal locks, as Claude Code notes it (`ZC` in 2.1.337).
+    fn note(&self, p: &Program) {
+        let made = |lock: &Path| {
+            let t = born(lock)?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+            Some(t.as_secs_f64() * 1000.0)
+        };
+        if let (Some(new), Some(old)) = (made(&p.held[0].0), made(&p.held[1].0)) {
+            save(
+                &p.at.dir.join(".oauth_refresh.lock.owner"),
+                &json!({"pid": p.number, "pidDomain": "", "pidSpace": "",
+                    "lockBirthtimeMs": new, "legacyLockBirthtimeMs": old}),
+            );
         }
     }
 
@@ -365,7 +445,8 @@ impl Model {
         p.tries < tries
     }
 
-    /// `Yl` and `Fxi` in 2.1.337: both locks, look again, ask, save if the token is still the one sent.
+    /// `Yl` and `Fxi` in 2.1.337: both locks, its note, look again, ask, save if the token is still the
+    /// one sent.
     fn renew_step(&mut self, p: &mut Program) -> bool {
         let dir = p.at.dir.clone();
         match p.step {
@@ -385,20 +466,24 @@ impl Model {
                 true
             }
             3 => {
+                self.note(p);
+                true
+            }
+            4 => {
                 let block = p.at.creds_value()["claudeAiOauth"].clone();
                 p.sent = block["refreshToken"].as_str().unwrap_or("").to_string();
                 p.file = block.clone();
                 // Signed out, or renewed or switched meanwhile: nothing to ask.
                 !p.sent.is_empty() && block["accessToken"] == p.access
             }
-            4 => {
+            5 => {
                 let (sent, block) = (p.sent.clone(), p.file.clone());
                 p.answer = self.renew(&sent, &block);
                 p.away = self.rng.below(25);
                 true
             }
-            5 => self.lock(p, dir.join(".storage-write.lock"), 15, u32::MAX),
-            6 => {
+            6 => self.lock(p, dir.join(".storage-write.lock"), 15, u32::MAX),
+            7 => {
                 p.file = p.at.creds_value();
                 let now = p.file["claudeAiOauth"]["refreshToken"].as_str();
                 match (&p.answer, now) {
@@ -425,6 +510,7 @@ impl Model {
                 true
             }
             _ => {
+                p.answer = None;
                 save(&p.at.creds, &p.file);
                 false
             }
@@ -590,7 +676,11 @@ impl Model {
         }
         for (n, s) in &slots {
             let left = [".oauth_refresh.lock", ".storage-write.lock"].map(|l| s.dir.join(l));
-            if left.iter().any(|l| l.exists()) {
+            let orphan = |l: &PathBuf| {
+                let t = time_of(l);
+                self.orphans.iter().any(|(o, at)| o == l && Some(*at) == t)
+            };
+            if left.iter().any(|l| l.exists() && !orphan(l)) {
                 self.wrong(format!("{when}: a lock is left in {n}"));
             }
         }
@@ -623,6 +713,7 @@ impl Seen for Slot {
 type Shared = Rc<RefCell<Model>>;
 
 fn world(seed: u64, root: &Path) -> Shared {
+    died(None);
     stop_the_clock();
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     for _ in 0..4 {
@@ -631,6 +722,7 @@ fn world(seed: u64, root: &Path) -> Shared {
     let mut p = Paths::from_env();
     p.state = root.join("state");
     p.vault = root.join("state/accounts");
+    p.config_dir = root.join("config");
     p.files_only = true;
     p.main = Slot::config_dir(root.join("main")).files_only();
     let mut list = AccountList::default();
@@ -650,6 +742,8 @@ fn world(seed: u64, root: &Path) -> Shared {
         serial: 0,
         ids,
         programs: vec![],
+        started: 0,
+        orphans: vec![],
         saved: vec![],
         broken: vec![],
         story: vec![],
@@ -771,7 +865,7 @@ fn start_again(m: &Shared, calmly: bool) {
                             .iter()
                             .any(|p| p.held.iter().any(|(d, _)| real(d) == real(&dir)));
                         if dir.exists() && !held {
-                            aged(&dir, 11);
+                            m.left_alone(&dir, 11);
                         }
                     }
                 }
@@ -857,6 +951,9 @@ fn one(seed: u64, root: &Path) -> (Count, Vec<String>, Vec<String>) {
             for _ in 0..m.rng.below(12) {
                 m.turn();
             }
+            if m.rng.chance(25) {
+                m.a_minute_later();
+            }
             let k = 1 + m.rng.below(120);
             m.kill_at = m.rng.chance(30).then_some(k);
             let f = 1 + m.rng.below(80);
@@ -915,6 +1012,7 @@ fn one(seed: u64, root: &Path) -> (Count, Vec<String>, Vec<String>) {
                     let mut m = shared.borrow_mut();
                     m.kill_at = None;
                     m.full_from = None;
+                    m.a_minute_later();
                 }
                 killed
             }
@@ -1016,6 +1114,7 @@ fn no_order_of_things_loses_or_mixes_up_a_sign_in() {
         sum.full += c.full;
         sum.renewed += c.renewed;
         sum.repairs += c.repairs;
+        sum.killed_sessions += c.killed_sessions;
     }
     println!("{} orders: {sum:?}", all.len());
     let bad: Vec<&(Count, Vec<String>, Vec<String>)> =
@@ -1035,7 +1134,7 @@ fn no_order_of_things_loses_or_mixes_up_a_sign_in() {
     // It did try what it is about.
     let n = all.len() as u32;
     assert!(
-        sum.switches > n / 2 && sum.kills > n / 4 && sum.renewed > n,
+        sum.switches > n / 2 && sum.kills > n / 4 && sum.renewed > n && sum.killed_sessions > n / 8,
         "{sum:?}"
     );
 }

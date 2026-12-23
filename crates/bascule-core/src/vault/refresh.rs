@@ -5,7 +5,7 @@
 //! renewal, or asks where the answer could not be saved; and the process outlives the service.
 
 use super::whose::usable;
-use crate::claude_locks::is_held;
+use crate::claude_locks::{is_held, Held};
 use crate::store::{access_token, Slot};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
@@ -53,7 +53,8 @@ fn ends_within(oauth: &Value, margin_ms: i64) -> bool {
 }
 
 /// Have Claude Code renew the slot's access token when it ends within `margin_ms`, and check that it
-/// did (docs/internals.md). An error starts with `refresh:` when the token stayed as it was.
+/// did (docs/internals.md). An error starts with `refresh:` when the token stayed as it was, with
+/// `disk:` when it was not sent because the new one could not be saved.
 pub fn refresh(slot: &Slot, is_main: bool, margin_ms: i64) -> Result<()> {
     refresh_within(slot, is_main, margin_ms, LIMIT)
 }
@@ -99,11 +100,17 @@ fn renew(
         bail!("refresh: Claude Code is already renewing this token");
     }
     let _saved = crate::stop::hold();
-    slot.can_save().context("refresh: it was not asked for")?;
+    slot.can_save()
+        .context("disk: a new token was not asked for")?;
+    // Those a Claude Code that was killed left: this one would wait for a minute, then give up.
+    let locks = slot.renewal_locks();
+    if locks.iter().any(|(l, _)| l.exists()) {
+        drop(Held::take(&locks, Duration::ZERO));
+    }
     let failed = || TRY_LIST.lock().unwrap_or_else(|e| e.into_inner());
     let list = !is_main && failed().remove(&slot.dir);
     let args: &[&str] = if list { &LIST } else { &ASK };
-    let ran = run_claude(slot, is_main, args, limit);
+    let ran = run_claude(slot, args, limit);
     slot.settle();
     // Even one that had to be ended may have saved it.
     if done(slot)? {
@@ -133,10 +140,10 @@ fn renewing(slot: &Slot) -> bool {
     slot.renewal_locks().iter().any(|(d, g)| is_held(d, *g))
 }
 
-/// Run `claude <args>` on the slot (its folder as `CLAUDE_CONFIG_DIR` and working directory; for
-/// Claude Code's own place no `CLAUDE_CONFIG_DIR` is set unless it is a test's), output discarded. It
-/// is over once a new token is there: what the command goes on with holds nobody up.
-fn run_claude(slot: &Slot, is_main: bool, args: &[&str], limit: Duration) -> Result<()> {
+/// Run `claude <args>` on the slot (its folder as `CLAUDE_CONFIG_DIR` and working directory; none is
+/// set for Claude Code's default place), output discarded. It is over once a new token is there: what
+/// the command goes on with holds nobody up.
+fn run_claude(slot: &Slot, args: &[&str], limit: Duration) -> Result<()> {
     let token = || {
         let oauth = slot.oauth().ok().flatten();
         oauth.as_ref().and_then(access_token).map(crate::store::fp)
@@ -160,7 +167,7 @@ fn run_claude(slot: &Slot, is_main: bool, args: &[&str], limit: Duration) -> Res
     ] {
         cmd.env_remove(k);
     }
-    if !is_main || std::env::var_os("BASCULE_CLAUDE_DIR").is_some() {
+    if slot.told {
         cmd.env("CLAUDE_CONFIG_DIR", &slot.dir)
             .current_dir(&slot.dir);
     } else {

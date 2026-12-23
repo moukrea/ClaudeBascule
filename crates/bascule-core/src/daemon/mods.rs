@@ -64,8 +64,22 @@ impl Daemon {
         let (paths, mods) = (self.paths.clone(), self.mods.clone());
         // Only a copy the installer put there installs things by itself, never a build under test.
         let may = crate::update::installed_copy();
+        let former = self.former.take();
         let _ = crate::alive::spawn("mod", move || {
             let _working = working;
+            if let Some(former) = former {
+                let r = claude_mod::take_out(&former).map_err(|e| format!("{e:#}"));
+                log(
+                    &paths,
+                    "mod.left",
+                    json!({"ok": r.is_ok(), "error": r.err()}),
+                );
+                // The sessions still open there let go of it.
+                let mut hub = mods.lock().unwrap();
+                for id in hub.sessions.keys().cloned().collect::<Vec<_>>() {
+                    hub.give(&id, json!({"type": "reload"}));
+                }
+            }
             let (st, note) = claude_mod::look_after(&paths, may);
             log(&paths, "claude_mod.status", json!(st));
             let mut hub = mods.lock().unwrap();

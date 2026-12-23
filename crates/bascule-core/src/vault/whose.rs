@@ -5,11 +5,11 @@
 //! back there: the name only counts when the tokens say nothing.
 
 use super::moves;
-use crate::config::{Account, AccountList};
+use crate::config::{is_email, Account, AccountList};
 use crate::paths::Paths;
 use crate::platform::KeychainLocked;
 use crate::store::{email_of, fp, sign_in_ended, Slot, TokenInfo};
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Mutex;
@@ -326,6 +326,38 @@ pub fn organization(paths: &Paths, account: &Account, tokens: &Value) -> Option<
     of(tokens).or_else(|| of(&account_object(paths, account, tokens)))
 }
 
+/// A listed account whose address changed at Anthropic, and Claude Code's own object, which has its ids
+/// and an address nobody has here.
+pub fn new_address(paths: &Paths, list: &AccountList) -> Option<(String, Value)> {
+    let object = paths.main.account_seen().ok().flatten()?;
+    let who = Who::of(&object)?;
+    let email = email_of(&object).filter(|e| is_email(e))?;
+    if list.by_email(&email).is_some() {
+        return None;
+    }
+    let is = |a: &&Account| known(paths, a).is_some_and(|k| k.is(&who));
+    let account = list.accounts.iter().find(is)?;
+    Some((account.name.clone(), object))
+}
+
+/// The account goes by the address of `object`, its own, from now on: in the list first, which is
+/// returned, then in its vault entry, which tells who it is by it. Cut short in between, what brought the
+/// address (Claude Code's place, a new sign-in in its folder) is there still, and mends it.
+pub fn readdress(paths: &Paths, name: &str, object: &Value) -> Result<AccountList> {
+    let email = email_of(object).unwrap_or_default();
+    let _one = crate::config::editing();
+    let file = paths.accounts_file();
+    let mut list = AccountList::load(&file)?;
+    let before = list.by_name(name).map(|a| a.email.clone());
+    let before = before.with_context(|| format!("unknown account '{name}'"))?;
+    if !list.set_email(name, &email) {
+        bail!("the address of {before} is now {email} at Anthropic (remove the account and add it again)");
+    }
+    list.save(&file)?;
+    paths.account_slot(name).set_account(Some(object))?;
+    Ok(list)
+}
+
 /// Whether `.claude.json` names the account these tokens belong to.
 pub(super) fn named_right(paths: &Paths, account: &Account, tokens: &Mark) -> bool {
     let Ok(object) = paths.main.account_seen() else {
@@ -333,8 +365,10 @@ pub(super) fn named_right(paths: &Paths, account: &Account, tokens: &Mark) -> bo
         return true;
     };
     let Some(object) = object else { return false };
-    match (Who::of(&object), &tokens.who) {
-        (Some(a), Some(b)) => a.is(b),
+    // An older sign-in does not say who it is for: what is known of the account does.
+    let theirs = tokens.who.clone().or_else(|| known(paths, account));
+    match (Who::of(&object), theirs) {
+        (Some(a), Some(b)) => a.is(&b),
         _ => addressed(&object, account),
     }
 }

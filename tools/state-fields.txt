@@ -41,6 +41,7 @@ accounts[].usage_error
 at
 ?busy_ms
 claude_auth
+claude_dir
 claude_mod.min_claude
 claude_mod.sessions
 claude_mod.status.claude
@@ -69,6 +70,8 @@ nowhere
 ?nowhere.partly
 ?nowhere.windows
 observe_only
+obstacle
+?obstacle.text
 platform
 resume[].blocked_at_ms
 resume[].cwd
@@ -95,6 +98,8 @@ sign_in.n
 sitting.account
 sitting.n
 sitting.of
+switching
+?switching.text
 system_language
 update.available
 update.checked_at

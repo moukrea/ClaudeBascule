@@ -56,7 +56,7 @@ pub(super) struct Rules {
     /// How full a window of the account in use is by its sessions' own figures, past the last read.
     figures: f64,
     /// The account in use at the last turn, and for how many turns nobody has been.
-    seen: Option<String>,
+    pub seen: Option<String>,
     nobody: u32,
     /// The accounts signed in or imported here since the last look (after the start).
     pub started: Option<Instant>,
@@ -92,6 +92,7 @@ impl Daemon {
     /// without numbers is the last one to be chosen).
     pub(super) fn start_accounts(&mut self) {
         self.restate();
+        self.look_at_folder();
         let last = crate::kept::last_state(&self.paths).unwrap_or_default();
         let now = now_ms();
         for a in last["accounts"].as_array().into_iter().flatten() {
@@ -427,8 +428,12 @@ impl Daemon {
             self.rules.stuck = None;
             return Moved::Stays;
         };
-        if let Some(to) = self.switching_to() {
-            return Moved::Waits(to.to_string());
+        if let Some(h) = self.held_switch.as_mut() {
+            // Begun before the limit that has just stopped sessions: it is waited for as one of theirs.
+            if let (Why::Over(_), Some(why)) = (&h.why, why) {
+                h.why = why;
+            }
+            return Moved::Waits(h.to.clone());
         }
         if let Some(account) = self.refilling(&active) {
             return Moved::Refills(account);
@@ -536,16 +541,10 @@ impl Daemon {
                 };
             };
             // Numbers of a while ago: the ones of now decide, when they come within seconds.
-            let read = self.usage_of(&pick.to).map_or(0, |u| u.fetched_at);
             let left = self.reader.patience.saturating_sub(started.elapsed());
             // Before a limit, nobody can be moved while Claude Code's own file cannot be written.
             let no_use = matches!(pick.cause, Cause::Over(_)) && self.moves_error.is_some();
-            if now_ms() - read > NOW_MS
-                && !no_use
-                && !checked.contains(&pick.to)
-                && !left.is_zero()
-                && !self.read_held(&pick.to)
-            {
+            if self.is_old(&pick.to) && !no_use && !checked.contains(&pick.to) && !left.is_zero() {
                 self.read_within(&pick.to, left);
                 checked.push(pick.to);
                 continue;
@@ -595,6 +594,67 @@ impl Daemon {
             times: times + 1,
         };
         self.rules.unfit.insert(name.to_string(), unfit);
+    }
+
+    /// The switch to `held` waits for Claude Code, which renews its token there, and sessions are stopped:
+    /// another account that can take them all, on numbers of now, is taken instead. Whether one was, or
+    /// waits in its turn. Else `held` goes on being waited for: it has room, so nobody is told that no
+    /// account is left, and no offered reset is used.
+    pub(super) fn take_another(&mut self, held: &str, why: &Why) -> bool {
+        // Nobody is in use (a first sign-in): there is nothing to take elsewhere.
+        let Some(active) = self.active() else {
+            return false;
+        };
+        let named = why.windows();
+        let started = Instant::now();
+        let mut checked: Vec<String> = vec![];
+        let pick = loop {
+            let need = self.need(named);
+            let own = self.candidate(&active, true);
+            let mut others = self.others(Some(&active));
+            others.retain(|c| {
+                let room = |model: Option<&str>| self.room(c, model, named) == Room::Yes;
+                c.name != held && room(None) && need.waiting.iter().all(|m| room(Some(m)))
+            });
+            let known = self.accounts.get(&active).map(|v| &v.state.place);
+            let d = engine::decide(&Situation {
+                now: now_ms(),
+                settings: &self.settings,
+                active: Some(&own),
+                signed_out: self.is_refused(&active) || known == Some(&Where::SignedOut),
+                others: &others,
+                marks: &self.exhausted,
+                need: &need,
+                accepted: &[],
+                automatic: self.can_auto(),
+                just_switched: false,
+                refills: Default::default(),
+            });
+            let Some(pick) = d.go else {
+                return false;
+            };
+            let left = self.reader.patience.saturating_sub(started.elapsed());
+            if checked.contains(&pick.to) || !self.is_old(&pick.to) || left.is_zero() {
+                break pick;
+            }
+            self.read_within(&pick.to, left);
+            checked.push(pick.to);
+        };
+        let waits = self.held_switch.take();
+        match self.take(&pick.to, why, false, pick.trust) {
+            Err(e) if !crate::claude_locks::busy(&e) => {
+                // It could not be taken, and is left out for that: `held` still has room.
+                self.held_switch = waits;
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether an account's numbers are of a while ago, and can be read again now.
+    fn is_old(&self, name: &str) -> bool {
+        let read = self.usage_of(name).map_or(0, |u| u.fetched_at);
+        now_ms() - read > NOW_MS && !self.read_held(name)
     }
 
     /// The accounts that have room on `windows` but could not be taken lately, or not be read: which

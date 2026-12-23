@@ -152,6 +152,12 @@ class Session:
             os.kill(pid, signal.SIGCONT)
         self.world.say("lab", f"{self.name} runs again")
 
+    def kill(self):
+        """Its program is gone at once, as with a computer that is out of memory; its terminal shows no more."""
+        pid = self.world.tmux("display-message", "-p", "-t", f"lab:{self.name}", "#{pane_pid}").strip()
+        self.world.say("lab", f"{self.name} is killed")
+        os.kill(int(pid), signal.SIGKILL)
+
     def rests(self):
         """Its turn is over and nothing waits for the person."""
         self.world.wait(f"{self.name} is idle, with no dialog open",

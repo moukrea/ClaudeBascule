@@ -40,6 +40,16 @@ pub(super) enum Why {
     },
 }
 
+impl Why {
+    /// The windows a limit was met on, as far as it says.
+    pub fn windows(&self) -> &[String] {
+        match self {
+            Why::Limit { windows, .. } | Why::Wall(windows) => windows,
+            _ => &[],
+        }
+    }
+}
+
 impl std::fmt::Display for Why {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -120,6 +130,11 @@ impl Said {
     /// Whether something was told under this key, and still holds.
     pub fn has(&self, key: &str) -> bool {
         self.0.contains_key(key)
+    }
+
+    /// Whether something was told under this key less than `ms` ago.
+    pub fn lately(&self, key: &str, ms: i64) -> bool {
+        self.0.get(key).is_some_and(|t| now_ms() - t.at_ms < ms)
     }
 
     /// The situation is over: the next one is told.

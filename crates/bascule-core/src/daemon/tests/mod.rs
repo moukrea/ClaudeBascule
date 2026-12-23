@@ -215,7 +215,6 @@ fn read_all(d: &mut Daemon) {
 }
 
 /// A third account that rests with some room, less than pro.
-#[cfg(unix)]
 fn with_a_third(d: &mut Daemon) {
     d.list.add("third@example.com").unwrap();
     d.list.save(&d.paths.accounts_file()).unwrap();
@@ -229,6 +228,31 @@ fn with_a_third(d: &mut Daemon) {
         .insert("third".into(), Instant::now() + Duration::from_secs(3600));
     d.accounts.get_mut("third").unwrap().usage =
         Some(usage(&[("five_hour", 50.0), ("seven_day", 50.0)]));
+}
+
+/// In a world where nothing is waited for: a lock is held or it is not.
+fn at_once<T>(f: impl FnOnce() -> T) -> T {
+    let r = crate::store::sim::run(|_| Ok(()), f);
+    r.ok().unwrap()
+}
+
+/// The switch that waits has waited for so long.
+fn waits_for(d: &mut Daemon, secs: u64) {
+    let h = d.held_switch.as_mut().unwrap();
+    (h.since, h.looked) = (Instant::now() - Duration::from_secs(secs), None);
+}
+
+/// The same, and it is tried again.
+fn waited(d: &mut Daemon, secs: u64) {
+    waits_for(d, secs);
+    at_once(|| d.held_switch_tick());
+}
+
+/// Claude Code renews the token there, for as long as this folder is.
+fn renews(d: &Daemon, name: &str) -> PathBuf {
+    let lock = d.paths.account_slot(name).dir.join(".oauth_refresh.lock");
+    std::fs::create_dir(&lock).unwrap();
+    lock
 }
 
 /// Hands that touch nothing: somebody is at the computer, the browser opens, Anthropic takes every

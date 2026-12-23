@@ -355,6 +355,11 @@ pub struct Daemon {
     refused: BTreeMap<String, u32>,
     look_minute: i64,
     keep_error: Option<String>,
+    /// Why nothing can be saved on this computer (`cannot_save`), and when that was last looked at.
+    obstacle: Option<vault::Obstacle>,
+    obstacle_at: Instant,
+    /// The folder of Claude Code's the last run worked in, when it is another one: the mod leaves it.
+    former: Option<Paths>,
     started_ms: i64,
     /// Nothing is asked of the user this long after the start: the browser may be connecting.
     quiet_start_ms: i64,
@@ -449,6 +454,9 @@ impl Daemon {
             refused: BTreeMap::new(),
             look_minute: 0,
             keep_error: None,
+            obstacle: None,
+            obstacle_at: Instant::now(),
+            former: None,
             started_ms: now_ms(),
             quiet_start_ms: 3 * 60_000,
             hands: Hands::default(),
@@ -642,7 +650,8 @@ impl Daemon {
     }
 
     fn can_auto(&self) -> bool {
-        !self.observe_only && self.settings.auto_switch && self.credman.is_none()
+        let can = !self.observe_only && self.credman.is_none() && self.obstacle.is_none();
+        can && self.settings.auto_switch
     }
 
     // ---- commands, state ------------------------------------------------------------------
@@ -892,7 +901,12 @@ impl Daemon {
         if changed && !left_alone(&file, &mut self.settings_gone, true) {
             let found = kept::settings(&self.paths, Some(&self.settings));
             self.settings_seen = Some(stamp);
+            let folder = std::mem::take(&mut self.settings.claude_config_dir);
             self.settings = found.value;
+            // All that is known here is of the folder it leaves: the service starts again in the other.
+            if folder != self.settings.claude_config_dir && crate::stop::listens() {
+                crate::stop::ask(1);
+            }
             // A new order, new thresholds, the automatic switch turned on: they count now.
             self.rules.look_again = true;
             match found.wrong {
@@ -949,6 +963,7 @@ impl Daemon {
             self.step("browser", |d| d.take_web_notes());
             self.commands();
             self.step("sign-ins", |d| {
+                d.obstacle_tick();
                 if !d.observe_only {
                     d.custody_tick();
                     d.imports_tick();
@@ -1079,9 +1094,11 @@ pub fn run_service(paths: Paths, observe_only: bool) -> anyhow::Result<i32> {
     };
     // Only the one that has the place counts, and before it reads or writes anything.
     crate::update::on_start(&paths);
-    // A file that cannot be read stops nothing: what the service had before counts.
-    let list = kept::accounts(&paths, &AccountList::default());
+    // A file that cannot be read stops nothing: what the service had before counts, Claude Code's folder
+    // too.
     let settings = kept::settings(&paths, None);
+    let paths = paths.with_claude_in(&settings.value.claude_config_dir);
+    let list = kept::accounts(&paths, &AccountList::default());
     let shared = Arc::new(Mutex::new(json!({})));
     let (tx, rx) = std::sync::mpsc::channel();
     let mut daemon = Daemon::new(

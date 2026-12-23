@@ -113,6 +113,11 @@ impl Daemon {
             "resume": resume, "events": self.events, "claude_mod": claude_mod,
             "update": *self.updates.lock().unwrap(), "platform": std::env::consts::OS, "web": self.web_view(),
             "pages": self.pages_view(),
+            // Where the Claude Code it switches keeps its files, why nothing can be saved on this
+            // computer, and the switch that waits for Claude Code.
+            "claude_dir": self.paths.main.dir.display().to_string(),
+            "obstacle": self.obstacle.as_ref().map(|o| json!({"full": o.full, "text": self.obstacle_words(o)})),
+            "switching": self.held_switch_view(),
         });
         // In demo mode no address leaves the service, in whatever text it is (an error, a title);
         // the settings go as they are: the window sends them back.

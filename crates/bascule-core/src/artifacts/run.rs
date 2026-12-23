@@ -347,10 +347,7 @@ fn command(paths: &Paths, stage: &Path) -> Result<std::process::Command> {
     ] {
         c.env_remove(k);
     }
-    match &paths.claude_config {
-        Some(dir) => c.env("CLAUDE_CONFIG_DIR", dir),
-        None => c.env_remove("CLAUDE_CONFIG_DIR"),
-    };
+    paths.tell_claude(&mut c);
     if paths.files_only {
         c.env("HOME", &paths.home).env("USERPROFILE", &paths.home);
     }

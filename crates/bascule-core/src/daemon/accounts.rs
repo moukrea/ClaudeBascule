@@ -4,7 +4,7 @@
 use super::notices::Why;
 use super::strings::tr;
 use super::Daemon;
-use crate::claude_locks::{Busy, Guards};
+use crate::claude_locks::Busy;
 use crate::credman::Credman;
 use crate::engine::Trust;
 use crate::observe::AccountView;
@@ -92,7 +92,7 @@ impl Daemon {
             // whole again.
             let soon = crate::claude_locks::busy(&e) || crate::store::unreadable(&e);
             if soon && !(stopped && self.switch_held_for() > Duration::from_secs(10)) {
-                return Err(Busy(Guards::Config).into());
+                return Err(Busy::of(self.paths.main.conf_lock()).into());
             }
             if stopped {
                 asks = Some(format!("{e:#}"));
@@ -149,8 +149,9 @@ impl Daemon {
             }
             Err(e) => {
                 let error = format!("{e:#}");
+                let disk = e.chain().any(|c| c.is::<std::io::Error>()) && self.cannot_save();
                 // Before a limit, and nobody could be taken: tried again at each look, said once.
-                let nobody = !manual && !stopped && self.moves_error.is_some();
+                let nobody = !disk && !manual && !stopped && self.moves_error.is_some();
                 if !nobody || self.tell_no_switch(&error) {
                     self.event(
                         "switch.failed",
@@ -161,7 +162,7 @@ impl Daemon {
                 // can. Else it is left out for a while.
                 self.restate();
                 let unread = |v: &AccountView| v.state.error.is_some();
-                if !manual && !nobody && !self.accounts.get(to).is_some_and(unread) {
+                if !manual && !nobody && !disk && !self.accounts.get(to).is_some_and(unread) {
                     self.leave_out_for_now(to, &error);
                 }
                 Err(e)

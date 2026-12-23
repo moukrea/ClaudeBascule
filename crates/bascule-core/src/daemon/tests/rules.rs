@@ -1669,6 +1669,13 @@ fn a_listed_name_over_somebody_elses_sign_in_is_said_once() {
     );
     assert!(events_of(&d, "accounts.adopted").is_empty());
     assert_eq!(d.list.accounts.len(), 3);
+    // A switch would lose that sign-in: it is refused, and both say what to do.
+    let e = d.do_switch("perso", "manual", true).unwrap_err();
+    assert!(e
+        .to_string()
+        .contains("another organization than the one pro@"));
+    assert!(said[0].contains("/login") && e.to_string().contains("/login"));
+    assert_eq!(refresh_token(&d.paths.main), "RT-else");
 }
 
 /// /logout in Claude Code, then /login with the same account.

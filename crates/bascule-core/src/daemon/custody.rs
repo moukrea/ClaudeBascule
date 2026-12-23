@@ -1,34 +1,49 @@
 //! The sign-ins kept in their places: what the service puts right at its start and looks at now and
-//! then (`vault::heal`), and a switch that waits for what Claude Code has under way.
+//! then (`vault::heal`), a switch that waits for what Claude Code has under way, and a disk that takes
+//! nothing more.
 
 use super::notices::Why;
+use super::strings::tr;
 use super::{Cmd, Daemon, Reply};
 use crate::engine::Trust;
 use crate::vault;
 use serde_json::{json, Value};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// A switch Claude Code holds up: it renews the token there, or saves its credentials.
 pub(super) struct HeldSwitch {
-    to: String,
-    why: Why,
+    pub(super) to: String,
+    pub(super) why: Why,
     manual: bool,
     /// What the user chose for it, and all who wait for its end.
     pub(super) follow: Option<(bool, bool)>,
     pub(super) replies: Vec<Reply>,
     /// The account in use when it was asked for.
     from: Option<String>,
-    since: Instant,
+    pub(super) since: Instant,
+    /// When something else to do was last looked for.
+    pub(super) looked: Option<Instant>,
 }
 
-/// How long a switch is tried again: a renewal somebody killed is given up by Claude Code's own rule
-/// after a minute.
+/// How long a switch is tried again: Claude Code waits up to half a minute for each answer to a
+/// renewal, and one that hangs is given up by its own rule after a minute.
 const HELD_FOR: Duration = Duration::from_secs(100);
+/// Most end within a second or two. Each time this went by, another account with room is looked for, for
+/// the sessions a limit stopped; without one, the person is told.
+const LASTS: Duration = Duration::from_secs(10);
+/// It shows in the window from then on.
+const SHOWN_AFTER: Duration = Duration::from_secs(3);
 /// How often every folder is looked at. On macOS each look runs a program (`security`).
 const LOOK_EVERY: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 600 } else { 60 });
 /// How long `.claude.json` may name another account than the one in place before it is put right: a
 /// `/login` writes the name first, and the tokens a moment later.
 const MISNAMED_FOR: Duration = Duration::from_secs(5);
+
+/// What is kept of an address an account left (`Said`): never the address.
+fn left(name: &str, email: &str) -> String {
+    format!("left {name} {}", crate::store::fp(&email.to_lowercase()))
+}
 
 impl Daemon {
     /// How long a switch waits for Claude Code before the service goes on with the rest: it is tried
@@ -39,7 +54,11 @@ impl Daemon {
 
     /// Claude Code holds the switch up: nothing changed, it goes on at the next turns.
     pub(super) fn hold_switch(&mut self, to: &str, why: &Why, manual: bool, error: &str) {
-        if self.switching_to() == Some(to) {
+        if let Some(h) = self.held_switch.as_mut().filter(|h| h.to == to) {
+            // Chosen by hand meanwhile: it goes to that account and to no other.
+            if manual {
+                (h.why, h.manual) = (why.clone(), true);
+            }
             return;
         }
         self.end_held_switch(Err("another switch was asked for".into()));
@@ -55,7 +74,22 @@ impl Daemon {
             replies: vec![],
             from: self.active(),
             since: Instant::now(),
+            looked: None,
         });
+    }
+
+    /// The switch that waits, once that has lasted, for the window, the popup and a terminal: where it
+    /// goes, and what holds it up in words.
+    pub(super) fn held_switch_view(&self) -> Value {
+        let held = self.held_switch.as_ref();
+        held.filter(|h| h.since.elapsed() >= SHOWN_AFTER).map_or(
+            Value::Null,
+            |h| json!({"to": h.to, "text": self.waits_words(&h.to)}),
+        )
+    }
+
+    fn waits_words(&self, to: &str) -> String {
+        tr(&self.lang(), "switch_waits_body").replace("{a}", &self.label(to))
     }
 
     /// Since how long a switch waits.
@@ -89,16 +123,51 @@ impl Daemon {
             return;
         }
         let (to, why, manual) = (h.to.clone(), h.why.clone(), h.manual);
-        let late = h.since.elapsed() > HELD_FOR;
+        let waited = h.since.elapsed();
+        let looked = h.looked.unwrap_or(h.since);
         self.follow_override = h.follow;
         let r = self.take(&to, &why, manual, Trust::Fresh);
         self.follow_override = None;
         let Err(e) = r else { return };
         let held = crate::claude_locks::busy(&e);
-        if held && !late {
+        let stopped = !manual && !matches!(why, Why::Over(_));
+        if held && looked.elapsed() > LASTS {
+            if let Some(h) = &mut self.held_switch {
+                h.looked = Some(Instant::now());
+            }
+            // On Windows, a folder that cannot be written looks like one another program holds.
+            if self.cannot_save() {
+                let error = self.obstacle.as_ref().map(|o| o.to_string());
+                self.end_held_switch(Err(error.unwrap_or_default()));
+                return;
+            }
+            // Before a limit, nobody waits for it: the sessions still work.
+            if stopped {
+                let target = crate::claude_locks::busy_in(&e, &self.paths.account_slot(&to));
+                if target && self.take_another(&to, &why) {
+                    return;
+                }
+                if self.used_lately() && self.said.again_after("held", &to, 0, 3_600_000) {
+                    let title = tr(&self.lang(), "switch_waits_title");
+                    self.notify(&title, &self.waits_words(&to), true);
+                }
+            }
+        }
+        if held && waited <= HELD_FOR {
             return;
         }
         let e = format!("{e:#}");
+        if held && stopped {
+            // It has room and no other account can take them all: it is not given up. Everything is looked at
+            // again, a first sign-in included.
+            self.end_held_switch(Err(e));
+            if self.active().is_some() {
+                let _ = self.settle(why.windows(), Some(why.clone()));
+            } else {
+                self.rules.arrived.push(to);
+            }
+            return;
+        }
         if held {
             self.event(
                 "switch.failed",
@@ -162,7 +231,112 @@ impl Daemon {
             }
             self.handle(Cmd::Restate);
         }
+        self.look_at_addresses();
         self.adopt_waiting();
+    }
+
+    /// Claude Code's own config gives an account another address than the list: it changed at Anthropic, and
+    /// the account goes by it from then on. Not back to one it left less than a day ago, which an older
+    /// session can write there.
+    fn look_at_addresses(&mut self) {
+        let Some((name, object)) = vault::new_address(&self.paths, &self.list) else {
+            return;
+        };
+        let email = crate::store::email_of(&object).unwrap_or_default();
+        if self.said.lately(&left(&name, &email), 86_400_000) {
+            return;
+        }
+        match vault::readdress(&self.paths, &name, &object) {
+            Ok(_) => self.has_new_address(&name, &email),
+            // Tried again in a minute.
+            Err(e) => {
+                let e = format!("{e:#}");
+                if self.said.first("address", &e, 0) {
+                    self.event("error", json!({"where": "accounts.address", "error": e}));
+                }
+            }
+        }
+    }
+
+    /// The list just gave this account its new address: it is the same account, and the person hears of
+    /// it once.
+    pub(super) fn has_new_address(&mut self, name: &str, email: &str) {
+        let former = self.label(name);
+        if let Some(a) = self.list.by_name(name) {
+            self.said.again_after(&left(name, &a.email), "", 0, 0);
+        }
+        self.list_seen = None;
+        self.load_accounts();
+        self.event("accounts.email_changed", json!({"account": name}));
+        let lang = self.lang();
+        let body = tr(&lang, "new_address_body")
+            .replace("{a}", &former)
+            .replace("{b}", email);
+        self.notify(&tr(&lang, "new_address_title"), &body, false);
+        self.publish();
+    }
+
+    /// Something could not be written. Whether it is that nothing can be saved on this computer: then no
+    /// account is at fault, the person hears what to put right, and nothing that would fail is tried until
+    /// it is (`obstacle_tick`).
+    pub(super) fn cannot_save(&mut self) -> bool {
+        self.obstacle_at = Instant::now();
+        let found = vault::obstacle(&self.paths);
+        if found != self.obstacle {
+            self.obstacle = found;
+            let data = self.obstacle.as_ref().map_or(
+                json!({"over": true}),
+                |o| json!({"full": o.full, "folder": o.folder.display().to_string()}),
+            );
+            self.event("obstacle", data);
+            match self.obstacle.clone() {
+                Some(o) => {
+                    let what = if o.full { "full" } else { "read-only" };
+                    // A disk can fill up and empty all day.
+                    if self.said.again_after("obstacle", what, 0, 3_600_000) {
+                        let title = tr(&self.lang(), "obstacle_title");
+                        self.notify_you(&title, &self.obstacle_words(&o), true);
+                    }
+                }
+                None => {
+                    // What failed meanwhile is tried again now, not at its next regular time.
+                    (self.custody_at, self.custody_error) = (None, None);
+                    self.moves_at = None;
+                    self.rules.look_again = true;
+                    for (name, v) in &self.accounts {
+                        if v.usage_error
+                            .as_ref()
+                            .is_some_and(|e| e.starts_with("disk:"))
+                        {
+                            self.failures.remove(name);
+                            self.retry_at.remove(name);
+                            self.read_at.remove(name);
+                        }
+                    }
+                }
+            }
+        }
+        self.obstacle.is_some()
+    }
+
+    /// Whether it is over.
+    pub(super) fn obstacle_tick(&mut self) {
+        if self.obstacle.is_some() && self.obstacle_at.elapsed() >= Duration::from_secs(5) {
+            self.cannot_save();
+        }
+    }
+
+    pub(super) fn obstacle_words(&self, o: &vault::Obstacle) -> String {
+        let key = if o.full {
+            "obstacle_full"
+        } else {
+            "obstacle_read_only"
+        };
+        let folder = match o.folder.strip_prefix(&self.paths.home) {
+            Ok(rest) => Path::new("~").join(rest),
+            Err(_) => o.folder.clone(),
+        };
+        tr(&self.lang(), key).replace("{f}", &folder.display().to_string())
     }
 
     /// A new sign-in of the active account that waits in its vault entry (`bascule login`, or a move

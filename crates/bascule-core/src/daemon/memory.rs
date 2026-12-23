@@ -2,6 +2,7 @@
 //! said once, or learned of an account, must not be said or found out again each time.
 
 use super::notices::Said;
+use super::strings::tr;
 use super::Daemon;
 use crate::credman::Credman;
 use crate::engine::ExhaustedMap;
@@ -21,6 +22,9 @@ pub(super) struct Memory {
     permission_asked: Option<String>,
     /// Windows: Claude Code's sign-in is out of reach, and the user was told.
     credman: Option<Credman>,
+    /// The folder of the Claude Code that is switched, and the account in use there.
+    folder: Option<String>,
+    in_use: Option<String>,
 }
 
 impl Daemon {
@@ -46,6 +50,36 @@ impl Daemon {
         self.credman = m.credman;
     }
 
+    /// At the start, once each account's place is known: the folder of the Claude Code to switch was changed
+    /// in the settings. The account that was in use stays signed in in the former one, the only place its
+    /// sign-in is, and the person hears of it; the mod leaves that Claude Code, whose sessions are followed
+    /// no more.
+    pub(super) fn look_at_folder(&mut self) {
+        let here = self.paths.main.dir.display().to_string();
+        let former = self.remembered.folder.clone().filter(|f| *f != here);
+        let Some(former) = former else { return };
+        let default = std::path::Path::new(&former) == self.paths.home.join(".claude");
+        let set = if default { "" } else { &former[..] };
+        let there = std::path::Path::new(&former).is_dir();
+        self.former = there.then(|| self.paths.clone().with_claude_in(set));
+        let left = |n: &String| {
+            let v = self.accounts.get(n);
+            v.is_some_and(|v| v.state.place == crate::vault::Where::SignedOut)
+        };
+        let stays = self.remembered.in_use.clone().filter(left);
+        self.event(
+            "claude.folder",
+            json!({"folder": here, "former": former, "account": stays}),
+        );
+        if let Some(name) = stays {
+            let lang = self.lang();
+            let body = tr(&lang, "folder_body")
+                .replace("{a}", &self.label(&name))
+                .replace("{f}", &former);
+            self.notify_you(&tr(&lang, "folder_title"), &body, true);
+        }
+    }
+
     /// At each turn of the loop: written when it changed.
     pub(super) fn remember(&mut self) {
         let m = Memory {
@@ -54,6 +88,8 @@ impl Daemon {
             sign_in_asked: self.sign_in_asked.iter().cloned().collect(),
             permission_asked: self.permission_asked.clone(),
             credman: self.credman,
+            folder: Some(self.paths.main.dir.display().to_string()),
+            in_use: self.rules.seen.clone(),
         };
         if !self.observe_only && m != self.remembered {
             let _ = crate::store::atomic_write(&self.paths.state_file(), &json!(m));

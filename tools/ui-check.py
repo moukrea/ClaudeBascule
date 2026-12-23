@@ -126,6 +126,10 @@ def service_says(key, lang):
     return texts[LANGS.index(lang)]
 
 
+OBSTACLE = ("In den Ordner ~/.config/a-folder-with-a-long-name-for-one-of-several-accounts/claude-code kann nicht geschrieben werden: "
+            "Kein Konto wird gewechselt, keine Anmeldung erneuert. Sobald das geht, läuft alles von selbst weiter.")
+
+
 def fake_state(lang, n, variant=""):
     """The service's `state` answer, made up. variant: "" (all in rotation), "hidden" (one account out of
     rotation, shown), "banner" (every account out, waiting for one), "cic" (a Claude in Chrome move),
@@ -135,7 +139,8 @@ def fake_state(lang, n, variant=""):
     readiness: ready, restart, permission), "renew" (the active account's sign-in ends in a day: the user is
     signing it in, in the browser's window), "ended" (the active account's sign-in ended: Claude Code is
     signed out; its renewal failed and is tried again later), "credman" (Claude Code keeps the active
-    account's sign-in in Windows' Credential Manager, out of reach, as the user chose)."""
+    account's sign-in in Windows' Credential Manager, out of reach, as the user chose), "obstacle" (nothing
+    can be saved on this computer: the longest text), "empty" (no account yet)."""
     accts = [account(t) for t in ACCOUNTS[:n]]
     if variant == "renew":
         accts[0].update(renew_by=NOW + DAY, token={"expires_at": NOW + HOUR, "refresh_expires_at": NOW + DAY}, renew={"running": True, "sitting": True})
@@ -218,6 +223,8 @@ def fake_state(lang, n, variant=""):
         mod.update(error="hooks/register.js: this version of Claude Code has no $.prompt.submit (made-up)")
     notes = ("# 1.1.0\n## New\n- The window stays tidy with five accounts or more, at every size.\n- Claude in Chrome moves on macOS and Windows too.\n"
              "## Fixes\n- A long account name no longer pushes the switch button out of its card.\n- Quotas read again after waking from sleep.")
+    if variant == "empty":
+        accts, a0, resume, sessions, asked = [], None, [], [], []
     return {"accounts": accts, "active": a0, "at": NOW, "default_message": "Continue.", "events": events,
             "claude_mod": {"status": mod, "working": False, "sessions": 0 if variant == "mod_absent" else len(sessions),
                            "version": "1.0.0", "min_claude": "2.1.304"},
@@ -227,6 +234,8 @@ def fake_state(lang, n, variant=""):
             # What one click signs in again, and the window where that goes on.
             "sign_in": {"accounts": asked, "n": len(asked), "ended": len(asked) - len(ends), "before_ms": min(ends) if ends else None} if asked and variant != "renew" else None,
             "sitting": {"account": a0, "n": 2, "of": 5} if variant == "renew" else None,
+            "obstacle": {"full": False, "text": OBSTACLE} if variant == "obstacle" else None, "switching": None,
+            "claude_dir": "/home/user/.config/a-folder-with-a-long-name-for-one-of-several-accounts/claude-code",
             "update": {"current": "1.0.0", "latest": "1.1.0", "available": True, "notes": notes, "checked_at": NOW - 600_000}, "platform": "linux", "web": web}
 
 
@@ -270,6 +279,8 @@ VIEWS = {
     "service-down": "away = { since: Date.now(), phase: 'down', why: 'it is not installed here' }; showBanner();",
     "accounts-renew": "page = 'accounts'; showDisabled = false; render(true);",
     "accounts-ended": "page = 'accounts'; showDisabled = false; render(true);",
+    "accounts-obstacle": "page = 'accounts'; showDisabled = false; render(true);",
+    "accounts-empty": "page = 'accounts'; showDisabled = false; render(true);",
     "accounts-credman": "page = 'accounts'; showDisabled = false; render(true);",
     "menu": "page = 'accounts'; render(true); const b = document.querySelectorAll('.card .more'); b[b.length - 1].click();",
     "sessions": "page = 'sessions'; render(true);",
@@ -303,6 +314,7 @@ VIEWS = {
 VARIANT = {"accounts-hidden": "hidden", "accounts-banner": "banner", "accounts-offline": "offline", "cic": "cic",
            "accounts-closed": "closed", "accounts-no-claude": "no_claude", "settings:browser-closed": "closed", "settings:browser-offline": "offline",
            "accounts-renew": "renew", "accounts-ended": "ended", "accounts-credman": "credman",
+           "accounts-obstacle": "obstacle", "accounts-empty": "empty",
            "settings:claude_code-absent": "mod_absent", "settings:claude_code-broken": "mod_broken",
            **{f"settings:browser-{ax}": f"a11y_{ax}" for ax in ("ready", "restart", "permission")}}
 # Views whose content changes with the number of accounts.

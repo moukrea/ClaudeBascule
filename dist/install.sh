@@ -973,8 +973,8 @@ main() {
       warn "The window needs WebKitGTK 4.1. Install it with your package manager, for example:"
       warn "  Debian/Ubuntu: sudo apt install libwebkit2gtk-4.1-0    Fedora: sudo dnf install webkit2gtk4.1    Arch: sudo pacman -S webkit2gtk-4.1"
     fi
-    case ":$PATH:" in *":$bin:"*) ;; *) warn "Add $bin to your PATH to use the 'bascule' command." ;; esac
   fi
+  case ":$PATH:" in *":$bin:"*) ;; *) warn "Add $bin to your PATH to use the 'bascule' command." ;; esac
   tell_folder
   say "Claude Bascule is installed."
 }

@@ -225,8 +225,9 @@ impl Daemon {
     }
 
     pub(super) fn renew_drive_at(&mut self, now: i64) {
-        // An update installing stops the service soon: nothing starts that it would cut halfway.
-        if self.observe_only || self.updating() {
+        // An update installing stops the service soon: nothing starts that it would cut halfway. Nor does
+        // a sign-in that could not be saved.
+        if self.observe_only || self.updating() || self.obstacle.is_some() {
             return;
         }
         self.adopt_tick(now);
@@ -331,6 +332,9 @@ impl Daemon {
         };
         // It takes claude.ai from its account, or shows a page: they may be back since the last look.
         if alone && self.somebody(now, JUST_MS) != Some(false) {
+            return false;
+        }
+        if self.cannot_save() {
             return false;
         }
         let why = own.iter().find(|(n, _)| *n == name).map(|(_, t)| *t);
