@@ -13,11 +13,14 @@
 
 use crate::observe::now_ms;
 use crate::paths::Paths;
+use crate::sync::Mutex;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// The plugin's id in Claude Code: plugin `bascule` from marketplace `bascule`.
 pub const PLUGIN: &str = "bascule@bascule";
@@ -70,11 +73,9 @@ fn files(paths: &Paths, version: &str, cli: Option<&Path>) -> Vec<(String, Strin
         })
         .collect();
     let lit = |v: Option<String>| v.map(|s| json!(s).to_string()).unwrap_or("null".into());
-    // The mod reaches the service that installed it: its state folder only when it was given one
-    // (BASCULE_STATE, tests); otherwise `bascule` finds the default.
-    let state = std::env::var_os("BASCULE_STATE")
-        .filter(|v| !v.is_empty())
-        .map(|_| paths.state.display().to_string());
+    // The mod reaches the service that installed it, whatever folders the session's shell names
+    // (XDG_STATE_HOME).
+    let state = Some(paths.state.display().to_string());
     out.push((
         "bascule/hooks/where.js".into(),
         format!(
@@ -359,6 +360,33 @@ pub struct ModHub {
     pub working: bool,
 }
 
+/// The mod is being installed, removed or looked at: one at a time, and over whatever happens.
+pub struct Working(Arc<Mutex<ModHub>>);
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().working = false;
+    }
+}
+
+/// Start working on the mod; None while something else does, after waiting for it `patience`.
+pub fn working(hub: &Arc<Mutex<ModHub>>, patience: Duration) -> Option<Working> {
+    let until = std::time::Instant::now() + patience;
+    loop {
+        {
+            let mut h = hub.lock().unwrap();
+            if !h.working {
+                h.working = true;
+                return Some(Working(hub.clone()));
+            }
+        }
+        if std::time::Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn text(v: &Value, key: &str, max: usize) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(|s| {
         s.chars()
@@ -489,6 +517,12 @@ mod tests {
         let w = get("bascule/hooks/where.js");
         assert!(w.contains("export const BASCULE = \"/opt/bascule/bascule\"\n"));
         assert!(w.contains("export const VERSION = \"1.2.3\"\n"));
+        // Always the service's own folder: a session's shell may name another one.
+        let state = json!(p.state.display().to_string());
+        assert!(
+            w.contains(&format!("export const STATE = {state}\n")),
+            "{w}"
+        );
         // The tests and the repository's own where.js are not shipped.
         assert!(!f.iter().any(|(k, _)| k.contains("test")));
         assert_eq!(f.iter().filter(|(k, _)| k.ends_with("where.js")).count(), 1);

@@ -261,7 +261,9 @@ when the numbers shown were read.
 - **On limit**: when a session reports a usage limit, Claude Bascule waits a short collection
   window (30 s by default) for the other sessions to report theirs, switches once, and offers to
   resume the blocked sessions.
-- **Next account**: the one with the most headroom on the windows that matter (or a fixed order).
+- **Next account**: the one with the most headroom on the windows that matter (or a fixed order), with
+  the numbers known; when its own are more than two minutes old it is read first, alone. When nobody
+  has room, all of them are read at once, and one that answers late is still looked at then.
   An exhausted account comes back after its reset time plus a margin.
 
 ### Sessions keep going on the new account
@@ -310,8 +312,8 @@ session, which long-polls `mod.next` on the local endpoint (Unix socket, or the 
 key it reads itself) and prints each command as a JSON line; `$.process.run` of `bascule mod
 report` sends a report (JSON on stdin) to `mod.report`. The link ends with its Claude Code process
 (its parent, or `CLAUDE_PID`); a session whose link stops polling for a minute is dropped. The
-children inherit the session's environment, so `BASCULE_STATE` reaches a test service; a service
-started with `BASCULE_STATE` writes that folder into `where.js`.
+children inherit the session's environment, where a shell can name other folders (`XDG_STATE_HOME`):
+the service writes its own state folder into `where.js`, and the mod passes it on (`BASCULE_STATE`).
 
 **What the mod reports** (`mod.report`, one JSON object with `session`, the conversation's id):
 
@@ -836,8 +838,8 @@ before; 6: no service answers. The last line of the output says why.
 ### A version on trial
 
 The installer watches for a minute; what comes later is the service's to see (`update/trial.rs`).
-Its start is counted before anything else runs, unless another service runs already: that start
-ends at once, and says nothing of the version. Two minutes later that run counts as good: after the
+Its start is counted as soon as it has the service's place, before it reads or writes anything: one
+that finds the place taken ends, and says nothing of the version. Two minutes later that run counts as good: after the
 second good run (a version can start once, then fail on what it wrote), or a week, the previous
 programs are deleted (installing that version again meanwhile keeps them). At the third start in a
 row that did not last two minutes, with no installer at work, the service journals
@@ -932,11 +934,110 @@ come back, and when), `switching` (`to`: Claude Code holds the switch up, which 
 session uses the new account from its next request: the proxy replays nothing and reads no
 credentials. A session that stopped on the limit is offered for resume as usual (the Claude Code mod).
 
+## The service: one at a time, always there
+
+Everything here depends on one process that runs day and night (`daemon::run_service`). It is
+written so that none of its own failures lasts, and that none is silent.
+
+**One at a time** (`alive::Place`). The service holds a lock on `<state>/service.lock` for the life
+of its process, however it ends. One started by hand waits up to 15 s for it (up to 90 s while the
+other one says that it is ending), then says that the service already runs and exits with code 4. The
+system's own (systemd, launchd) waits for as long as it takes: it would otherwise be started again
+every few seconds while somebody runs another one. A service from before this lock (0.18) is known by
+its endpoint, which answers. Where one has its place and nobody answers (a home two computers share,
+the service on the other one), `bascule switch` does the switch itself and says so.
+
+**Started again by the system's own way** when it ends, whatever ended it:
+
+| | What starts it, and starts it again |
+| --- | --- |
+| Linux | the systemd user unit (`Restart=always`) |
+| macOS | the LaunchAgent (`KeepAlive`) |
+| Windows | the `Run` entry starts `bascule-app --service` with the session: a small parent (`alive::keep`) that runs `bascule-app --service-run`, the service itself, and starts it again after 1, 2, 4… 60 s; no administrator right, no window |
+| Linux without a systemd session (WSL, a container) | nothing does: see below |
+
+**Started again by whoever finds it gone** (`revive.rs`). The mod's link of each session, the
+browser's host, the window and the command line start the service when nobody holds its lock and
+nobody answers for 20 s (at once for a command a person typed): through launchd, Windows' parent, or
+the command of the desktop's autostart entry the installer wrote where there is no systemd session.
+Where systemd runs and has the unit it is left to it, which starts it again for ever: one that is
+stopped was stopped by somebody. One start at a time (`revive.lock`), then not again for 1, 5, 15
+minutes, then an hour, while it does not hold (`revive.json`). Never while an update is under way:
+`update.json`, less than 10 minutes old and with no exit code yet, or the folder `update-lock` an
+installer holds. Never one the person turned off: an autostart entry with `Hidden=true`, an agent
+launchd has disabled, a program taken off Windows' startup programs. Elsewhere than under systemd a
+service ended by hand comes back as soon as something looks for it. The journal has `service.revived`
+with who did it.
+
+What they start (`platform::start_apart`) holds nothing of theirs: not their output, not their
+folder, not a session's `CLAUDE*`, `ANTHROPIC_*` and `BASCULE_*` variables. And it is nobody's child:
+when a session ends, Claude Code ends what its programs started, from parent to child. On Linux it
+is started twice over (the first child ends at once), on Windows by `bascule-app --start-service`,
+which ends as soon as it has started the parent.
+
+**Never stuck unseen.** The loop (`daemon/turns.rs`) turns once a second, in named steps, and nothing
+slow runs in it: quota reads have threads of their own (`daemon/reads.rs`; a caller that needs fresh
+numbers waits 8 s at most, and a switch waits for a token being renewed). `alive::pulse` holds the
+step the loop is at and since when: `state` gives it past five seconds (`busy_ms`, `step`), and the
+popup's state since when past a minute (`busy_since`). A watchdog thread ends the process (code 75,
+`loop.stuck` in the journal with the step) when the loop stays 3 minutes in one step, or when its
+endpoint answers nobody for as long, or another process answers there (`endpoint.lost`: the state
+folder was removed, or put back from a copy). The time a computer sleeps does not count. It waits for
+nothing that may hang with the rest: fifteen seconds for its own look at the endpoint, four for the
+journal, and a minute at most for what must not be cut (`stop::hold`: a token being renewed, a
+switch). systemd's own watchdog, fed by the loop only, covers a process that does not run at all: the
+service arms it itself (5 minutes, `WATCHDOG_USEC=` on the socket `NotifyAccess=main` gives), since a
+unit file can outlive a return to an older version that would never feed it.
+
+**A panic** in any thread is written in the journal (`service.panic`: thread, place in the code, what
+it said, long runs of letters and digits cut out), once per place every ten minutes. It frees what
+the thread held: flags are `sync::Raised` guards, locks are `sync::Mutex`, which a panic does not
+poison (use it, not `std::sync::Mutex`, for what threads share). A step of the loop that panics is
+left out for 1, 5, 15 minutes, then an hour, and the others go on; the third time in a row the user
+is told.
+
+**Asked to end** (SIGTERM, Ctrl-C; `stop.rs`), the loop is woken, starts nothing more, waits for what
+must not be cut (a minute at most: ended between Anthropic's answer and the save, an account would
+lose its sign-in), journals `daemon.stop` and ends with code 0. With nothing of the kind under way it
+ends within some tens of milliseconds: launchd refuses to load a service that has not ended. The
+installer of a version up to 0.18.1 does not wait for that at all, and without systemd the service it
+starts finds this one still there and gives up: one goes back with the latest installer
+(`CLAUDE_BASCULE_VERSION=0.18.1`), which waits.
+
+**Its files** (`kept.rs`). One that cannot be read is set aside as `<name>.bad`, said once
+(`file.unreadable`), and made again when it can be: `accounts.toml` from the vault's folders (each
+keeps its address in `.claude.json`, else the last state has it; an account removed on purpose has no
+folder), in the order last shown; `config.toml` from the last state, `snapshot.json`, when that state
+says there was a file: without one the defaults of this version count, and stay unwritten. A running
+service leaves a file that is empty alone for ten seconds, since `cat new > config.toml` empties it
+first. A `config.toml` that cannot be read changes nothing: the settings stay as they were, the
+person is told at which line it stops, and the next change made in the window writes a whole file
+again (the one before stays as `config.toml.bad`). At its start the service also takes from
+`snapshot.json` the quotas read before, and removes the temporary files a killed write left (each can
+hold a sign-in).
+
+**A clock set back** (a computer that keeps local time in its hardware clock, put right by the
+network some seconds after the start) would hold every « at least an hour since » for as long, and
+have a limit taken for one of before the last switch: the loop compares the clock with the time that
+goes by, and brings those times back by the same step (`clock.set`).
+
+**At rest** it leaves the computer alone: Claude Code's config and the account list are read when
+their file changed, `snapshot.json` is written when something changed, every 30 s at most (new
+settings at once), without a flush. `crates/bascule/tests/idle.rs` holds it to that.
+
 ## Local endpoint
 
 The service answers the app, the CLI and the Claude Code mod's `bascule mod` processes on
 `<state>/bascule.sock` (Unix) or, on Windows, on a 127.0.0.1 port written with a random key in
-`<state>/control.json`; one JSON request per line.
+`<state>/control.json`; one JSON request per line, 16 MB at most (8 MB for a browser's socket), sent
+within 30 s. At most 400 clients at once, 32 on a browser's socket: the next ones are closed at once.
+`ping` is answered without waiting for anything (`{version, pid, ending, busy_ms, step}`): only what
+answers it is a service, since a port written in `control.json` can belong to another program by the
+next start.
+
+What a person asks (a switch, a resume, a re-read, a renewal) is given up when the loop does not come
+to it within 45 s: the answer says that nothing was done, and nothing is (`request.dropped`). A limit
+or a new sign-in is taken in whoever still waits for the answer.
 
 ## Folders
 
@@ -946,4 +1047,8 @@ The service answers the app, the CLI and the Claude Code mod's `bascule mod` pro
 | Settings, accounts | `~/.config/bascule` | same as state | `%APPDATA%\ClaudeBascule` |
 | Programs | `~/.local/bin` | `~/Applications/Claude Bascule.app` | `%LOCALAPPDATA%\Programs\ClaudeBascule` |
 | The version before, while the new one is on trial | `~/.local/share/claude-bascule/previous` | `~/Applications/.claude-bascule/previous` | `previous` in the programs' folder |
-| Service | systemd user unit `claude-bascule` | LaunchAgent `io.github.moukrea.claudebascule` | `HKCU\…\Run\ClaudeBascule` |
+| Service | systemd user unit `claude-bascule` | LaunchAgent `io.github.moukrea.claudebascule` | `HKCU\…\Run\ClaudeBascule`: `bascule-app --service` |
+
+On Linux, `XDG_STATE_HOME` and `XDG_CONFIG_HOME` name the parents of these folders. A shell that sets
+them is not the environment systemd starts the service with: when only the usual folders hold an
+account list or a service, those are used.

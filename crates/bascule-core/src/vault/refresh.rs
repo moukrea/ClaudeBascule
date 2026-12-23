@@ -87,9 +87,13 @@ fn renew(
     limit: Duration,
     done: impl Fn(&Slot) -> Result<bool>,
 ) -> Result<()> {
+    if crate::stop::asked() {
+        bail!("refresh: the service is ending");
+    }
     if renewing(slot) {
         bail!("refresh: Claude Code is already renewing this token");
     }
+    let _saved = crate::stop::hold();
     slot.can_save().context("refresh: it was not asked for")?;
     let failed = || TRY_LIST.lock().unwrap_or_else(|e| e.into_inner());
     let list = !is_main && failed().remove(&slot.dir);

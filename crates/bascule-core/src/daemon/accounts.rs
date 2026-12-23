@@ -1,184 +1,24 @@
 //! The accounts: their quota reads, the choice of the next one, the switch.
 
 use super::strings::{hhmm, tr};
-use super::{Daemon, EntryState, SwitchInfo};
+use super::{Daemon, EntryState, SwitchInfo, Wanted};
 use crate::claude_locks::{Busy, Guards};
 use crate::claude_mod::Session;
 use crate::engine::{self, Candidate, Exhausted};
-use crate::observe::{now_ms, AccountView};
-use crate::usage::{self, Usage};
+use crate::observe::now_ms;
+use crate::usage::Usage;
 use crate::vault::{self, Where};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
-/// A token that ends within this is renewed before the account's quotas are read.
-const REFRESH_MARGIN_MS: i64 = 10 * 60 * 1000;
-
 impl Daemon {
     // ---- accounts -------------------------------------------------------------------------
 
-    pub(super) fn read_account(&mut self, name: &str) {
-        let states = vault::states(&self.paths, &self.list).unwrap_or_default();
-        let Some(st) = states.into_iter().find(|s| s.name == name) else {
-            return;
-        };
-        if let Some(e) = &st.error {
-            // A locked keychain, a disk error: what was known of it holds, until the next read; but
-            // nothing goes to it meanwhile.
-            self.event(
-                "error",
-                json!({"where": "states", "account": name, "error": e}),
-            );
-            if let Some(v) = self.accounts.get_mut(name) {
-                v.state.error = Some(e.clone());
-            }
-            self.read_at.insert(name.to_string(), Instant::now());
-            return;
-        }
-        let (usage, usage_error) = match st.place {
-            Where::SignedOut => (None, Some("signed out".to_string())),
-            ref place => {
-                let is_main = *place == Where::Active;
-                let slot = if is_main {
-                    self.paths.main.clone()
-                } else {
-                    self.paths.account_slot(name)
-                };
-                // A token to renew first: Claude Code sends the refresh token, which serves no more
-                // from then on. Never where the answer may not come back.
-                let token = match vault::due(&slot, REFRESH_MARGIN_MS) {
-                    Ok(true) if !crate::net::answers() => {
-                        Err(anyhow::anyhow!("network: Anthropic does not answer"))
-                    }
-                    _ => vault::fresh_access(&slot, is_main, REFRESH_MARGIN_MS),
-                };
-                match token.and_then(|tok| match tok {
-                    Some(tok) => usage::fetch(&tok, self.settings.read_resets),
-                    None => anyhow::bail!("no token"),
-                }) {
-                    Ok(u) => (Some(u), None),
-                    Err(e) => (None, Some(format!("{e:#}"))),
-                }
-            }
-        };
-        // A network failure (no connection yet, a proxy, a certificate) is retried soon, with a
-        // growing delay, rather than at the next regular read.
-        match usage_error.as_deref() {
-            // Claude Code did not refresh the token: try again at the next regular read (each try
-            // runs Claude Code), never with the expired token, which Anthropic answers with 429s.
-            Some(e) if e.starts_with("refresh:") => {
-                self.failures.remove(name);
-                self.retry_at.remove(name);
-            }
-            Some(e) if usage::retry_after(e).is_none() && e != "signed out" => {
-                let n = self.failures.entry(name.to_string()).or_insert(0);
-                *n += 1;
-                let delay = (30u64 << (*n - 1).min(4)).min(300);
-                self.retry_at.insert(
-                    name.to_string(),
-                    Instant::now() + Duration::from_secs(delay),
-                );
-            }
-            _ => {
-                self.failures.remove(name);
-                self.retry_at.remove(name);
-            }
-        }
-        if let Some(wait) = usage_error.as_deref().and_then(usage::retry_after) {
-            let wait = wait.max(self.settings.rate_limit_backoff_minutes.max(1) * 60);
-            self.backoff
-                .insert(name.to_string(), Instant::now() + Duration::from_secs(wait));
-            self.event(
-                "usage.rate_limited",
-                json!({"account": name, "retry_after_s": wait}),
-            );
-        }
-        let state = vault::states(&self.paths, &self.list)
-            .ok()
-            .and_then(|v| v.into_iter().find(|s| s.name == name))
-            .unwrap_or(st);
-        if let Some(t) = state.token.as_ref().and_then(|t| t.tier.clone()) {
-            self.tiers.insert(name.to_string(), t);
-        }
-        // Keep the last good numbers when a read fails, unless the account has no usable sign-in
-        // (none, or one that ended): nothing could switch to it and its numbers will not move.
-        let usage = match state.place {
-            Where::SignedOut => None,
-            _ => usage.or_else(|| self.accounts.get(name).and_then(|v| v.usage.clone())),
-        };
-        self.accounts.insert(
-            name.to_string(),
-            AccountView {
-                state,
-                usage,
-                usage_error,
-            },
-        );
-        self.read_at.insert(name.to_string(), Instant::now());
-    }
-
-    pub(super) fn read_due(&mut self, force_all: bool) {
-        let active = self.active();
-        let names: Vec<String> = self.list.accounts.iter().map(|a| a.name.clone()).collect();
-        // A sign-in runs in a resting account's vault entry: a read could refresh its tokens
-        // there meanwhile; it is read once the sign-in ends.
-        let signing = crate::login::busy().filter(|n| Some(n) != active.as_ref());
-        for name in names {
-            if signing.as_ref() == Some(&name) {
-                continue;
-            }
-            let period = if Some(&name) == active.as_ref() {
-                Duration::from_secs(self.settings.active_poll_seconds.max(15))
-            } else {
-                Duration::from_secs(self.settings.reread_resting_minutes.max(1) * 60)
-            };
-            let held = self
-                .backoff
-                .get(&name)
-                .map(|t| Instant::now() < *t)
-                .unwrap_or(false);
-            let retry = self
-                .retry_at
-                .get(&name)
-                .map(|t| Instant::now() >= *t)
-                .unwrap_or(false);
-            let due = !held
-                && (force_all
-                    || retry
-                    || self
-                        .read_at
-                        .get(&name)
-                        .map(|t| t.elapsed() >= period)
-                        .unwrap_or(true));
-            if due {
-                self.read_account(&name);
-                if Some(&name) == active.as_ref() {
-                    self.after_active_read(&name);
-                }
-            }
-        }
-    }
-
-    pub(super) fn candidates(&mut self, fresh_within: Duration) -> Vec<Candidate> {
+    /// The accounts the switch may take, with the numbers known.
+    fn known(&self) -> Vec<Candidate> {
         let all: Vec<String> = self.list.accounts.iter().map(|a| a.name.clone()).collect();
-        let rot = engine::rotation(&self.settings, &all);
-        for n in &rot {
-            let held = self
-                .backoff
-                .get(n)
-                .map(|t| Instant::now() < *t)
-                .unwrap_or(false);
-            if !held
-                && self
-                    .read_at
-                    .get(n)
-                    .map(|t| t.elapsed() > fresh_within)
-                    .unwrap_or(true)
-            {
-                self.read_account(n);
-            }
-        }
-        rot.iter()
+        engine::rotation(&self.settings, &all)
+            .iter()
             .map(|n| {
                 let v = self.accounts.get(n);
                 Candidate {
@@ -193,6 +33,22 @@ impl Daemon {
                 }
             })
             .collect()
+    }
+
+    /// The same, those whose numbers are older than `fresh_within` read first, all at once (a few
+    /// seconds at most: `read_now`).
+    pub(super) fn candidates(&mut self, fresh_within: Duration) -> Vec<Candidate> {
+        let known = self.known();
+        let old: Vec<String> = known
+            .iter()
+            .filter(|c| self.is_old(&c.name, fresh_within))
+            .map(|c| c.name.clone())
+            .collect();
+        if old.is_empty() {
+            return known;
+        }
+        self.read_now(&old);
+        self.known()
     }
 
     pub(super) fn mark_exhausted(&mut self, name: &str, windows: Vec<String>, until_ms: i64) {
@@ -222,12 +78,20 @@ impl Daemon {
         {
             return None;
         }
-        let projects = self.paths.main.dir.join("projects");
-        let file = std::fs::read_dir(&projects)
-            .ok()?
-            .flatten()
-            .map(|d| d.path().join(format!("{conversation}.jsonl")))
-            .find(|p| p.is_file())?;
+        let known = self.transcripts.get(conversation).filter(|p| p.is_file());
+        let file = match known {
+            Some(p) => p.clone(),
+            None => {
+                let projects = self.paths.main.dir.join("projects");
+                let p = std::fs::read_dir(&projects)
+                    .ok()?
+                    .flatten()
+                    .map(|d| d.path().join(format!("{conversation}.jsonl")))
+                    .find(|p| p.is_file())?;
+                self.transcripts.insert(conversation.to_string(), p.clone());
+                p
+            }
+        };
         let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok()?;
         if let Some((t, m)) = self.models.get(conversation) {
             if *t == mtime {
@@ -380,6 +244,10 @@ impl Daemon {
     }
 
     /// Pick an account with room on `needed` and switch to it. Returns whether it switched.
+    ///
+    /// The numbers known choose, and the one chosen is looked at first when its own are old: the
+    /// others are read after the switch. Only when nobody fits are they all asked, at once; whoever
+    /// answers later is looked at then (`wanted`).
     pub(super) fn switch_away(
         &mut self,
         active: &str,
@@ -387,9 +255,17 @@ impl Daemon {
         ceiling: &dyn Fn(&str) -> f64,
         reason: &str,
     ) -> bool {
-        let mut cands = self.candidates(Duration::from_secs(120));
-        let mut failed = false;
+        const FRESH: Duration = Duration::from_secs(120);
+        let ahead = reason.starts_with("anticipate");
+        // Those that turned out not to do now: their sign-in cannot be read, say.
+        let mut not_now: Vec<String> = vec![];
+        let (mut looked, mut all_asked, mut failed) = (0, false, false);
+        let mut cands;
         let pick = loop {
+            cands = self.known();
+            for c in cands.iter_mut().filter(|c| not_now.contains(&c.name)) {
+                c.available = false;
+            }
             let pick = engine::pick_next(
                 &self.settings,
                 &cands,
@@ -399,24 +275,40 @@ impl Daemon {
                 ceiling,
                 now_ms(),
             );
-            let Some(to) = pick else { break None };
+            let Some(to) = pick else {
+                if all_asked {
+                    break None;
+                }
+                // Before the limit nothing hurries: only those never read are asked.
+                all_asked = true;
+                self.candidates(if ahead { Duration::MAX } else { FRESH });
+                continue;
+            };
+            if looked < 3 && self.is_old(&to, FRESH) {
+                looked += 1;
+                self.read_account(&to);
+                continue;
+            }
             match self.do_switch(&to, reason, false) {
                 Ok(_) => break Some(true),
                 // It goes on by itself in a moment.
                 Err(e) if crate::claude_locks::busy(&e) => break Some(false),
                 // Nothing about that account: the approvals cannot be written.
-                Err(_) if self.moves_error.is_some() && reason.starts_with("anticipate") => {
-                    break Some(false)
-                }
-                // Not that one now (its sign-in cannot be read, say): the next best.
+                Err(_) if self.moves_error.is_some() && ahead => break Some(false),
+                // Not that one now: the next best.
                 Err(_) => {
                     failed = true;
-                    for c in cands.iter_mut().filter(|c| c.name == to) {
-                        c.available = false;
-                    }
+                    not_now.push(to);
                 }
             }
         };
+        self.wanted = pick.is_none().then(|| Wanted {
+            from: active.to_string(),
+            needed: needed.to_vec(),
+            ahead,
+            reason: reason.to_string(),
+            at: Instant::now(),
+        });
         match pick {
             Some(switched) => switched,
             // One has room, and could not be taken (`switch_error`).
@@ -477,6 +369,8 @@ impl Daemon {
         manual: bool,
     ) -> anyhow::Result<Value> {
         let from = self.active();
+        let both: Vec<&str> = from.iter().map(String::as_str).chain([to]).collect();
+        self.wait_for_renewals(&both);
         self.switch_error = None;
         // Before the sign-in changes: no session is held by "belongs to another account". Where that
         // cannot be written (a link), every open one would be: nothing is touched. At a limit, or once
@@ -501,6 +395,8 @@ impl Daemon {
         match approved.and_then(|()| vault::switch_within(&self.paths, &self.list, to, patience)) {
             Ok(report) => {
                 let now = now_ms();
+                self.switched_at = Some(Instant::now());
+                self.wanted = None;
                 if manual {
                     self.exhausted.remove(to);
                 }
@@ -584,6 +480,25 @@ impl Daemon {
                 self.switch_error = Some(why);
                 Err(e)
             }
+        }
+    }
+
+    /// Another account's numbers came after a switch found nobody: look again.
+    pub(super) fn switch_away_again(&mut self, w: Wanted) {
+        let settings = self.settings.clone();
+        let ceiling = move |k: &str| {
+            if w.ahead {
+                settings.threshold_for(engine::threshold_key(k))
+            } else {
+                100.0
+            }
+        };
+        if self.switch_away(&w.from, &w.needed, &ceiling, &w.reason) {
+            return;
+        }
+        // It does not start again for ever: what was wanted keeps its time.
+        if let Some(next) = self.wanted.as_mut() {
+            next.at = w.at;
         }
     }
 

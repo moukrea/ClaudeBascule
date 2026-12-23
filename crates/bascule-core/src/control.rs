@@ -4,24 +4,29 @@
 //! settings.set, renew.start, login.start, login.code, login.cancel, accounts.add, accounts.remove,
 //! accounts.export, accounts.import, update.check, update.install, window.used; the browser's (`BROWSER_METHODS`) and its popup's
 //! (`POPUP_METHODS`); the Claude Code mod's mod.* (its sessions' reports and polls; install,
-//! remove, status).
+//! remove, status); ping (`answers`).
 
-use crate::config::{AccountList, Settings};
-use crate::daemon::Cmd;
+use crate::alive;
+use crate::claude_mod;
+use crate::config::{editing, AccountList, Settings};
+use crate::daemon::{Cmd, Wish};
+use crate::kept;
 use crate::login::{self, Login};
 use crate::observe::log;
 use crate::observe::now_ms;
 use crate::paths::Paths;
 use crate::platform::{self, Stream};
+use crate::sync::Mutex;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub fn socket_path(paths: &Paths) -> PathBuf {
     paths.state.join("bascule.sock")
@@ -126,45 +131,179 @@ pub fn serve(
                     continue;
                 };
                 let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
-                let ctx = ctx.clone();
-                std::thread::spawn(move || {
-                    for stream in l.incoming().flatten() {
-                        let ctx = ctx.clone();
-                        std::thread::spawn(move || {
-                            let _ = client(&ctx, Stream::Unix(stream), true);
-                        });
-                    }
-                });
+                endpoint(&ctx, true, move || Ok(Stream::Unix(l.accept()?.0)))?;
             }
         }
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let ctx = ctx.clone();
-                std::thread::spawn(move || {
-                    let _ = client(&ctx, Stream::Unix(stream), false);
-                });
-            }
-        });
+        endpoint(&ctx, false, move || Ok(Stream::Unix(listener.accept()?.0)))?;
     }
     #[cfg(not(unix))]
-    {
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let ctx = ctx.clone();
-                std::thread::spawn(move || {
-                    let _ = client(&ctx, Stream::Tcp(stream), false);
-                });
-            }
-        });
-    }
+    endpoint(&ctx, false, move || Ok(Stream::Tcp(listener.accept()?.0)))?;
     Ok(())
+}
+
+/// At most this many clients at once: the user's programs (each session has one that waits; two
+/// descriptors each, of the 1024 a program usually has), and a browser's sandbox, which needs two or
+/// three.
+const CLIENTS: usize = 400;
+const BROWSER_CLIENTS: usize = 32;
+/// The longest request: an import, a browser's cookies (the native host's own limit).
+const LONGEST: usize = 16 << 20;
+const BROWSER_LONGEST: usize = 8 << 20;
+/// How long a client may take to send a request, or to read its answer.
+const SLOWEST: Duration = Duration::from_secs(30);
+
+fn endpoint(
+    ctx: &Arc<Ctx>,
+    browser: bool,
+    accept: impl FnMut() -> std::io::Result<Stream> + Send + 'static,
+) -> Result<()> {
+    let paths = ctx.paths.clone();
+    let ctx = ctx.clone();
+    let most = if browser { BROWSER_CLIENTS } else { CLIENTS };
+    listen(
+        if browser {
+            "browser endpoint"
+        } else {
+            "endpoint"
+        },
+        most,
+        accept,
+        move |stream| {
+            let _ = client(&ctx, stream, browser);
+        },
+        move |e| {
+            log(
+                &paths,
+                "endpoint.trouble",
+                json!({"error": e, "browser": browser}),
+            )
+        },
+    )
+    .context("start the endpoint's thread")
+}
+
+/// One of the clients there now.
+struct Seat(Arc<AtomicUsize>);
+
+impl Seat {
+    fn take(there: &Arc<AtomicUsize>, most: usize) -> Option<Seat> {
+        let seat = Seat(there.clone());
+        (there.fetch_add(1, Ordering::SeqCst) < most).then_some(seat)
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Take connections for as long as the process runs, each on a thread of its own, `most` at once.
+/// What the system refuses for a moment (a descriptor, a thread) costs that connection only: the
+/// next one is taken a moment later, and `trouble` is told once a minute.
+pub(crate) fn listen(
+    name: &str,
+    most: usize,
+    mut accept: impl FnMut() -> std::io::Result<Stream> + Send + 'static,
+    serve: impl Fn(Stream) + Send + Sync + 'static,
+    trouble: impl Fn(&str) + Send + 'static,
+) -> std::io::Result<()> {
+    let serve = Arc::new(serve);
+    let there = Arc::new(AtomicUsize::new(0));
+    alive::spawn(name, move || {
+        let mut said: Option<Instant> = None;
+        loop {
+            let failed = match accept() {
+                Ok(stream) => {
+                    let Some(seat) = Seat::take(&there, most) else {
+                        // Closed at once: a client that is served leaves its seat soon.
+                        continue;
+                    };
+                    let serve = serve.clone();
+                    let served = alive::spawn("client", move || {
+                        let _seat = seat;
+                        serve(stream);
+                    });
+                    served.err()
+                }
+                Err(e) => Some(e),
+            };
+            if let Some(e) = failed {
+                if said.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                    said = Some(Instant::now());
+                    trouble(&e.to_string());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    })
+}
+
+/// The next line of a client, None once it left. An error past `most` bytes, or when it does not
+/// come whole within `wait`: a client that says nothing, or never ends, holds nothing for long.
+pub(crate) fn read_line(
+    r: &mut BufReader<Stream>,
+    most: usize,
+    wait: Duration,
+) -> std::io::Result<Option<String>> {
+    use std::io::{Error, ErrorKind};
+    let until = Instant::now() + wait;
+    let mut line: Vec<u8> = vec![];
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        r.get_ref().set_read_timeout(Some(left))?;
+        let (n, end) = match r.fill_buf() {
+            Ok([]) if line.is_empty() => return Ok(None),
+            Ok([]) => (0, true),
+            Ok(buf) => match buf.iter().position(|b| *b == b'\n') {
+                Some(i) => {
+                    line.extend_from_slice(&buf[..i]);
+                    (i + 1, true)
+                }
+                None => {
+                    line.extend_from_slice(buf);
+                    (buf.len(), false)
+                }
+            },
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        r.consume(n);
+        if line.len() > most {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "the request is too long",
+            ));
+        }
+        if end {
+            let text = String::from_utf8(line)
+                .map_err(|e| Error::new(ErrorKind::InvalidData, format!("not UTF-8 text: {e}")))?;
+            return Ok(Some(text));
+        }
+    }
 }
 
 /// One connection; a browser's (`browser`) may call `browser_may` methods only.
 fn client(ctx: &Arc<Ctx>, stream: Stream, browser: bool) -> Result<()> {
     let mut w = stream.try_clone()?;
-    for line in BufReader::new(stream).lines() {
-        let line = line?;
+    w.set_write_timeout(Some(SLOWEST))?;
+    let mut r = BufReader::new(stream);
+    let longest = if browser { BROWSER_LONGEST } else { LONGEST };
+    loop {
+        let line = match read_line(&mut r, longest, SLOWEST) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    let error = json!({"id": null, "ok": false, "error": e.to_string()});
+                    writeln!(w, "{error}")?;
+                }
+                break;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -205,22 +344,80 @@ fn client(ctx: &Arc<Ctx>, stream: Stream, browser: bool) -> Result<()> {
     Ok(())
 }
 
+/// Have the service's loop do something, and wait for its answer. Carried out whatever happens, even
+/// when it comes too late for who asked: for what is so whether or not somebody waits (a limit, a
+/// new sign-in).
 fn ask(
     ctx: &Ctx,
     make: impl FnOnce(Sender<Result<Value, String>>) -> Cmd,
     timeout: Duration,
 ) -> Result<Value> {
     let (tx, rx) = channel();
-    ctx.tx
-        .lock()
-        .unwrap()
-        .send(make(tx))
-        .map_err(|_| anyhow::anyhow!("daemon stopped"))?;
+    send(ctx, make(tx))?;
     match rx.recv_timeout(timeout) {
-        Ok(Ok(v)) => Ok(v),
-        Ok(Err(e)) => bail!(e),
-        Err(_) => bail!("the daemon did not answer in {}s", timeout.as_secs()),
+        Ok(r) => r.map_err(|e| anyhow::anyhow!(e)),
+        Err(RecvTimeoutError::Timeout) => {
+            bail!("the daemon did not answer in {}s", timeout.as_secs())
+        }
+        Err(RecvTimeoutError::Disconnected) => bail!(FAILED),
     }
+}
+
+const FAILED: &str = "the service failed on this request (its journal says where)";
+
+fn send(ctx: &Ctx, cmd: Cmd) -> Result<()> {
+    let sent = ctx.tx.lock().unwrap().send(cmd);
+    sent.map_err(|_| anyhow::anyhow!("daemon stopped"))
+}
+
+/// How long the loop is given to come to what a person asks, then to do it.
+const COME: Duration = Duration::from_secs(45);
+const DO: Duration = Duration::from_secs(90);
+
+/// `ask`, for what a person asks (a switch, a message to send): when the loop does not come to it
+/// within `come`, it is given up and never carried out, and the answer says so. Once the loop began
+/// it, its end is waited for.
+fn request(
+    ctx: &Ctx,
+    make: impl FnOnce(Sender<Result<Value, String>>) -> Cmd,
+    come: Duration,
+) -> Result<Value> {
+    let (tx, rx) = channel();
+    let wish = Arc::new(Wish::default());
+    send(ctx, Cmd::Asked(Box::new(make(tx)), wish.clone()))?;
+    let answer = match rx.recv_timeout(come) {
+        Err(RecvTimeoutError::Timeout) => {
+            if wish.give_up() {
+                let step = alive::pulse().silence().1;
+                bail!("the service is busy ({step}): nothing was done, try again in a moment");
+            }
+            rx.recv_timeout(DO)
+        }
+        r => r,
+    };
+    match answer {
+        Ok(r) => r.map_err(|e| anyhow::anyhow!(e)),
+        Err(RecvTimeoutError::Timeout) => {
+            bail!("the service is still at it: look again in a moment")
+        }
+        Err(RecvTimeoutError::Disconnected) => bail!(FAILED),
+    }
+}
+
+/// The settings of this moment: the file's, and for what cannot be read in it those the service goes on
+/// with. A change then writes a whole file again.
+fn settings(ctx: &Ctx) -> kept::Found<Settings> {
+    let known = ctx.shared.lock().unwrap()["settings"].clone();
+    let known: Option<Settings> = serde_json::from_value(known).ok();
+    kept::settings(&ctx.paths, known.as_ref())
+}
+
+/// While an update is installed, nothing starts that its restart would cut.
+fn not_updating(ctx: &Ctx) -> Result<()> {
+    if ctx.updates.lock().unwrap().installing.is_some() {
+        bail!("an update is being installed: try again in a minute");
+    }
+    Ok(())
 }
 
 fn strings(v: &Value, key: &str) -> Vec<String> {
@@ -239,7 +436,22 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
         "state" => {
             let mut v = ctx.shared.lock().unwrap().clone();
             v["login"] = serde_json::to_value(&*ctx.login.lock().unwrap())?;
+            // How long the loop has been in the step it is at, once that is long: what is shown is
+            // of before. (Given each time, a window of 0.18 would repaint at each poll.)
+            let (busy, step) = alive::pulse().silence();
+            if busy >= Duration::from_secs(5) {
+                v["busy_ms"] = json!(busy.as_millis() as u64);
+                v["step"] = json!(step);
+            }
             Ok(v)
+        }
+        // Who is there (`answers`), without waiting for the loop or for a lock.
+        "ping" => {
+            let (busy, step) = alive::pulse().silence();
+            Ok(
+                json!({"version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
+                "ending": crate::stop::asked(), "busy_ms": busy.as_millis() as u64, "step": step}),
+            )
         }
         "switch" => {
             let to = p
@@ -254,9 +466,9 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 (None, None) => None,
                 (w, c) => Some((w.unwrap_or(false), c.unwrap_or(false))),
             };
-            ask(ctx, |reply| Cmd::Switch { to, follow, reply }, long)
+            request(ctx, |reply| Cmd::Switch { to, follow, reply }, COME)
         }
-        "reread" => ask(ctx, |reply| Cmd::Reread { reply }, long),
+        "reread" => request(ctx, |reply| Cmd::Reread { reply }, COME),
         "limit.report" => {
             let source = p
                 .get("source")
@@ -291,30 +503,30 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                         .collect()
                 })
                 .unwrap_or_default();
-            ask(
+            request(
                 ctx,
                 |reply| Cmd::Send {
                     sessions,
                     texts,
                     reply,
                 },
-                long,
+                COME,
             )
         }
         "resume.add" => {
             let sessions = strings(p, "sessions");
-            ask(ctx, |reply| Cmd::Add { sessions, reply }, long)
+            request(ctx, |reply| Cmd::Add { sessions, reply }, COME)
         }
         "resume.dismiss" => {
             let sessions = strings(p, "sessions");
-            ask(ctx, |reply| Cmd::Dismiss { sessions, reply }, long)
+            request(ctx, |reply| Cmd::Dismiss { sessions, reply }, COME)
         }
-        "settings.get" => Ok(serde_json::to_value(Settings::load(
-            &ctx.paths.settings_file(),
-        )?)?),
+        "settings.get" => Ok(serde_json::to_value(settings(ctx).value)?),
         "settings.set" => {
             // Merge the given keys into the current settings, check them, write the TOML file.
-            let mut cur = serde_json::to_value(Settings::load(&ctx.paths.settings_file())?)?;
+            let _one = editing();
+            let now = settings(ctx);
+            let mut cur = serde_json::to_value(now.value)?;
             if let (Some(c), Some(n)) = (
                 cur.as_object_mut(),
                 p.get("settings").and_then(Value::as_object),
@@ -327,16 +539,12 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             if !(1.0..=100.0).contains(&s.threshold_percent) {
                 bail!("threshold_percent must be between 1 and 100");
             }
-            crate::store::private_dir(&ctx.paths.config_dir)?;
-            let text = toml::to_string_pretty(&s)?;
-            let tmp = ctx.paths.settings_file().with_extension("toml.tmp");
-            std::fs::write(&tmp, text)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+            let file = ctx.paths.settings_file();
+            // What somebody wrote there by hand, with a mistake in it, is not lost.
+            if let Some(why) = now.wrong.filter(|w| w != kept::LOST) {
+                kept::set_aside(&ctx.paths, &file, &why);
             }
-            std::fs::rename(&tmp, ctx.paths.settings_file())?;
+            s.save(&file)?;
             log(&ctx.paths, "settings.set", serde_json::to_value(&s)?);
             Ok(serde_json::to_value(s)?)
         }
@@ -348,11 +556,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 .and_then(Value::as_str)
                 .context("renew.start needs 'account'")?
                 .to_string();
-            ask(
-                ctx,
-                |reply| Cmd::Renew { account, reply },
-                Duration::from_secs(10),
-            )
+            request(ctx, |reply| Cmd::Renew { account, reply }, COME)
         }
         "login.start" => login_start(
             ctx,
@@ -365,6 +569,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 .get("email")
                 .and_then(Value::as_str)
                 .context("accounts.add needs 'email'")?;
+            let _one = editing();
             let mut list = AccountList::load(&ctx.paths.accounts_file())?;
             let name = list.add(email)?;
             list.save(&ctx.paths.accounts_file())?;
@@ -413,7 +618,11 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 .get("data")
                 .and_then(Value::as_str)
                 .context("accounts.import needs 'data'")?;
-            let report = crate::backup::import(&ctx.paths, &crate::backup::parse(text)?)?;
+            let backup = crate::backup::parse(text)?;
+            let report = {
+                let _one = editing();
+                crate::backup::import(&ctx.paths, &backup)?
+            };
             log(
                 &ctx.paths,
                 "accounts.import",
@@ -427,6 +636,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 .get("name")
                 .and_then(Value::as_str)
                 .context("accounts.remove needs 'name'")?;
+            let _one = editing();
             let mut list = AccountList::load(&ctx.paths.accounts_file())?;
             list.by_name(name).context("unknown account")?;
             // By its tokens: `.claude.json` may name another one.
@@ -509,20 +719,20 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             if method == "mod.status" && p.get("refresh").and_then(Value::as_bool) != Some(true) {
                 return Ok(json!(ctx.mods.lock().unwrap().status));
             }
-            {
-                let mut hub = ctx.mods.lock().unwrap();
-                if hub.working {
-                    bail!("busy");
-                }
-                hub.working = true;
+            if method == "mod.install" {
+                not_updating(ctx)?;
             }
-            let r = match method {
-                "mod.install" => crate::claude_mod::install(&ctx.paths),
-                "mod.remove" => crate::claude_mod::remove(&ctx.paths),
-                _ => Ok(crate::claude_mod::status(&ctx.paths)),
+            // The look the service takes at its start is waited for.
+            let Some(working) = claude_mod::working(&ctx.mods, Duration::from_secs(30)) else {
+                bail!("busy");
             };
+            let r = match method {
+                "mod.install" => claude_mod::install(&ctx.paths),
+                "mod.remove" => claude_mod::remove(&ctx.paths),
+                _ => Ok(claude_mod::status(&ctx.paths)),
+            };
+            drop(working);
             let mut hub = ctx.mods.lock().unwrap();
-            hub.working = false;
             if method != "mod.status" {
                 log(
                     &ctx.paths,
@@ -679,12 +889,12 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
         "web.result" => {
             let ok = p.get("ok").and_then(Value::as_bool).unwrap_or(false);
             let mut hub = ctx.web.lock().unwrap();
-            hub.last_error = if ok {
-                None
-            } else {
-                p.get("error").and_then(Value::as_str).map(str::to_string)
+            let short = |k: &str| {
+                let text = p.get(k).and_then(Value::as_str)?;
+                Some(text.chars().take(300).collect::<String>())
             };
-            let note = json!({"account": p.get("to"), "error": hub.last_error});
+            hub.last_error = if ok { None } else { short("error") };
+            let note = json!({"account": short("to"), "error": hub.last_error});
             let kind = if ok {
                 "web.switched"
             } else {
@@ -764,9 +974,9 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
         // Connect to Chrome's DevTools now (Chrome asks to allow it), so later moves need nothing.
         "cdp.connect" => {
             let web = ctx.web.clone();
-            std::thread::spawn(move || {
+            alive::spawn("devtools", move || {
                 let _ = crate::web::cdp_connect(&web);
-            });
+            })?;
             Ok(json!({"ok": true}))
         }
         "web.cic_done" => {
@@ -823,11 +1033,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
         // The « Update » button: the service installs that version as it installs its own updates.
         "update.install" => {
             let version = p.get("version").and_then(Value::as_str).map(str::to_string);
-            ask(
-                ctx,
-                |reply| Cmd::Update { version, reply },
-                Duration::from_secs(60),
-            )
+            request(ctx, |reply| Cmd::Update { version, reply }, COME)
         }
         // Someone uses the window (said every half minute at most): an automatic update, which
         // closes it, waits for a pause.
@@ -858,7 +1064,23 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
     }
 }
 
+/// A sign-in's thread: however it ends, no sign-in is left « running » (nothing else would ever
+/// start another one).
+struct SignIn(Arc<Ctx>);
+
+impl Drop for SignIn {
+    fn drop(&mut self) {
+        *self.0.child.lock().unwrap() = None;
+        let mut s = self.0.login.lock().unwrap();
+        if s.status == "running" {
+            s.status = "error".into();
+            s.message = Some(FAILED.into());
+        }
+    }
+}
+
 fn login_start(ctx: &Arc<Ctx>, name: &str) -> Result<Value> {
+    not_updating(ctx)?;
     if ctx.child.lock().unwrap().is_some() {
         bail!("a sign-in is already running");
     }
@@ -876,7 +1098,9 @@ fn login_start(ctx: &Arc<Ctx>, name: &str) -> Result<Value> {
     };
     *ctx.child.lock().unwrap() = Some(l);
     let ctx2 = ctx.clone();
-    std::thread::spawn(move || {
+    let ends = SignIn(ctx.clone());
+    alive::spawn("sign-in", move || {
+        let _ends = ends;
         let finished = loop {
             std::thread::sleep(Duration::from_millis(200));
             let mut g = ctx2.child.lock().unwrap();
@@ -930,62 +1154,117 @@ fn login_start(ctx: &Arc<Ctx>, name: &str) -> Result<Value> {
                 s.message = Some(format!("{e:#}"));
             }
         }
-    });
+    })?;
     Ok(json!({"ok": true}))
+}
+
+/// Nobody answers on the local endpoint: the service does not run (or not yet).
+#[derive(Clone, Copy, Debug)]
+pub struct NotThere;
+
+impl std::fmt::Display for NotThere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the Claude Bascule service is not running")
+    }
+}
+
+impl std::error::Error for NotThere {}
+
+/// One request on a connection, and its answer.
+fn exchange(s: Stream, request: Value) -> Result<Value> {
+    let mut w = s.try_clone()?;
+    writeln!(w, "{request}")?;
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line)?;
+    if line.is_empty() {
+        bail!("the service ended before it answered");
+    }
+    let v: Value = serde_json::from_str(&line)?;
+    if v.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(v.get("result").cloned().unwrap_or(Value::Null))
+    } else {
+        bail!(
+            "{}",
+            v.get("error").and_then(Value::as_str).unwrap_or("refused")
+        )
+    }
 }
 
 /// A one-shot client, for the CLI and the mini-app.
 pub fn call(paths: &Paths, method: &str, params: Value) -> Result<Value> {
     let ep = platform::connect(&socket_path(paths), &json_path(paths))
-        .context("the Claude Bascule service is not running")?;
-    let mut s = ep.stream;
-    s.set_read_timeout(Some(Duration::from_secs(150)))?;
-    writeln!(
-        s,
-        "{}",
-        platform::keyed(
-            json!({"id": 1, "method": method, "params": params}),
-            &ep.key
-        )
-    )?;
-    let mut line = String::new();
-    BufReader::new(s).read_line(&mut line)?;
-    let v: Value = serde_json::from_str(&line)?;
-    if v.get("ok").and_then(Value::as_bool) == Some(true) {
-        Ok(v.get("result").cloned().unwrap_or(Value::Null))
-    } else {
-        bail!(
-            "{}",
-            v.get("error").and_then(Value::as_str).unwrap_or("refused")
-        )
-    }
+        .map_err(|e| e.context(NotThere))?;
+    ep.stream.set_read_timeout(Some(Duration::from_secs(150)))?;
+    let request = json!({"id": 1, "method": method, "params": params});
+    exchange(ep.stream, platform::keyed(request, &ep.key))
 }
 
 /// A one-shot request on a given Unix socket (a Flatpak browser's).
 #[cfg(unix)]
 pub fn call_socket(path: &std::path::Path, method: &str, params: Value) -> Result<Value> {
-    let mut s = std::os::unix::net::UnixStream::connect(path)
-        .context("the Claude Bascule service is not running")?;
+    let s = std::os::unix::net::UnixStream::connect(path).context(NotThere)?;
     s.set_read_timeout(Some(Duration::from_secs(150)))?;
-    writeln!(
-        s,
-        "{}",
-        json!({"id": 1, "method": method, "params": params})
-    )?;
-    let mut line = String::new();
-    BufReader::new(s).read_line(&mut line)?;
-    let v: Value = serde_json::from_str(&line)?;
-    if v.get("ok").and_then(Value::as_bool) == Some(true) {
-        Ok(v.get("result").cloned().unwrap_or(Value::Null))
-    } else {
-        bail!(
-            "{}",
-            v.get("error").and_then(Value::as_str).unwrap_or("refused")
-        )
+    exchange(
+        Stream::Unix(s),
+        json!({"id": 1, "method": method, "params": params}),
+    )
+}
+
+/// What the service says of itself, within `wait`: `{version, pid, ending, busy_ms, step}`. An
+/// older one answers that it does not know the question: it is there too (`{}`). Another program that
+/// took the port of a service that is gone (Windows) is not.
+pub fn ping(paths: &Paths, wait: Duration) -> Option<Value> {
+    let ep = platform::connect(&socket_path(paths), &json_path(paths)).ok()?;
+    let _ = ep.stream.set_write_timeout(Some(wait));
+    let mut w = ep.stream.try_clone().ok()?;
+    let request = platform::keyed(json!({"id": 1, "method": "ping"}), &ep.key);
+    writeln!(w, "{request}").ok()?;
+    let line = read_line(&mut BufReader::new(ep.stream), 1 << 16, wait).ok()??;
+    let v: Value = serde_json::from_str(&line).ok()?;
+    if v["ok"] == true {
+        return Some(v["result"].clone());
     }
+    let older = v["error"]
+        .as_str()
+        .is_some_and(|e| e.starts_with("unknown method"));
+    older.then(|| json!({}))
 }
 
 /// Whether the service answers on its local endpoint.
-pub fn is_running(paths: &Paths) -> bool {
-    platform::connect(&socket_path(paths), &json_path(paths)).is_ok()
+pub fn answers(paths: &Paths) -> bool {
+    ping(paths, Duration::from_secs(5)).is_some()
 }
+
+/// Whether this process's own endpoint still takes connections, seen from outside. One closed at
+/// once is taken too: every seat is held at that moment. Not when another process answers there: the
+/// state folder was removed, or put back from a copy, and a second service has its place in it.
+pub fn is_open(paths: &Paths) -> bool {
+    let Ok(ep) = platform::connect(&socket_path(paths), &json_path(paths)) else {
+        return false;
+    };
+    let wait = Duration::from_secs(10);
+    let _ = ep.stream.set_write_timeout(Some(wait));
+    let Ok(mut w) = ep.stream.try_clone() else {
+        return false;
+    };
+    let request = platform::keyed(json!({"id": 1, "method": "ping"}), &ep.key);
+    let _ = writeln!(w, "{request}");
+    match read_line(&mut BufReader::new(ep.stream), 1 << 16, wait) {
+        Ok(Some(line)) => {
+            let v: Value = serde_json::from_str(&line).unwrap_or_default();
+            let pid = v["result"]["pid"].as_u64();
+            pid.is_none_or(|p| p == u64::from(std::process::id()))
+        }
+        Ok(None) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+    }
+}
+
+/// Whether the service is there: it has its place, or answers on its local endpoint.
+pub fn is_running(paths: &Paths) -> bool {
+    alive::is_there(paths)
+}
+
+#[cfg(test)]
+#[path = "control_tests.rs"]
+mod endpoint_tests;

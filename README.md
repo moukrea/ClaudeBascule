@@ -54,11 +54,13 @@ curl -fsSL https://github.com/moukrea/ClaudeBascule/releases/latest/download/ins
 irm https://github.com/moukrea/ClaudeBascule/releases/latest/download/install.ps1 | iex
 ```
 
-The same command updates Claude Bascule. It installs for your user only (no administrator rights)
-and starts with your session.
+The same command updates Claude Bascule. It installs for your user only (no administrator rights),
+starts with your session, and starts again by itself if it ever stops.
 
 > Linux: x86_64 with glibc 2.34 or later (Debian 12, Ubuntu 22.04, Fedora 35, RHEL 9 and newer; not
 > Alpine), and WebKitGTK 4.1 for the window (present on most desktops; the installer tells you if it is missing).
+> WSL: run the Linux command inside the distribution, where Claude Code runs. Without systemd there, your
+> first Claude Code session starts Claude Bascule, once its mod is installed.
 > macOS: the app is not notarised by Apple; installing with the command above avoids the warning.
 
 ## First steps
@@ -171,15 +173,21 @@ keeps it and the other has to sign in again. From a terminal: `bascule export` a
 
 ## Uninstall
 
-- **Linux**: `systemctl --user disable --now claude-bascule; rm -rf ~/.local/bin/bascule ~/.local/bin/bascule-app ~/.local/share/claude-bascule ~/.config/systemd/user/claude-bascule.service ~/.local/share/applications/claude-bascule.desktop`
+- **Linux**: `systemctl --user disable --now claude-bascule; rm -rf ~/.local/bin/bascule ~/.local/bin/bascule-app ~/.local/share/claude-bascule ~/.config/systemd/user/claude-bascule.service ~/.config/autostart/claude-bascule-service.desktop ~/.local/share/applications/claude-bascule.desktop`
 - **macOS**: `launchctl bootout gui/$(id -u)/io.github.moukrea.claudebascule; rm -rf ~/Applications/Claude\ Bascule.app ~/Applications/.claude-bascule ~/Library/LaunchAgents/io.github.moukrea.claudebascule.plist ~/.local/bin/bascule`
-- **Windows**: close the app, then in PowerShell `Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run ClaudeBascule; Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\ClaudeBascule", "$([Environment]::GetFolderPath('Programs'))\Claude Bascule.lnk"`
+- **Windows**: in PowerShell `Get-Process bascule-app, bascule -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run ClaudeBascule; Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\ClaudeBascule", "$([Environment]::GetFolderPath('Programs'))\Claude Bascule.lnk"`
 
 Your settings and the saved accounts stay in a private folder ([docs/internals.md](docs/internals.md#folders))
 until you delete it.
 
 ## Questions
 
+- **How do I stop it?** To pause the automatic switch, use the switch at the top of the window. To stop
+  the service itself on Linux: `systemctl --user stop claude-bascule` until your next session, or
+  `systemctl --user disable --now claude-bascule` for good. On macOS:
+  `launchctl disable gui/$(id -u)/io.github.moukrea.claudebascule`, then the same with `bootout`. On
+  Windows: turn it off in Settings > Apps > Startup, then end it in the Task Manager. On macOS and
+  Windows a service that is only ended is started again.
 - **Is it allowed?** Claude Bascule switches between accounts that are yours; check that your use
   of several accounts follows [Anthropic's terms](https://www.anthropic.com/legal).
 - **Can another program trigger a switch?** A proxy in front of Claude Code can report a refused

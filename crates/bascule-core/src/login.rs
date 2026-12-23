@@ -17,7 +17,7 @@ use std::sync::mpsc::{channel, Receiver};
 pub const URL_TO: &str = "BASCULE_LOGIN_URL_TO";
 
 /// The account a sign-in runs for, in this process (one at a time: a sign-in by hand or a renewal).
-static BUSY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static BUSY: crate::sync::Mutex<Option<String>> = crate::sync::Mutex::new(None);
 
 /// The account whose sign-in is running, if any.
 pub fn busy() -> Option<String> {
@@ -113,7 +113,7 @@ impl Login {
             .oauth()?
             .map(|o| TokenInfo::of(&o).refresh)
             .unwrap_or_else(|| "-".into());
-        let mut cmd = crate::platform::claude();
+        let mut cmd = crate::platform::claude_that_opens();
         cmd.args(["auth", "login", "--email", &account.email])
             .env("CLAUDE_CONFIG_DIR", &slot.dir)
             .env("DISABLE_AUTOUPDATER", "1")
@@ -121,6 +121,8 @@ impl Login {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Without a display it opens no page, and asks for a code to paste.
+        crate::platform::with_desktop(&mut cmd);
         if let Some(h) = handover {
             let _ = std::fs::remove_file(&h.file);
             cmd.env("BROWSER", &h.program).env(URL_TO, &h.file);

@@ -12,3 +12,9 @@ chrono.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+
+# The whole service, as a process: its own main (the stand-ins for the programs it runs are this
+# same program).
+[[test]]
+name = "service"
+harness = false

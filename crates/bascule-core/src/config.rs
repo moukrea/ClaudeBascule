@@ -1,9 +1,18 @@
 //! Settings (`~/.config/bascule/config.toml`) and the account list (`accounts.toml`).
 //! Every value has a default; a missing file or key means the default.
 
+use crate::sync::Mutex;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+/// Held from the reading of the settings or of the account list to their writing: two changes made
+/// at the same moment (the window, the popup, an import) are both kept.
+static EDITING: Mutex<()> = Mutex::new(());
+
+pub fn editing() -> std::sync::MutexGuard<'static, ()> {
+    EDITING.lock().unwrap()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -132,6 +141,15 @@ impl Default for Settings {
     }
 }
 
+/// Write one of these two files: atomically, on the disk for good, private (0600 on Unix). They hold no
+/// token: where somebody put a link (their dotfiles), the file takes its place, as it always did.
+fn write(path: &Path, text: &str) -> Result<()> {
+    if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        std::fs::remove_file(path)?;
+    }
+    crate::store::atomic_write_text(path, text, 0o600)
+}
+
 impl Settings {
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
@@ -141,20 +159,11 @@ impl Settings {
         }
     }
 
-    /// Write the settings file atomically, private (0600 on Unix).
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(dir) = path.parent() {
             crate::store::private_dir(dir)?;
         }
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, toml::to_string_pretty(self)?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        write(path, &toml::to_string_pretty(self)?)
     }
 
     pub fn threshold_for(&self, window: &str) -> f64 {
@@ -275,10 +284,7 @@ impl AccountList {
             "# Claude Bascule accounts on this machine (local only).\n\n{}",
             toml::to_string_pretty(self)?
         );
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        write(path, &text)
     }
 
     /// Add an account by email; its id comes from the email (`some.one@example.com` → `some-one`, then
