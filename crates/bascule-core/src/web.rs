@@ -695,11 +695,11 @@ impl WebHub {
             End::Waits(w) => {
                 let mut p = owed(self);
                 p.waits(w, now);
-                self.cic_pending = Some(p);
-                if self.cic_hold != Some(w) {
+                if p.says(w) {
                     let e = json!({"account": flow.to, "hold": w});
                     self.notes.push_back(("cic.hold".into(), e));
                 }
+                self.cic_pending = Some(p);
                 self.cic_hold = Some(w);
                 if w == crate::cic::Wait::NotInstalled {
                     self.cic_here = Some(false);

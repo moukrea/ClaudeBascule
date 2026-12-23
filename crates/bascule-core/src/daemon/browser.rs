@@ -244,15 +244,18 @@ impl Daemon {
             let owed = hub.web_pending.take().filter(|p| p.to == to);
             hub.web_pending = Some(owed.unwrap_or_else(|| Pending::new(&to, now)));
         }
-        let new = hold != hub.web_hold;
-        hub.web_hold = hold;
+        let says = |w: &Wait| hub.web_pending.as_mut().is_some_and(|p| p.says(*w));
+        let new = hold.filter(says);
+        // What it waited for shows until the new try says better.
+        if decision != Move::Go {
+            hub.web_hold = hold;
+        }
         drop(hub);
-        if let Some(w) = hold.filter(|_| new) {
+        if let Some(w) = new {
             self.event("web.hold", json!({"account": to, "hold": w}));
-            if w == Wait::SignIn {
-                self.event("web.no_session", json!({"account": to}));
-                self.ask_web_sign_in(&to);
-            }
+        }
+        if hold == Some(Wait::SignIn) {
+            self.ask_web_sign_in(&to);
         }
         if decision == Move::Go {
             let calm = self.calm(by_user, now);
@@ -323,11 +326,15 @@ impl Daemon {
             Decision::Hold(w) => Some(*w),
             Decision::Start(_) => None,
         };
-        let new = hold != hub.cic_hold;
-        hub.cic_hold = hold;
+        let says = |w: &Wait| hub.cic_pending.as_mut().is_some_and(|p| p.says(*w));
+        let new = hold.filter(says);
+        // What it waited for shows until the new try begins, or says better.
+        if !matches!(decision, Decision::Start(_)) {
+            hub.cic_hold = hold;
+        }
         let owed_ms = hub.cic_pending.as_ref().map_or(now, |p| p.since_ms);
         drop(hub);
-        if let Some(w) = hold.filter(|_| new) {
+        if let Some(w) = new {
             self.event("cic.hold", json!({"account": to, "hold": w}));
         }
         match decision {

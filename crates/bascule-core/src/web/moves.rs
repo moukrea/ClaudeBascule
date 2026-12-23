@@ -324,7 +324,11 @@ impl Job {
         })?;
         for mut o in all {
             self.still()?;
-            self.web.lock().unwrap().untouched = false;
+            {
+                // It begins: it waits for nothing any more.
+                let mut hub = self.web.lock().unwrap();
+                (hub.untouched, hub.cic_hold) = (false, None);
+            }
             o.ask()?;
             // The page of another profile is not touched.
             if connector

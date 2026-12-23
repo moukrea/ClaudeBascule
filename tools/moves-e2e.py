@@ -179,8 +179,12 @@ def journal(l):
 def scenario_move(l):
     """Claude Code switches: Claude in Chrome follows, and everything else is as it was."""
     l.computer("a", "b", on="a", cic={})
+    # As version 0.18.1 left it.
+    l.write(l.dir + "/state/claude-in-chrome.json", '{"account": "a"}')
     l.idle(30)
     l.go()
+    time.sleep(8)
+    check(not l.events("cic.hold", "cic.switched", "cic.failed") and l.pages() == PAGES, "nothing opens to know what is known")
     t0 = time.time()
     l.switch("b")
     l.cic_on("b")

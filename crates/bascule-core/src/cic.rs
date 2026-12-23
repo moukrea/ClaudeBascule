@@ -232,6 +232,9 @@ pub struct Pending {
     /// When to try again (ms since the epoch); None: when what it waits for happens (the user
     /// signed in to claude.ai, the permission granted).
     pub next_ms: Option<i64>,
+    /// What the journal has already said it waits for.
+    #[serde(skip)]
+    said: Vec<Wait>,
 }
 
 impl Pending {
@@ -255,6 +258,15 @@ impl Pending {
         } else {
             Some(now_ms + retry_in(self.failures))
         };
+    }
+
+    /// Whether the journal still has to say that it waits for this: once each, however often it is tried.
+    pub fn says(&mut self, wait: Wait) -> bool {
+        let new = !self.said.contains(&wait);
+        if new {
+            self.said.push(wait);
+        }
+        new
     }
 
     /// Nothing was done: what it needs is not there.

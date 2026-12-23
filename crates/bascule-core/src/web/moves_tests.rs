@@ -224,8 +224,12 @@ impl Test {
 
     /// Run a move to its end.
     fn moves(&self, plan: Plan) {
-        self.web.lock().unwrap().cic_pending =
-            Some(crate::cic::Pending::new(&plan.to.name, now_ms()));
+        {
+            let mut hub = self.web.lock().unwrap();
+            let owed = hub.cic_pending.take().filter(|p| p.to == plan.to.name);
+            let new = || crate::cic::Pending::new(&plan.to.name, now_ms());
+            hub.cic_pending = Some(owed.unwrap_or_else(new));
+        }
         start(&self.web, &self.paths, plan, now_ms()).unwrap();
         for _ in 0..1000 {
             std::thread::sleep(Duration::from_millis(10));
@@ -318,8 +322,10 @@ fn what_is_missing_is_seen_before_anything_is_touched() {
         t.untouched();
         let p = t.owes();
         assert_eq!((p.wait, p.failures), (Some(why), 0), "{tag}");
-        // Nothing went wrong: nothing is said.
-        assert!(t.noted().iter().all(|k| k == "cic.hold"));
+        // Nothing went wrong: the journal says what it waits for, once however often it is tried.
+        assert_eq!(t.noted(), ["cic.hold"]);
+        t.moves(t.plan("b"));
+        assert_eq!(t.noted(), ["cic.hold"]);
         assert!(t.web.lock().unwrap().cic_flow.is_none());
         // Nor is anything opened, or to be put back, to find out that claude.ai is in use.
         assert_eq!(t.web.lock().unwrap().untouched, why == Wait::InUse);
