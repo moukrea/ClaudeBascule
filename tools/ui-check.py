@@ -197,8 +197,8 @@ def fake_state(lang, n, variant=""):
         web.update(connected=False, account=None, cic_account=None, sessions=[], version=None, known=False)
     if variant == "closed":
         web.update(connected=False, known=True, seen_ms=NOW - 3 * DAY)
-        # A move that no session needs: the longest line, with what it costs and its button.
-        web.update(cic_hold="unused", cic_pending={"to": names[-1], "failures": 0, "cause": None, "next_ms": NOW, "error": None})
+        # A move that failed, for them to ask again: the longest line, with what it costs and its button.
+        web.update(cic_hold="tried", cic_pending={"to": names[-1], "failures": 0, "cause": None, "next_ms": NOW, "error": None})
     if variant.startswith("a11y_"):
         web["a11y"] = variant[len("a11y_"):]
         if web["a11y"] == "developer":
