@@ -444,14 +444,26 @@ fn a_dismissed_stop_never_comes_back() {
 
 #[test]
 fn claude_codes_own_continue_comes_first_when_it_has_one() {
-    let (mut d, _t) = daemon("own", true);
-    all_out(&mut d);
-    let at = now_ms();
-    let stop = json!({"at_ms": at, "claim": "five_hour", "resets_at_ms": at + HOUR, "menu": false});
-    stands(&d, "s1", json!({"stop": stop}));
+    let five_hours = |tag: &str, last: i64| {
+        let (mut d, t) = daemon(tag, true);
+        all_out(&mut d);
+        let at = now_ms();
+        let stop =
+            json!({"at_ms": at, "claim": "five_hour", "resets_at_ms": at + last, "menu": false});
+        stands(&d, "s1", json!({"stop": stop}));
+        turn(&mut d);
+        assert_eq!(state(&mut d, "s1"), EntryState::Waiting);
+        (d, t)
+    };
+    // There is room long before their end (an offered reset was used): Claude Code does not know.
+    let (mut d, _t) = five_hours("own-early", HOUR);
+    back(&mut d);
     turn(&mut d);
-    assert_eq!(state(&mut d, "s1"), EntryState::Waiting);
+    turn(&mut d);
+    assert_eq!(state(&mut d, "s1"), EntryState::Sending);
     // Its five hours are over: Claude Code continues it by itself.
+    let (mut d, _t) = five_hours("own", 100);
+    std::thread::sleep(Duration::from_millis(110));
     back(&mut d);
     turn(&mut d);
     assert_eq!(state(&mut d, "s1"), EntryState::Pending);

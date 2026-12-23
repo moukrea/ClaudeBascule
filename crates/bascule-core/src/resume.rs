@@ -288,7 +288,10 @@ pub fn next<'a>(e: &Entry, l: &'a Look) -> Step<'a> {
     let back = e.state == Waiting || (e.state == Failed && e.refused && l.reset);
     match e.state {
         _ if back && !l.out => {
-            let soon = e.resets_at_ms.is_none_or(|t| t - e.blocked_at_ms < DAY_MS);
+            // Before the time its limit was said to end (an offered reset was used), Claude Code
+            // does not know that there is room.
+            let told = |t: i64| t - e.blocked_at_ms < DAY_MS && t <= l.now;
+            let soon = e.resets_at_ms.is_none_or(told);
             let own = l.same_account && soon && !e.menu && !e.by_hand && !l.cancelled;
             let wait = if own { OWN_CONTINUE_WAIT_MS } else { 0 };
             Step::At(l.now + wait.max(l.spontaneous_ms))
@@ -400,7 +403,7 @@ mod tests {
             ..look(20_000)
         };
         let own = Step::At(20_000 + OWN_CONTINUE_WAIT_MS);
-        assert_eq!(next(&entry(Waiting), &same), own);
+        assert_eq!(next(&entry(Waiting), &same), own.clone());
         // …unless its menu ran, the reset was more than a day away, or the person cancelled it.
         let menu = Entry {
             menu: true,
@@ -412,6 +415,14 @@ mod tests {
             ..entry(Waiting)
         };
         assert_eq!(next(&weekly, &same), Step::At(30_000));
+        // …or there is room before the time it was given: it only knows of that one.
+        for (at, step) in [(20_000, own), (20_001, Step::At(30_000))] {
+            let told = Entry {
+                resets_at_ms: Some(at),
+                ..entry(Waiting)
+            };
+            assert_eq!(next(&told, &same), step, "{at}");
+        }
         let cancelled = Look {
             cancelled: true,
             ..same

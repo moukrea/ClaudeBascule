@@ -522,7 +522,9 @@ impl Daemon {
             connected: s.is_some(),
             out,
             reset: e.resets_at_ms.is_some_and(|t| now >= t + margin),
-            same_account: e.account.is_some() && e.account == *active,
+            same_account: active.as_ref().is_some_and(|a| {
+                e.account.as_ref() == Some(a) && !self.refilled_since(a, e.blocked_at_ms)
+            }),
             auto_send: self.settings.auto_send && !self.observe_only,
             spontaneous_ms: self.settings.spontaneous_restart_seconds as i64 * 1000,
             confirm_ms: self.settings.confirm_seconds as i64 * 1000,
@@ -692,8 +694,10 @@ impl Daemon {
         e.given_ms = now_ms();
         let own = e.text.clone();
         let text = own.unwrap_or_else(|| self.settings.resume_text());
+        // Said in the place of Claude Code's own continue, when that comes behind this message.
+        let late = tr(&self.lang(), "late_continue");
         let c = json!({"type": "resume", "id": e.request, "text": text, "at_ms": e.since_ms(),
-            "conversation": e.conversation});
+            "conversation": e.conversation, "late": late});
         self.mods.lock().unwrap().give(&e.session, c);
     }
 

@@ -316,6 +316,16 @@ pub fn account_object(paths: &Paths, account: &Account, tokens: &Value) -> Value
     v
 }
 
+/// The organization these tokens of `account` are for, as Anthropic names it: a request about its limits
+/// goes to its address.
+pub fn organization(paths: &Paths, account: &Account, tokens: &Value) -> Option<String> {
+    let of = |v: &Value| {
+        let id = v.get("organizationUuid").and_then(Value::as_str)?;
+        crate::usage::can_be_sent(id).then(|| id.to_string())
+    };
+    of(tokens).or_else(|| of(&account_object(paths, account, tokens)))
+}
+
 /// Whether `.claude.json` names the account these tokens belong to.
 pub(super) fn named_right(paths: &Paths, account: &Account, tokens: &Mark) -> bool {
     let Ok(object) = paths.main.account_seen() else {

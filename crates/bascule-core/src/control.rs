@@ -2,7 +2,7 @@
 //! One JSON object per line: `{id, method, params}` → `{id, ok, result|error}`.
 //! Methods: state (with `rev` and `wait_ms`: once something changed), journal, switch, reread,
 //! limit.report, resume.add, resume.send, resume.dismiss, settings.get, settings.set, renew.start,
-//! renew.skip, login.start, login.adopt, login.code, login.cancel, accounts.add, accounts.remove,
+//! renew.skip, reset.use, login.start, login.adopt, login.code, login.cancel, accounts.add, accounts.remove,
 //! accounts.export, accounts.import, update.check, update.install, window.used; the browser's
 //! (`BROWSER_METHODS`) and its popup's (`POPUP_METHODS`); the Claude Code mod's mod.* (its sessions'
 //! reports and polls; install, remove, status); ping (`answers`).
@@ -780,6 +780,10 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             if !(1.0..=100.0).contains(&s.threshold_percent) {
                 bail!("threshold_percent must be between 1 and 100");
             }
+            let modes = crate::resets::MODES.map(|(word, _)| word);
+            if !modes.contains(&s.use_resets.as_str()) {
+                bail!("use_resets must be one of {}", modes.join(", "));
+            }
             save_settings(ctx, now.wrong, &s)?;
             log(&ctx.paths, "settings.set", serde_json::to_value(&s)?);
             // The service reads them again now rather than at its next turn.
@@ -807,6 +811,27 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
         }
         // Go on without the account whose turn it is.
         "renew.skip" => request(ctx, |reply| Cmd::SkipSignIn { reply }, COME),
+        // Use a reset Anthropic offers `account`: `grant` (its id), or the first that serves there. Answered
+        // once it is begun; the state says where it stands (`reset` of its account) and the journal
+        // how it ended (`reset.used`, `reset.failed`).
+        "reset.use" => {
+            not_updating(ctx)?;
+            let text = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
+            let account = text("account").context("reset.use needs 'account'")?;
+            let grant = text("grant");
+            let by = text("by").filter(|b| b == "notice");
+            let by = by.unwrap_or_else(|| "person".into());
+            request(
+                ctx,
+                |reply| Cmd::UseReset {
+                    account,
+                    grant,
+                    by,
+                    reply,
+                },
+                COME,
+            )
+        }
         // A sign-in made outside the service (`bascule login`) finished: it takes the account's
         // place, as one made from the app.
         "login.adopt" => {

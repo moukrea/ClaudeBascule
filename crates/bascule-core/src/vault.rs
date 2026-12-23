@@ -20,7 +20,9 @@ pub use moves::{
     SwitchReport, PATIENCE,
 };
 pub use refresh::{due, fresh_access, refresh, refresh_within, renew_refused};
-pub use whose::{account_object, active_account, kept_account, misnamed, not_theirs, OTHER_ORG};
+pub use whose::{
+    account_object, active_account, kept_account, misnamed, not_theirs, organization, OTHER_ORG,
+};
 
 use crate::config::{Account, AccountList};
 use crate::credman::{self, Credman};

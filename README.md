@@ -26,6 +26,8 @@ account **before** you hit a usage limit, and gets the work a limit interrupted 
   follow at their next message.
 - **All your quotas at a glance**: 5-hour, weekly and per-model limits of every account, and the
   resets Anthropic offers you.
+- **Offered resets, used when they serve**: in one click, or by themselves when no account has quota
+  left, if you say so.
 - **Switch by hand** whenever you like, in one click.
 - **Interrupted sessions go on by themselves** with a message of your choice, or in one click if
   you prefer to be asked, through Claude Bascule's mod for Claude Code.
@@ -35,8 +37,8 @@ account **before** you hit a usage limit, and gets the work a limit interrupted 
   way (a switch, a sign-in), or when you click **Update**. One that does not work on your computer
   gives way to the version you had, by itself. **Settings → About** turns updates off.
 
-Your sign-in tokens stay on your computer. Claude Bascule only talks to Anthropic to read quotas,
-as Claude Code does.
+Your sign-in tokens stay on your computer. Claude Bascule only talks to Anthropic to read quotas and to
+use a reset you were offered, as Claude Code does.
 
 ## Install
 
@@ -91,6 +93,28 @@ account. Without the Connector, the same buttons sign the account in by hand.
 Claude Code holds a session whose account changed since it started, until you say whether it
 goes on with the new one, which then receives its history. Claude Bascule answers yes for your
 listed accounts, so a switch never stops a session: **Settings → Switching** turns this off.
+
+## Use the resets Anthropic offers
+
+Anthropic sometimes offers an account a reset: its week, its five hours or a model's week start again from
+zero at once. Each account's card shows those it has. **Use**, on the card of an account at its limit or in
+the list behind the gift, uses one after a confirmation: what starts again, how many are left, until when,
+and what you would lose when the account still has quota. So does `bascule reset <account>`, and, on Linux,
+the button of the notification that says a limit is near.
+
+**Settings → Accounts → Use offered resets** says when Claude Bascule uses one by itself:
+
+- **When I ask** (what it does unless you choose otherwise): never.
+- **When no account has quota left**: once a session needs an account and none has room, the reset that
+  ends first is used, and your sessions go on. Not when an account is back within half an hour.
+- **As soon as an account reaches its limit**: its own reset first, before switching to another account.
+
+With the last two, a reset about to end is not lost: it is used in its last day once the limit is reached,
+in its last 12 hours from 80 % on. Each use is told, with how many are left.
+
+A reset that was used cannot be taken back, so Claude Bascule never risks a second one: it reads the account
+right before, asks for one at a time, and when Anthropic's answer is lost, finds out what became of it from
+the account's quotas before anything else, even if the computer stopped meanwhile.
 
 ## Resume sessions after a limit: the Claude Code mod
 

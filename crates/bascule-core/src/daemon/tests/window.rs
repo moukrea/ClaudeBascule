@@ -345,6 +345,10 @@ fn the_state_has_every_field_the_window_reads() {
             ..Default::default()
         });
     }
+    d.claims.kept.now = Some(crate::resets::Claim {
+        account: "pro".into(),
+        ..Default::default()
+    });
     d.mods.lock().unwrap().status = Some(Default::default());
     {
         let mut up = d.updates.lock().unwrap();

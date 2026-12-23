@@ -1,5 +1,5 @@
-//! The question « 2 accounts to sign in again », with its button, on Linux. A program of its own puts it
-//! and waits for the click, out of the service's systemd unit: each update restarts the service, and
+//! A question with its button (« 2 accounts to sign in again », « Use the reset »), on Linux. A program of
+//! its own puts it and waits for the click, out of the service's systemd unit: each update restarts the service, and
 //! systemd ends all that runs in its unit. The button of a notification the service had put itself would
 //! then do nothing, for weeks.
 
@@ -19,6 +19,40 @@ pub struct Question {
     pub title: String,
     pub body: String,
     pub button: String,
+    #[serde(default)]
+    pub asks: Asks,
+}
+
+/// What a click asks of the service.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Asks {
+    /// The sitting that signs the accounts in again.
+    #[default]
+    SignIn,
+    /// This offered reset (`usage::Grant::id`).
+    Reset { account: String, grant: String },
+}
+
+impl Asks {
+    fn call(&self) -> (&'static str, serde_json::Value) {
+        match self {
+            Asks::SignIn => ("renew.start", json!({"by": "notification"})),
+            Asks::Reset { account, grant } => (
+                "reset.use",
+                json!({"account": account, "grant": grant, "by": "notice"}),
+            ),
+        }
+    }
+
+    /// Whether the service does it. Else the window opens, which says why and has the other ways.
+    fn done(&self, answer: &serde_json::Value) -> bool {
+        match self {
+            Asks::SignIn => answer["mode"] == "auto",
+            // One that serves no more is told by the service.
+            Asks::Reset { .. } => answer["started"].is_boolean(),
+        }
+    }
 }
 
 impl Question {
@@ -60,7 +94,7 @@ fn start(program: &std::path::Path, file: &std::path::Path, now: i64) -> Result<
     let mut c = Command::new("systemd-run");
     c.args(["--user", "--collect", "--quiet"])
         .arg(format!("--unit=claude-bascule-question-{now}"))
-        .arg("--description=Claude Bascule asks for a sign-in");
+        .arg("--description=Claude Bascule waits for an answer");
     for (k, v) in &env {
         c.arg(format!("--setenv={k}={v}"));
     }
@@ -84,8 +118,8 @@ fn start(_: &std::path::Path, _: &std::path::Path, _: i64) -> Result<()> {
 }
 
 /// Called first by each of Claude Bascule's programs: started to put a question, it does that and
-/// nothing else. A click starts the sitting; where the browser cannot do it, the window opens, which says
-/// so and has the other way. Returns whether it did so.
+/// nothing else. A click has the service do what it asks for; when that cannot be, the window opens, which
+/// says so and has the other way. Returns whether it did so.
 pub fn answer() -> bool {
     let Some(file) = std::env::var_os(ASK) else {
         return false;
@@ -101,17 +135,20 @@ pub fn answer() -> bool {
         _ => return true,
     }
     // The service may be starting again just then.
-    let mut started = false;
+    let (method, params) = q.asks.call();
+    let mut done = false;
     for _ in 0..15 {
-        match crate::control::call(&paths, "renew.start", json!({"by": "notification"})) {
+        match crate::control::call(&paths, method, params.clone()) {
             Ok(r) => {
-                started = r["mode"] == "auto";
+                done = q.asks.done(&r);
                 break;
             }
+            // That offer is over: it does not come back.
+            Err(e) if e.to_string().starts_with("reset:") => break,
             Err(_) => std::thread::sleep(Duration::from_secs(2)),
         }
     }
-    if !started {
+    if !done {
         crate::daemon::launch_app(&paths);
     }
     true
@@ -142,4 +179,33 @@ fn shown(paths: &Paths, notice: &Notice) -> Option<bool> {
         std::thread::sleep(Duration::from_secs(60));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_click_asks_for_what_its_question_was_about() {
+        // One put by a version before the resets asks for a sign-in.
+        let old = r#"{"title": "t", "body": "b", "button": "Sign in"}"#;
+        let old: Question = serde_json::from_str(old).unwrap();
+        assert_eq!(old.asks.call().0, "renew.start");
+        assert!(old.asks.done(&json!({"mode": "auto"})));
+        assert!(!old.asks.done(&json!({"mode": "manual"})));
+        let q = Question {
+            asks: Asks::Reset {
+                account: "pro".into(),
+                grant: "g-1".into(),
+            },
+            ..old
+        };
+        let text = serde_json::to_string(&q).unwrap();
+        let q: Question = serde_json::from_str(&text).unwrap();
+        let expected = json!({"account": "pro", "grant": "g-1", "by": "notice"});
+        assert_eq!(q.asks.call(), ("reset.use", expected));
+        for started in [true, false] {
+            assert!(q.asks.done(&json!({ "started": started })));
+        }
+    }
 }

@@ -66,6 +66,8 @@ impl Daemon {
                     // This computer's company does not accept its organization (`claude_auth.rs`).
                     "barred": self.auth.barred.contains(&a.name),
                     "exhausted": self.exhausted.get(&a.name),
+                    // A reset Anthropic offers it, being used (`claim_view`).
+                    "reset": self.claim_view(&a.name),
                     "in_rotation": engine::rotation(&self.settings, &self.list.accounts.iter().map(|x| x.name.clone()).collect::<Vec<_>>()).contains(&a.name),
                 })
             })

@@ -3,7 +3,8 @@
 //! docs/internals.md, "Switching rules".
 
 use crate::config::Settings;
-use crate::usage::{Usage, Window};
+use crate::resets::Mode;
+use crate::usage::{Grant, Usage, Window};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -26,6 +27,11 @@ const LASTS: f64 = 180.0;
 /// …and goes before the others when its week ends within this: what is left of it is lost then.
 const SOON_MS: i64 = 3 * 24 * 3_600_000;
 const HOUR_MS: i64 = 3_600_000;
+/// An offered reset is kept when what it refills starts again by itself within this.
+const SOON_BACK_MS: i64 = 30 * 60_000;
+/// An offered reset that ends within this (hours) is used once what it refills is this full, rather than
+/// lost: a full window has nothing more to give, a nearly full one little.
+const ENDING: [(i64, f64); 2] = [(24, WALL - NEAR_WALL), (12, 80.0)];
 
 /// How far the numbers of an account can be trusted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -386,7 +392,34 @@ pub struct Situation<'a> {
     pub automatic: bool,
     /// The last switch is recent (`min_switch_gap_seconds`): only a limit makes another one.
     pub just_switched: bool,
+    pub refills: Refills<'a>,
 }
+
+/// What may be done with the resets Anthropic offers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Refills<'a> {
+    /// The person's setting; `Never` also while one is being used.
+    pub mode: Mode,
+    /// Sessions work, or a limit stopped them: somebody needs an account now.
+    pub wanted: bool,
+    /// The offers left out for now (`resets::key`): refused lately, or used already for all that is known.
+    pub out: &'a [String],
+}
+
+/// An offered reset to use now, with nobody asking.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refill {
+    pub account: String,
+    /// The offer's id.
+    pub grant: String,
+    pub why: &'static str,
+}
+
+/// Why (`Refill::why`): the account in use is at its limit, before another one takes over; nobody has
+/// quota left; the reset would be lost.
+pub const AT_LIMIT: &str = "limit";
+pub const NONE_LEFT: &str = "none_left";
+pub const WOULD_BE_LOST: &str = "ending";
 
 /// Why Claude Code leaves an account.
 #[derive(Clone, Debug, PartialEq)]
@@ -424,6 +457,9 @@ pub struct Decision {
     pub stuck: Option<Stuck>,
     /// The account in use is over its threshold on these windows, and no other has clearly more room.
     pub near: Vec<(String, f64)>,
+    /// An offered reset to use now. For the sessions' sake, nothing else is said: they wait for it. One
+    /// that would be lost (`WOULD_BE_LOST`) changes nothing for them.
+    pub refill: Option<Refill>,
 }
 
 /// Where an account stands for a level of need.
@@ -731,8 +767,151 @@ impl Situation<'_> {
     }
 }
 
-/// What to do now: stay, go to an account, or wait for one.
+/// What an offered reset changes for the account in use, about to be left for its limit.
+enum Own {
+    /// Nothing.
+    Leave,
+    /// It is not left before the limit: the reset is used once there.
+    Stay,
+    Use(Refill),
+}
+
+/// The offered resets.
+impl Situation<'_> {
+    /// The offers of an account that may be used with nobody asking: those that say what they refill,
+    /// not barred, not left out.
+    fn offers<'b>(&'b self, c: &'b Candidate) -> impl Iterator<Item = &'b Grant> {
+        let resets = c.usage.as_ref().and_then(|u| u.resets.as_ref());
+        let may = |g: &&Grant| {
+            let known = !g.id.is_empty() && !g.clears.is_empty();
+            let out = || {
+                self.refills
+                    .out
+                    .contains(&crate::resets::key(&c.name, &g.id))
+            };
+            known && g.barred(self.now).is_none() && !out()
+        };
+        resets
+            .filter(|r| self.refills.mode != Mode::Never && !r.cooling(self.now))
+            .into_iter()
+            .flat_map(|r| &r.grants)
+            .filter(may)
+    }
+
+    /// The offers that would give these sessions room on an account: each refills every window that is
+    /// full there for them, or over its threshold. None when those start again by themselves soon.
+    fn helps<'b>(&'b self, c: &'b Candidate, level: &Level) -> Vec<(&'b Candidate, &'b Grant)> {
+        let gauges = self.gauges(c);
+        let full: Vec<&Gauge> = gauges
+            .iter()
+            .filter(|g| level.counts(g))
+            .filter(|g| g.held.is_some() || g.percent >= self.ceiling(g.name))
+            .collect();
+        let back = full.iter().map(|g| g.held.or(g.reset).unwrap_or(i64::MAX));
+        if back.max().is_none_or(|t| t <= self.now + SOON_BACK_MS) {
+            return vec![];
+        }
+        let all = |g: &&Grant| full.iter().all(|w| g.refills(w.name));
+        self.offers(c).filter(all).map(|g| (c, g)).collect()
+    }
+
+    /// The offer to use first: the one that ends first, then the one the sessions can go on with for
+    /// longest.
+    fn first_offer<'b>(
+        &self,
+        of: impl Iterator<Item = (&'b Candidate, &'b Grant)>,
+        level: &Level,
+        why: &'static str,
+    ) -> Option<Refill> {
+        let rank = |c: &Candidate, g: &Grant| {
+            // The account as it would be: these windows empty, its marks over.
+            let mut then = c.clone();
+            then.name.clear();
+            let windows = then.usage.iter_mut().flat_map(|u| &mut u.windows);
+            for w in windows.filter(|w| g.refills(&w.name)) {
+                w.percent = 0.0;
+            }
+            let hour = g.ends_ms().map_or(i64::MAX, |t| t / HOUR_MS);
+            (hour, -self.lasts(&then, level, true))
+        };
+        let ranked = of.map(|(c, g)| (rank(c, g), refill(c, g, why)));
+        let first = ranked.min_by(|(a, _), (b, _)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        first.map(|(_, r)| r)
+    }
+
+    /// The account in use and those that can take over.
+    fn all(&self) -> impl Iterator<Item = &Candidate> {
+        let here = self.active.filter(|_| !self.signed_out);
+        here.into_iter()
+            .chain(self.others.iter().filter(|c| c.available))
+    }
+
+    /// The account in use would be left for `cause`: whether a reset offered there keeps it, as the
+    /// person asked (`Mode::AtLimit`). One that only serves at a limit waits for it, and all of them wait
+    /// for a session that needs it: the other computers of these accounts see the same numbers.
+    fn own(&self, level: &Level, cause: &Cause) -> Own {
+        let Some(here) = self.active.filter(|_| !self.signed_out) else {
+            return Own::Leave;
+        };
+        if self.refills.mode != Mode::AtLimit || !self.automatic {
+            return Own::Leave;
+        }
+        let nearly = match cause {
+            Cause::Over(over) => over.iter().any(|(_, p)| WALL - p <= NEAR_WALL),
+            _ => true,
+        };
+        let over = matches!(cause, Cause::Over(_));
+        let helps = self.helps(here, level);
+        let now = helps.iter().copied();
+        let now = now.filter(|(_, g)| !over || (nearly && g.usable_now));
+        let now = now.filter(|_| self.refills.wanted);
+        match self.first_offer(now, level, AT_LIMIT) {
+            Some(r) => Own::Use(r),
+            None if helps.is_empty() => Own::Leave,
+            None => Own::Stay,
+        }
+    }
+
+    /// An offered reset about to be lost, once what it refills is nearly used up (`ENDING`). A window that
+    /// starts again by itself soon is nothing to refill.
+    fn ending(&self) -> Option<Refill> {
+        if !self.automatic {
+            return None;
+        }
+        let due = |c: &Candidate, g: &Grant| {
+            let gauges = self.gauges(c);
+            let its = gauges.iter().filter(|w| g.refills(w.name));
+            let its = its.filter(|w| w.reset.is_none_or(|t| t > self.now + SOON_BACK_MS));
+            let full = its.map(|w| w.percent).fold(0.0, f64::max);
+            let left = g.ends_ms().map_or(i64::MAX, |t| t - self.now);
+            let bar = |(hours, percent): &(i64, f64)| left <= hours * HOUR_MS && full >= *percent;
+            g.usable_now && ENDING.iter().any(bar)
+        };
+        let all = self.all().flat_map(|c| self.offers(c).map(move |g| (c, g)));
+        let due = all.filter(|(c, g)| due(c, g));
+        due.min_by_key(|(_, g)| g.ends_ms())
+            .map(|(c, g)| refill(c, g, WOULD_BE_LOST))
+    }
+}
+
+fn refill(c: &Candidate, g: &Grant, why: &'static str) -> Refill {
+    Refill {
+        account: c.name.clone(),
+        grant: g.id.clone(),
+        why,
+    }
+}
+
+/// What to do now: stay, go to an account, wait for one, or use a reset Anthropic offers.
 pub fn decide(s: &Situation) -> Decision {
+    let mut d = choose(s);
+    if d.go.is_none() && d.refill.is_none() {
+        d.refill = s.ending();
+    }
+    d
+}
+
+fn choose(s: &Situation) -> Decision {
     let mut d = Decision::default();
     let levels = s.need.levels();
     // The last level at which nobody can take the sessions, and why.
@@ -743,6 +922,17 @@ pub fn decide(s: &Situation) -> Decision {
             serves = true;
             break;
         };
+        match s.own(level, &cause) {
+            Own::Leave => {}
+            Own::Stay => {
+                serves = true;
+                continue;
+            }
+            Own::Use(r) => {
+                d.refill = Some(r);
+                return d;
+            }
+        }
         let wanted = s.automatic
             && match &cause {
                 Cause::SignedOut => true,
@@ -805,6 +995,14 @@ pub fn decide(s: &Situation) -> Decision {
         // for the reset and go on.
         if let (Cause::SignedOut, Some((to, _))) = (&cause, &back) {
             d.go = go(to, Trust::Old);
+            return d;
+        }
+    }
+    let soon = |(_, at): &(String, i64)| *at <= s.now + SOON_BACK_MS;
+    if s.refills.wanted && !back.as_ref().is_some_and(soon) {
+        let all = s.all().flat_map(|c| s.helps(c, level));
+        d.refill = s.first_offer(all, level, NONE_LEFT);
+        if d.refill.is_some() {
             return d;
         }
     }

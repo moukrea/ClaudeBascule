@@ -67,6 +67,12 @@
 - **Artifacts are published by Claude Code, never by Claude Bascule** (`artifacts.rs`): a headless
   `claude -p` with `CLAUDE_CODE_ARTIFACT=1` and only Read and Artifact allowed. Never call an
   artifact API or the claude.ai connectors with an account's token.
+- **An offered reset is the person's, and cannot be given back.** One is used on their word only: a click
+  they confirmed, `bascule reset`, or the setting `use_resets` they chose (`ask`, never by itself, unless
+  they did). Every use goes through `resets::Claim`: its id on the disk before the request leaves, the
+  same id each time it goes again, the account's numbers read before each time, one claim at a time. A
+  change there is tried in the lab (`tools/claude-lab/lab.py offered-reset reset-by-itself
+  killed-in-a-reset`), never against Anthropic with a real account.
 - **Never read quotas with an expired token**: Anthropic answers 429 to every later try for an
   hour. `vault::refresh` checks that Claude Code moved the expiry. The status line is not a source
   of quotas (it lags behind the account).
@@ -86,19 +92,20 @@
   lab (`tools/claude-lab/lab.py`): the real Claude Code, made-up accounts, no network, never the real
   `~/.claude`. What Claude Bascule relies on there gets a scenario.
 - Session detection and resume go through the Claude Code mod (`mod/`, `claude_mod.rs`,
-  `resume.rs`): it says with each report where the session stands, a limit that stopped it
-  included, and submits the resume message with the mods API (`$.prompt.submit`): one message per
-  stop and per conversation, never over a turn of the main loop, an open dialog or a prompt being
-  typed. A stop ends with an answer of Claude's (never `busy`, a turn that merely started, or time) or
-  by the person's hand, for good: a prompt of theirs, Escape, « Dismiss ». The transcript says which
+  `resume.rs`): it says with each report where the session stands, a limit that stopped it included,
+  and submits the resume message with the mods API (`$.prompt.submit`): one message per stop and per
+  conversation, never over a turn of the main loop, an open dialog or a prompt being typed. A stop
+  ends with an answer of Claude's (never `busy`, a turn that merely started, or time) or by the
+  person's hand, for good: a prompt of theirs, Escape, « Dismiss ». The transcript says which
   (`transcript.rs`), and is read before anything is sent; in doubt, the session is only shown. The
   only Claude Code menu it answers is the usage-limit menu Claude Code opens by itself, from a limit
   Claude Bascule takes on until Claude answers a turn (a `command.run` hook answering
-  `/rate-limit-options` in its place); the one the person opens is theirs. A dialog that is open waits
+  `/rate-limit-options` in its place); the one the person opens is theirs. The only prompt it drops
+  is Claude Code's own late continue of a session it already had go on. A dialog that is open waits
   for the person, and the resume goes once it is closed. Never simulate keystrokes. The mod never
   reads credentials and no token passes through it; it reads the prompt box only to see that it
-  changes or is emptied. What it says must stay readable by the service of another version, both ways:
-  sessions stay open for days. Its tests run with `claude plugin test` in `mod/bascule`.
+  changes or is emptied. What it says must stay readable by the service of another version, both
+  ways: sessions stay open for days. Its tests run with `claude plugin test` in `mod/bascule`.
 - **The page never rebuilds what the person is touching** (`app/ui`, the Connector's popup): describe the
   page from the state and let `draw()` (`dom.js`) change what differs; name repeated elements with
   `data-k`; take the element from `ev.currentTarget` in a handler. An action goes through `act()` with a

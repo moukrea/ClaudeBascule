@@ -112,7 +112,7 @@ impl Daemon {
             Err(e) => return self.taken(account, waiter, Err(e), false),
         };
         self.proving.insert(account.to_string(), waiter);
-        let (prove, resets) = (self.hands.prove.clone(), self.settings.read_resets);
+        let (prove, resets) = (self.hands.prove.clone(), self.settings.reads_resets());
         let (account, proofs) = (account.to_string(), self.proofs.clone());
         let mut answer = Answer {
             proofs,

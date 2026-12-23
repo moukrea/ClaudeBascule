@@ -103,6 +103,8 @@ const VALUES = {
   buttons_: ["classic", "macos"],
   side_: ["left", "right"],
   rule_: ["headroom", "order", "headroom_h", "order_h"],
+  use_: every(core[`${CORE}/resets.rs`], /\("(\w+)", Mode::/g).flatMap((v) => [v, v + "_h"]),
+  by_: every(core[`${CORE}/engine.rs`], /pub const \w+: &str = "(\w+)"/g),
   f_: every(body(app, "function renderJournal(").match(/options: \[([^\]]*)\]/)[1], /"(\w+)"/g),
   s_: rows.filter((r) => r !== "t_"),
   t_: ["five_hour", "seven_day", "model"],
@@ -185,7 +187,7 @@ for (const [l, name, t] of texts) {
 // What no person meets: a program that asks wrong, or what is caught before it reaches a page.
 const INTERNAL = [
   /needs '\w+'|needs 1 to 100|no setting given|the popup may not change|unknown method|not allowed$|invalid JSON|invalid settings|bad key/,
-  /^threshold_percent must be|^only https links|^(no session|no port|no target|stdin|stdout|no output)$/,
+  /^threshold_percent must be|^use_resets must be|^only https links|^(no session|no port|no target|stdin|stdout|no output)$/,
   /service already runs|no active account|no tokens?$|no oauthAccount kept|not on this system/,
   /^(connect |run security|open the (browser|folder)|start the browser|Claude Bascule's own program|no parent directory|no file name)/,
   // Claude Code's own words, quoted as they are (mod_failed), and the numbers of a quota read's refusal.

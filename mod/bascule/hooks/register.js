@@ -58,6 +58,8 @@ const OWN_MENU_MS = 2000
 const HAND_MS = 100
 /** A submit still pending after this is held behind a dialog: the service is told. */
 const SLOW_SUBMIT_MS = 3000
+/** Claude Code's own continue comes this long after the end of a limit, at most (50 to 93 s seen). */
+const OWN_CONTINUE_MS = 900000
 /** How long the session stays idle after a dialog closed before a held resume goes. */
 const RELEASE_MS = 1500
 /** How often a held resume looks again (it is woken when the session turns idle). */
@@ -110,6 +112,11 @@ let emptied = null
 let current = null
 /** The request whose submit Claude Code has not answered yet: another one would be a second message. */
 let landing = null
+/**
+ * The session went on before its limit's end (an offered reset was used): when that end is, and what is
+ * said then in the place of Claude Code's own continue, which it still has in store.
+ */
+let early = null
 /** Resume requests already taken, by id. */
 const taken = new Set()
 /**
@@ -150,6 +157,8 @@ export function register(on) {
   })
 
   on('prompt.submit', async ($, e, next) => {
+    const late = await maybe(() => lateContinue($, e), null)
+    if (late) return { drop: late }
     const result = await next(e)
     await quietly(() => prompted($, e, result))
     return result
@@ -486,6 +495,7 @@ async function limitCheck($, t, how, message) {
   if (how === 'turn_error' && (!full || (t.error && t.error !== 'rate_limit'))) return
   // A turn already started since.
   if (t.limited || turn !== t) return
+  early = null
   stop = {
     at_ms: Math.max(at, (began || 0) + 1),
     how,
@@ -626,6 +636,7 @@ async function resume($, c) {
   const req = {
     id: c.id,
     text: c.text,
+    late: typeof c.late === 'string' ? c.late : null,
     at: typeof c.at_ms === 'number' ? c.at_ms : null,
     conversation: c.conversation || null,
     turns,
@@ -675,7 +686,9 @@ async function deliver($, req) {
     }
     tries += 1
     req.submitted = true
+    const ends = stop && stop.resets_at_ms
     const drop = await submit($, req)
+    if (drop === null && req.late && ends > (await now($))) early = { ends, text: req.late }
     // The conversation went on in another process, whose mod says what stopped it.
     if (drop && drop.includes('no session is bound')) {
       stop = null
@@ -707,6 +720,19 @@ async function takenBack($) {
 /** The session went on by itself since the stop the request is for. */
 function wentOn(req) {
   return turns !== req.turns || (req.at !== null && me.turn_at_ms !== null && me.turn_at_ms > req.at)
+}
+
+/**
+ * Claude Code sets itself to continue a session once its limit ends, and a prompt of a mod's does not take that
+ * back: of a session that went on long before, it would be told to go on once more. Returns what to say instead.
+ */
+async function lateContinue($, e) {
+  if (!early || !e.origin || e.origin.kind !== 'auto-continuation') return null
+  const { ends, text } = early
+  const at = await now($)
+  if (at < ends) return null
+  early = null
+  return at < ends + OWN_CONTINUE_MS ? text : null
 }
 
 /** What a request waits for: `{ outcome, note }`; null when it can go. */

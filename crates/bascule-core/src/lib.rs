@@ -30,6 +30,7 @@ pub mod presence;
 pub mod proxy;
 pub mod question;
 pub mod renew;
+pub mod resets;
 pub mod resume;
 pub mod revive;
 pub mod stop;

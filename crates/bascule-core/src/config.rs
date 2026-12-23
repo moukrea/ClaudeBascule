@@ -70,8 +70,12 @@ pub struct Settings {
     pub anticipate_model_windows: bool,
     /// Desktop notifications (switches, sessions to resume).
     pub notify: bool,
-    /// Read each account's offered resets (read only; the request presents itself as Claude Code).
+    /// Read each account's offered resets (the request presents itself as Claude Code).
     pub read_resets: bool,
+    /// When an offered reset is used with nobody asking (`resets::MODES`): `ask` (never), `none_left`
+    /// (no account has quota left for the sessions) or `at_limit` (as soon as the account in use reaches
+    /// its limit). They are then read whatever `read_resets` says.
+    pub use_resets: String,
     /// Display names by account id; a display name hides the account's email everywhere.
     pub display_names: std::collections::BTreeMap<String, String>,
     /// An icon (app/ui/avatars.js) in place of the initial, by account id.
@@ -134,6 +138,7 @@ impl Default for Settings {
             anticipate_model_windows: true,
             notify: true,
             read_resets: true,
+            use_resets: "ask".into(),
             display_names: Default::default(),
             avatar_icons: Default::default(),
             hide_emails: false,
@@ -172,6 +177,11 @@ impl Settings {
             crate::store::private_dir(dir)?;
         }
         write(path, &toml::to_string_pretty(self)?)
+    }
+
+    /// Whether the quotas are read with the resets Anthropic offers.
+    pub fn reads_resets(&self) -> bool {
+        self.read_resets || crate::resets::Mode::of(self) != crate::resets::Mode::Never
     }
 
     pub fn threshold_for(&self, window: &str) -> f64 {

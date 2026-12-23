@@ -363,7 +363,7 @@ impl Daemon {
             paths: self.paths.clone(),
             list: self.list.clone(),
             name: name.to_string(),
-            resets: self.settings.read_resets,
+            resets: self.settings.reads_resets(),
             margin_ms,
             source: self.reader.source.clone(),
             renew: self.renewable(name),
@@ -537,9 +537,12 @@ impl Daemon {
         };
         let now = now_ms();
         let kept = known.and_then(|v| v.usage.clone());
+        // Of before its reset was used: what is known of it is truer.
+        let late = r.usage.as_ref().is_some_and(|u| self.of_before(&name, u));
+        let usage = r.usage.filter(|_| !late);
         let kind = r.error.as_deref().map(usage::error_kind);
         self.plan_retry(&name, kind, r.error.as_deref(), r.token, r.renewed);
-        if let Some(u) = &r.usage {
+        if let Some(u) = &usage {
             if in_use {
                 self.learn_speed(kept.as_ref(), u);
             }
@@ -557,11 +560,15 @@ impl Daemon {
             AccountView {
                 state,
                 // The last good numbers stay when a read fails.
-                usage: r.usage.or(kept).filter(|_| !out),
+                usage: usage.or(kept).filter(|_| !out),
                 usage_error: r.error,
             },
         );
         self.read_at.insert(name.clone(), Instant::now());
+        if late {
+            let soon = Instant::now() + Duration::from_secs(10);
+            self.retry_at.insert(name.clone(), soon);
+        }
         if in_use {
             self.look_at_credman(crate::credman::took(&self.paths.main));
             self.reader.active_every = Some(self.active_period(&name));

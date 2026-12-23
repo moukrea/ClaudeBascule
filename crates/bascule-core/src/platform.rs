@@ -887,6 +887,7 @@ pub fn swap_folders(a: &Path, b: &Path) -> Result<()> {
 }
 
 /// A desktop notification.
+#[derive(Debug)]
 pub struct Notice {
     pub title: String,
     pub body: String,

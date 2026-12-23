@@ -1236,6 +1236,45 @@ test('while Claude Code holds one message, a second one is not submitted', async
   expect(last(s).request).toEqual({ id: 'r2', outcome: 'busy', note: null })
 })
 
+/** Claude Code continues the session by itself, as it set itself to when the limit stopped it. */
+const goesOnItself = ($: any) => $.prompt.submit({ text: 'Your limit has reset. Continue.', wait: false, origin: { kind: 'auto-continuation' } })
+
+test('a session that went on before its limit ended is not told to go on once more when it ends', async ($, on) => {
+  const ends = [{ kind: 'five_hour', percentUsed: 100, resetsAt: new Date(121000).toISOString() }]
+  const later = [resumeLine('r1', { at_ms: 1001, conversation: 'conv-1', late: 'It went on already.' })]
+  const s = stubs(on, { limits: ends, answer: TAKEN, later }, $)
+  await start($, s.clock)
+  await limited($, s.clock)
+  await s.clock.advance(10000)
+  expect(s.prompts.map((p) => p.text)).toEqual(['Continue.'])
+  // Any other prompt of Claude Code's own goes: before that end, and after.
+  await goesOnItself($)
+  await s.clock.advance(170000)
+  await asks($, s.clock, 'Something else.', 't2')
+  expect(s.prompts).toHaveLength(3)
+  expect(await goesOnItself($)).toEqual({ drop: 'It went on already.' })
+  expect(s.prompts).toHaveLength(3)
+  await goesOnItself($)
+  expect(s.prompts).toHaveLength(4)
+})
+
+for (const [what, late, again] of [
+  ['the service has no word for it (an older one)', undefined, false],
+  ['another limit stopped the session since', 'It went on already.', true],
+] as [string, string | undefined, boolean][]) {
+  test(`Claude Code's own continue goes when ${what}`, async ($, on) => {
+    const ends = [{ kind: 'five_hour', percentUsed: 100, resetsAt: new Date(121000).toISOString() }]
+    const s = stubs(on, { limits: ends, answer: TAKEN, later: [resumeLine('r1', { at_ms: 1001, late })] }, $)
+    await start($, s.clock)
+    await limited($, s.clock)
+    await s.clock.advance(10000)
+    if (again) await limited($, s.clock, 't2')
+    await s.clock.advance(170000)
+    await goesOnItself($)
+    expect(s.prompts.map((p) => p.text)).toEqual(['Continue.', 'Your limit has reset. Continue.'])
+  })
+}
+
 // ---- the usage figures ---------------------------------------------------------------------
 
 const five = (percentUsed: number, resetsAt = '2026-12-21T09:30:00.000Z') => [{ kind: 'five_hour', percentUsed, resetsAt }]
