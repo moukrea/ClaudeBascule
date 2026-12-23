@@ -552,7 +552,9 @@ choice; after an hour the journal and one notification a week say that a limit w
 switch, why, and what becomes of the stopped sessions; nobody left, who comes back and when, what
 would help; a limit that nears with nowhere to go, with the accounts that only need a sign-in and the
 resets offered; an account that has room and could not be taken, and who comes back first when nobody
-else can take over. No notice for what the person asked for.
+else can take over. No notice for what the person asked for, nor, on a computer where no session is at work or
+waits, nor worked within the hour, for the switches its accounts' numbers cause (other computers use the same
+accounts): the Log has them.
 
 **What Claude Code works with** (`claude_auth.rs`). `claude auth status`, asked at the start and when
 Claude Code's settings change (never with a token about to end), says whether it uses the sign-in at

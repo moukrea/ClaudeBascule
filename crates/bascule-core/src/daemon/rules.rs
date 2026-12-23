@@ -39,6 +39,8 @@ pub(super) struct Rules {
     pub stuck: Option<Stuck>,
     /// The windows a report of another program named, until an account has room on them.
     named: Vec<String>,
+    /// When a session was last seen at work.
+    pub worked_ms: i64,
     /// The windows accounts nobody could read refused a session on: the reset they named, and when.
     pub unread: HashMap<(String, String), (i64, i64)>,
     /// The models agents were refused on, with their session, and when: nothing tells of the agents that
@@ -137,6 +139,9 @@ impl Daemon {
     fn look_at_rules(&mut self) {
         self.mods.lock().unwrap().watch = self.watch_from();
         let now = now_ms();
+        if self.at_work() {
+            self.rules.worked_ms = now;
+        }
         // An account is back: read first, another computer may have used it since.
         let back = self.waiting_return.clone().filter(|(_, at)| now >= *at);
         let minute = Duration::from_secs(60);
@@ -233,6 +238,15 @@ impl Daemon {
     pub(super) fn at_work(&self) -> bool {
         let busy = |s: &crate::claude_mod::Session| s.status == "busy";
         self.sessions.values().any(busy) || self.unseen.count > 0
+    }
+
+    /// Whether somebody works with Claude Code here, waits for it, or did within the hour.
+    pub(super) fn used_lately(&self) -> bool {
+        let need = self.need(&[]);
+        let asks = self.sessions.values().any(|s| s.status == "waiting");
+        let waits = self.resume.values().any(|e| e.waits());
+        let worked = !need.working.is_empty() || !need.lately.is_empty();
+        asks || waits || worked || now_ms() - self.rules.worked_ms < LATELY_MS || self.at_work()
     }
 
     /// An account's numbers. For the one in use, what its sessions were told with their last answers

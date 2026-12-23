@@ -227,6 +227,11 @@ impl Daemon {
         trust: Trust,
         asks: bool,
     ) {
+        // Other computers use the account up, and nobody works here: it is in the journal.
+        let by_numbers = matches!(why, Why::Wall(_) | Why::Over(_) | Why::Return);
+        if by_numbers && !asks && !self.used_lately() {
+            return;
+        }
         let lang = self.lang();
         let title = tr(&lang, "switched").replace("{a}", &self.label(to));
         let unread = match trust {

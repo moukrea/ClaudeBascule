@@ -36,10 +36,11 @@ fn has(d: &mut Daemon, name: &str, u: Usage) {
     d.accounts.get_mut(name).unwrap().usage = Some(u);
 }
 
-/// perso is active; pro and third rest. Nobody reads their quotas.
+/// perso is active; pro and third rest. Nobody reads their quotas. Somebody worked here a moment ago.
 pub(super) fn three(tag: &str, perso: Usage, pro: Usage, third: Usage) -> (Daemon, Tmp) {
     let (mut d, t) = daemon(&format!("rules-{tag}"), true);
     d.settings.collect_seconds = 30;
+    d.rules.worked_ms = now_ms();
     third_account(&mut d, "third");
     for (n, u) in [("perso", perso), ("pro", pro), ("third", third)] {
         has(&mut d, n, u);
@@ -792,6 +793,36 @@ fn a_stopped_session_says_what_would_get_it_going_now() {
         let next =
             "on that account. This session goes on by itself as soon as an account has room.";
         assert_eq!(menu.contains(next), !agent, "{menu}");
+    }
+}
+
+/// Other computers use up the account in use here, where nobody works, nor did for an hour: the switch is in
+/// the Log, and shows no notice.
+#[test]
+fn a_computer_where_nobody_works_switches_in_silence() {
+    let near = windows(&[("five_hour", 99.0, HOUR), ("seven_day", 30.0, 4 * DAY)]);
+    for (tag, minutes, status, notices) in [
+        ("never", None, "idle", 0),
+        ("long-ago", Some(70), "idle", 0),
+        ("lately", Some(50), "idle", 1),
+        ("a-question", Some(70), "waiting", 1),
+    ] {
+        let (mut d, _t) = three(&format!("quiet-{tag}"), roomy(), roomy(), full(DAY));
+        d.rules.worked_ms = 0;
+        if let Some(m) = minutes {
+            hello(&d, "s1", true);
+            works(&d, "s1");
+            d.mod_tick();
+            d.accounts_tick();
+            d.rules.worked_ms -= m * 60_000;
+        }
+        let its = json!({"kind": "state", "session": "s1", "status": status, "at_ms": now_ms()});
+        report(&d, its);
+        d.mod_tick();
+        has(&mut d, "perso", near.clone());
+        assert_eq!(d.review(), Moved::To("pro".into()), "{tag}");
+        assert_eq!(told(&d).len(), notices, "{tag}: {:?}", told(&d));
+        assert_eq!(switches(&d).len(), 1);
     }
 }
 
