@@ -46,7 +46,7 @@ impl Daemon {
         self.exhausted.retain(|n, _| here(n));
         self.said = m.said;
         // An older version left one there after they had signed in: waited for, it would be for good.
-        let waits = |n: &String| here(n) && !self.has_web_session(n);
+        let waits = |n: &String| here(n) && !self.has_web_session(n, None);
         let asked: Vec<String> = m.sign_in_asked.into_iter().filter(waits).collect();
         self.web.lock().unwrap().keep_cic(&self.paths, |k| {
             k.sign_in_told.extend(asked);

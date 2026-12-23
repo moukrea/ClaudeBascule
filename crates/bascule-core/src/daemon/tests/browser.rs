@@ -532,6 +532,37 @@ fn without_a_claude_ai_session_they_are_asked_once() {
     assert_eq!(l.told().len(), 1);
 }
 
+/// Two browsers with the Connector: only the first one has a session of the account.
+#[test]
+fn what_they_were_asked_in_another_browser_does_not_hold_this_one() {
+    let mut l = lab("two-browsers", false, true);
+    for n in ["perso", "pro"] {
+        let key = vec![json!({"name": "sessionKey", "domain": ".claude.ai", "value": n})];
+        let email = format!("{n}@example.com");
+        crate::web::keep(&l.d.paths, n, email, key, Some("x"), false, now_ms()).unwrap();
+    }
+    let comes = |l: &mut Lab, who: &str| {
+        let mut hub = l.d.web.lock().unwrap();
+        hub.left();
+        assert!(hub.heard(who, now_ms()));
+        drop(hub);
+        l.opens(Some("perso"));
+        // Its page is looked at first.
+        l.turn();
+        l.moved();
+        let mut hub = l.d.web.lock().unwrap();
+        hub.cic_pending = None;
+        hub.keep_cic(&l.d.paths, |k| k.looked(crate::a11y::Who::Target, "perso"));
+    };
+    comes(&mut l, "y");
+    l.switch("pro", None);
+    l.turn();
+    assert_eq!((l.holds().1, l.told().len()), (Some(Wait::SignIn), 1));
+    comes(&mut l, "x");
+    l.turn();
+    assert_eq!(l.moved(), ["pro"]);
+}
+
 #[test]
 fn a_claude_ai_sign_in_too_old_is_asked_for_and_kept() {
     let mut l = lab("old", false, true);

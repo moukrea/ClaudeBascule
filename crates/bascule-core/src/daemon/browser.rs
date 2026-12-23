@@ -5,7 +5,7 @@ use super::renewal::SEEN_MS;
 use super::strings::tr;
 use super::Daemon;
 use crate::alive;
-use crate::cic::{self, Choice, Decision, Means, Move, Pending, Site, Situation, Wait};
+use crate::cic::{self, Choice, Decision, Kept, Means, Move, Pending, Site, Situation, Wait};
 use crate::observe::now_ms;
 use crate::question::{Asks, Question};
 use crate::web::moves;
@@ -68,19 +68,24 @@ impl Daemon {
         });
     }
 
-    /// Whether the claude.ai session saved for an account serves: there, and recent enough for claude.ai to let
-    /// Claude in Chrome in with it.
-    pub(super) fn has_web_session(&self, name: &str) -> bool {
-        crate::web::has(&self.paths, name)
+    /// Whether the claude.ai session saved for an account serves in the browser `client` (None: any): there, and
+    /// recent enough for claude.ai to let Claude in Chrome in with it.
+    pub(super) fn has_web_session(&self, name: &str, client: Option<&str>) -> bool {
+        crate::web::has_for(&self.paths, name, client)
             && crate::web::saved(&self.paths, name).is_some_and(|s| s.sign_in.old_ms.is_none())
+    }
+
+    /// An account they were asked to sign in to is not waited for once its session is there.
+    fn sessions_found(&self, k: &mut Kept) {
+        let client = k.client.clone();
+        let has = |n: &String| self.has_web_session(n, client.as_deref());
+        k.sign_in_told.retain(|n| !has(n));
     }
 
     /// An import may have brought back a claude.ai session the user was asked for.
     pub(super) fn sessions_restored(&mut self) {
         let mut hub = self.web.lock().unwrap();
-        hub.keep_cic(&self.paths, |k| {
-            k.sign_in_told.retain(|n| !self.has_web_session(n))
-        });
+        hub.keep_cic(&self.paths, |k| self.sessions_found(k));
     }
 
     /// A move the user makes in part waits for them at most 10 minutes (one Claude Bascule drives has
@@ -116,8 +121,12 @@ impl Daemon {
         {
             let mut hub = self.web.lock().unwrap();
             let client = hub.client.clone();
-            if client.is_some() {
-                hub.keep_cic(&self.paths, |k| k.in_browser(client.as_deref()));
+            if client.is_some() && client != hub.cic.client {
+                hub.keep_cic(&self.paths, |k| {
+                    k.in_browser(client.as_deref());
+                    // Asked for in another browser, it may have its session in this one.
+                    self.sessions_found(k);
+                });
             }
             let connected = hub.connected(now);
             if connected && !self.was_connected {
