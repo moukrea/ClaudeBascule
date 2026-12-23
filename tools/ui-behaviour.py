@@ -255,6 +255,55 @@ async def failure_stays(p):
     return "someone else" in await p.evaluate("document.body.innerText"), "gone"
 
 
+USE_RESET = ".card[data-k=lab] .notice .btn"
+RESET_ENDS = "STATE.events = [{ at: Date.now(), kind: '%s', data: { account: 'lab', by: 'person', clears: ['five_hour', 'seven_day'], why: '%s' } }]; STATE.accounts[2].reset = null;"
+
+
+@check("an offered reset is used after one confirmation, which says what starts again, how many are left and until when")
+async def reset_used(p):
+    await p.click(USE_RESET)
+    asks = await p.inner_text(".modal")
+    # Enter does not answer: the safe button has the focus.
+    safe = await p.evaluate("document.activeElement.textContent")
+    sent = await p.evaluate("LOG.filter((c) => c[0] === 'reset.use').length")
+    await p.evaluate("RESULT['reset.use'] = { started: true }")
+    await p.click(".modal .btn.ink")
+    await p.evaluate("STATE.accounts[2].reset = { running: true, checking: false, next_ms: 0 }")
+    await p.wait_for_timeout(POLL)
+    card, offers = await p.evaluate(f"[document.querySelector('.card[data-k=lab]').innerText, !!document.querySelector('{USE_RESET}')]")
+    await p.evaluate(RESET_ENDS % ("reset.used", ""))
+    await p.wait_for_timeout(POLL)
+    line, calls = await p.evaluate("[(document.querySelector('.toast') || {}).innerText || '', LOG.filter((c) => c[0] === 'reset.use')]")
+    right = all(w in asks for w in ("5 h (100 %), Week (97 %)", "1 offered reset · until")) and "would be lost" not in asks
+    ok = right and safe == "Cancel" and sent == 0 and "Using the reset" in card and not offers and "Reset used" in line and calls == [["reset.use", {"account": "lab", "grant": "weekly-1"}]]
+    return ok, f"{asks!r}, focus on {safe}, {card!r}, {line!r}, {calls}"
+
+
+@check("used from the list while the account has quota left, a reset is said to be wasted, and one that was not used says why")
+async def reset_not_used(p):
+    await p.evaluate("Object.assign(STATE.accounts[0].usage.resets.grants[0], { usable_now: true })")
+    await p.wait_for_timeout(POLL)
+    await p.click(".card[data-k=alex] .resets")
+    await p.click(".modal .grant .btn")
+    asks = await p.inner_text(".modal")
+    await p.click(".modal .btn.ink")
+    await p.evaluate((RESET_ENDS % ("reset.failed", "ineligible")).replace("'lab'", "'alex'"))
+    await p.wait_for_timeout(POLL)
+    line = await p.evaluate("(document.querySelector('.toast.bad') || {}).innerText || ''")
+    return "29 % is still to use" in asks and "nothing was used" in line and "ineligible" not in line, f"{asks!r}, {line!r}"
+
+
+@check("one reset at a time: while one is used, no other can be asked for; one kept for a limit is not offered before it")
+async def reset_one_at_a_time(p):
+    before = await p.evaluate(f"document.querySelector('{USE_RESET}').disabled")
+    await p.evaluate("STATE.accounts[1].reset = { running: true, checking: true, next_ms: 0 }")
+    await p.wait_for_timeout(POLL)
+    during, says = await p.evaluate(f"[document.querySelector('{USE_RESET}').disabled, document.querySelector('.card[data-k=studio]').innerText]")
+    await p.click(".card[data-k=alex] .resets")
+    kept = await p.evaluate("document.querySelectorAll('.modal .grant .btn').length")
+    return not before and during and "without using another one" in says and kept == 0, f"{before} {during} {says!r} {kept}"
+
+
 @check("a setting the service refused goes back to what it is")
 async def refused_setting(p):
     await p.evaluate("FAIL['settings.set'] = 'No space left on device'")

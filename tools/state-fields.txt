@@ -20,11 +20,14 @@ accounts[].renew.next_ms
 accounts[].renew.running
 accounts[].renew.sitting
 accounts[].renew_by
+accounts[].reset.checking
+accounts[].reset.running
 accounts[].subscription
 accounts[].tier
 accounts[].usage.fetched_at
 accounts[].usage.resets.grants[].clears
 accounts[].usage.resets.grants[].ends_at
+accounts[].usage.resets.grants[].id
 accounts[].usage.resets.grants[].label
 accounts[].usage.resets.grants[].paused
 accounts[].usage.resets.grants[].resets_left

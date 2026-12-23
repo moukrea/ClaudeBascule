@@ -740,6 +740,7 @@ function renderAccounts(root) {
       meter(tr("w_five_hour"), find("five_hour"), thresholdFor("five_hour"), is20x ? tr("na") : a.usage ? tr("not_running") : unread),
       meter(tr("w_seven_day"), find("seven_day"), thresholdFor("seven_day"), a.usage ? tr("not_running") : unread),
       wins.filter((w) => !["five_hour", "seven_day"].includes(w.name)).map((w) => meter(winName(w.name), w, thresholdFor(w.name))));
+    const gift = resetNotice(a);
     const rs = a.usage && a.usage.resets;
     const left = (rs ? (rs.grants || []) : []).reduce((n, g) => n + g.resets_left, 0);
     const resetsBtn = rs ? el("button", { class: "resets" + (left ? " has" : ""), type: "button", onclick: () => openResets(a) }, icon("gift"), left ? trn("resets", left) : tr("resets_none")) : el("span", {});
@@ -762,7 +763,7 @@ function renderAccounts(root) {
       : going ? el("div", { class: "notice" }, line) : null;
     // The card hovered last is on top; the one left behind finishes shrinking underneath it.
     cards.append(el("article", { class: "card" + (active ? " active" : ""), "data-k": a.name, style: `--hue:${hueOf(a.name)}`, onmouseenter: (ev) => { ev.currentTarget.style.zIndex = String(++cardZ); } },
-      head, body, notice, err, el("div", { class: "c-foot" }, resetsBtn, action)));
+      head, body, gift, notice, err, el("div", { class: "c-foot" }, resetsBtn, action)));
   }
   root.append(cards);
   if (disabled.length) {
@@ -1224,19 +1225,78 @@ function updateNotices(st) {
   const bad = up.failed && up.failed.to === updating.to && up.failed.at_ms >= updating.at - 1000 && (up.failed.failed || up.failed.why);
   if (bad || updating.seen || Date.now() - updating.at > INSTALL_LIMIT) notInstalled(bad || "the installer stopped");
 }
+// ---------- offered resets ----------
+// Which windows a reset refills (Anthropic's names; the models' weeks have one for all), how full the
+// fullest is, and whether the person can use it: one kept for a limit serves once one is reached, and none
+// serves at a limit it does not refill.
+const MODELS_WEEK = "seven_day_overage_included";
+const modelsWindow = (w) => w.startsWith("model:") || ["seven_day_opus", "seven_day_sonnet"].includes(w);
+const refills = (g, w) => !g.clears.length || g.clears.includes(w) || (modelsWindow(w) && g.clears.includes(MODELS_WEEK));
+const windowsOf = (a) => (a.usage && a.usage.windows) || [];
+const refilled = (a, g) => windowsOf(a).filter((w) => refills(g, w.name));
+const fullest = (a, g) => Math.round(Math.max(0, ...refilled(a, g).map((w) => w.percent)));
+const endOf = (g) => (g.ends_at ? new Date(g.ends_at).getTime() : Infinity);
+const limitsMet = (a) => [...new Set([...windowsOf(a).filter((w) => w.percent >= 100).map((w) => w.name), ...((a.exhausted && a.exhausted.windows) || [])])];
+const misses = (a, g) => limitsMet(a).length > 0 && !limitsMet(a).some((w) => refills(g, w));
+const canUse = (a, g) => !!g.id && g.resets_left > 0 && !g.paused && endOf(g) > Date.now() && !["signed_out", "unknown"].includes(a.place)
+  && !misses(a, g) && (g.usable_now || (g.use_requires_limit && limitsMet(a).length > 0));
+const clearName = (c) => ({ five_hour: tr("clear_five_hour"), seven_day: tr("clear_seven_day"), [MODELS_WEEK]: tr("clear_model_week") })[c] || winName(c);
+const usingReset = () => runs("reset") || S.accounts.some((x) => x.reset && x.reset.running);
+const useButton = (a, g, cls) => el("button", { class: "btn" + cls, type: "button", disabled: usingReset(), onclick: () => confirmReset(a, g) }, icon("gift"), tr("reset_use"));
+// On the card of an account at its limit, or about to be: the reset that gives it room for everything,
+// the first to end; or how the one being used goes.
+function resetNotice(a) {
+  const c = a.reset;
+  if (c && c.running) return el("div", { class: "notice" }, el("span", { class: "renew-state" }, el("span", { class: "spinner" }), tr(c.checking ? "reset_checking" : "reset_running", { a: a.label })));
+  const full = windowsOf(a).filter((w) => w.percent >= thresholdFor(w.name)).map((w) => w.name);
+  const all = ((a.usage && a.usage.resets && a.usage.resets.grants) || []).filter((g) => canUse(a, g) && full.every((w) => refills(g, w)));
+  const g = full.length ? all.sort((x, y) => endOf(x) - endOf(y))[0] : null;
+  if (!g && !c) return null;
+  const offer = g ? [tr("reset_offer"), g.ends_at ? tr("r_until", { d: fmtDate(g.ends_at) }) : null].filter(Boolean).join(" · ") : null;
+  return el("div", { class: "notice gift" }, c ? el("span", { text: tr("reset_unsure") }) : null, offer ? el("span", { text: offer }) : null, g ? useButton(a, g, "") : null);
+}
 function openResets(a) {
-  const rs = a.usage.resets;
-  const clearName = (c) => ({ five_hour: tr("clear_five_hour"), seven_day: tr("clear_seven_day"), seven_day_overage_included: tr("clear_model_week") })[c] || winName(c);
-  const list = el("div", { class: "grants" });
-  for (const g of [...(rs.grants || [])].sort((x, y) => y.resets_left - x.resets_left)) {
-    const used = g.resets_left === 0;
-    const when = used ? tr("r_used") : g.paused ? tr("r_paused") : g.usable_now ? tr("r_now") : g.use_requires_limit ? tr("r_at_limit") : tr("r_later");
-    list.append(el("div", { class: "grant" + (g.usable_now && !used ? " now" : "") + (used ? " used" : "") },
-      el("span", { class: "gn", text: `${g.resets_left}/${g.resets_total}` }),
-      el("div", {}, el("div", { class: "gl", text: g.clears && g.clears.length ? tr("r_clears", { c: g.clears.map(clearName).join(", ") }) : g.label, "data-tip": g.label || null }),
-        el("div", { class: "gd", text: [when, g.ends_at ? tr("r_until", { d: fmtDate(g.ends_at) }) : null].filter(Boolean).join(" · ") }))));
-  }
-  modal({ title: tr("resets_title", { a: a.label }), about: a.name, body: el("div", { style: "display:grid;gap:16px" }, list, el("p", { class: "muted", text: tr("r_note") })), actions: [{ label: tr("close"), onClick: (m) => m.close() }] });
+  const body = () => {
+    const now = acct(a.name) || a;
+    const list = el("div", { class: "grants" });
+    for (const g of [...((now.usage && now.usage.resets && now.usage.resets.grants) || [])].sort((x, y) => y.resets_left - x.resets_left)) {
+      const used = g.resets_left === 0;
+      const when = used ? tr("r_used") : g.paused ? tr("r_paused") : misses(now, g) ? tr("r_misses") : g.usable_now ? tr("r_now") : g.use_requires_limit ? tr("r_at_limit") : tr("r_later");
+      list.append(el("div", { class: "grant" + (g.usable_now && !used ? " now" : "") + (used ? " used" : ""), "data-k": g.id || g.label },
+        el("span", { class: "gn", text: `${g.resets_left}/${g.resets_total}` }),
+        el("div", {}, el("div", { class: "gl", text: g.clears && g.clears.length ? tr("r_clears", { c: g.clears.map(clearName).join(", ") }) : g.label, "data-tip": g.label || null }),
+          el("div", { class: "gd", text: [when, g.ends_at ? tr("r_until", { d: fmtDate(g.ends_at) }) : null].filter(Boolean).join(" · ") })),
+        canUse(now, g) ? useButton(now, g, " ink") : null));
+    }
+    const mode = tr("use_" + (S.settings.use_resets || "ask"));
+    return el("div", { class: "form" }, list, el("p", { class: "muted small" }, `${tr("s_use_resets")} : `, el("a", { href: "#", "data-tip": tr("settings"),
+      onclick: (ev) => { ev.preventDefault(); m.close(); openSettings("accounts", ["use_resets"]); } }, mode)));
+  };
+  const m = modal({ title: tr("resets_title", { a: a.label }), about: a.name, body: body(), follow: () => m.setBody(body()), actions: [{ label: tr("close"), onClick: () => m.close() }] });
+}
+// One confirmation: what starts again, how many are left and until when, and what would be wasted.
+function confirmReset(a, g) {
+  for (const m of [...modals]) m.close();
+  const its = refilled(a, g), left = 100 - fullest(a, g);
+  const what = its.length ? its.map((w) => `${winName(w.name)} (${Math.round(w.percent)} %)`) : g.clears.map(clearName);
+  modal({ title: tr("reset_title", { a: a.label }), about: a.name,
+    body: el("div", { class: "form" }, el("p", { text: tr("reset_body", { c: what.join(", ") || g.label }) }),
+      left > 0 ? el("p", { class: "caution", text: tr("reset_waste", { p: left }) }) : null,
+      el("p", { class: "muted", text: [trn("resets", g.resets_left), g.ends_at ? tr("r_until", { d: fmtDate(g.ends_at) }) : null].filter(Boolean).join(" · ") }),
+      el("p", { class: "muted", text: tr("reset_once") })),
+    actions: [{ label: tr("cancel"), onClick: (m) => m.close() }, { label: tr("reset_go"), primary: true, ends: true, icon: "gift", onClick: (m) => { m.close(); useReset(a, g); } }] });
+}
+// The service does it, and its state says how it ended. Without a clear answer from Anthropic it takes
+// minutes: the card then says where it is.
+function useReset(a, g) {
+  const since = Date.now() - 1000;
+  const over = (st) => (st.events || []).find((e) => ["reset.used", "reset.failed"].includes(e.kind) && e.at >= since && (e.data || {}).account === a.name);
+  act(async () => {
+    await call("reset.use", { account: a.name, grant: g.id });
+    const end = await until(over, 60000);
+    if (end && end.kind === "reset.failed") throw new Error("reset: " + end.data.why);
+    return end;
+  }, (end) => tr(end ? "reset_done" : ((acct(a.name) || {}).reset || {}).checking ? "reset_checking" : "reset_running", { a: a.label }), { key: "reset:" + a.name, doing: tr("reset_running"), account: a.name });
 }
 
 // ---------- sign-in ----------
@@ -1401,11 +1461,11 @@ function renderSessions(root) {
 
 // ---------- journal ----------
 let filter = "all";
-const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.retry": "warn", "claude_mod.broken": "lim", "resume.needs_you": "lim", all_exhausted: "lim", "all_exhausted.over": "ok",
+const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.retry": "warn", "claude_mod.broken": "lim", "resume.needs_you": "lim", all_exhausted: "lim", "all_exhausted.over": "ok", "reset.used": "ok", "reset.failed": "warn", "reset.unclear": "warn",
   "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "usage.unreadable": "warn", "usage.readable": "ok", "claude.signed_out": "warn", "claude.unlisted": "warn", "cic.switched": "sw", "cic.signed_out": "warn", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn",
   "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim", "update.error": "lim", "update.waits": "warn", "update.repaired": "ok", "update.went_back": "lim", "update.check_failed": "warn", "claude.missing": "lim", "renew.done": "ok", "renew.failed": "lim", "renew.again": "warn", "renew.ask": "warn", "sitting.end": "ok", "login.failed": "lim",
   "notify.failed": "warn", "file.unreadable": "warn", "accounts.rebuilt": "warn", "service.revived": "warn", keychain: "warn", credential_manager: "warn", "step.failing": "lim", error: "lim" };
-const group = (k) => (k.startsWith("switch") ? "switch" : k.includes("limit") || k.startsWith("all_exhausted") || k.startsWith("anticipate.") ? "limit" : k.startsWith("resume") ? "resume" : "system");
+const group = (k) => (k.startsWith("switch") ? "switch" : k.includes("limit") || k.startsWith("all_exhausted") || k.startsWith("anticipate.") || k.startsWith("reset.") ? "limit" : k.startsWith("resume") ? "resume" : "system");
 // The pages an event names (artifacts published again), as links opened in the browser.
 function evLinks(e) {
   const items = e.kind === "artifacts.republished" ? (e.data && e.data.items) || [] : [];
@@ -1413,6 +1473,8 @@ function evLinks(e) {
   return el("span", { class: "ev-links" }, items.map((i) => el("a", { href: "#", "data-tip": i.url,
     onclick: (ev) => { ev.preventDefault(); invoke("open_url", { url: i.url }).catch(complain); } }, i.title || i.url)));
 }
+// Why a reset was used by itself, and what it refilled.
+const resetWhy = (d) => [d.by && known("by_", d.by) !== d.by ? known("by_", d.by) : null, (d.clears || []).map(clearName).join(", ")].filter(Boolean).map((t) => " · " + t).join("");
 // What an event says; null when it is not for the person (the journal's file has them all).
 function evText(e) {
   const d = e.data || {};
@@ -1430,6 +1492,9 @@ function evText(e) {
     case "resume.needs_you": return tr("ev_resume_needs_you", { s }) + (d.dialog ? ` · ${d.dialog}` : "");
     case "all_exhausted": return d.why === "signed_out" ? `${lab(d.account)} · ${tr("why_signed_out")}` : tr("ev_all_exhausted") + (d.partly ? ` · ${prettyWindows(d.why)}` : "");
     case "all_exhausted.over": return tr("ev_room_again", { a: lab(d.account) });
+    case "reset.used": return tr("ev_reset_used", { a: lab(d.account) }) + resetWhy(d);
+    case "reset.failed": return tr("ev_reset_failed", { a: lab(d.account) }) + resetWhy(d) + " · " + sayError("reset: " + d.why, d.account);
+    case "reset.unclear": return tr("ev_reset_unclear", { a: lab(d.account) });
     case "usage.unreadable": return tr("ev_unreadable", { a: lab(d.account) });
     case "usage.readable": return tr("ev_readable", { a: lab(d.account) });
     case "claude.signed_out": return tr("ev_signed_out", { a: lab(d.account) });
@@ -1554,6 +1619,8 @@ function renderJournal(root) {
 }
 
 // ---------- settings ----------
+// When Claude Bascule uses the resets Anthropic offers.
+const USES = ["ask", "none_left", "at_limit"];
 let settingsRepaint = null; // draws the settings again, while they are open
 function openSettings(startTab = "switch", focusKeys = []) {
   // What the dialog shows: the service's settings, but for what was changed here and not saved yet.
@@ -1635,7 +1702,9 @@ function openSettings(startTab = "switch", focusKeys = []) {
       const backup = el("div", { class: "btn-row" },
         el("button", { class: "btn", type: "button", onclick: () => elsewhere(() => exportAccounts([])) }, icon("download"), tr("export_all")),
         el("button", { class: "btn", type: "button", onclick: () => elsewhere(importBackup) }, icon("upload"), tr("import_backup")));
+      const uses = select({ value: d.use_resets || "ask", options: USES.map((v) => ({ value: v, label: tr("use_" + v), help: tr("use_" + v + "_h") })), onChange: (v) => put("use_resets", v) });
       return [row("next_account_rule", select({ value: d.next_account_rule, options: ["headroom", "order"].map((v) => ({ value: v, label: tr("rule_" + v), help: tr("rule_" + v + "_h") })), onChange: (v) => put("next_account_rule", v) })),
+        row("use_resets", uses, { stack: true, disabled: !d.auto_switch && (d.use_resets || "ask") !== "ask" }),
         row("accounts_list", list, { stack: true }), row("backup", backup, { stack: true })];
     },
     browser: () => {

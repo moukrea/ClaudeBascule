@@ -58,24 +58,25 @@ def win(name, pct, days):
     return {"active": True, "name": name, "percent": float(pct), "resets_at": iso(NOW + days * DAY), "severity": sev}
 
 
-def grants(left, now=False):
-    return [{"clears": ["seven_day"], "ends_at": iso(NOW + 20 * DAY), "kind": "weekly", "label": "One full limit reset", "paused": False,
+def grants(left, now=False, clears=("seven_day",)):
+    return [{"id": "weekly-1", "clears": list(clears), "ends_at": iso(NOW + 20 * DAY), "kind": "weekly", "label": "One full limit reset", "paused": False,
              "resets_left": left, "resets_total": max(1, left), "usable_now": now, "use_requires_limit": not now},
-            {"clears": ["five_hour", "seven_day_overage_included"], "ends_at": iso(NOW + 9 * DAY), "kind": "promo", "label": "Model week and 5-hour refill",
+            {"id": "promo-1", "clears": ["five_hour", "seven_day_overage_included"], "ends_at": iso(NOW + 9 * DAY), "kind": "promo", "label": "Model week and 5-hour refill",
              "paused": False, "resets_left": 0, "resets_total": 1, "usable_now": False, "use_requires_limit": True}]
 
 
 # Eight made-up accounts, the first n are used. Together they show every state a card can be in:
 # active, resting, exhausted (at its limit), signed out, a Claude Code sign-in that ended after its
 # 30 days or must be renewed soon, quota read refused, out of rotation, model windows (Fable, Opus,
-# the Opus and Sonnet weeks), resets usable now or none, long names.
+# the Opus and Sonnet weeks), resets usable now or none, one offered at the limit, one being used and one
+# nobody knows the end of, long names.
 ACCOUNTS = [
     dict(name="alex", email="alex@example.com", place="active", tier="default_claude_max_20x",
          windows=[win("seven_day", 71, 3), win("model:Fable", 88, 3)], resets=grants(1)),
     dict(name="studio", email="studio.nordlicht@example.org", alias="Studio Nordlicht, client work", place="resting", tier="default_claude_max_20x",
          windows=[win("seven_day", 34, 5), win("model:Fable", 41, 5), win("model:Opus", 18, 5)], resets=grants(2)),
     dict(name="lab", email="lab@example.net", place="resting", tier="default_claude_max_5x",
-         windows=[win("five_hour", 100, 0.1), win("seven_day", 97, 2)], resets=grants(1, now=True),
+         windows=[win("five_hour", 100, 0.1), win("seven_day", 97, 2)], resets=grants(1, now=True, clears=("five_hour", "seven_day")),
          exhausted={"windows": ["five_hour"], "until_ms": NOW + 2 * DAY + 5 * HOUR}, usage_error="HTTP 429 Too Many Requests"),
     dict(name="research", email="maximilian.vandenberghe-oconnor@research-department.example.org", place="signed_out", tier="default_claude_max_5x",
          windows=None, ended="time_limit", renew={"running": False, "asks": True}),
@@ -83,9 +84,10 @@ ACCOUNTS = [
          renew={"running": False, "asks": True},
          windows=[win("five_hour", 45, 0.2), win("seven_day", 62, 4), win("seven_day_opus", 80, 4), win("seven_day_sonnet", 12, 4)], resets=None),
     dict(name="design", email="design.team@example.org", place="resting", tier="default_claude_max_5x",
-         windows=[win("five_hour", 3, 0.2), win("seven_day", 5, 6)], resets=grants(0), usage_error="refresh: token not moved"),
+         windows=[win("five_hour", 3, 0.2), win("seven_day", 5, 6)], resets=grants(0), usage_error="refresh: token not moved",
+         reset={"running": False, "checking": True, "next_ms": 0}),
     dict(name="qa", email="qa-automation-pipeline@example.net", alias="QA", place="resting", tier="default_claude_max_20x",
-         windows=[win("seven_day", 55, 1)], resets=grants(1)),
+         windows=[win("seven_day", 55, 1)], resets=grants(1), reset={"running": True, "checking": True, "next_ms": NOW + 60_000}),
     dict(name="night", email="night@example.com", place="signed_out", tier=None, windows=None),
 ]
 ICONS = {"alex": "rocket", "studio": "briefcase", "lab": "flask-conical", "ops": "terminal"}
@@ -107,7 +109,7 @@ def account(t, hide_from_web=False):
     return {"name": t["name"], "email": t["email"], "label": label, "has_alias": "alias" in t, "place": t["place"], "in_rotation": True,
             "exhausted": t.get("exhausted"), "subscription": t.get("subscription", "max" if t.get("tier") else None), "tier": t.get("tier"),
             "token": token, "ended": t.get("ended"), "renew_by": t.get("renew_by"), "renew": t.get("renew"),
-            "usage": usage, "usage_error": t.get("usage_error")}
+            "usage": usage, "usage_error": t.get("usage_error"), "reset": t.get("reset")}
 
 
 SESSION_TITLES = [("Refactor the billing module and its invoice exports to the new ledger schema", "~/code/shop", "busy"),
@@ -147,7 +149,7 @@ def fake_state(lang, n, variant=""):
     settings = {"active_poll_seconds": 300, "anticipate": True, "anticipate_model_windows": True, "auto_send": False, "auto_switch": True,
                 "collect_seconds": 30, "confirm_seconds": 20, "display_names": {t["name"]: t["alias"] for t in ACCOUNTS[:n] if "alias" in t},
                 "hide_emails": False, "language": lang, "min_switch_gap_seconds": 300, "next_account_rule": "headroom", "notify": True,
-                "offer_claude_mod": True, "read_resets": True, "refresh_days_before": 3, "reread_resting_minutes": 15, "reset_margin_seconds": 120,
+                "offer_claude_mod": True, "read_resets": True, "use_resets": "none_left", "refresh_days_before": 3, "reread_resting_minutes": 15, "reset_margin_seconds": 120,
                 "resume_message": "", "rotation": rotation, "spontaneous_restart_seconds": 10, "switch_on_limit": True, "threshold_percent": 95.0,
                 "thresholds": {"five_hour": 90, "seven_day": 95, "model": 97}, "check_updates": True, "auto_update": True, "rate_limit_backoff_minutes": 60,
                 "web_follow": True, "cic_follow": True, "auto_renew": True, "republish_artifacts": True, "browser": "chrome",
@@ -276,6 +278,7 @@ VIEWS = {
     "switch": "confirmSwitch(S.accounts.find((a) => a.place === 'resting') || S.accounts[0]);",
     "cic": "",
     "resets": "openResets(S.accounts.find((a) => a.usage && a.usage.resets) || S.accounts[0]);",
+    "reset-use": "{ const a = S.accounts.find((x) => x.exhausted) || S.accounts[0]; confirmReset(a, a.usage.resets.grants[0]); }",
     "rename": "openRename(S.accounts[S.accounts.length - 1]);",
     "icon": "openIconPicker(S.accounts[S.accounts.length - 1]);",
     "add": "openAddAccount();",
