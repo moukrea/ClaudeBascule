@@ -216,7 +216,7 @@ def fake_state(lang, n, variant=""):
                            "version": "1.0.0", "min_claude": "2.1.304"},
             "language": lang, "last_switch": None, "login": {}, "observe_only": False, "resume": resume, "sessions": sessions,
             "settings": settings, "system_language": lang, "version": "1.0.0",
-            "waiting_return": [a0, NOW + 3 * HOUR] if variant == "banner" else None,
+            "nowhere": {"windows": "five_hour", "partly": False, "choose": False, "back": [a0, NOW + 3 * HOUR]} if variant == "banner" else None,
             # What one click signs in again, and the window where that goes on.
             "sign_in": {"accounts": asked, "n": len(asked), "ended": len(asked) - len(ends), "before_ms": min(ends) if ends else None} if asked and variant != "renew" else None,
             "sitting": {"account": a0, "n": 2, "of": 5} if variant == "renew" else None,

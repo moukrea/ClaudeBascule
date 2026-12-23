@@ -128,9 +128,9 @@ fn error_kind(e: &str) -> &'static str {
     } else if e.starts_with("run claude") || (e.starts_with("claude ") && has(&["did not finish"]))
     {
         "claude"
-    } else if has(&["HTTP 5", "bad JSON"]) {
+    } else if has(&["HTTP 5", "bad JSON", "unknown answer"]) {
         "server"
-    } else if has(&["request failed"]) {
+    } else if has(&["request failed"]) || e.starts_with("network:") {
         "network"
     } else {
         "other"
@@ -178,7 +178,9 @@ pub fn view(state: &Value) -> Value {
             let error = a["usage_error"]
                 .as_str()
                 .filter(|_| a["place"] != "signed_out")
-                .map(error_kind);
+                .map(error_kind)
+                // A refusal of Anthropic's can pass: only one that lasts asks for a sign-in.
+                .map(|k| if k == "auth" && a["refused"] == false { "server" } else { k });
             json!({
                 "name": name,
                 // Its place in the account list, which sets its colour in the app.
@@ -322,6 +324,30 @@ mod tests {
         let since = view(&busy)["busy_since"].as_i64().unwrap();
         let ago = crate::observe::now_ms() - since;
         assert!((120_000..=180_000).contains(&ago), "{ago}");
+    }
+
+    /// Only a refusal of Anthropic's own asks for a sign-in, once it lasts; a page of the network does
+    /// not.
+    #[test]
+    fn a_read_that_failed_has_its_own_word() {
+        for (error, word) in [
+            ("usage: refused (HTTP 401)", "auth"),
+            ("no token", "auth"),
+            ("usage: blocked (HTTP 403)", "blocked"),
+            ("usage: HTTP 429, retry after 0s", "rate_limited"),
+            ("refresh: Claude Code did not refresh the token", "refresh"),
+            ("run claude mcp list: not found", "claude"),
+            ("usage: HTTP 503", "server"),
+            ("network: Anthropic does not answer", "network"),
+        ] {
+            assert_eq!(error_kind(error), word, "{error}");
+        }
+        for (refused, word) in [(false, "server"), (true, "auth")] {
+            let mut s = state();
+            s["accounts"][0]["usage_error"] = json!("usage: refused (HTTP 401)");
+            s["accounts"][0]["refused"] = json!(refused);
+            assert_eq!(view(&s)["accounts"][2]["error"], word);
+        }
     }
 
     #[test]

@@ -27,6 +27,7 @@ const LEFT_OUT: &[&str] = &[
     "resume.moved",
     "resume.restored",
     "session",
+    "sessions.unseen",
     "settings.set",
     "sitting.refused",
     "sitting.stop",
@@ -99,7 +100,10 @@ impl Iterator for Backwards {
 fn group_of(kind: &str) -> &'static str {
     if kind.starts_with("switch") {
         "switch"
-    } else if kind.contains("limit") || kind == "all_exhausted" || kind.starts_with("anticipate.") {
+    } else if kind.contains("limit")
+        || kind.starts_with("all_exhausted")
+        || kind.starts_with("anticipate.")
+    {
         "limit"
     } else if kind.starts_with("resume") {
         "resume"

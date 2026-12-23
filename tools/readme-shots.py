@@ -60,7 +60,7 @@ def fake_state(lang):
                                       "checked_ms": NOW, "error": None}, "working": False, "sessions": 2, "version": "1.0.0",
                            "min_claude": "2.1.304"},
             "language": lang, "last_switch": None, "login": {}, "observe_only": False, "resume": [], "sessions": sessions,
-            "settings": settings, "system_language": lang, "version": "1.0.0", "waiting_return": None,
+            "settings": settings, "system_language": lang, "version": "1.0.0", "nowhere": None,
             "update": {"current": "1.0.0", "available": False}, "platform": "linux"}
 
 
