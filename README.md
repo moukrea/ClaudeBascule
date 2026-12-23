@@ -164,16 +164,21 @@ the extension reloads its new code. Its toolbar button (pin it from the puzzle-p
 small Claude Bascule, even with the window closed: your accounts and their quotas, switching,
 the sessions to resume, and the automatic switch.
 
+claude.ai changes account while you are not using it: with one of its pages in front of you, it waits
+until you leave it. A page where you typed something is not loaded again. Where you sign in to claude.ai
+yourself, it stays until the next switch, and an account that is not in your list is never taken away.
+
 The Claude in Chrome extension keeps its own sign-in, and Claude Code's browser tools only reach
 it when it is signed in with the same account. Claude Bascule moves it to the new account by itself, when
 one of your sessions uses it (it did in the last day, or is about to: its call then waits a few seconds). It
-presses the extension's buttons through your system's accessibility like a screen reader (or
-through Chrome's DevTools, when you already allowed Chrome's remote debugging).
+presses the extension's buttons through your system's accessibility like a screen reader: a window with its page
+opens for a few seconds, once you have not typed for a moment. It is signed out only when your claude.ai session
+for the new account is known to work.
 
 Signing Claude in Chrome out also removes the shortcuts and scheduled tasks saved in it. So
 Claude Bascule does not do it for nothing: a Claude in Chrome that follows claude.ai's account by itself, as its
-recent versions can, is not signed out, and one no session uses stays where it is until one does, or until
-you press **Move it now** in **Settings → Browser**. Nothing to set up at a switch:
+recent versions can, is not signed out (claude.ai switches with it), and one no session uses stays where it is until
+one does, or until you press **Move it now** in **Settings → Browser**. Nothing to set up at a switch:
 
 - **Windows**: nothing to set up.
 - **Linux**: nothing to set up either. Claude Bascule prepares Chrome's launchers by itself (they
@@ -185,10 +190,11 @@ you press **Move it now** in **Settings → Browser**. Nothing to set up at a sw
   version: after an update Claude Bascule asks again. Remove its old line from the list (**−**) first:
   ticking it again is not enough.
 
-A move that cannot run yet (Chrome closed, or started before its accessibility was on) waits and
-runs at the next chance; one that failed is tried again by itself. The only other thing Claude
-Bascule may ask, once per account: to sign that account in to claude.ai in Chrome, when no session
-is saved for it or claude.ai no longer accepts the saved one. It then finishes on its own.
+A move that cannot run yet (Chrome closed or started before its accessibility was on, the screen locked,
+claude.ai in use) waits and runs at the next chance: **Settings → Browser** says what it waits for. One that
+failed is tried again by itself. The only other thing Claude Bascule may ask, once per account: to sign that
+account in to claude.ai in Chrome, when no session is saved for it or claude.ai no longer accepts the saved
+one. It then finishes on its own.
 
 ## Artifacts follow the switch (optional)
 
