@@ -143,7 +143,6 @@ impl Daemon {
     pub(super) fn browser_taken(&self, hub: &crate::web::WebHub, now: i64) -> bool {
         Self::browser_busy(hub)
             || (hub.renew_back.is_some() && hub.connected(now))
-            || hub.web_goes
             || self.sitting.is_some()
             || self.opening.is_some()
     }

@@ -399,6 +399,31 @@ fn nothing_changes_while_they_use_claude_ai() {
     assert_eq!(l.d.web.lock().unwrap().queue[0]["calm"], false);
 }
 
+/// Claude Code went to pro, and claude.ai is on its way there: perso's sign-in, which may be renewed at once, waits for
+/// that, or claude.ai would go back to perso afterwards.
+#[test]
+fn a_renewal_waits_for_claude_ai_on_its_way() {
+    let mut l = lab("on-its-way", true, false);
+    l.d.settings.auto_renew = true;
+    let mut o = oauth("RT-perso");
+    o["refreshTokenExpiresAt"] = json!(now_ms() + 10 * 86_400_000);
+    l.d.paths.main.set_oauth(Some(&o)).unwrap();
+    // They have just signed it in to claude.ai.
+    let now = Some(now_ms());
+    crate::web::note(&l.d.paths, "perso", None, |s| s.at_ms = now);
+    l.d.handle(Cmd::Restate);
+    l.opens(Some("perso"));
+    l.switch("pro", None);
+    let renews = |l: &mut Lab| {
+        *l.d.here.lock().unwrap() = Some((now_ms(), false));
+        l.d.renew_drive();
+        l.d.web.lock().unwrap().renew_flow.is_some()
+    };
+    assert!(!renews(&mut l));
+    assert_eq!(l.goes(), ["pro"]);
+    assert!(renews(&mut l));
+}
+
 /// claude.ai has to follow, and they are on it; meanwhile the sign-in of that very account is renewed.
 #[test]
 fn a_renewal_that_puts_claude_ai_on_the_account_is_not_claude_ai_following() {

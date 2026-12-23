@@ -202,10 +202,14 @@ impl Daemon {
             .any(|n| n == name)
     }
 
-    /// Whether nothing may start in the browser now: something else drives it, or claude.ai goes back
-    /// first.
+    /// Whether nothing may start in the browser now: something else drives it, or claude.ai is on its way
+    /// to an account, or goes back first.
     pub(super) fn browser_busy(hub: &crate::web::WebHub) -> bool {
-        Self::browser_driven(hub) || hub.restoring.is_some() || hub.restore_first || hub.restarting
+        Self::browser_driven(hub)
+            || hub.web_goes
+            || hub.restoring.is_some()
+            || hub.restore_first
+            || hub.restarting
     }
 
     /// Whether something drives the browser or signs in now.
