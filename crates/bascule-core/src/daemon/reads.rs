@@ -436,6 +436,11 @@ impl Daemon {
     /// room is tried again after fifteen, and what it is told then may be news.
     pub(super) fn read_for_limit(&mut self, name: &str) -> Option<&Usage> {
         let mut since = now_ms();
+        // One that has ended since the last turn is of before the limit: once taken, it is no read under
+        // way that this one would wait for.
+        while let Ok(r) = self.reader.rx.try_recv() {
+            self.note_read(r);
+        }
         let last = self.reader.for_limit.as_ref();
         if last.is_some_and(|(n, t)| n == name && t.elapsed() < self.reader.apart / 2) {
             since -= self.reader.apart.as_millis() as i64;
