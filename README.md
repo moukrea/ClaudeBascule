@@ -154,8 +154,8 @@ or on its own from an account's menu. It needs its small companion extension,
 1. Open **Settings → Browser** in Claude Bascule: it shows the extension's folder for the browser
    you pick (Chrome, Chromium, Brave, Edge or Vivaldi; on Linux, Flatpak installs too, each with
    its own copy of the extension).
-2. In the browser, open `chrome://extensions`, turn on **Developer mode**, click
-   **Load unpacked** and choose that folder.
+2. In the browser, open `chrome://extensions`, turn on **Developer mode** (and leave it on: the browser
+   stops the extension without it), click **Load unpacked** and choose that folder.
 3. Sign each account in to claude.ai once in that browser (the button **Sign in in the browser**
    opens the page). Claude Bascule keeps each session in its private folder, like the tokens.
 
@@ -181,9 +181,10 @@ recent versions can, is not signed out (claude.ai switches with it), and one no 
 one does, or until you press **Move it now** in **Settings → Browser**. Nothing to set up at a switch:
 
 - **Windows**: nothing to set up.
-- **Linux**: nothing to set up either. Claude Bascule prepares Chrome's launchers by itself (they
-  start Chrome with its accessibility on); a Chrome that was already open follows from its next
-  start. Claude Bascule never closes Chrome.
+- **Linux**: nothing to set up either, on a desktop that has Python 3 with its GLib bindings (`python3-gi`,
+  `python3-gobject`) and `at-spi2-core`, as GNOME and KDE do. A Chrome that was already open when Claude Bascule
+  was installed, or that a program started apart from your desktop, has to start again once: Claude Bascule asks,
+  and **Restart Chrome** does it on your click; the tabs come back. It never closes Chrome by itself.
 - **macOS**: only you can allow Claude Bascule to use the accessibility. The first time it is
   needed, Claude Bascule asks once (a notification and macOS's prompt, or **Settings → Browser →
   Allow**), then moves Claude in Chrome as soon as you allowed it. macOS ties that permission to one
@@ -230,10 +231,11 @@ the first to renew keeps it and the other has to sign in again. From a terminal:
 
 ## Uninstall
 
-- **Linux**: `systemctl --user disable --now claude-bascule; rm -rf ~/.local/bin/bascule ~/.local/bin/bascule-app ~/.local/share/claude-bascule ~/.config/systemd/user/claude-bascule.service ~/.config/autostart/claude-bascule-service.desktop ~/.local/share/applications/claude-bascule.desktop`
-- **macOS**: `launchctl bootout gui/$(id -u)/io.github.moukrea.claudebascule; rm -rf ~/Applications/Claude\ Bascule.app ~/Applications/.claude-bascule ~/Library/LaunchAgents/io.github.moukrea.claudebascule.plist ~/.local/bin/bascule`
-- **Windows**: in PowerShell `Get-Process bascule-app, bascule -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run ClaudeBascule; Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\ClaudeBascule", "$([Environment]::GetFolderPath('Programs'))\Claude Bascule.lnk"`
+- **Linux**: `systemctl --user disable --now claude-bascule; ~/.local/bin/bascule uninstall; rm -rf ~/.local/bin/bascule ~/.local/bin/bascule-app ~/.local/share/claude-bascule ~/.config/systemd/user/claude-bascule.service ~/.config/autostart/claude-bascule-service.desktop ~/.local/share/applications/claude-bascule.desktop`
+- **macOS**: `launchctl bootout gui/$(id -u)/io.github.moukrea.claudebascule; ~/.local/bin/bascule uninstall; rm -rf ~/Applications/Claude\ Bascule.app ~/Applications/.claude-bascule ~/Library/LaunchAgents/io.github.moukrea.claudebascule.plist ~/.local/bin/bascule`
+- **Windows**: in PowerShell `Get-Process bascule-app, bascule -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; & "$env:LOCALAPPDATA\Programs\ClaudeBascule\bascule.exe" uninstall; Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run ClaudeBascule; Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\ClaudeBascule", "$([Environment]::GetFolderPath('Programs'))\Claude Bascule.lnk"`
 
+`bascule uninstall` takes out what Claude Bascule put in your browsers, your desktop and Claude Code (its mod).
 Your settings and the saved accounts stay in a private folder ([docs/internals.md](docs/internals.md#folders))
 until you delete it.
 
