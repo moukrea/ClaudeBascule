@@ -420,7 +420,7 @@ keyring would drop every cookie) and its accessibility on (`launcher::command`).
   Connector »).
 - Adding a permission without a warning (`scripting`) to the folder's manifest loads with no question.
 - Chrome writes over its own command line: `/proc/<pid>/cmdline` becomes one text, its words separated by spaces
-  (`a11y::main_browser` reads both).
+  (`a11y::words` reads both).
 
 On Linux it runs in a systemd unit of its own (`systemd-run --user --collect`, `KillMode=mixed`): an update
 restarts the service, and systemd ends everything in the service's own unit.
@@ -1027,11 +1027,14 @@ changes: the next service goes on from there.
 |---|---|
 | `account`, `out`, `other` | Where Claude in Chrome is, as its own page last said: on that account, signed out, or on one that is not known. |
 | `client`, `place` | The browser that is about (its Connector's name), and the profile. |
+| `guessed` | `account` is where claude.ai took it, or what an older version thought: its page is read before anything counts on it. |
 | `follows_site` | It goes after claude.ai by itself (below): the two cannot be apart. |
+| `used_ms` | When a session last called one of its tools. |
 | `choice` | What was chosen with the last switch, or by hand since, for as long as Claude Code stays on that account. |
 | `asked`, `web_asked` | The accounts the user asked them to be on, until they are. |
 | `web_for` | The account claude.ai has already followed Claude Code to. |
-| `told` | The accounts the user was asked to sign in to claude.ai, and has not. |
+| `sign_in_told` | The accounts the user was asked to sign in to claude.ai, and has not. |
+| `told` | They were told what a move costs, with the first one they had not asked for. |
 
 - **claude.ai** follows each switch once, however long the browser was closed, and is put back on Claude Code's
   account when it is signed out. Where the user puts it after a switch, it stays until the next one. An account
@@ -1113,7 +1116,7 @@ Where claude.ai goes back is written before the first of these steps (`renew_bac
 as soon as it changes. When the accessibility cannot work on a computer and the user asks for a move, they press
 **Log out** and **Log in** themselves on the page opened for it, and the Connector does the rest.
 
-Up to 0.19.0 a move could also go through Chrome's DevTools, once the user had allowed the connection: Chrome asked
+Up to 0.20.0 a move could also go through Chrome's DevTools, once the user had allowed the connection: Chrome asked
 again each time it started, so that way is gone. A small process kept that connection (`bascule cdp-keeper`): the
 service ends the one an older version left, at its start, with its `cdp.json` and `cdp.sock` (`web::end_keeper`), and
 says once that Chrome's remote debugging can be turned off again.

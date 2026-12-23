@@ -181,7 +181,7 @@
     # ---- the service -----------------------------------------------------------------------
 
     # The processes of the installed app: the service and the window. Those of bascule.exe (the
-    # browser's host, the sessions' links, the connection to Chrome) go on with the file they have.
+    # browser's host, the sessions' links) go on with the file they have.
     function Running { @(Get-Process -Name bascule-app -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $app } catch { $false } }) }
 
     function WindowPid {

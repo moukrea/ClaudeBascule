@@ -455,15 +455,18 @@ fn renew_when(too_old: bool, lang: &str, claude: Option<&str>, target: &str) -> 
     }
 }
 
-/// macOS: the test program needs the Accessibility permission, which a CI runner may not give.
+/// macOS: the test program needs the Accessibility permission. Without it nothing is played: that is a failure
+/// in CI, where a green job says that it was.
 fn allowed() -> bool {
     let st = bascule_core::a11y::look(&Default::default()).state;
     println!("accessibility state: {st}");
-    if st == "permission" {
-        println!("::warning::This program is not allowed to use the macOS accessibility (System Settings > Privacy & Security > Accessibility): the end-to-end moves were not run.");
-        return false;
+    if st != "permission" {
+        return true;
     }
-    true
+    let why = "this program is not allowed to use the macOS accessibility (System Settings > Privacy & Security > Accessibility): nothing was played";
+    assert!(std::env::var_os("CI").is_none(), "{why}");
+    println!("{why}");
+    false
 }
 
 #[test]

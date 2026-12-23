@@ -1446,8 +1446,8 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             |reply| Cmd::RestartBrowser { reply },
             Duration::from_secs(10),
         ),
-        // The window's « Done » of a move the user makes in part: Claude in Chrome's page is read at the next
-        // one. (A Connector from before said it of any move, from the consent page alone.)
+        // A Connector from before says it of any move, from the consent page alone: Claude in Chrome's own page
+        // is read since.
         "web.cic_done" => Ok(json!({"ok": true})),
         "web.cic_cancel" => {
             let mut hub = ctx.web.lock().unwrap();
