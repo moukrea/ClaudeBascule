@@ -373,6 +373,10 @@ impl Daemon {
                 "why": kind, "partly": s.partly}),
         );
         if s.cause == Cause::SignedOut {
+            // One notice for one thing: the question that asks for this sign-in says it too.
+            if self.asks_about(active) {
+                return;
+            }
             let title = tr(&lang, "signed_out_title");
             let body = self.why_words(&lang, &Why::SignedOut(String::new()), active, "");
             // With the automatic switch off, another account may have room.

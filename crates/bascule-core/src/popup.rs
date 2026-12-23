@@ -199,6 +199,7 @@ pub fn view(state: &Value) -> Value {
                 "subscription": a["subscription"],
                 "in_rotation": a["in_rotation"],
                 "exhausted_until": a["exhausted"]["until_ms"],
+                "exhausted_windows": a["exhausted"]["windows"],
                 "read_at": usage["fetched_at"],
                 "windows": windows,
                 "error": error,
@@ -306,6 +307,7 @@ mod tests {
         assert_eq!(v["accounts"][0]["windows"][0]["percent"], 71.0);
         assert_eq!(v["accounts"][0]["renew_by"], 1234);
         assert_eq!(v["accounts"][1]["exhausted_until"], 77);
+        assert_eq!(v["accounts"][1]["exhausted_windows"], json!(["five_hour"]));
         assert_eq!(v["accounts"][1]["error"], Value::Null);
         assert_eq!(v["accounts"][1]["ended"], "time_limit");
         assert_eq!(v["accounts"][1]["asks"], true);

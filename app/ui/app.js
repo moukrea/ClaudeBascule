@@ -293,7 +293,7 @@ function moveInPop(ev) {
 }
 function menu(anchor, items) {
   popover(anchor, items.filter(Boolean).map((it) => (it === "sep" ? el("div", { class: "menu-sep" })
-    : el("button", { class: "menu-item" + (it.danger ? " danger" : ""), type: "button", role: "menuitem", title: it.title, disabled: !!it.disabled, onclick: () => { closePop(); it.onClick(); } }, it.icon ? icon(it.icon) : null, el("span", { text: it.label })))));
+    : el("button", { class: "menu-item" + (it.danger ? " danger" : ""), type: "button", role: "menuitem", "data-tip": it.tip, disabled: !!it.disabled, onclick: () => { closePop(); it.onClick(); } }, it.icon ? icon(it.icon) : null, el("span", { text: it.label })))));
 }
 // The « ⋮ » of a card or a row; what its menu holds is worked out when it opens.
 const menuButton = (glyph, items, cls = "") => el("button", { class: "icon-btn " + cls, type: "button", "aria-label": tr("menu"), "aria-haspopup": "menu",
@@ -706,7 +706,11 @@ function renderAccounts(root) {
     const badges = a.credential_manager ? [el("span", { class: "badge warn", text: tr("credman_short") })]
       : a.place === "signed_out" ? [el("span", { class: "badge" + (a.ended ? " warn" : ""), text: tr(a.ended ? "signin_ended" : "signed_out") })] : [];
     if (plan(a)) badges.push(el("span", { text: plan(a) }));
-    if (a.exhausted && a.exhausted.until_ms > Date.now()) badges.push(el("span", { class: "badge warn", text: tr("until", { t: fmtWhen(a.exhausted.until_ms) }) }));
+    if (a.exhausted && a.exhausted.until_ms > Date.now()) {
+      // Out of some models only, it goes on with the others: which ones.
+      const out = a.exhausted.windows || [], models = out.some((w) => ["five_hour", "seven_day"].includes(w)) ? [] : out;
+      badges.push(el("span", { class: "badge warn", text: [...models.map(winName), tr("until", { t: fmtWhen(a.exhausted.until_ms) })].join(" · ") }));
+    }
     if (!rot.includes(a.name)) badges.push(el("span", { text: tr("out_rot") }));
     const inRot = rot.includes(a.name);
     const more = menuButton("moreV", () => [
@@ -716,7 +720,7 @@ function renderAccounts(root) {
       { icon: "smile", label: tr("change_icon"), onClick: () => openIconPicker(a) },
       { icon: "download", label: tr("export_account"), onClick: () => exportAccounts([a.name]) },
       webCan(a) ? { icon: "globe", label: tr("web_switch"), onClick: () => switchWeb(a) } : null,
-      cicCan(a) ? { icon: "puzzle", label: tr("cic_switch"), title: S.web.cic_follows_site ? null : tr("cic_move_cost"), onClick: () => startCic(a) } : null,
+      cicCan(a) ? { icon: "puzzle", label: tr("cic_switch"), tip: S.web.cic_follows_site ? null : tr("cic_move_cost"), onClick: () => startCic(a) } : null,
       a.credential_manager ? null : { icon: "key", label: a.place === "signed_out" && !a.ended ? tr("sign_in") : tr("sign_in_again"), disabled: runs("signin"), onClick: () => signIn(a, { by: "card" }) },
       "sep",
       { icon: "rotate", label: inRot ? tr("from_rot") : tr("to_rot"), onClick: () => {
@@ -731,7 +735,7 @@ function renderAccounts(root) {
       avatar(a),
       el("div", { class: "c-id" }, el("div", { class: "c-name ellipsis", text: a.label, "data-tip": a.label, "data-tip-sub": tipSub || null, ondblclick: () => openRename(a) }), el("div", { class: "c-state" }, badges)),
       el("div", { class: "c-top" }, whereIcons(a), more));
-    const unread = tr(a.credential_manager ? "unknown" : "not_read");
+    const unread = tr(a.credential_manager || a.place === "signed_out" ? "unknown" : "not_read");
     const body = el("div", { class: "c-body" },
       meter(tr("w_five_hour"), find("five_hour"), thresholdFor("five_hour"), is20x ? tr("na") : a.usage ? tr("not_running") : unread),
       meter(tr("w_seven_day"), find("seven_day"), thresholdFor("seven_day"), a.usage ? tr("not_running") : unread),
@@ -823,7 +827,7 @@ function confirmSwitch(a) {
   const stopped = () => (["ok", "outdated"].includes(modState()) ? " " + tr(S.settings.auto_send ? "switch_body_auto" : "switch_body_ask") : "");
   // What the switch does to the sessions, only while Claude Code is part of it.
   const body = () => el("div", { class: "form" }, on().includes("cli") ? el("p", { text: tr("switch_body") + stopped() }) : null,
-    el("div", { class: "sw-list" }, rows().map((r) => el("div", { class: "sw-row" + (r.can || r.here ? "" : " off"), "data-k": r.key, title: r.key === "cic" && r.can && !S.web.cic_follows_site ? tr("cic_move_cost") : null },
+    el("div", { class: "sw-list" }, rows().map((r) => el("div", { class: "sw-row" + (r.can || r.here ? "" : " off"), "data-k": r.key, "data-tip": r.key === "cic" && r.can && !S.web.cic_follows_site ? tr("cic_move_cost") : null },
       el("span", { class: "sw-mark" }, r.mark), el("span", { class: "sw-label", text: r.label }),
       r.here ? el("span", { class: "chip live", text: tr("sw_here") })
         : toggle({ checked: r.can && !no.has(r.key), disabled: !r.can, onChange: (v) => { if (v) no.delete(r.key); else no.add(r.key); paint(); } })))));
@@ -1424,7 +1428,7 @@ function evText(e) {
     case "settings.auto_send": return tr("ev_auto_send");
     case "claude_mod.broken": return tr("mod_tip_broken", { e: d.error || "" });
     case "resume.needs_you": return tr("ev_resume_needs_you", { s }) + (d.dialog ? ` · ${d.dialog}` : "");
-    case "all_exhausted": return tr("ev_all_exhausted") + (d.partly ? ` · ${prettyWindows(d.why)}` : "");
+    case "all_exhausted": return d.why === "signed_out" ? `${lab(d.account)} · ${tr("why_signed_out")}` : tr("ev_all_exhausted") + (d.partly ? ` · ${prettyWindows(d.why)}` : "");
     case "all_exhausted.over": return tr("ev_room_again", { a: lab(d.account) });
     case "usage.unreadable": return tr("ev_unreadable", { a: lab(d.account) });
     case "usage.readable": return tr("ev_readable", { a: lab(d.account) });
@@ -1826,7 +1830,8 @@ function showBanner() {
 function nowhere() {
   const n = S.nowhere, back = (n && n.back) || [];
   if (!n) return ["", ""];
-  if (!n.windows) return ["bad", tr("b_signed_out")];
+  // With nobody to switch to, the banner that asks for the sign-ins says it all.
+  if (!n.windows) return S.sign_in && !S.accounts.some((a) => a.place === "resting") ? ["", ""] : ["bad", tr("b_signed_out")];
   if (n.choose) return [n.partly ? "" : "bad", tr("b_choose", { a: lab(S.active) })];
   if (!back.length) return ["", ""];
   return n.partly ? ["", tr("b_model_out", { w: prettyWindows(n.windows), a: lab(back[0]), t: fmtWhen(back[1]) })]

@@ -334,7 +334,7 @@ impl Daemon {
         s.silent = true;
         let lang = self.lang();
         self.notify_you(
-            &tr(&lang, "sitting_failed_title"),
+            &tr(&lang, "connector_silent_title"),
             &tr(&lang, "connector_silent"),
             true,
         );

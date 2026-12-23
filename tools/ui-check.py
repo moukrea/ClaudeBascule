@@ -150,7 +150,7 @@ def fake_state(lang, n, variant=""):
                 "offer_claude_mod": True, "read_resets": True, "refresh_days_before": 3, "reread_resting_minutes": 15, "reset_margin_seconds": 120,
                 "resume_message": "", "rotation": rotation, "spontaneous_restart_seconds": 10, "switch_on_limit": True, "threshold_percent": 95.0,
                 "thresholds": {"five_hour": 90, "seven_day": 95, "model": 97}, "check_updates": True, "auto_update": True, "rate_limit_backoff_minutes": 60,
-                "web_follow": True, "cic_follow": True, "republish_artifacts": True, "browser": "chrome",
+                "web_follow": True, "cic_follow": True, "auto_renew": True, "republish_artifacts": True, "browser": "chrome",
                 "avatar_icons": {k: v for k, v in ICONS.items() if k in names}}
     for a in accts:
         a["in_rotation"] = not rotation or a["name"] in rotation

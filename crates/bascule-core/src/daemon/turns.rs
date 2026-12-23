@@ -75,7 +75,7 @@ impl Daemon {
             let lang = self.lang();
             self.notify(
                 &tr(&lang, "failing_title"),
-                &tr(&lang, "failing_body").replace("{s}", name),
+                &tr(&lang, "failing_body"),
                 true,
             );
         }

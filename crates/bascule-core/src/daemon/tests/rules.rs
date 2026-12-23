@@ -679,6 +679,32 @@ fn the_first_account_back_is_announced_once_with_its_day() {
     assert_eq!(told(&d).len(), 2, "{:?}", told(&d));
 }
 
+/// The last sign-ins ended, the one in use too: the question that asks for them is the one notice.
+#[test]
+fn a_sign_in_that_ends_with_nobody_left_is_told_once() {
+    let (mut d, _t) = three("one-notice", roomy(), roomy(), roomy());
+    for slot in ["pro", "third"].map(|n| d.paths.account_slot(n)) {
+        slot.set_oauth(Some(&ended())).unwrap();
+    }
+    d.paths.main.set_oauth(Some(&ended())).unwrap();
+    d.handle(Cmd::Restate);
+    let now = now_ms();
+    // Nobody is at the computer at first: the question waits for them, and nothing else is said.
+    for (i, here) in [false, false, true, true].into_iter().enumerate() {
+        let at = now + i as i64;
+        *d.here.lock().unwrap() = Some((at, here));
+        d.renew_drive_at(at);
+        d.accounts_tick();
+        assert_eq!(told(&d).len(), usize::from(here), "{:?}", told(&d));
+    }
+    assert!(
+        told(&d)[0].starts_with("! 3 accounts to sign in again"),
+        "{:?}",
+        told(&d)
+    );
+    assert_eq!(events_of(&d, "all_exhausted").len(), 1);
+}
+
 #[test]
 fn what_the_session_is_told_says_what_becomes_of_it() {
     for (auto, words) in [

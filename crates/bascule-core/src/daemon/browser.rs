@@ -471,10 +471,7 @@ impl Daemon {
                 let lang = self.lang();
                 let to = data["to"].as_str().unwrap_or_default().to_string();
                 let (title, body) = if kind == "artifacts.failed" {
-                    (
-                        tr(&lang, "art_failed"),
-                        data["error"].as_str().unwrap_or_default().to_string(),
-                    )
+                    (tr(&lang, "art_failed"), tr(&lang, "art_failed_body"))
                 } else {
                     let n = data["items"].as_array().map(Vec::len).unwrap_or(0);
                     let pages = if n == 1 {
