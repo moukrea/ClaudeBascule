@@ -22,12 +22,18 @@ static QUIET: AtomicU32 = AtomicU32::new(0);
 /// The window was moved, resized or left since its place was last kept.
 static MOVED: AtomicBool = AtomicBool::new(false);
 
+/// What the person clicks that has the browser show a window.
+const SHOWS: [&str; 4] = ["renew.start", "login.start", "web.login", "web.cic_begin"];
+
 /// Any service method (state, switch, resume.*, settings.*, login.*, accounts.*, update.*), off the
 /// main thread. A service that is gone is started again: the window asks for its state all the time,
 /// and finds it back a moment later.
 #[tauri::command]
 async fn call(method: String, params: Value) -> Result<Value, String> {
     QUIET.store(0, Ordering::Relaxed);
+    if SHOWS.contains(&method.as_str()) {
+        platform::others_may_come_in_front();
+    }
     off_main(move || {
         let paths = Paths::from_env();
         let r = control::call(&paths, &method, params);

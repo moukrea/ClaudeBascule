@@ -1291,6 +1291,17 @@ pub(crate) fn not_in_a_test() -> Result<()> {
     Ok(())
 }
 
+/// The person has just clicked in this program, in front, for something the service will have the browser show. Windows
+/// lets no other program come to the front unless this one allows it: the browser's window opened behind.
+pub fn others_may_come_in_front() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+        // SAFETY: a number.
+        let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    }
+}
+
 /// Open a URL in the default browser.
 pub fn open_url(url: &str) -> Result<()> {
     not_in_a_test()?;
