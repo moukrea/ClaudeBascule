@@ -581,7 +581,7 @@ impl Daemon {
         self.theirs().iter().any(due) || self.kept.asked.as_ref().is_some_and(just)
     }
 
-    /// « 2 accounts to sign in again before 25/12: a minute each. »
+    /// « 2 accounts to sign in again on this computer before 25/12: a minute each. »
     fn ask_title(&self, all: &[String], now: i64) -> String {
         let lang = self.lang();
         let (n, ended, before) = self.asked(all);

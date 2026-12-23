@@ -78,7 +78,7 @@ does the rest:
 - Each time you sign an account in to claude.ai, for whatever reason, its Claude Code sign-in is made
   again behind your page. Nothing is asked.
 - Otherwise, three days before the first sign-in ends, one notification says how many accounts to sign in
-  again, and before when. Its button, an account's card, the window's or the Connector's banner, or
+  again on that computer, and before when. Its button, an account's card, the window's or the Connector's banner, or
   `bascule renew`, opens one small window in your browser (which opens if it is closed) on claude.ai's
   sign-in, with the address filled in. You sign in; the next account that ends within ten days follows,
   so that they all end together, a month later; then claude.ai goes back to the account it was on. A bar
