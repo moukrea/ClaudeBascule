@@ -5,10 +5,11 @@
 //! Chrome asks the user to allow each new connection: one connection is kept open while the
 //! browser runs. Cookies only pass through and are never logged.
 
-use crate::a11y::{names, Named, NOBODY};
+use crate::a11y::{Control, Desktop, Flow, How, Kind, Page, Pages, Plan, Who};
 use crate::sync::Mutex;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -43,6 +44,32 @@ pub(crate) const SIGNIN: &[&str] = &[
     "लॉग इन करें",
     "ログイン",
     "로그인",
+];
+/// Its button when it asks whether to go on as the account claude.ai is on (« Continue as …? », its i18n id
+/// acrOozm08x, 1.0.121), and when it waits for claude.ai to be signed in (Q6DdancLr/).
+pub(crate) const CONTINUE: &[&str] = &[
+    "Weiter",
+    "Continue",
+    "Continuar",
+    "Continuer",
+    "जारी रखें",
+    "Lanjutkan",
+    "Continua",
+    "続ける",
+    "계속",
+];
+pub(crate) const SITE_SIGNIN: &[&str] = &[
+    "Auf claude.ai anmelden",
+    "Sign in on claude.ai",
+    "Inicia sesión en claude.ai",
+    "Iniciar sesión en claude.ai",
+    "Connectez-vous sur claude.ai",
+    "claude.ai पर साइन इन करें",
+    "Masuk di claude.ai",
+    "Accedi su claude.ai",
+    "claude.aiでサインイン",
+    "claude.ai에서 로그인",
+    "Entrar em claude.ai",
 ];
 /// claude.ai's consent page.
 pub(crate) const APPROVE: &[&str] = &[
@@ -350,24 +377,9 @@ enum Link {
     Direct(Box<Mutex<(WebSocket<TcpStream>, u64)>>),
 }
 
-/// Where a scripted search looks: a button, a menu item, or the `n`th button that opens a menu.
-#[derive(Clone, Copy)]
-enum Pick {
-    Button,
-    MenuItem,
-    MenuButton(usize),
-}
-
-impl Pick {
-    /// A JavaScript expression for the element (`L` holds the labels), or `undefined`.
-    fn js(self) -> String {
-        match self {
-            Pick::Button => "[...document.querySelectorAll('button')].find(b => L.includes(b.innerText.trim()) && !b.disabled)".into(),
-            Pick::MenuItem => "[...document.querySelectorAll('[role=menuitem]')].find(b => L.includes(b.innerText.trim()))".into(),
-            Pick::MenuButton(n) => format!("[...document.querySelectorAll('button[aria-haspopup=menu],button[aria-haspopup=true]')].filter(b => !b.disabled)[{n}]"),
-        }
-    }
-}
+/// The controls of a page and its text, in a script: `C` lists them in document order.
+const CONTROLS: &str = "const C = [...document.querySelectorAll('button, input[type=submit], [role=button], [role=menuitem]')]; \
+    const named = (e) => (e.innerText || e.value || e.getAttribute('aria-label') || '').trim();";
 
 impl Cdp {
     /// Reach the keeper, starting it when needed (Chrome then asks the user to allow it; this
@@ -521,53 +533,8 @@ impl Cdp {
         Ok(s["sessionId"].as_str().context("no session")?.to_string())
     }
 
-    fn front(&mut self, tid: &str) {
-        let _ = self.call("Target.activateTarget", json!({"targetId": tid}), None);
-    }
-
-    /// A scripted click (enough for Claude in Chrome's own buttons, whatever the window state).
-    fn js_click(&mut self, session: &str, labels: &[&str]) -> bool {
-        let expr = format!(
-            "(() => {{ const L = {}; const b = {}; if (!b) return false; b.click(); return true; }})()",
-            serde_json::to_string(labels).unwrap_or_default(),
-            Pick::Button.js()
-        );
-        self.eval(session, &expr)
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-    }
-
-    /// Wait until `cond` holds, polling.
-    fn until(&mut self, wait: Duration, mut cond: impl FnMut(&mut Self) -> bool) -> bool {
-        let end = Instant::now() + wait;
-        while Instant::now() < end {
-            if cond(self) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(300));
-        }
-        false
-    }
-
     fn close(&mut self, tid: &str) {
         let _ = self.call("Target.closeTarget", json!({"targetId": tid}), None);
-    }
-
-    /// The centre of the first enabled button whose text is one of `labels`.
-    fn find(&mut self, session: &str, labels: &[&str]) -> Option<(f64, f64)> {
-        self.locate(session, Pick::Button, labels)
-    }
-
-    /// The centre of the element `pick` finds (scrolled into view).
-    fn locate(&mut self, session: &str, pick: Pick, labels: &[&str]) -> Option<(f64, f64)> {
-        let expr = format!(
-            "(() => {{ const L = {}; const b = {}; if (!b) return null; b.scrollIntoView({{block:'center'}}); const r = b.getBoundingClientRect(); return r.width ? [r.x + r.width/2, r.y + r.height/2] : null; }})()",
-            serde_json::to_string(labels).unwrap_or_default(),
-            pick.js()
-        );
-        let v = self.eval(session, &expr).ok()?;
-        Some((v.get(0)?.as_f64()?, v.get(1)?.as_f64()?))
     }
 
     /// A real click at a point of the page, as a mouse gives it.
@@ -582,443 +549,424 @@ impl Cdp {
         Ok(())
     }
 
-    /// A scripted press: the events a mouse press gives the element (pointerdown, mousedown,
-    /// pointerup, mouseup, click), which also reach a page Chrome does not show (a window
-    /// covered by others), where real mouse events do not. Whether the element was there.
-    fn js_press(&mut self, session: &str, pick: Pick, labels: &[&str]) -> bool {
-        let expr = format!(
-            "(() => {{ const L = {}; const b = {}; if (!b) return false; b.focus(); \
-             const r = b.getBoundingClientRect(); \
-             const o = {{ bubbles: true, cancelable: true, composed: true, view: window, button: 0, \
-             clientX: r.x + r.width / 2, clientY: r.y + r.height / 2, pointerId: 1, pointerType: 'mouse', isPrimary: true }}; \
-             b.dispatchEvent(new PointerEvent('pointerdown', {{ ...o, buttons: 1 }})); \
-             b.dispatchEvent(new MouseEvent('mousedown', {{ ...o, buttons: 1, detail: 1 }})); \
-             b.dispatchEvent(new PointerEvent('pointerup', o)); \
-             b.dispatchEvent(new MouseEvent('mouseup', {{ ...o, detail: 1 }})); \
-             b.dispatchEvent(new MouseEvent('click', {{ ...o, detail: 1 }})); return true; }})()",
-            serde_json::to_string(labels).unwrap_or_default(),
-            pick.js()
-        );
-        self.eval(session, &expr)
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-    }
+    // ---- claude.ai's session, without the Connector ----
 
-    /// The Escape key (closes an open menu): scripted, then a real one.
-    fn escape(&mut self, session: &str) {
-        let _ = self.eval(
-            session,
-            "(document.activeElement || document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }))",
-        );
-        for t in ["keyDown", "keyUp"] {
-            let _ = self.call(
-                "Input.dispatchKeyEvent",
-                json!({"type": t, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27}),
-                Some(session),
-            );
-        }
-    }
-
-    /// A real click (pages may ignore scripted ones) on a button, waiting for it to appear.
-    fn click(&mut self, session: &str, labels: &[&str], wait: Duration) -> Result<bool> {
-        let end = Instant::now() + wait;
+    /// claude.ai's session in one profile, through a page of claude.ai's opened for that behind the person's
+    /// (`robots.txt`: nothing runs there) until `close_jar`. With several profiles open, `Storage` speaks of
+    /// the one whose window was used last, which changes while the person works.
+    pub fn jar(&mut self) -> Result<Jar> {
+        let (tab, session) = self.open("https://claude.ai/robots.txt")?;
+        let jar = Jar { tab, session };
+        let end = Instant::now() + Duration::from_secs(15);
         while Instant::now() < end {
-            if self.find(session, labels).is_some() {
-                std::thread::sleep(Duration::from_millis(400));
-                if let Some(at) = self.find(session, labels) {
-                    self.press_at(session, at)?;
-                    return Ok(true);
-                }
+            let at = self.eval(&jar.session, "location.origin + '|' + document.readyState")?;
+            if at == "https://claude.ai|complete" {
+                return Ok(jar);
             }
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(200));
         }
-        Ok(false)
+        self.close(&jar.tab);
+        bail!("{}: claude.ai did not answer", crate::renew::OFFLINE)
     }
 
-    /// Open the page's menus in turn (up to three, in page order: Claude in Chrome's account
-    /// menu ends its sidebar) until one holds a Log out item. Whether one did; it stays open.
-    fn open_account_menu(&mut self, session: &str) -> Result<bool> {
-        let _ = self.call("Page.bringToFront", json!({}), Some(session));
-        let open = |c: &mut Self| c.locate(session, Pick::MenuItem, LOGOUT).is_some();
-        for n in 0..3 {
-            // A scripted press, then a real one (the page may ignore scripted events).
-            if !self.js_press(session, Pick::MenuButton(n), &[]) {
-                break;
-            }
-            if self.until(Duration::from_secs(3), open) {
-                return Ok(true);
-            }
-            self.escape(session);
-            if let Some(at) = self.locate(session, Pick::MenuButton(n), &[]) {
-                self.press_at(session, at)?;
-                if self.until(Duration::from_secs(3), open) {
-                    return Ok(true);
-                }
-                self.escape(session);
-            }
-        }
-        Ok(false)
+    pub fn close_jar(&mut self, jar: Jar) {
+        self.close(&jar.tab);
     }
 
-    /// Signed in, Claude in Chrome shows its Log out button (up to 1.0.109) or its account menu
-    /// (1.0.110 and later); signed out, its Log in button.
-    fn signed_in(&mut self, session: &str) -> bool {
-        self.find(session, SIGNIN).is_none()
-            && (self.find(session, LOGOUT).is_some()
-                || self.locate(session, Pick::MenuButton(0), &[]).is_some())
+    /// Its claude.ai session cookies (CDP format).
+    pub fn session_cookies(&mut self, jar: &Jar) -> Result<Vec<Value>> {
+        let urls = json!({"urls": ["https://claude.ai/"]});
+        let r = self.call("Network.getCookies", urls, Some(&jar.session))?;
+        let ours = |c: &Value| {
+            let text = |k: &str| c[k].as_str().unwrap_or("").to_string();
+            text("domain").trim_start_matches('.') == "claude.ai"
+                && crate::web::SESSION_COOKIES.contains(&text("name").as_str())
+        };
+        let all = r["cookies"].as_array().cloned().unwrap_or_default();
+        Ok(all.into_iter().filter(ours).collect())
     }
 
-    /// Whether Claude in Chrome's options name `email` (lowercase): in the page, or, from 1.0.110
-    /// on, in its account menu, opened for this and closed again.
-    fn shows_account(&mut self, session: &str, email: &str) -> Result<bool> {
-        if self.find(session, LOGOUT).is_some() {
-            return Ok(self.text(session).to_lowercase().contains(email));
-        }
-        let open = self.open_account_menu(session)?;
-        let named = open && self.text(session).to_lowercase().contains(email);
-        self.escape(session);
-        Ok(named)
-    }
-
-    fn text(&mut self, session: &str) -> String {
-        self.eval(session, "document.body ? document.body.innerText : ''")
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_default()
-    }
-
-    // ---- claude.ai cookies ----
-
-    /// The browser's current claude.ai session cookies (CDP format).
-    pub fn session_cookies(&mut self) -> Result<Vec<Value>> {
-        let r = self.call("Storage.getCookies", json!({}), None)?;
-        Ok(r["cookies"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|c| {
-                c["domain"]
-                    .as_str()
-                    .is_some_and(|d| d.trim_start_matches('.') == "claude.ai")
-                    && c["name"]
-                        .as_str()
-                        .is_some_and(|n| crate::web::SESSION_COOKIES.contains(&n))
-            })
-            .collect())
-    }
-
-    /// Replace the claude.ai session cookies by `cookies` (CDP format), touching only those that
-    /// differ (an unchanged session stays untouched for claude.ai and Claude in Chrome).
-    pub fn set_session(&mut self, cookies: &[Value]) -> Result<()> {
+    /// Replace them by `cookies` (CDP format), touching only those that differ (an unchanged session
+    /// stays untouched for claude.ai and Claude in Chrome).
+    pub fn set_session(&mut self, jar: &Jar, cookies: &[Value]) -> Result<()> {
         let key = |c: &Value| {
-            format!(
-                "{}|{}",
-                c["name"].as_str().unwrap_or(""),
-                c["domain"].as_str().unwrap_or("").trim_start_matches('.')
+            let text = |k: &str| c[k].as_str().unwrap_or("").to_string();
+            (
+                text("name"),
+                text("domain").trim_start_matches('.').to_string(),
             )
         };
-        let current = self.session_cookies()?;
-        let wanted: std::collections::HashMap<String, &Value> =
-            cookies.iter().map(|c| (key(c), c)).collect();
-        let gone: Vec<Value> = current
-            .iter()
-            .filter(|c| !wanted.contains_key(&key(c)))
-            .cloned()
-            .map(|mut c| {
-                c["expires"] = json!(1);
-                c["value"] = json!("");
-                clean(c)
-            })
-            .collect();
-        if !gone.is_empty() {
-            self.call("Storage.setCookies", json!({"cookies": gone}), None)?;
+        let current = self.session_cookies(jar)?;
+        for c in &current {
+            if !cookies.iter().any(|w| key(w) == key(c)) {
+                let gone = json!({"name": c["name"], "domain": c["domain"], "path": c["path"]});
+                self.call("Network.deleteCookies", gone, Some(&jar.session))?;
+            }
         }
-        let set: Vec<Value> = cookies
-            .iter()
-            .filter(|c| {
-                !current
-                    .iter()
-                    .any(|x| key(x) == key(c) && x["value"] == c["value"])
-            })
-            .cloned()
+        let same = |c: &Value| {
+            let there = |x: &&Value| key(x) == key(c) && x["value"] == c["value"];
+            current.iter().any(|x| there(&x))
+        };
+        let set: Vec<Value> = (cookies.iter().filter(|c| !same(c)).cloned())
             .map(clean)
             .collect();
         if !set.is_empty() {
-            self.call("Storage.setCookies", json!({"cookies": set}), None)?;
+            let all = json!({"cookies": set});
+            self.call("Network.setCookies", all, Some(&jar.session))?;
         }
         Ok(())
     }
 
-    /// The visible buttons of a page, for an error message (no addresses).
-    fn buttons(&mut self, session: &str) -> String {
-        self.eval(session, "JSON.stringify([...document.querySelectorAll('button')].map(b => b.innerText.trim()).filter(Boolean).slice(0, 8))")
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_default()
+    /// Whom claude.ai says is signed in with them.
+    pub fn signed_in(&mut self, jar: &Jar) -> Result<Site> {
+        // As the Connector asks it (background.js, claudeAccount).
+        let ask = "(async () => { let answered = false; for (const path of ['/api/account', '/api/bootstrap']) { try { \
+            const r = await fetch(path, { credentials: 'include', headers: { accept: 'application/json' }, signal: AbortSignal.timeout(15000) }); \
+            answered = true; if (!(r.headers.get('content-type') || '').includes('json')) continue; const j = await r.json(); \
+            if (r.ok) { const a = path === '/api/bootstrap' ? j.account : j, email = a && (a.email_address || (a.account && a.account.email_address)); \
+              if (email) return email; if (path === '/api/bootstrap') return 'none'; continue; } \
+            const code = j && j.error && j.error.details && j.error.details.error_code; \
+            if (r.status === 401 || code === 'account_session_invalid') return 'none'; \
+            } catch (e) {} } return answered ? 'unknown' : 'offline'; })()";
+        let ask = json!({"expression": ask, "returnByValue": true, "awaitPromise": true});
+        let r = self.call("Runtime.evaluate", ask, Some(&jar.session))?;
+        Ok(match r.pointer("/result/value").and_then(Value::as_str) {
+            Some("none") => Site::Out,
+            Some("offline") => Site::Offline,
+            Some(e) if e.contains('@') => Site::On(e.to_string()),
+            _ => Site::Unknown,
+        })
     }
 
-    /// Reload the claude.ai tabs (after their session changed).
-    pub fn reload_claude_tabs(&mut self) -> Result<()> {
-        for t in self.pages()? {
-            if t["url"]
-                .as_str()
-                .is_some_and(|u| u.starts_with("https://claude.ai/"))
-            {
-                if let Some(tid) = t["targetId"].as_str().map(str::to_string) {
-                    if let Ok(sid) = self.attach(&tid) {
-                        let _ = self.call("Page.reload", json!({}), Some(&sid));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Open claude.ai's sign-in page in front.
-    pub fn open_login(&mut self) -> Result<()> {
-        let t = self.call(
-            "Target.createTarget",
-            json!({"url": "https://claude.ai/login"}),
-            None,
-        )?;
-        if let Some(tid) = t["targetId"].as_str() {
-            self.front(tid);
-        }
-        Ok(())
-    }
-
-    // ---- Claude in Chrome ----
-
-    /// Sign Claude in Chrome out and in again with claude.ai's current session, approving the
-    /// consent for `email` only. Returns when its options page shows that account.
-    pub fn resign_claude_in_chrome(&mut self, email: &str) -> Result<()> {
-        self.resign_claude_in_chrome_at(&crate::a11y::Pages::default(), email)
-    }
-
-    /// The same, with Claude in Chrome's options page at `pages.options` (tests point it at a
-    /// fixture page).
-    pub fn resign_claude_in_chrome_at(
-        &mut self,
-        pages: &crate::a11y::Pages,
-        email: &str,
-    ) -> Result<()> {
-        let (otid, osid) = self.open(&pages.options)?;
-        let result = (|| -> Result<()> {
-            self.front(&otid);
-            std::thread::sleep(Duration::from_millis(1500));
-            // The page shows its sign-out button or account menu, or its sign-in button, once
-            // loaded.
-            if !self.until(Duration::from_secs(15), |c| {
-                c.signed_in(&osid) || c.find(&osid, SIGNIN).is_some()
-            }) {
-                let shown = self.buttons(&osid);
-                bail!("Claude in Chrome's options did not load (its page shows {shown})");
-            }
-            // Sign out: a scripted click, then a real one if the page did not change.
-            if self.find(&osid, LOGOUT).is_some() {
-                self.js_click(&osid, LOGOUT);
-                if !self.until(Duration::from_secs(6), |c| c.find(&osid, SIGNIN).is_some()) {
-                    let _ = self.call("Page.bringToFront", json!({}), Some(&osid));
-                    self.click(&osid, LOGOUT, Duration::from_secs(5))?;
-                    self.until(Duration::from_secs(8), |c| c.find(&osid, SIGNIN).is_some());
-                }
-            } else if self.find(&osid, SIGNIN).is_none() {
-                // From 1.0.110 on, Log out is an item of the account menu, pressed like its
-                // button: scripted, then for real.
-                let out = |c: &mut Self| c.find(&osid, SIGNIN).is_some();
-                for _ in 0..2 {
-                    if self.open_account_menu(&osid)? {
-                        std::thread::sleep(Duration::from_millis(300));
-                        self.js_press(&osid, Pick::MenuItem, LOGOUT);
-                        if self.until(Duration::from_secs(5), out) {
-                            break;
-                        }
-                        if let Some(at) = self.locate(&osid, Pick::MenuItem, LOGOUT) {
-                            self.press_at(&osid, at)?;
-                        }
-                    }
-                    if self.until(Duration::from_secs(8), out) {
-                        break;
-                    }
-                }
-            }
-            if !self.until(Duration::from_secs(10), |c| c.find(&osid, SIGNIN).is_some()) {
-                let shown = self.buttons(&osid);
-                bail!("Claude in Chrome did not offer to sign in (its page shows {shown})");
-            }
-            // Sign in: it opens claude.ai's consent page.
-            let consent_open = |c: &mut Self| {
-                c.pages()
-                    .map(|p| {
-                        p.iter().any(|t| {
-                            t["url"].as_str().is_some_and(|u| {
-                                u.contains("/oauth/authorize") && u.contains(CIC_CLIENT)
-                            })
-                        })
-                    })
-                    .unwrap_or(false)
+    /// Reload the claude.ai pages of the same profile, after their session changed: not its sign-in and
+    /// consent pages, nor one where something is typed.
+    pub fn reload_claude_tabs(&mut self, jar: &Jar) -> Result<()> {
+        let pages = self.pages()?;
+        let of = |t: &Value| t["browserContextId"].clone();
+        let ours = pages
+            .iter()
+            .find(|t| t["targetId"] == jar.tab.as_str())
+            .map(of);
+        for t in pages
+            .iter()
+            .filter(|t| Some(of(t)) == ours && t["targetId"] != jar.tab.as_str())
+        {
+            let (Some(id), Some(url)) = (t["targetId"].as_str(), t["url"].as_str()) else {
+                continue;
             };
-            self.js_click(&osid, SIGNIN);
-            if !self.until(Duration::from_secs(8), consent_open) {
-                let _ = self.call("Page.bringToFront", json!({}), Some(&osid));
-                self.click(&osid, SIGNIN, Duration::from_secs(5))?;
+            let path = url.strip_prefix("https://claude.ai/").unwrap_or("login");
+            if ["login", "magic-link", "oauth/"]
+                .iter()
+                .any(|p| path.starts_with(p))
+            {
+                continue;
             }
-            let mut done = false;
-            for _attempt in 0..2 {
-                let consent = self.wait_page(
-                    |u| u.contains("/oauth/authorize") && u.contains(CIC_CLIENT),
-                    Duration::from_secs(20),
-                )?;
-                let Some(ctid) = consent else {
-                    bail!("the sign-in page did not open")
-                };
-                let csid = self.attach(&ctid)?;
-                self.front(&ctid);
-                let _ = self.call("Page.bringToFront", json!({}), Some(&csid));
-                std::thread::sleep(Duration::from_millis(1000));
-                // Approve only for the expected account (the page names it).
-                let end = Instant::now() + Duration::from_secs(15);
-                while self.find(&csid, APPROVE).is_none() && Instant::now() < end {
-                    std::thread::sleep(Duration::from_millis(300));
-                }
-                if !self
-                    .text(&csid)
-                    .to_lowercase()
-                    .contains(&email.to_lowercase())
-                {
-                    self.close(&ctid);
-                    bail!("claude.ai is not signed in with {email} in this browser");
-                }
-                self.click(&csid, APPROVE, Duration::from_secs(10))?;
-                let end = Instant::now() + Duration::from_secs(15);
-                while Instant::now() < end {
-                    std::thread::sleep(Duration::from_millis(500));
-                    if !self.pages()?.iter().any(|t| {
-                        t["targetId"] == ctid.as_str()
-                            && t["url"]
-                                .as_str()
-                                .is_some_and(|u| u.contains("/oauth/authorize"))
-                    }) {
-                        done = true;
-                        break;
-                    }
-                }
-                if done {
-                    break;
-                }
+            let Ok(s) = self.attach(id) else { continue };
+            let typed = "[...document.querySelectorAll('textarea, input[type=text], [contenteditable=true]')] \
+                .some((e) => (e.value ?? e.innerText ?? '').trim())";
+            if self.eval(&s, typed).is_ok_and(|v| v != true) {
+                let _ = self.call("Page.reload", json!({}), Some(&s));
             }
-            if !done {
-                bail!("the sign-in did not finish");
-            }
-            self.call("Page.reload", json!({}), Some(&osid))?;
-            std::thread::sleep(Duration::from_millis(800));
-            let lower = email.to_lowercase();
-            self.until(Duration::from_secs(15), |c| c.signed_in(&osid));
-            if !self.signed_in(&osid) || !self.shows_account(&osid, &lower)? {
-                let shown = self.buttons(&osid);
-                bail!("Claude in Chrome does not show {email} after signing in (its page shows {shown})");
-            }
-            Ok(())
-        })();
-        self.close(&otid);
-        result
+            let _ = self.call("Target.detachFromTarget", json!({"sessionId": s}), None);
+        }
+        Ok(())
     }
 
-    // ---- Claude Code ----
+    /// Whether one of claude.ai's pages is in front of the person.
+    pub fn claude_in_front(&mut self) -> Result<bool> {
+        for t in self.pages()? {
+            let on = t["url"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("https://claude.ai/"));
+            let Some(id) = t["targetId"].as_str().filter(|_| on) else {
+                continue;
+            };
+            let s = self.attach(id)?;
+            let seen = "document.visibilityState === 'visible' && document.hasFocus()";
+            let front = self.eval(&s, seen).is_ok_and(|v| v == true);
+            let _ = self.call("Target.detachFromTarget", json!({"sessionId": s}), None);
+            if front {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Open claude.ai's sign-in page in front; its tab.
+    pub fn open_login(&mut self) -> Result<String> {
+        let url = json!({"url": "https://claude.ai/login"});
+        let t = self.call("Target.createTarget", url, None)?;
+        let tab = t["targetId"].as_str().context("no tab")?.to_string();
+        let _ = self.call("Target.activateTarget", json!({"targetId": tab}), None);
+        Ok(tab)
+    }
+
+    pub fn is_open(&mut self, tab: &str) -> bool {
+        self.pages()
+            .is_ok_and(|p| p.iter().any(|t| t["targetId"] == tab))
+    }
+
+    // ---- the steps of a move, and a renewal's consent ----
+
+    fn flow<T>(
+        &mut self,
+        pages: &Pages,
+        on_stage: &mut dyn FnMut(&str),
+        run: impl FnOnce(&mut Flow<Tabs>) -> std::result::Result<T, String>,
+    ) -> Result<T> {
+        let mut tabs = Tabs {
+            cdp: self,
+            sessions: HashMap::new(),
+            presses: HashMap::new(),
+            lost: None,
+        };
+        run(&mut Flow {
+            d: &mut tabs,
+            pages,
+            // Every page is seen, whatever is in front.
+            open: &mut || false,
+            on_stage,
+        })
+        .map_err(|e| anyhow::anyhow!(e))
+    }
+
+    /// How many profiles have a page open.
+    pub fn profiles(&mut self) -> Result<usize> {
+        let all = self.pages()?;
+        let mut of: Vec<&str> = all
+            .iter()
+            .filter_map(|t| t["browserContextId"].as_str())
+            .collect();
+        of.sort_unstable();
+        of.dedup();
+        Ok(of.len())
+    }
+
+    /// Open a page in a tab behind the person's; its id, for `close_tab`.
+    pub fn open_tab(&mut self, url: &str) -> Result<String> {
+        Ok(self.open(url)?.0)
+    }
+
+    pub fn close_tab(&mut self, tab: &str) {
+        self.close(tab);
+    }
+
+    /// Whom Claude in Chrome is signed in with, from its options page (`pages.options`), open already.
+    pub fn cic_look(&mut self, pages: &Pages, email: &str) -> Result<Who> {
+        self.flow(pages, &mut |_| {}, |f| {
+            f.shown()?;
+            f.look(email)
+        })
+    }
+
+    /// Claude in Chrome goes to the account claude.ai has just gone to (`a11y_flow.rs`).
+    pub fn cic_resign(
+        &mut self,
+        pages: &Pages,
+        email: &str,
+        plan: &Plan,
+        mut on_stage: impl FnMut(&str),
+    ) -> Result<How> {
+        // Its sign-in leaves a page of claude.ai's open, « installed » or the one it stopped on: closed here
+        // too, where there is no Connector to do it.
+        let left = |c: &mut Cdp| -> Result<Vec<String>> {
+            let ours = |t: &Value| {
+                let u = t["url"].as_str()?.strip_prefix(pages.claude.as_str())?;
+                let its = u.starts_with("/chrome/") || u.contains(CIC_CLIENT);
+                Some(t["targetId"].as_str().filter(|_| its)?.to_string())
+            };
+            Ok(c.pages()?.iter().filter_map(ours).collect())
+        };
+        let before = left(self)?;
+        let r = self.flow(pages, &mut on_stage, |f| f.resign(email, plan));
+        for tab in left(self).unwrap_or_default() {
+            if !before.contains(&tab) {
+                self.close(&tab);
+            }
+        }
+        r
+    }
 
     /// Open Claude Code's sign-in page `url` (from `claude auth login`) in a background tab and
     /// press its consent's Authorize only when the page names `email`; the tab is closed after.
     /// claude.ai's sign-in page in its place means the session set for the account expired.
     pub fn authorize_claude_code_at(
         &mut self,
-        pages: &crate::a11y::Pages,
+        pages: &Pages,
         url: &str,
         email: &str,
     ) -> Result<()> {
-        let (tid, sid) = self.open(url)?;
-        // The page takes presses as if its window had the focus: minimized or covered, it would
-        // drop them.
-        let _ = self.call(
-            "Emulation.setFocusEmulationEnabled",
-            json!({"enabled": true}),
-            Some(&sid),
-        );
-        let result = (|| -> Result<()> {
-            let url_of = |c: &mut Self| {
-                c.pages()
-                    .ok()
-                    .and_then(|p| {
-                        p.into_iter()
-                            .find(|t| t["targetId"] == tid.as_str())
-                            .and_then(|t| t["url"].as_str().map(str::to_string))
-                    })
-                    .unwrap_or_default()
-            };
-            let start = Instant::now();
-            loop {
-                let u = url_of(self);
-                if pages.is_code_consent(&u) && self.find(&sid, APPROVE).is_some() {
-                    break;
-                }
-                if pages.is_reauth(&u) {
-                    bail!("{}", crate::renew::REAUTH);
-                }
-                if pages.is_login(&u) {
-                    bail!("claude.ai is signed out in this browser: {email}'s saved session has expired");
-                }
-                if start.elapsed() > Duration::from_secs(30) {
-                    let shown = self.buttons(&sid);
-                    bail!("Claude Code's sign-in page did not open (its page shows {shown})");
-                }
-                std::thread::sleep(Duration::from_millis(300));
-            }
-            // The page names the account a moment after its buttons show.
-            if !self.until(Duration::from_secs(15), |c| {
-                names(&c.text(&sid), email) == Named::Mine
-            }) {
-                if names(&self.text(&sid), email) == Named::Nobody {
-                    bail!("{NOBODY}");
-                }
-                bail!("claude.ai is not signed in with {email} in this browser");
-            }
-            let _ = self.call("Page.bringToFront", json!({}), Some(&sid));
-            for _ in 0..2 {
-                self.click(&sid, APPROVE, Duration::from_secs(10))?;
-                // Done once the page leaves the consent (for Claude Code's own address, which
-                // finishes the sign-in, then its success page).
-                if self.until(Duration::from_secs(15), |c| {
-                    let u = url_of(c);
-                    !u.is_empty() && !pages.is_code_consent(&u)
-                }) {
-                    std::thread::sleep(Duration::from_millis(1500));
-                    return Ok(());
-                }
-            }
-            bail!("claude.ai's consent was not accepted")
-        })();
-        self.close(&tid);
-        result
-    }
-
-    fn wait_page(&mut self, pred: impl Fn(&str) -> bool, wait: Duration) -> Result<Option<String>> {
-        let end = Instant::now() + wait;
-        while Instant::now() < end {
-            if let Some(t) = self
-                .pages()?
-                .into_iter()
-                .find(|t| t["url"].as_str().is_some_and(&pred))
-            {
-                return Ok(t["targetId"].as_str().map(str::to_string));
-            }
-            std::thread::sleep(Duration::from_millis(500));
+        let tab = self.open_tab(url)?;
+        let r = self.flow(pages, &mut |_| {}, |f| f.authorize(email));
+        if r.is_ok() {
+            // Claude Code's own address gets its answer, then its success page shows.
+            std::thread::sleep(Duration::from_millis(1500));
         }
-        Ok(None)
+        self.close(&tab);
+        r
     }
 }
 
-/// A cookie as `Storage.setCookies` takes it.
+/// Chrome's tabs as the steps of a move read and press them. Every one is seen, in front or not, and takes
+/// presses as if its window had the focus: minimized or covered, it would drop them.
+struct Tabs<'a> {
+    cdp: &'a mut Cdp,
+    sessions: HashMap<String, String>,
+    /// How many times each control was pressed: scripted first, then as a mouse does it, since a page may
+    /// ignore the first, and Chrome drops the second in a page it does not show.
+    presses: HashMap<(String, String), u32>,
+    lost: Option<String>,
+}
+
+/// A tab, or one of its controls: its place among them and its name.
+#[derive(Clone, Debug)]
+struct Spot {
+    tab: String,
+    control: Option<(usize, String)>,
+}
+
+impl Tabs<'_> {
+    fn session(&mut self, tab: &str) -> Option<String> {
+        if let Some(s) = self.sessions.get(tab) {
+            return Some(s.clone());
+        }
+        let s = self.cdp.attach(tab).ok()?;
+        let on = json!({"enabled": true});
+        let _ = self
+            .cdp
+            .call("Emulation.setFocusEmulationEnabled", on, Some(&s));
+        self.sessions.insert(tab.to_string(), s.clone());
+        Some(s)
+    }
+
+    fn ask(&mut self, tab: &str, script: &str) -> Option<Value> {
+        let s = self.session(tab)?;
+        let expr = format!("(() => {{ {CONTROLS} {script} }})()");
+        self.cdp.eval(&s, &expr).ok().filter(|v| !v.is_null())
+    }
+}
+
+impl Drop for Tabs<'_> {
+    fn drop(&mut self) {
+        for s in self.sessions.values() {
+            let from = json!({"sessionId": s});
+            let _ = self.cdp.call("Target.detachFromTarget", from, None);
+        }
+    }
+}
+
+impl Desktop for Tabs<'_> {
+    type Node = Spot;
+
+    fn browsers(&mut self) -> bool {
+        self.lost.is_none()
+    }
+
+    fn documents(&mut self) -> Vec<(Spot, String)> {
+        let pages = self.cdp.pages().unwrap_or_else(|e| {
+            self.lost = Some(format!("{e:#}"));
+            vec![]
+        });
+        let tab = |t: Value| {
+            let tab = t["targetId"].as_str()?.to_string();
+            Some((Spot { tab, control: None }, t["url"].as_str()?.to_string()))
+        };
+        pages.into_iter().filter_map(tab).collect()
+    }
+
+    fn page(&mut self, doc: &Spot) -> Page<Spot> {
+        let script = "return {text: document.body ? document.body.innerText : '', controls: C.map((e) => [\
+            e.getAttribute('role') === 'menuitem' ? 'item' : ['menu', 'true'].includes(e.getAttribute('aria-haspopup')) ? 'menu' : 'button', \
+            named(e), !!e.disabled])};";
+        let Some(v) = self.ask(&doc.tab, script) else {
+            return Page::default();
+        };
+        let control = |(i, c): (usize, &Value)| {
+            let name = c[1].as_str()?.to_string();
+            (c[2] != true).then(|| Control {
+                kind: match c[0].as_str() {
+                    Some("item") => Kind::MenuItem,
+                    Some("menu") => Kind::MenuButton,
+                    _ => Kind::Button,
+                },
+                node: Spot {
+                    tab: doc.tab.clone(),
+                    control: Some((i, name.clone())),
+                },
+                name,
+            })
+        };
+        let all = v["controls"].as_array().map(Vec::as_slice);
+        Page {
+            controls: (all.unwrap_or(&[]).iter().enumerate())
+                .filter_map(control)
+                .collect(),
+            text: v["text"].as_str().unwrap_or("").to_lowercase(),
+        }
+    }
+
+    fn press(&mut self, node: &Spot) -> bool {
+        let Some((i, name)) = &node.control else {
+            return false;
+        };
+        let times = self
+            .presses
+            .entry((node.tab.clone(), name.clone()))
+            .or_insert(0);
+        *times += 1;
+        let scripted = *times % 2 == 1;
+        // The control that was read, still there under its name.
+        let find = format!(
+            "const e = C[{i}]; if (!e || named(e) !== {}) return null; e.scrollIntoView({{block: 'center'}}); \
+             const r = e.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;",
+            json!(name)
+        );
+        // The events a mouse press gives an element.
+        let act = "const o = { bubbles: true, cancelable: true, composed: true, view: window, button: 0, \
+            clientX: x, clientY: y, pointerId: 1, pointerType: 'mouse', isPrimary: true }; e.focus(); \
+            e.dispatchEvent(new PointerEvent('pointerdown', { ...o, buttons: 1 })); \
+            e.dispatchEvent(new MouseEvent('mousedown', { ...o, buttons: 1, detail: 1 })); \
+            e.dispatchEvent(new PointerEvent('pointerup', o)); \
+            e.dispatchEvent(new MouseEvent('mouseup', { ...o, detail: 1 })); \
+            e.dispatchEvent(new MouseEvent('click', { ...o, detail: 1 })); return true;";
+        if scripted {
+            return self.ask(&node.tab, &format!("{find} {act}")).is_some();
+        }
+        let Some(at) = self.ask(
+            &node.tab,
+            &format!("{find} return r.width ? [x, y] : null;"),
+        ) else {
+            return false;
+        };
+        let (Some(x), Some(y), Some(s)) = (at[0].as_f64(), at[1].as_f64(), self.session(&node.tab))
+        else {
+            return false;
+        };
+        self.cdp.press_at(&s, (x, y)).is_ok()
+    }
+
+    fn broken(&self) -> Option<String> {
+        self.lost.clone()
+    }
+}
+
+/// claude.ai's session in one profile (`Cdp::jar`).
+pub struct Jar {
+    tab: String,
+    session: String,
+}
+
+/// Whom claude.ai says is signed in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Site {
+    On(String),
+    Out,
+    /// It answered something else, such as a challenge page.
+    Unknown,
+    Offline,
+}
+
+/// A cookie as `Network.setCookies` takes it.
 fn clean(c: Value) -> Value {
     let mut o = json!({
         "name": c["name"], "value": c["value"], "domain": c["domain"], "path": c.get("path").cloned().unwrap_or(json!("/")),

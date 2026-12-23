@@ -1,51 +1,82 @@
-//! The browser: claude.ai and Claude in Chrome follow each switch, and its notes are acted on.
+//! The browser: claude.ai and Claude in Chrome follow each switch, and its notes are acted on. What is
+//! decided is in `cic.rs`; what is owed and where everything is, in `WebHub::cic`, written as it changes.
 
 use super::strings::tr;
 use super::Daemon;
 use crate::alive;
+use crate::cic::{self, Choice, Decision, Means, Move, Pending, Site, Situation, Wait};
 use crate::observe::now_ms;
+use crate::question::Question;
 use crate::sync::Raised;
+use crate::web::moves;
 use serde_json::{json, Value};
 
+/// A move by itself does not wait longer than this for a pause in what somebody types.
+const PATIENCE_MS: i64 = 300_000;
+
 impl Daemon {
-    /// After Claude Code switched: claude.ai in the browser follows, when the Connector is there,
-    /// and Claude in Chrome follows (`cic_drive`): a switch is a new chance for the move it owes.
-    pub(super) fn web_follow(&mut self, to: &str) {
-        let (web, cic) = self
-            .follow_override
-            .unwrap_or((self.settings.web_follow, self.settings.cic_follow));
-        if !web && !cic {
-            return;
-        }
-        let now = now_ms();
-        let mut hub = self.web.lock().unwrap();
-        let mut missing = false;
-        // The renewals have claude.ai on another account, or the user signs in by hand on its pages: it
-        // follows once that is done.
-        if web && hub.goes_back_to(to) {
-            missing |= !crate::web::has_for(&self.paths, to, hub.client.as_deref());
-        } else if web && hub.connected(now) && hub.account.as_deref() != Some(to) {
-            missing |= hub.push_switch(&self.paths, to).is_err();
-        }
-        hub.cic_by_hand = false;
-        if cic {
-            match hub.cic_pending.as_mut() {
-                Some(p) if p.to == to => p.nudge(now),
-                _ => hub.cic_pending = Some(crate::cic::Pending::new(to, now)),
-            }
-        }
-        drop(hub);
-        if cic {
-            self.cic_drive();
-        }
-        if missing {
-            self.event("web.no_session", json!({"account": to}));
-        }
+    /// The settings: whether claude.ai and Claude in Chrome follow Claude Code.
+    fn follows(&self) -> (bool, bool) {
+        (self.settings.web_follow, self.settings.cic_follow)
     }
 
-    /// Chrome's accessibility state and whether a DevTools connection is already allowed, looked
-    /// at in the background every 30 s. On Linux, when Claude in Chrome follows and Chrome's
-    /// launchers are not prepared, they are prepared here (`a11y::prepare`: it only writes the
+    /// After Claude Code switched: claude.ai and Claude in Chrome follow, now or once the browser is
+    /// there, as the settings say or as this switch was asked for. What was chosen before went with the
+    /// account Claude Code was on.
+    pub(super) fn web_follow(&mut self, to: &str) {
+        let now = now_ms();
+        let asked = self.follow_override;
+        let settings = self.follows();
+        let mut hub = self.web.lock().unwrap();
+        hub.keep_cic(&self.paths, |k| {
+            k.choice = asked.map(|f| Choice {
+                on: to.to_string(),
+                follow: Some(f),
+                by_hand: false,
+            });
+            (k.asked, k.web_asked) = (None, None);
+        });
+        let (web, cic) = hub.cic.follow(settings, Some(to));
+        // A switch supersedes what was owed for the last one.
+        (hub.web_pending, hub.web_hold) = (None, None);
+        if web {
+            hub.web_pending = Some(Pending::new(to, now));
+            // What has the browser now would put claude.ai back elsewhere: it follows once that is done.
+            hub.goes_back_to(to);
+        }
+        match hub.cic_pending.as_mut() {
+            Some(p) if cic && p.to == to => p.nudge(now),
+            _ => hub.cic_pending = cic.then(|| Pending::new(to, now)),
+        }
+        drop(hub);
+        self.cic_reconcile();
+    }
+
+    /// At the start: an older version did not note which switches claude.ai followed. Where it is then is where
+    /// the user has it.
+    pub(super) fn followed_so_far(&mut self) {
+        let active = self.active();
+        let mut hub = self.web.lock().unwrap();
+        hub.keep_cic(&self.paths, |k| {
+            if k.web_for.is_none() {
+                k.web_for = active;
+            }
+        });
+    }
+
+    /// An import may have brought back a claude.ai session the user was asked for: one, or one recent enough.
+    pub(super) fn sessions_restored(&mut self) {
+        let serves = |n: &String| {
+            crate::web::has(&self.paths, n)
+                && crate::web::seen(&self.paths, n).is_some_and(|s| s.sign_in.old_ms.is_none())
+        };
+        let mut hub = self.web.lock().unwrap();
+        hub.keep_cic(&self.paths, |k| k.told.retain(|n| !serves(n)));
+    }
+
+    /// Chrome's accessibility state, whether a DevTools connection is already allowed and whether Claude in
+    /// Chrome is there, looked at in the background every 30 s. On Linux, when Claude in Chrome follows and
+    /// Chrome's launchers are not prepared, they are prepared here (`a11y::prepare`: it only writes the
     /// user's own launcher overrides; Chrome is never restarted).
     pub(super) fn a11y_tick(&mut self) {
         let now = now_ms();
@@ -56,17 +87,16 @@ impl Daemon {
             return;
         };
         self.a11y_checked_ms = now;
-        let (_, cic) = self
-            .follow_override
-            .unwrap_or((self.settings.web_follow, self.settings.cic_follow));
-        let prepare = {
+        let (prepare, missing, last) = {
             let hub = self.web.lock().unwrap();
-            cfg!(target_os = "linux")
+            let (_, cic) = hub.cic.follow(self.follows(), self.active().as_deref());
+            let prepare = cfg!(target_os = "linux")
                 && cic
                 && !self.access_prepared
                 && hub.a11y_state == "off"
                 && (hub.connected(now) || hub.browser.is_some())
-                && crate::cdp::cic_installed() != Some(false)
+                && crate::cdp::cic_installed() != Some(false);
+            (prepare, hub.cic_here == Some(false), hub.cic.place.clone())
         };
         self.access_prepared |= prepare;
         let (web, paths) = (self.web.clone(), self.paths.clone());
@@ -81,44 +111,38 @@ impl Daemon {
                 ));
             }
             let st = crate::a11y::state();
-            let devtools = crate::web::devtools_ready(&web, &paths);
+            let devtools = crate::web::devtools::ready(&web, &paths);
+            // It was not in the browser when a move looked for it: it may be by now.
+            let here = missing.then(|| {
+                let there = crate::place::places(&paths, last.as_deref());
+                there.iter().any(|p| p.has(crate::cdp::CIC_ID))
+            });
             let mut hub = web.lock().unwrap();
             // Chrome reachable again (started again with its accessibility, the bus back, the
             // permission granted) or DevTools allowed: the move it owes runs now.
             let newly = (st == "ready" && hub.a11y_state != "ready") || (devtools && !hub.devtools);
             hub.a11y_state = st;
             hub.devtools = devtools;
+            hub.cic_here = here.or(hub.cic_here);
             if newly {
-                let now = now_ms();
-                if let Some(p) = hub.cic_pending.as_mut() {
-                    p.nudge(now);
-                }
-                for p in hub.renew_pending.values_mut() {
-                    p.nudge(now);
-                }
+                hub.nudge(now_ms());
             }
         });
     }
 
-    /// A guided Claude in Chrome move waits for the user at most 10 minutes (one Claude Bascule
-    /// drives ends with its helper, which has its own deadlines, 20 minutes at most); an outcome
-    /// shows 30 s.
+    /// A move the user makes in part waits for them at most 10 minutes (one Claude Bascule drives has
+    /// deadlines of its own at each step); an outcome shows 30 s.
     pub(super) fn cic_tick(&mut self) {
         let mut hub = self.web.lock().unwrap();
         let now = now_ms();
         let Some(f) = hub.cic_flow.as_ref() else {
             return;
         };
-        let limit = if f.mode == "auto" { 1_200_000 } else { 600_000 };
-        if crate::web::moving(f) && now - f.started_ms > limit {
-            hub.queue.push_back(json!({"type": "cic_stop"}));
-            hub.end_cic(
-                &self.paths,
-                false,
-                Some("timeout".into()),
-                Some(crate::cic::Cause::Slow),
-            );
-        } else if f.ended_ms.is_some_and(|t| now - t > 30_000) {
+        let limit = if f.mode == "auto" { 1_200_000 } else { 660_000 };
+        if crate::web::moving(f) && (now - f.started_ms).abs() > limit {
+            let end = moves::End::Failed(cic::Cause::Slow, "timeout".into());
+            hub.end_cic(&self.paths, end);
+        } else if f.ended_ms.is_some_and(|t| (now - t).abs() > 30_000) {
             hub.cic_flow = None;
         }
     }
@@ -129,179 +153,322 @@ impl Daemon {
         self.updates.lock().unwrap().installing.is_some()
     }
 
-    /// claude.ai signed out in the browser (a dead session, a browser just restarted) gets the
-    /// active account's saved session, once per 30 minutes or per new sign-in; then Claude in
-    /// Chrome follows Claude Code (`cic_drive`).
+    /// claude.ai and Claude in Chrome go where they should be, when they may.
     pub(super) fn cic_reconcile(&mut self) {
-        if self.updating() {
+        // What is owed stays owed: the service that starts after the update goes on with it.
+        if self.observe_only || self.updating() {
             return;
         }
-        let (web, _) = self
-            .follow_override
-            .unwrap_or((self.settings.web_follow, self.settings.cic_follow));
-        let Some(active) = self.active() else {
-            return;
-        };
-        let now = now_ms();
-        if web
-            && !self
-                .web_tried
-                .as_ref()
-                .is_some_and(|(a, t)| *a == active && now - t < 1_800_000)
+        let (now, active) = (now_ms(), self.active());
         {
             let mut hub = self.web.lock().unwrap();
-            if hub.connected(now)
-                && hub.captured_ms > 0
-                && hub.account.is_none()
-                && !hub.cic_flow.as_ref().is_some_and(crate::web::moving)
-                && !hub.renew_flow.as_ref().is_some_and(crate::renew::running)
-                && hub.signing.busy().is_none()
-                && hub.renew_back.is_none()
-                && self.sitting.is_none()
-                && crate::web::has_for(&self.paths, &active, hub.client.as_deref())
-            {
-                self.web_tried = Some((active.clone(), now));
-                let _ = hub.push_switch(&self.paths, &active);
-                return;
+            let client = hub.client.clone();
+            if client.is_some() {
+                hub.keep_cic(&self.paths, |k| k.in_browser(client.as_deref()));
+            }
+            let connected = hub.connected(now);
+            if connected && !self.was_connected {
+                // The browser is (back) there: a chance for what waited.
+                hub.nudge(now);
+            }
+            self.was_connected = connected;
+        }
+        self.web_drive(active.as_deref(), now);
+        self.cic_drive(active.as_deref(), now);
+    }
+
+    /// Whether what is about to begin has to mind somebody who is at the computer; None: not known yet, the
+    /// next turn says.
+    fn calm(&mut self, by_user: bool, now: i64) -> Option<bool> {
+        if by_user {
+            return Some(false);
+        }
+        self.somebody(now)
+    }
+
+    /// Something else has the browser, or claude.ai goes back first.
+    fn browser_taken(&self, hub: &crate::web::WebHub, now: i64) -> bool {
+        Self::browser_busy(hub)
+            || (hub.renew_back.is_some() && hub.connected(now))
+            || hub.web_goes
+            || self.sitting.is_some()
+            || self.opening.is_some()
+    }
+
+    /// claude.ai follows Claude Code (`cic::site`), or goes where the user asked.
+    fn web_drive(&mut self, active: Option<&str>, now: i64) {
+        let settings = self.follows();
+        let folder = crate::web::folder_version();
+        let mut hub = self.web.lock().unwrap();
+        let (web, _) = hub.cic.follow(settings, active);
+        let (pending, kept) = (hub.web_pending.clone(), hub.cic.clone());
+        let mut s = Site {
+            now_ms: now,
+            follow: web,
+            active,
+            seat: hub.seat(),
+            done_for: kept.web_for.as_deref(),
+            asked: kept.web_asked.as_deref(),
+            pending: pending.as_ref(),
+            busy: self.browser_taken(&hub, now),
+            reach: hub.settled(now, folder.as_deref()) || (hub.devtools && !hub.connected(now)),
+            has_session: false,
+        };
+        let Some(to) = s.target().map(str::to_string) else {
+            (hub.web_pending, hub.web_hold) = (None, None);
+            return;
+        };
+        s.has_session = crate::web::has_for(&self.paths, &to, hub.client.as_deref());
+        let decision = cic::site(&s);
+        let by_user = kept.web_asked.is_some();
+        let hold = match decision {
+            Move::Busy => return,
+            Move::Idle => None,
+            Move::Done => {
+                hub.web_pending = None;
+                hub.keep_cic(&self.paths, |k| {
+                    k.web_asked = None;
+                    k.web_for = active.map(str::to_string);
+                    if by_user && k.follows_site && active != Some(to.as_str()) {
+                        // Claude in Chrome went along.
+                        k.stays_by_hand(active.unwrap_or_default());
+                        (k.account, k.out, k.other) = (None, false, true);
+                    }
+                });
+                None
+            }
+            Move::Hold(w) => Some(w),
+            Move::Go => None,
+        };
+        if hold.is_some() || decision == Move::Go {
+            let owed = hub.web_pending.take().filter(|p| p.to == to);
+            hub.web_pending = Some(owed.unwrap_or_else(|| Pending::new(&to, now)));
+        }
+        let new = hold != hub.web_hold;
+        hub.web_hold = hold;
+        drop(hub);
+        if let Some(w) = hold.filter(|_| new) {
+            self.event("web.hold", json!({"account": to, "hold": w}));
+            if w == Wait::SignIn {
+                self.event("web.no_session", json!({"account": to}));
+                self.ask_web_sign_in(&to);
             }
         }
-        self.cic_drive();
+        if decision == Move::Go {
+            let calm = self.calm(by_user, now);
+            if let (Some(calm), Some(a)) = (calm, self.list.by_name(&to)) {
+                crate::web::go(&self.web, &self.paths, a, calm, now);
+            }
+        }
     }
 
     /// Claude in Chrome follows Claude Code's account with nothing asked of the user
-    /// (`cic::decide`): a move runs as soon as a way is there, a failed one is tried again later
-    /// and later, and one that cannot run waits for its chance (Chrome started again, the
-    /// accessibility back). Only what needs the user is asked, once: the Accessibility permission
-    /// on macOS here, claude.ai's sign-in when a move meets it (`cic.sign_in`, `cic.failed`).
-    fn cic_drive(&mut self) {
-        // What it owes stays owed: the service that starts after the update goes on with it.
-        if self.updating() {
-            return;
-        }
-        let (web, follow) = self
-            .follow_override
-            .unwrap_or((self.settings.web_follow, self.settings.cic_follow));
-        let target = self.active();
-        let now = now_ms();
-        let sign_in_asked = target
-            .as_deref()
-            .is_some_and(|t| self.sign_in_asked.contains(t));
+    /// (`cic::decide`): a move runs as soon as everything is there, a failed one is tried again later
+    /// and later. Only what needs the user is asked, once: the Accessibility permission on macOS, and a
+    /// claude.ai session of the account.
+    fn cic_drive(&mut self, active: Option<&str>, now: i64) {
+        let settings = self.follows();
         let mut hub = self.web.lock().unwrap();
-        let has_session = target
-            .as_deref()
-            .is_some_and(|t| crate::web::has_for(&self.paths, t, hub.client.as_deref()));
-        let connected = hub.connected(now);
-        if connected && !self.was_connected {
-            // The browser (re)connected: a chance for a move that waited.
-            if let Some(p) = hub.cic_pending.as_mut() {
-                p.nudge(now);
-            }
-        }
-        self.was_connected = connected;
-        let pending = hub.cic_pending.clone();
-        let decision = crate::cic::decide(&crate::cic::Situation {
+        let (web, cic) = hub.cic.follow(settings, active);
+        let (kept, pending) = (hub.cic.clone(), hub.cic_pending.clone());
+        let (access, seat) = (hub.a11y_state.clone(), hub.seat());
+        let mut s = Situation {
             now_ms: now,
-            follow,
-            by_hand: hub.cic_by_hand,
-            target: target.as_deref(),
-            cic_account: hub.cic_account.as_deref(),
-            // A sign-in renewal also changes claude.ai's account: the move waits for it, and for the
-            // user while they sign in.
-            moving: hub.cic_flow.as_ref().is_some_and(crate::web::moving)
-                || hub.renew_flow.as_ref().is_some_and(crate::renew::running)
-                || (hub.renew_back.is_some() && connected)
-                || hub.restoring.is_some()
-                || hub.signing.busy().is_some()
-                || self.sitting.is_some(),
-            means: crate::cic::Means {
-                extension: connected,
-                access: hub.a11y_state == "ready",
+            follow: cic && !kept.by_hand(active),
+            asked: kept.asked.as_deref(),
+            active,
+            on: kept.account.as_deref(),
+            seen: kept.seen(),
+            busy: self.browser_taken(&hub, now),
+            means: Means {
+                extension: hub.connected(now) && hub.can(crate::web::MOVE),
+                access: access == "ready",
                 devtools: hub.devtools,
             },
-            access: &hub.a11y_state,
-            has_session,
-            sign_in_asked,
+            access: &access,
+            installed: hub.cic_here,
+            has_session: false,
+            theirs: kept.follows_site && seat == cic::Seat::Other,
             pending: pending.as_ref(),
-        });
-        let Some(target) = target else {
+        };
+        let Some(to) = s.target().map(str::to_string) else {
+            (hub.cic_pending, hub.cic_hold) = (None, None);
             return;
         };
-        // What it owes is for this account now.
-        let owe = |hub: &mut crate::web::WebHub| {
-            if hub.cic_pending.as_ref().is_none_or(|p| p.to != target) {
-                hub.cic_pending = Some(crate::cic::Pending::new(&target, now));
-            }
-        };
-        match decision {
-            crate::cic::Decision::Idle => {
-                if !follow || hub.cic_by_hand {
-                    hub.cic_pending = None;
-                    hub.cic_hold = None;
-                }
-            }
-            crate::cic::Decision::Done => {
+        // One they were asked about waits for them, whatever is saved for it.
+        s.has_session = !kept.told.contains(&to)
+            && crate::web::has_for(&self.paths, &to, hub.client.as_deref());
+        let decision = cic::decide(&s);
+        let by_user = kept.asked.is_some();
+        if matches!(decision, Decision::Hold(_) | Decision::Start(_)) {
+            let owed = hub.cic_pending.take().filter(|p| p.to == to);
+            hub.cic_pending = Some(owed.unwrap_or_else(|| Pending::new(&to, now)));
+        }
+        let hold = match &decision {
+            Decision::Busy => return,
+            Decision::Idle => None,
+            Decision::Done => {
                 hub.cic_pending = None;
-                hub.cic_hold = None;
-            }
-            crate::cic::Decision::Hold(why) => {
-                owe(&mut hub);
-                hub.cic_hold = Some(why.into());
-                drop(hub);
-                // Only the user grants it: asked once per version (not when Claude in Chrome is
-                // not installed), with macOS's own prompt; the move runs once it is granted
-                // (a11y_tick sees it).
-                let version = Some(env!("CARGO_PKG_VERSION").to_string());
-                if why == "permission"
-                    && self.permission_asked != version
-                    && cfg!(target_os = "macos")
-                {
-                    self.permission_asked = version;
-                    if crate::cdp::cic_installed() == Some(false) {
-                        return;
-                    }
-                    let lang = self.lang();
-                    self.notify(
-                        &tr(&lang, "cic_permission_title"),
-                        &tr(&lang, "cic_permission_body"),
-                        true,
-                    );
-                    let _ = alive::spawn("permission", || {
-                        let _ = crate::a11y::prepare();
+                if by_user {
+                    hub.keep_cic(&self.paths, |k| {
+                        k.asked = None;
+                        // On another account than Claude Code's: it stays there until the next switch.
+                        if active != Some(to.as_str()) {
+                            k.stays_by_hand(active.unwrap_or_default());
+                        }
                     });
                 }
+                None
             }
-            crate::cic::Decision::Start(ways) => {
-                owe(&mut hub);
-                hub.cic_hold = None;
-                drop(hub);
-                if let Err(e) =
-                    crate::web::start_cic(&self.web, &self.paths, &target, web, now, &ways, false)
-                {
-                    let e = format!("{e:#}");
-                    if let Some(p) = self.web.lock().unwrap().cic_pending.as_mut() {
-                        p.failed(crate::cic::Cause::Other, &e, now);
-                    }
+            Decision::Hold(w) => Some(*w),
+            Decision::Start(_) => None,
+        };
+        let new = hold != hub.cic_hold;
+        hub.cic_hold = hold;
+        let owed_ms = hub.cic_pending.as_ref().map_or(now, |p| p.since_ms);
+        drop(hub);
+        if let Some(w) = hold.filter(|_| new) {
+            self.event("cic.hold", json!({"account": to, "hold": w}));
+        }
+        match decision {
+            Decision::Hold(Wait::SignIn) => self.ask_web_sign_in(&to),
+            Decision::Hold(Wait::Permission) => self.ask_permission(),
+            Decision::Start(ways) => {
+                let calm = self.calm(by_user, now);
+                let (Some(calm), Some(account)) = (calm, self.list.by_name(&to).cloned()) else {
+                    return;
+                };
+                let plan = moves::Plan {
+                    to: account,
+                    ways,
+                    by_user,
+                    stay: web && Some(to.as_str()) == active && seat != cic::Seat::Other,
+                    theirs: seat == cic::Seat::Other,
+                    calm,
+                    late: (now - owed_ms).abs() > PATIENCE_MS,
+                    hands: self.hands.moves.clone(),
+                };
+                if moves::start(&self.web, &self.paths, plan, now).is_ok() {
+                    // Written at once: a service that stops now puts claude.ai back at its next start.
+                    self.keep();
                 }
             }
+            _ => {}
         }
     }
 
-    /// A Claude in Chrome move failed (what it owes now was updated by `WebHub::end_cic`): what
-    /// needs the user (claude.ai's sign-in: no saved session, or one claude.ai no longer accepts)
-    /// is asked once per account.
+    /// The user asks for Claude in Chrome on `to`, wherever Claude Code is. The answer: {"mode": "auto"} when
+    /// it goes there now, "guided" when they have to press in its page themselves (the accessibility cannot work
+    /// on this computer), "waits" with why (`Wait`) otherwise: it goes there once that is there.
+    pub(super) fn move_cic(&mut self, to: &str) -> anyhow::Result<Value> {
+        anyhow::ensure!(self.list.by_name(to).is_some(), "unknown account");
+        let (now, active) = (now_ms(), self.active());
+        let guided = {
+            let mut hub = self.web.lock().unwrap();
+            anyhow::ensure!(
+                !hub.cic_flow.as_ref().is_some_and(crate::web::moving),
+                "Claude in Chrome is already being moved"
+            );
+            // They may be asked about it again.
+            hub.keep_cic(&self.paths, |k| {
+                k.asked = Some(to.to_string());
+                k.told.remove(to);
+            });
+            hub.cic_pending = Some(Pending::new(to, now));
+            hub.connected(now) && !hub.devtools && hub.a11y_state == "unsupported"
+        };
+        if guided {
+            return self.guide_cic(to, now);
+        }
+        self.cic_drive(active.as_deref(), now);
+        let hub = self.web.lock().unwrap();
+        Ok(match (&hub.cic_flow, hub.cic_hold) {
+            (Some(f), _) if crate::web::moving(f) => json!({"mode": "auto"}),
+            (_, Some(w)) => json!({"mode": "waits", "why": w}),
+            // On it already, or behind what has the browser now.
+            _ => json!({"mode": "auto"}),
+        })
+    }
+
+    fn guide_cic(&mut self, to: &str, now: i64) -> anyhow::Result<Value> {
+        let account = self.list.by_name(to).cloned();
+        let plan = moves::Plan {
+            to: account.ok_or_else(|| anyhow::anyhow!("unknown account"))?,
+            ways: vec![],
+            by_user: true,
+            stay: false,
+            theirs: false,
+            calm: false,
+            late: true,
+            hands: self.hands.moves.clone(),
+        };
+        moves::start(&self.web, &self.paths, plan, now)?;
+        self.keep();
+        Ok(json!({"mode": "guided"}))
+    }
+
+    /// Only the user grants it: asked once per version (not when Claude in Chrome is not installed), with
+    /// macOS's own prompt; the move runs once it is granted (`a11y_tick` sees it).
+    fn ask_permission(&mut self) {
+        let version = Some(env!("CARGO_PKG_VERSION").to_string());
+        if self.permission_asked == version || !cfg!(target_os = "macos") {
+            return;
+        }
+        self.permission_asked = version;
+        if crate::cdp::cic_installed() == Some(false) {
+            return;
+        }
+        let lang = self.lang();
+        self.notify_you(
+            &tr(&lang, "cic_permission_title"),
+            &tr(&lang, "cic_permission_body"),
+            true,
+        );
+        let _ = alive::spawn("permission", || {
+            let _ = crate::a11y::prepare();
+        });
+    }
+
+    /// claude.ai needs the user to sign `name` in, for itself or for Claude in Chrome: asked once, with a
+    /// button that opens the sign-in (`sitting.rs`). What waits for it goes on by itself then.
+    fn ask_web_sign_in(&mut self, name: &str) {
+        let mut hub = self.web.lock().unwrap();
+        if hub.cic.told.contains(name) {
+            return;
+        }
+        hub.keep_cic(&self.paths, |k| {
+            k.told.insert(name.to_string());
+        });
+        drop(hub);
+        self.event("web.ask", json!({"account": name}));
+        let lang = self.lang();
+        let body = tr(&lang, "web_sign_in_body").replace("{a}", &self.label(name));
+        self.put_question(Question {
+            title: tr(&lang, "cic_sign_in_title"),
+            // Only Linux's notifications take a click here.
+            body: if cfg!(target_os = "linux") {
+                body
+            } else {
+                format!("{body} {}", tr(&lang, "ask_where"))
+            },
+            button: tr(&lang, "ask_action"),
+            account: Some(name.to_string()),
+        });
+    }
+
+    /// A move of Claude in Chrome failed (what it owes now was updated by `WebHub::end_cic`). claude.ai wants a
+    /// more recent sign-in before it lets it in: the session stays, which works for claude.ai itself, and
+    /// serves nothing here before there is a new one.
     fn cic_failed(&mut self, data: &Value) {
         let Some(to) = data["account"].as_str().map(str::to_string) else {
             return;
         };
-        let cause =
-            serde_json::from_value(data["cause"].clone()).unwrap_or(crate::cic::Cause::Other);
-        if cause == crate::cic::Cause::SignIn && self.sign_in_asked.insert(to.clone()) {
-            let lang = self.lang();
-            self.notify(
-                &tr(&lang, "cic_sign_in_title"),
-                &tr(&lang, "cic_sign_in_once_body").replace("{a}", &self.label(&to)),
-                false,
-            );
+        if data["cause"] == "reauth" {
+            let at = crate::web::seen(&self.paths, &to).and_then(|s| s.sign_in.at_ms);
+            crate::web::note(&self.paths, &to, at, |s| s.old_ms = Some(now_ms()));
+        }
+        if data["cause"] == "reauth" || data["cause"] == "sign_in" {
+            self.ask_web_sign_in(&to);
         }
     }
 
@@ -315,8 +482,9 @@ impl Daemon {
             .map(|a| a.name.as_str())
             .collect();
         json!({"connected": hub.connected(now_ms()), "browser": hub.browser, "version": hub.version,
-            "cic_account": hub.cic_account, "cic_flow": hub.cic_flow, "cdp": cdp_state(&hub), "a11y": hub.a11y_state,
-            "cic_pending": hub.cic_pending, "cic_hold": hub.cic_hold,
+            "cic_account": hub.cic.account, "cic_out": hub.cic.out, "cic_flow": hub.cic_flow, "cdp": cdp_state(&hub), "a11y": hub.a11y_state,
+            "cic_pending": hub.cic_pending, "cic_hold": hub.cic_hold, "cic_follows_site": hub.cic.follows_site,
+            "web_pending": hub.web_pending, "web_hold": hub.web_hold,
             "account": hub.account, "unknown_email": hub.unknown_email, "last_error": hub.last_error,
             "pending": !hub.queue.is_empty(), "sessions": sessions, "elsewhere": hub.elsewhere(now_ms()),
             "extension_dir": crate::platform::extension_dir().map(|p| p.display().to_string())})
@@ -327,24 +495,6 @@ impl Daemon {
     pub(super) fn take_web_notes(&mut self) {
         let notes: Vec<(String, Value)> = self.web.lock().unwrap().notes.drain(..).collect();
         for (kind, data) in notes {
-            // claude.ai newly signed in with an account: the sign-in a Claude in Chrome move
-            // waited for is done, it may follow at once. Not when the move itself put claude.ai
-            // on it (that would start a failed move again at once).
-            if kind == "web.account" {
-                self.web_tried = None;
-                let by_move = data["cic_move"].as_bool().unwrap_or(false);
-                if let Some(a) = data["account"].as_str().filter(|_| !by_move) {
-                    self.sign_in_asked.remove(a);
-                    let mut hub = self.web.lock().unwrap();
-                    if let Some(p) = hub
-                        .cic_pending
-                        .as_mut()
-                        .filter(|p| p.to == a && p.cause == Some(crate::cic::Cause::SignIn))
-                    {
-                        p.solved(now_ms());
-                    }
-                }
-            }
             if kind == "cic.failed" {
                 self.cic_failed(&data);
             }
@@ -389,16 +539,6 @@ impl Daemon {
                     )
                 };
                 self.notify(&title, &body, false);
-            }
-            if kind == "cic.sign_in" {
-                let to = data["account"].as_str().unwrap_or_default().to_string();
-                self.sign_in_asked.insert(to.clone());
-                let lang = self.lang();
-                self.notify(
-                    &tr(&lang, "cic_sign_in_title"),
-                    &tr(&lang, "cic_sign_in_body").replace("{a}", &self.label(&to)),
-                    false,
-                );
             }
             self.event(&kind, data);
         }

@@ -4,7 +4,8 @@
 // the browser's native messaging. Cookies are never logged. It also relays its popup's requests
 // (popup.html), and reloads itself when Claude Bascule's update rewrote its folder. For a Claude Code
 // sign-in it also opens Claude Code's sign-in page, where the user signs in to claude.ai when Anthropic
-// asks for it, and approves it, only when the page names the account (renewConsent).
+// asks for it, and approves it, only when the page names the account (renewConsent); the same for the
+// consent page Claude in Chrome opens when Claude Bascule moves it to another account (moveConsent).
 "use strict";
 
 const HOST = "io.github.moukrea.claudebascule";
@@ -42,8 +43,8 @@ function connect() {
   });
   hostError = null;
   serviceIs(true);
-  hello();
-  capture();
+  // claude.ai is asked who is signed in once the service has answered: without it there is nobody to tell.
+  hello().then((there) => { if (there) capture(true); });
 }
 
 // ---- Updates: the folder this extension is loaded from is rewritten by each Claude Bascule
@@ -54,12 +55,13 @@ let updateWaits = null; // the folder's version, when renewals hold the reload
 
 async function hello() {
   // `can`: what this Connector knows beyond the first ones' commands.
-  rpc("web.hello", { client: await CLIENT, version: MANIFEST.version, browser: navigator.userAgent, self_update: true, can: ["sign_in"] })
+  return rpc("web.hello", { client: await CLIENT, version: MANIFEST.version, browser: navigator.userAgent, self_update: true, can: ["sign_in", "move"] })
     .then((r) => {
       selfUpdate(r && r.folder_version);
       if (r && r.sitting === false) closeWaiting();
+      return true;
     })
-    .catch(() => {});
+    .catch(() => false);
 }
 
 async function selfUpdate(folder) {
@@ -96,7 +98,7 @@ function rpc(method, params) {
 // that hangs lets the next go after its time (one where the user signs in has much more).
 let chain = Promise.resolve();
 function run(cmd) {
-  const most = cmd.type !== "renew_consent" ? 60000 : cmd.sitting ? 2100000 : 120000;
+  const most = cmd.type === "move_consent" ? cmd.within + 5000 : cmd.type !== "renew_consent" ? 60000 : cmd.sitting ? 2100000 : 120000;
   chain = chain.then(() => Promise.race([handle(cmd), sleep(most)])).catch(() => {});
 }
 
@@ -107,7 +109,7 @@ function onMessage(m) {
     // service restarted meanwhile and asks who is there.
     if (m.push.type === "renew_show") { showSitting(); return; }
     if (m.push.type === "renew_skip") { skipped = true; return; }
-    if (m.push.type === "reload") { hello(); capture(); return; }
+    if (m.push.type === "reload") { hello(); capture(true); return; }
     // The page being followed is no longer waited for: they are done, or Claude Code gave it up.
     if (m.push.type === "renew_end") sittingOver = true;
     if (following && /^renew_(put|end)$/.test(m.push.type)) following.over = true;
@@ -176,18 +178,38 @@ chrome.tabs.onUpdated.addListener(async (tabId, info) => {
 let lastKey = null; // claude.ai's session as last seen
 let signedInAt = 0; // when the user last signed in to claude.ai, with whichever account
 
-async function capture() {
+let known = null; // { all, at, answer }: the last session claude.ai named, and what the service said of it
+let askAgain = 0; // when it did not say (no network, a challenge page): asked again after this long, and longer
+const cookieText = (list) => JSON.stringify(list.map((c) => [c.name, c.domain, c.value]).sort());
+
+// Tell the service which session claude.ai has here, and whose claude.ai says it is. Within ten minutes claude.ai
+// is not asked again about the very same cookies, unless `anew`: some of its answers set them again.
+async function capture(anew = false) {
   if (!port || applying) return null;
-  const cookies = await sessionCookies();
-  const signedIn = cookies.some((c) => c.name === "sessionKey" || c.name === "sessionKeyV3");
-  const { email, session } = signedIn ? await claudeAccount() : { email: null, session: "none" };
+  let cookies, email, session;
+  for (let i = 0; i < 3; i++) {
+    cookies = await sessionCookies();
+    if (!anew && known && known.all === cookieText(cookies) && Date.now() - known.at < 600000) return known.answer;
+    ({ email, session } = keyOf(cookies) ? await claudeAccount() : { email: null, session: "none" });
+    // Its answer is about the session there is now: one that changed meanwhile is asked about again.
+    if (keyOf(await sessionCookies()) === keyOf(cookies)) break;
+  }
+  if (applying) return null;
+  known = null;
   const { loginAt = 0, loginOurs = false } = await chrome.storage.session.get(["loginAt", "loginOurs"]);
   const signed_in = Date.now() - loginAt < 3600000;
   const key = keyOf(cookies);
   if (session === "valid" && signed_in && lastKey !== key) signedInAt = Date.now();
   lastKey = key;
   try {
-    return { ...(await rpc("web.capture", { client: await CLIENT, email, cookies, session, signed_in, ours: loginOurs })), session };
+    const answer = { ...(await rpc("web.capture", { client: await CLIENT, email, cookies, session, signed_in, ours: loginOurs })), session };
+    if (session === "valid") known = { all: cookieText(cookies), at: Date.now(), answer };
+    askAgain = session === "unknown" || session === "offline" ? Math.min(askAgain * 2 || 30000, 900000) : 0;
+    if (askAgain) {
+      clearTimeout(captureTimer);
+      captureTimer = setTimeout(capture, askAgain);
+    }
+    return answer;
   } catch (e) {
     return null;
   }
@@ -201,86 +223,96 @@ async function clearSession() {
 
 async function setCookies(list) {
   for (const c of list) {
-    // A cookie Chrome refuses must not stop the others (nor be silent).
+    // One Chrome refuses (it ended) does not stop the others: claude.ai is asked who is signed in afterwards.
     const d = { url: urlOf(c), name: c.name, value: c.value, path: c.path || "/", secure: !!c.secure, httpOnly: !!c.httpOnly };
     if (!c.hostOnly) d.domain = c.domain;
     if (c.sameSite && c.sameSite !== "unspecified") d.sameSite = c.sameSite;
     if (!c.session && c.expirationDate) d.expirationDate = c.expirationDate;
     if (d.sameSite === "no_restriction") d.secure = true;
-    const r = await chrome.cookies.set(d).catch((e) => null);
-    if (!r) rpc("web.result", { ok: false, to: null, error: `cookie ${c.name} refused: ${chrome.runtime.lastError ? chrome.runtime.lastError.message : "?"}` }).catch(() => {});
+    await chrome.cookies.set(d).catch(() => null);
   }
 }
 
+// The person's own pages of claude.ai: not its sign-in and consent pages, nor those opened for a move or a
+// sign-in, which are not theirs to lose.
+const OWN_PAGE = /^https:\/\/claude\.ai\/(?!(login|magic-link|signup|sso|auth|oauth)\b)/;
+async function claudeTabs() {
+  const { renewTabs = [], sitTab } = await chrome.storage.session.get(["renewTabs", "sitTab"]);
+  return (await chrome.tabs.query({ url: "https://claude.ai/*" })).filter((t) => t.id !== sitTab && !renewTabs.includes(t.id));
+}
+
+// Runs in one of claude.ai's pages: whether something is typed there.
+function hasDraft() {
+  return [...document.querySelectorAll("textarea, input[type=text], [contenteditable=true]")].some((e) => (e.value ?? e.innerText ?? "").trim());
+}
+
+// claude.ai is on another account for good: its pages are loaded with it. One where something is typed stays
+// as it is, and one the browser put to sleep loads when it is shown.
 async function reloadClaudeTabs() {
-  const tabs = await chrome.tabs.query({ url: "https://claude.ai/*" });
-  for (const t of tabs) chrome.tabs.reload(t.id).catch(() => {});
+  for (const t of await claudeTabs()) {
+    if (t.discarded || !OWN_PAGE.test(t.url || "")) continue;
+    const typed = await chrome.scripting.executeScript({ target: { tabId: t.id }, func: hasDraft }).then((x) => x[0].result, () => false);
+    if (!typed) chrome.tabs.reload(t.id).catch(() => {});
+  }
+}
+
+// ---- Whether the person is on claude.ai now: one of its pages is in front of the window they use, or was a
+// moment ago. Nothing changes under their hands then, but what they ask for.
+let inFront = false;
+async function watchFront() {
+  const w = await chrome.windows.getLastFocused().catch(() => null);
+  const [tab] = w && w.focused ? await chrome.tabs.query({ active: true, windowId: w.id }) : [];
+  const now = !!tab && (await claudeTabs()).some((t) => t.id === tab.id);
+  if (now || inFront) await chrome.storage.session.set({ claudeAt: Date.now() });
+  inFront = now;
+}
+chrome.tabs.onActivated.addListener(watchFront);
+chrome.windows.onFocusChanged.addListener(watchFront);
+async function inUse() {
+  await watchFront();
+  const { claudeAt = 0 } = await chrome.storage.session.get("claudeAt");
+  return inFront || Date.now() - claudeAt < 120000;
 }
 
 async function handle(cmd) {
-  if (cmd.type === "switch") {
-    let ok = false, error = null;
-    try {
-      await capture(); // the outgoing account's latest session is kept
-      const before = await sessionCookies();
-      applying = true;
-      await clearSession();
-      await setCookies(cmd.cookies || []);
-      applying = false;
-      await reloadClaudeTabs();
-      await new Promise((r) => setTimeout(r, 1500));
-      const r = await capture();
-      // claude.ai itself must name the account: a guess from the cookies is not enough.
-      ok = !!r && r.account === cmd.to && r.checked !== false;
-      if (!ok) {
-        error = "claude.ai did not accept the saved session: sign this account in again in the browser";
-        if (r && r.expired) {
-          // That session is dead: the browser goes back to the account it had rather than
-          // staying signed out.
-          applying = true;
-          await clearSession();
-          await setCookies(before);
-          applying = false;
-          await reloadClaudeTabs();
-          setTimeout(capture, 1500);
-        }
-      }
-    } catch (e) {
-      error = String(e);
-    } finally {
-      applying = false;
-    }
-    rpc("web.result", { ok, to: cmd.to, error }).catch(() => {});
-  } else if (cmd.type === "cic_begin") {
-    try {
-      await cicBegin(cmd);
-    } catch (e) {
-      rpc("web.result", { ok: false, to: cmd.to, error: "Claude in Chrome move: " + e }).catch(() => {});
-    }
-  } else if (cmd.type === "cic_stop") {
-    cic = null;
-  } else if (cmd.type === "cic_cleanup") {
-    // Claude in Chrome's options and leftover sign-in pages opened for the move.
-    for (const t of await chrome.tabs.query({})) {
-      const u = t.url || "";
-      if (u.startsWith(`chrome-extension://${CIC_ID}/options.html`) || u.startsWith("https://claude.ai/oauth/authorize")) chrome.tabs.remove(t.id).catch(() => {});
-    }
-  } else if (cmd.type === "renew_put") {
-    answer(cmd, await renewPut(cmd));
-  } else if (cmd.type === "renew_consent") {
-    answer(cmd, await renewConsent(cmd));
-  } else if (cmd.type === "renew_end") {
-    await renewEnd(cmd);
-  } else if (cmd.type === "login") {
-    try {
-      await capture();
-      applying = true;
-      await clearSession();
-    } finally {
-      applying = false;
-    }
-    await chrome.tabs.create({ url: "https://claude.ai/login", active: true });
+  if (cmd.type === "switch") answer(cmd, await switchTo(cmd));
+  else if (cmd.type === "move_look") answer(cmd, { ok: true, in_use: await inUse() });
+  else if (cmd.type === "move_page") answer(cmd, await movePage(cmd));
+  else if (cmd.type === "move_consent") answer(cmd, await moveConsent(cmd));
+  else if (cmd.type === "renew_put") answer(cmd, await renewPut(cmd));
+  else if (cmd.type === "renew_consent") answer(cmd, await renewConsent(cmd));
+  else if (cmd.type === "renew_end") await renewEnd(cmd);
+}
+
+// claude.ai goes to an account for good, once claude.ai itself says that it takes its session; else it stays
+// where it is.
+async function switchTo(cmd) {
+  if (cmd.calm && (await inUse())) return { ok: false, in_use: true };
+  const kept = await keepSession();
+  if (kept.stop) return kept.stop;
+  if (kept.now && kept.now.account === cmd.to && kept.now.checked) return { ok: true };
+  const before = await sessionCookies();
+  await setSession(cmd.cookies || []);
+  const r = await capture(true);
+  if (r && r.account === cmd.to && r.checked) {
+    await reloadClaudeTabs();
+    return { ok: true };
   }
+  await setSession(before);
+  await capture(true);
+  if (r && (r.session === "invalid" || r.session === "none")) return { ok: false, refused: true };
+  if (r && r.session === "offline") return { ok: false, offline: true };
+  return { ok: false, error: r && r.account ? "claude.ai names another account" : "claude.ai did not answer" };
+}
+
+// The session in place is saved for its account before claude.ai leaves it: `now`, what is known of it, or
+// `stop`, why nothing may change (no network, or it could not be saved). An account outside the list is saved
+// nowhere: it is kept here until it is back (renewPut).
+async function keepSession() {
+  const now = await capture(true);
+  if (now && now.session === "offline") return { stop: { ok: false, offline: true, error: "claude.ai did not answer" } };
+  if (!now && keyOf(await sessionCookies())) return { stop: { ok: false, error: "claude.ai's session could not be saved: nothing was changed" } };
+  return { now };
 }
 
 // ---- Claude Code's sign-ins (the service's renew.rs). claude.ai is put on the account to sign in, Claude
@@ -308,6 +340,9 @@ async function setSession(cookies) {
 // The sitting's window: the one Claude Bascule opened the browser with, or one opened here. It shows
 // renew.html between two of claude.ai's pages.
 const WAIT_PAGE = chrome.runtime.getURL("renew.html");
+const CIC_ID = "fcoeoabgfenejglbffodgkkbkcdhcgfn"; // Claude in Chrome
+const CIC_CLIENT = "dae2cad8-15c5-43d2-9046-fcaecc135fa4";
+const CC_CLIENT = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"; // Claude Code's (claude auth login)
 let sittingOver = false;
 let skipped = false; // the user goes on without the account whose turn it is
 let following = null; // { over }: the sign-in page followed now (approve)
@@ -345,10 +380,9 @@ async function renewPut(cmd) {
     if (tab.url !== WAIT_PAGE && tab.pendingUrl !== WAIT_PAGE) await chrome.tabs.update(tab.id, { url: WAIT_PAGE });
     if (cmd.show.open) showSitting();
   }
-  const now = await capture(); // the session in place is saved for its account
-  // Or it could not be (a full disk, the service starting again): it stays where it is.
-  if (!now && keyOf(await sessionCookies())) return { ok: false, error: "the session in place could not be saved" };
-  if (now && now.session === "offline" && !cmd.show) return { ok: false, offline: true, error: "claude.ai did not answer" };
+  if (cmd.calm && (await inUse())) return { ok: false, in_use: true };
+  const { now, stop } = await keepSession();
+  if (stop && !(cmd.show && stop.offline)) return stop;
   // What claude.ai was on before the first of them, in the browser's memory. An account outside Claude
   // Bascule's list has no other copy: in this browser's own storage too, since it may close before it
   // goes back.
@@ -358,9 +392,14 @@ async function renewPut(cmd) {
     await chrome.storage.session.set({ renewBefore: before });
     if (before.length && !(now && now.account)) await chrome.storage.local.set({ unlistedBefore: before });
   }
+  if (cmd.page) {
+    tabsBefore = await claudeNow();
+    // Claude in Chrome's script on claude.ai's pages tells it of the change: one of them has to be there.
+    await claudePage();
+  }
   if (now && now.account === cmd.to && now.checked) return { ok: true };
   await setSession(cmd.cookies || []);
-  const r = await capture();
+  const r = await capture(true);
   if (r && r.account === cmd.to) return { ok: true, checked: r.checked !== false };
   // claude.ai no longer accepts that session, or the browser refused its cookies (they ended).
   const refused = !!r && (r.session === "invalid" || r.session === "none");
@@ -373,13 +412,44 @@ async function renewPut(cmd) {
   return { ok: false, offline: !!r && r.session === "offline", error: "claude.ai did not answer" };
 }
 
-// Claude Code's sign-in page: claude.com's address (it leads to claude.ai's), or claude.ai's.
-function isCodeConsent(url, anyHost) {
+// A page of claude.ai's, awake: the person's, or a small one of ours (nothing runs in robots.txt) beside
+// Claude in Chrome's options.
+async function claudePage() {
+  if ((await claudeTabs()).some((t) => !t.discarded && t.status === "complete")) return;
+  const { renewTabs = [] } = await chrome.storage.session.get("renewTabs");
+  const beside = await chrome.tabs.get(renewTabs[renewTabs.length - 1] || -1).catch(() => null);
+  const tab = await chrome.tabs.create({ url: "https://claude.ai/robots.txt", active: false, ...(beside && { windowId: beside.windowId }) }).catch(() => null);
+  if (!tab) return;
+  await ours(tab.id);
+  for (let i = 0; i < 20 && (await chrome.tabs.get(tab.id).catch(() => ({ status: "complete" }))).status !== "complete"; i++) await sleep(250);
+}
+
+// A page opened for a renewal or a move: it closes with it (renewEnd), after a restart of the service too.
+async function ours(id) {
+  const { renewTabs = [] } = await chrome.storage.session.get("renewTabs");
+  if (!renewTabs.includes(id)) await chrome.storage.session.set({ renewTabs: [...renewTabs, id] });
+}
+
+// claude.ai's consent page for the client `client`.
+function isConsent(url, client) {
   let u;
   try { u = new URL(url); } catch { return false; }
-  if (u.searchParams.get("client_id") !== CC_CLIENT) return false;
-  return (u.origin === "https://claude.ai" && u.pathname === "/oauth/authorize") || (!!anyHost && u.origin === "https://claude.com" && u.pathname === "/cai/oauth/authorize");
+  return u.origin === "https://claude.ai" && u.pathname === "/oauth/authorize" && u.searchParams.get("client_id") === client;
 }
+
+// Claude Code's sign-in page: claude.com's address (it leads to claude.ai's), or claude.ai's.
+function isCodePage(url) {
+  let u;
+  try { u = new URL(url); } catch { return false; }
+  return isConsent(url, CC_CLIENT) || (u.origin === "https://claude.com" && u.pathname === "/cai/oauth/authorize" && u.searchParams.get("client_id") === CC_CLIENT);
+}
+
+// Past the consent: where claude.ai sends the page then. Claude Code's own address, or its success page;
+// claude.ai's page « installed » for Claude in Chrome (an address of its own up to its version 1.0.110).
+const PAST = {
+  [CC_CLIENT]: (u) => (u.protocol === "http:" && /^(localhost|127\.0\.0\.1)$/.test(u.hostname)) || (u.origin === "https://platform.claude.com" && u.pathname.startsWith("/oauth/code/")),
+  [CIC_CLIENT]: (u) => (u.origin === "https://claude.ai" && u.pathname.startsWith("/chrome/")) || (u.protocol === "chrome-extension:" && u.hostname === CIC_ID),
+};
 
 // Runs in claude.ai's page: whether it names `email` (a whole address), and its button among
 // `labels`, which is pressed only when `press` and the page names the account at that moment.
@@ -431,12 +501,12 @@ function signInBar(t) {
 // window, or in a tab behind the user's. Without `press` the page is only opened, in view, for the
 // system's accessibility to press it.
 async function renewConsent(cmd) {
-  if (!isCodeConsent(cmd.url, true)) return { ok: false, error: "not Claude Code's sign-in page" };
+  if (!isCodePage(cmd.url)) return { ok: false, error: "not Claude Code's sign-in page" };
   if (cmd.sitting) {
     const tab = await sittingTab(false);
     if (!tab || sittingOver) return { ok: false, closed: true };
     await chrome.tabs.update(tab.id, { url: cmd.url, active: true });
-    return approve(tab.id, cmd);
+    return approve(tab.id, cmd, CC_CLIENT);
   }
   let tab;
   try {
@@ -446,21 +516,20 @@ async function renewConsent(cmd) {
     // No window with tabs is open.
     tab = (await chrome.windows.create({ url: cmd.url, type: "popup", focused: !cmd.press, width: 1000, height: 860 })).tabs[0];
   }
-  const { renewTabs = [] } = await chrome.storage.session.get("renewTabs");
-  await chrome.storage.session.set({ renewTabs: [...renewTabs, tab.id] });
+  await ours(tab.id);
   if (!cmd.press) return { ok: true };
-  const r = await approve(tab.id, cmd);
+  const r = await approve(tab.id, cmd, CC_CLIENT);
   // Claude Code's own address gets its answer, then shows its success page.
   if (r.ok) await sleep(3000);
   chrome.tabs.remove(tab.id).catch(() => {});
   return r;
 }
 
-// Follow Claude Code's page in the tab `id` to its end. By itself a minute at most, and claude.ai's
-// sign-in page ends it: `again` (the session works, Anthropic wants a more recent sign-in: its address
-// has `reauth`). In a sitting the user signs in there; it ends when they close the window, or a quarter
+// Follow the consent page of `client` in the tab `id` to its end. By itself a minute at most, and claude.ai's
+// sign-in page ends it: `again` (with `reauth` in its address: the session works, Anthropic wants a more
+// recent sign-in). In a sitting the user signs in there; it ends when they close the window, or a quarter
 // of an hour after their last step.
-async function approve(id, cmd) {
+async function approve(id, cmd, client) {
   const start = Date.now();
   const me = (following = { over: false });
   const { sitting } = cmd.sitting ? await chrome.storage.session.get("sitting") : {};
@@ -478,9 +547,8 @@ async function approve(id, cmd) {
     if (!u) continue;
     page = u.protocol === "https:" ? u.host + u.pathname : u.protocol + "//" + u.hostname;
     if (tab.url !== at) { at = tab.url; moved = Date.now(); wrong = nobody = 0; }
-    // Past the consent: Claude Code's own address, or its success page.
-    if ((u.protocol === "http:" && /^(localhost|127\.0\.0\.1)$/.test(u.hostname)) || (u.origin === "https://platform.claude.com" && u.pathname.startsWith("/oauth/code/"))) return { ok: true, page };
-    if (!isCodeConsent(tab.url)) {
+    if (PAST[client](u)) return { ok: true, page };
+    if (!isConsent(tab.url, client)) {
       const signIn = SIGN_IN_PAGE.test(tab.url), now = Date.now();
       if (cmd.sitting) {
         // The page may draw itself anew: looked at again every two seconds.
@@ -497,7 +565,7 @@ async function approve(id, cmd) {
           await chrome.tabs.update(id, { url: cmd.url });
         }
       } else if (signIn && (u.searchParams.has("reauth") || u.search.includes("oauth") || now - start > 8000)) {
-        return { ok: false, again: true, page, error: "claude.ai asks to sign in" };
+        return { ok: false, again: true, reauth: u.searchParams.has("reauth"), page, error: "claude.ai asks to sign in" };
       }
       continue;
     }
@@ -528,7 +596,7 @@ async function approve(id, cmd) {
     }
   }
   if (cmd.sitting) return { ok: false, late: true };
-  return { ok: false, page: shown(), error: pressed ? "claude.ai's consent was not accepted" : "Claude Code's sign-in page did not open" };
+  return { ok: false, page: shown(), error: pressed ? "claude.ai's consent was not accepted" : "the sign-in page did not open" };
 }
 
 // They are done: claude.ai goes back to `to` (its saved session, which is the latest), else to what it
@@ -536,14 +604,14 @@ async function approve(id, cmd) {
 // is signed in (`show`). A browser that was opened for it ends with that window.
 async function renewEnd(cmd) {
   const { renewBefore, renewTabs = [] } = await chrome.storage.session.get(["renewBefore", "renewTabs"]);
-  for (const t of renewTabs) chrome.tabs.remove(t).catch(() => {});
+  for (const t of new Set([...renewTabs, ...(await optionsPages()).map((t) => t.id)])) chrome.tabs.remove(t).catch(() => {});
   const tab = await sittingTab(false);
   const said = !!(tab && cmd.show && cmd.show.done.length);
   if (said) {
     await chrome.storage.session.set({ sitting: { ...cmd.show, over: true } });
     if (tab.url !== WAIT_PAGE) await chrome.tabs.update(tab.id, { url: WAIT_PAGE }).catch(() => {});
   }
-  const now = await capture(); // the last account's session, as claude.ai left it
+  const now = await capture(true); // the last account's session, as claude.ai left it
   const { unlistedBefore } = await chrome.storage.local.get("unlistedBefore");
   const back = cmd.cookies && cmd.cookies.length ? cmd.cookies : renewBefore || unlistedBefore;
   const moved = !!back && !(cmd.to && now && now.account === cmd.to) && keyOf(await sessionCookies()) !== keyOf(back);
@@ -553,7 +621,7 @@ async function renewEnd(cmd) {
   if (back && (cmd.reload || (moved && !renewBefore))) await reloadClaudeTabs();
   await chrome.storage.local.remove("unlistedBefore");
   await chrome.storage.session.remove(["renewBefore", "renewTabs", "sitTab"]);
-  await capture();
+  await capture(true);
   await answer(cmd, { ok: true });
   if (updateWaits) selfUpdate(updateWaits);
   if (said) await sleep(2500);
@@ -563,49 +631,75 @@ async function renewEnd(cmd) {
   if (cmd.show) await closeWaiting();
 }
 
-// ---- Moving Claude in Chrome (another extension: it cannot be driven, only watched) ----
-// claude.ai carries the target account while the user signs Claude in Chrome out and in again;
-// its sign-in page (claude.ai/oauth/authorize for its client) closing or leaving means done.
-const CIC_ID = "fcoeoabgfenejglbffodgkkbkcdhcgfn";
-const CIC_CLIENT = "dae2cad8-15c5-43d2-9046-fcaecc135fa4";
-const CC_CLIENT = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"; // Claude Code's (claude auth login)
-let cic = null; // { id, authTab }
+// ---- Moving Claude in Chrome. Another extension: its own page is not ours to touch, claude.ai's consent for
+// it is. The service opens its options page (an extension may not), and says out and in there.
 
-async function cicBegin(cmd) {
-  // Sign-in pages left over from an earlier attempt would hide the options page.
-  for (const t of await chrome.tabs.query({ url: "https://claude.ai/oauth/authorize*" })) chrome.tabs.remove(t.id).catch(() => {});
-  try {
-    await capture();
-    applying = true;
-    await clearSession();
-    await setCookies(cmd.cookies || []);
-  } finally {
-    applying = false;
+// Claude in Chrome's options pages opened for a move: their address has a mark.
+const OPTIONS = `chrome-extension://${CIC_ID}/options.html?claude-bascule=`;
+const at = (address) => (t) => [t.url, t.pendingUrl].some((u) => u && u.startsWith(address));
+const optionsPages = async () => (await chrome.tabs.query({})).filter(at(OPTIONS));
+
+// Whether the page the service opened is in this profile: the browser may have opened it in another one.
+async function movePage(cmd) {
+  for (const end = Date.now() + 10000; Date.now() < end; await sleep(200)) {
+    const tab = (await optionsPages()).find(at(cmd.page));
+    if (tab) { await ours(tab.id); return { ok: true }; }
   }
-  await reloadClaudeTabs();
-  cic = { id: cmd.id, authTab: null };
-  setTimeout(capture, 1500);
-  // Claude Bascule itself opens Claude in Chrome's options (an extension may not).
+  return { ok: false };
 }
 
-function cicFinish(ok, error) {
-  if (!cic) return;
-  const id = cic.id;
-  cic = null;
-  rpc("web.cic_done", { id, ok, error: error || null }).catch(() => {});
+// claude.ai's tabs, and before claude.ai went to the account of the move (renewPut): its consent page may open before
+// this one is told to look for it.
+let tabsBefore = null;
+const claudeNow = async () => new Map((await chrome.tabs.query({ url: "https://claude.ai/*" })).map((t) => [t.id, t.url]));
+
+// Press the consent page Claude in Chrome opens, only when it names the account. One that was open before is not
+// this move's. The page closes after: Claude in Chrome's own is in view again.
+async function moveConsent(cmd) {
+  const me = (following = { over: false });
+  const before = tabsBefore || (await claudeNow());
+  tabsBefore = null;
+  // claude.ai's sign-in page may be there in its place from the start.
+  const its = (u) => isConsent(u, CIC_CLIENT) || (SIGN_IN_PAGE.test(u) && u.includes(CIC_CLIENT));
+  let tab;
+  for (const end = Date.now() + cmd.within; !tab; await sleep(200)) {
+    if (me.over || Date.now() > end) return { ok: false, error: "Claude in Chrome's sign-in page did not open" };
+    tab = (await chrome.tabs.query({})).find((t) => [t.url, t.pendingUrl].some((u) => u && before.get(t.id) !== u && its(u)));
+  }
+  await ours(tab.id);
+  // It opened in front: the page that was there comes back, and this one is pressed behind it.
+  const was = behind.get(tab.windowId);
+  if (was && was !== tab.id) await chrome.tabs.update(was, { active: true }).catch(() => {});
+  const r = await approve(tab.id, cmd, CIC_CLIENT);
+  if (r.ok) await closePast(tab.id);
+  else if (!r.again) {
+    // For the system's accessibility to press: it only sees the page in front.
+    chrome.tabs.update(tab.id, { active: true }).catch(() => {});
+    closePast(tab.id);
+  }
+  return r;
 }
 
-chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
-  if (!cic) return;
-  const url = info.url || tab.url || "";
-  if (url.startsWith("https://claude.ai/oauth/authorize") && url.includes(CIC_CLIENT)) {
-    cic.authTab = tabId;
-  } else if (cic.authTab === tabId && info.url) {
-    setTimeout(() => cicFinish(true), 1500);
+// Close that page once it is past the consent.
+async function closePast(id) {
+  for (const end = Date.now() + 60000; Date.now() < end; await sleep(500)) {
+    const tab = await chrome.tabs.get(id).catch(() => null);
+    if (!tab) return;
+    let u = null;
+    try { u = new URL(tab.url || ""); } catch { /* on its way */ }
+    if (u && PAST[CIC_CLIENT](u)) {
+      await sleep(500);
+      chrome.tabs.remove(id).catch(() => {});
+      return;
+    }
   }
-});
-chrome.tabs.onRemoved.addListener((tabId) => {
-  if (cic && cic.authTab === tabId) setTimeout(() => cicFinish(true), 1500);
+}
+
+// The page that was in front of each window before the one that is now.
+const behind = new Map(), front = new Map();
+chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
+  if (front.get(windowId) !== tabId) behind.set(windowId, front.get(windowId));
+  front.set(windowId, tabId);
 });
 
 // A sign-in, sign-out or account change on claude.ai is reported (once things settle).

@@ -611,17 +611,11 @@ pub fn start(
         }
         // Held to the end: no sign-in by hand starts in the middle.
         let turn = hub.signing.take(&account.name)?;
-        // Where claude.ai goes back: what the first renewal found in this browser. DevTools puts it
+        // Where claude.ai goes back: what the first renewal found in this browser. DevTools alone puts it
         // back itself.
-        let here = |b: &Back| b.client.is_none() || b.client == hub.client;
-        if !hub.renew_back.as_ref().is_some_and(here)
-            && plan.ways.iter().any(|w| *w != Way::DevTools)
-        {
-            hub.renew_back = Some(Back {
-                account: hub.account.clone(),
-                client: hub.client.clone(),
-                moved: false,
-            });
+        if plan.ways.iter().any(|w| *w != Way::DevTools) {
+            hub.goes_back();
+            hub.untouched = false;
         }
         hub.renew_flow = Some(Flow {
             id: now_ms,
@@ -1018,72 +1012,48 @@ impl Job<'_> {
         )
     }
 
-    /// Through Chrome's DevTools, on a connection Chrome already allowed (never a new one): the
-    /// account's session is set and put back by the protocol itself.
+    /// Through Chrome's DevTools, on a connection Chrome already allowed (never a new one). The Connector puts
+    /// claude.ai on the account where it is there; else the protocol does, and puts it back.
     fn devtools(&self) -> Result<()> {
+        use crate::web::devtools::{jar, put, with};
         let (web, paths, name) = (self.web, self.paths, &self.account.name);
-        let handle = web.lock().unwrap().cdp.clone();
-        let mut guard = handle.lock().unwrap();
-        if !guard.as_mut().is_some_and(|c| c.alive()) {
-            *guard = crate::cdp::Cdp::existing(paths);
-        }
-        let r = (|| -> Result<()> {
-            let cdp = guard.as_mut().context("not connected to Chrome")?;
-            // The browser's current session is kept for its account first.
-            if let Ok(Some(current)) = crate::web::cdp_capture(cdp, paths, crate::observe::now_ms())
-            {
-                let mut hub = web.lock().unwrap();
-                hub.account = Some(current);
-                hub.account_checked = false;
-            }
-            let session = crate::web::load(paths, name).with_context(|| {
-                format!("no claude.ai session saved for {name}: sign it in in the browser once")
+        let authorize = || -> Result<()> {
+            let run = self.begin()?;
+            let pages = crate::a11y::Pages::for_sign_in(&run.url);
+            with(web, paths, |c| {
+                c.authorize_claude_code_at(&pages, &run.url, &self.account.email)
             })?;
-            let before = cdp.session_cookies()?;
-            let target: Vec<Value> = session
-                .cookies
-                .iter()
-                .map(crate::cdp::from_extension)
-                .collect();
-            cdp.set_session(&target)?;
-            let done = (|| -> Result<()> {
-                let run = self.begin()?;
-                cdp.authorize_claude_code_at(
-                    &crate::a11y::Pages::default(),
-                    &run.url,
-                    &self.account.email,
-                )?;
-                self.finish(run)
-            })();
-            // claude.ai back as it was, or to the account a switch made active meanwhile.
-            let follow = web
-                .lock()
-                .unwrap()
-                .renew_flow
-                .as_ref()
-                .and_then(|f| f.follow.clone())
-                .filter(|f| f != name);
-            match follow.and_then(|f| crate::web::load(paths, &f)) {
-                Some(s) => {
-                    let cookies: Vec<Value> =
-                        s.cookies.iter().map(crate::cdp::from_extension).collect();
-                    let _ = cdp.set_session(&cookies);
-                }
-                None => {
-                    let _ = cdp.set_session(&before);
-                }
-            }
-            done
-        })();
-        // A connection that failed midway is dropped; the keeper's is found again next time.
-        if r.is_err() && !guard.as_mut().is_some_and(|c| c.alive()) {
-            *guard = None;
-            drop(guard);
-            let mut hub = web.lock().unwrap();
-            hub.devtools = false;
-            hub.cdp_state = "available".into();
+            self.finish(run)
+        };
+        let connector = {
+            let hub = web.lock().unwrap();
+            hub.connected(crate::observe::now_ms()) && hub.can(SIGN_IN)
+        };
+        if connector {
+            self.put()?;
+            return authorize();
         }
-        r
+        let (jar, before) = jar(web, paths)?;
+        let done = put(web, paths, &jar, self.account).and_then(|_| authorize());
+        // claude.ai back as it was, or to the account a switch made active meanwhile.
+        let follow = web
+            .lock()
+            .unwrap()
+            .renew_flow
+            .as_ref()
+            .and_then(|f| f.follow.clone());
+        let follow = follow
+            .filter(|f| f != name)
+            .and_then(|f| crate::web::load(paths, &f));
+        let back = follow.map_or(before, |s| {
+            s.cookies.iter().map(crate::cdp::from_extension).collect()
+        });
+        let put_back = with(web, paths, |c| {
+            c.set_session(&jar, &back)?;
+            c.close_jar(jar);
+            Ok(())
+        });
+        done.and(put_back)
     }
 
     /// Through the system's accessibility: the Connector puts claude.ai on the account and opens
@@ -1103,12 +1073,16 @@ impl Job<'_> {
                 r["error"].as_str().unwrap_or("?")
             );
         }
-        let browser = crate::platform::chosen_browser(self.paths);
-        crate::a11y::authorize_code(
-            &self.account.email,
-            &run.url,
-            browser.map(|b| b.exe).as_deref(),
-        )?;
+        // The page is the Connector's: its browser is the one to look in.
+        let last = self.web.lock().unwrap().cic.place.clone();
+        let place = crate::place::places(self.paths, last.as_deref())
+            .into_iter()
+            .next();
+        let browser = crate::a11y::Browser {
+            exe: place.as_ref().map(|p| p.browser.exe.clone()),
+            pids: place.and_then(|p| p.pid()).into_iter().collect(),
+        };
+        crate::a11y::authorize_code(&self.account.email, &run.url, &browser)?;
         self.finish(run)
     }
 }

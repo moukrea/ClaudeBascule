@@ -215,7 +215,7 @@ fn a_service_answers_and_only_with_its_key() {
     let (tx, rx) = channel();
     let ctx = ctx(&s.paths, tx, Some("k"));
     let (mut c, theirs) = pair();
-    let served = std::thread::spawn(move || client(&ctx, theirs, false));
+    let served = std::thread::spawn(move || client(&ctx, theirs, None));
     for (key, ok) in [(None, false), (Some("x"), false), (Some("k"), true)] {
         let mut m = json!({"id": 7, "method": "ping"});
         if let Some(k) = key {

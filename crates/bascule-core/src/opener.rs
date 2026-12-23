@@ -60,17 +60,16 @@ impl Not {
 
 // ---- the Connector in the browser's profiles --------------------------------------------------
 
-/// The Connector in the profiles of the user data folder `root`, from their preference files, read
-/// only for that: on in the profile used last when several have it, else in the first one. Unreadable
-/// files count as profiles without it.
-fn connector_in(root: &Path) -> Connector {
+/// The profiles of the user data folder `root` that have the extension `id`, and whether it is on there, from
+/// their preference files, read only for that; the profile used last comes first. Unreadable files count
+/// as profiles without it.
+pub(crate) fn profiles_with(root: &Path, id: &str) -> Vec<(String, bool)> {
     let Ok(dirs) = std::fs::read_dir(root) else {
-        return Connector::Missing;
+        return vec![];
     };
     let json =
         |p: PathBuf| -> Option<Value> { serde_json::from_slice(&std::fs::read(p).ok()?).ok() };
-    let mut on = Vec::new();
-    let mut found = false;
+    let mut all = Vec::new();
     for d in dirs.flatten() {
         let Some(name) = d.file_name().to_str().map(str::to_string) else {
             continue;
@@ -89,23 +88,28 @@ fn connector_in(root: &Path) -> Connector {
         });
         let entry = files.iter().find_map(|v| {
             v.pointer("/extensions/settings")
-                .and_then(|s| s.get(EXTENSION_ID))
+                .and_then(|s| s.get(id))
                 .filter(|e| e.is_object())
         });
         if let Some(e) = entry {
-            found = true;
-            if enabled(e, developer) {
-                on.push(name);
-            }
+            all.push((name, enabled(e, developer)));
         }
     }
-    on.sort();
+    all.sort();
     let last = json(root.join("Local State"))
         .and_then(|v| v.pointer("/profile/last_used")?.as_str().map(String::from));
-    match on.iter().find(|n| Some(*n) == last.as_ref()).or(on.first()) {
-        Some(n) => Connector::On(n.clone()),
-        None if found => Connector::Off,
-        None => Connector::Missing,
+    all.sort_by_key(|(n, _)| Some(n) != last.as_ref());
+    all
+}
+
+/// The Connector in the profiles of `root`: on in the profile used last when several have it, else in the
+/// first one.
+fn connector_in(root: &Path) -> Connector {
+    let all = profiles_with(root, EXTENSION_ID);
+    match all.iter().find(|(_, on)| *on) {
+        Some((n, _)) => Connector::On(n.clone()),
+        None if all.is_empty() => Connector::Missing,
+        None => Connector::Off,
     }
 }
 
@@ -236,8 +240,13 @@ fn command(exec: &str, app: Option<&str>, profile: &str, page: &str) -> Vec<Stri
     let mut words = exec_words(line.trim_start_matches("Exec="));
     words.retain(|w| !w.starts_with("--profile-directory=") && !w.starts_with("--app="));
     words.push(format!("--profile-directory={profile}"));
-    words.push(format!("--app={page}"));
+    words.push(page.to_string());
     words
+}
+
+/// The page as a small window of its own, without the browser's bars.
+fn as_app(page: &str) -> String {
+    format!("--app={page}")
 }
 
 #[cfg(target_os = "linux")]
@@ -260,6 +269,17 @@ mod start {
             "vivaldi" => &["vivaldi-stable.desktop", "com.vivaldi.Vivaldi.desktop"],
             _ => &[],
         }
+    }
+
+    /// One more window in the browser that runs, on `page`: it opens it itself, and the program started here
+    /// for that ends.
+    pub fn show(b: &Browser, profile: &str, page: &str, env: &[(String, String)]) -> Result<()> {
+        let mut argv = command(&exec(b), flatpak_id(b), profile, "--new-window");
+        argv.push(page.to_string());
+        let (program, args) = argv.split_first().context("no command")?;
+        let mut c = Command::new(program);
+        c.args(args).envs(env.iter().map(|(k, v)| (k, v)));
+        hand_over(&mut c)
     }
 
     /// What a graphical program needs from the session it opens in: the desktop's variables of now, else
@@ -332,7 +352,7 @@ mod start {
     }
 
     pub fn open(b: &Browser, profile: &str, env: &[(String, String)]) -> Result<()> {
-        let argv = command(&exec(b), flatpak_id(b), profile, &page());
+        let argv = command(&exec(b), flatpak_id(b), profile, &as_app(&page()));
         // In a unit of its own: an update restarts the service, and systemd ends all that runs in
         // the service's. `mixed`: when the session ends, its main process quits by itself, with its
         // windows kept. Out of memory, one of its pages may go without the others.
@@ -367,20 +387,43 @@ mod start {
     }
 }
 
+/// Start a program that hands its arguments over to the browser that runs, and ends.
+#[cfg(any(target_os = "linux", windows))]
+fn hand_over(c: &mut std::process::Command) -> Result<()> {
+    let mut child = crate::platform::detach(c)
+        .spawn()
+        .context("ask the browser for a window")?;
+    let _ = crate::alive::spawn("a window", move || drop(child.wait()));
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 mod start {
     use super::*;
 
+    pub fn show(b: &Browser, profile: &str, page: &str) -> Result<()> {
+        let args = [
+            format!("--profile-directory={profile}"),
+            "--new-window".into(),
+            page.to_string(),
+        ];
+        launch(b, &args)
+    }
+
     pub fn open(b: &Browser, profile: &str) -> Result<()> {
+        launch(
+            b,
+            &[format!("--profile-directory={profile}"), as_app(&page())],
+        )
+    }
+
+    fn launch(b: &Browser, args: &[String]) -> Result<()> {
         // `<name>.app/Contents/MacOS/<program>`
         let app = b.exe.ancestors().nth(3).context("not an application")?;
         // `-n`: for an application that runs already, `open` leaves the arguments out. The new one hands
         // them over to the one that runs, and ends.
         let mut c = std::process::Command::new("open");
-        c.args(["-n", "-a"]).arg(app).arg("--args").args([
-            format!("--profile-directory={profile}"),
-            format!("--app={}", page()),
-        ]);
+        c.args(["-n", "-a"]).arg(app).arg("--args").args(args);
         crate::platform::output_within(&mut c, Duration::from_secs(20))
             .context("open the browser")?
             .status
@@ -394,12 +437,19 @@ mod start {
 mod start {
     use super::*;
 
-    pub fn open(b: &Browser, profile: &str) -> Result<()> {
+    pub fn show(b: &Browser, profile: &str, page: &str) -> Result<()> {
         let mut c = std::process::Command::new(&b.exe);
         c.args([
-            format!("--profile-directory={profile}"),
-            format!("--app={}", page()),
+            &format!("--profile-directory={profile}"),
+            "--new-window",
+            page,
         ]);
+        hand_over(&mut c)
+    }
+
+    pub fn open(b: &Browser, profile: &str) -> Result<()> {
+        let mut c = std::process::Command::new(&b.exe);
+        c.args([format!("--profile-directory={profile}"), as_app(&page())]);
         crate::platform::detach(&mut c)
             .spawn()
             .map(|_| ())
@@ -410,6 +460,9 @@ mod start {
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod start {
     use super::*;
+    pub fn show(_: &Browser, _: &str, _: &str) -> Result<()> {
+        anyhow::bail!("not on this system")
+    }
     pub fn open(_: &Browser, _: &str) -> Result<()> {
         anyhow::bail!("not on this system")
     }
@@ -446,8 +499,17 @@ fn target(paths: &Paths) -> Option<(Browser, Connector)> {
     best
 }
 
+/// Open `page` in a window of its own, in the profile `profile` of the browser that runs. The caller knows
+/// that it runs (its Connector answers): a closed one would be started.
+pub(crate) fn show(b: &Browser, profile: &str, page: &str) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    return start::show(b, profile, page, &start::session_env().unwrap_or_default());
+    #[cfg(not(target_os = "linux"))]
+    start::show(b, profile, page)
+}
+
 /// The folder of profiles the browser's icon opens: its usual one, unless its launcher names another.
-fn root(b: &Browser, home: &Path) -> Option<PathBuf> {
+pub(crate) fn root(b: &Browser, home: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     if let Some(dir) = exec_words(&start::exec(b))
         .iter()
@@ -586,7 +648,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn built(exec: &str, app: Option<&str>, profile: &str) -> String {
-        command(exec, app, profile, "PAGE").join("|")
+        command(exec, app, profile, &as_app("PAGE")).join("|")
     }
 
     #[cfg(target_os = "linux")]

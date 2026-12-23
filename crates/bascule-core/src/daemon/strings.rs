@@ -20,13 +20,13 @@ pub(super) fn tr(lang: &str, key: &str) -> String {
             "Cada sessão aberta pergunta antes de continuar com esta conta.",
         ],
         "open" => ["Open", "Ouvrir", "Öffnen", "Abrir", "Apri", "Abrir"],
-        "cic_sign_in_once_body" => [
-            "Sign {a} in to claude.ai once in Chrome (its saved session is missing or no longer accepted). Claude Bascule then moves Claude in Chrome by itself.",
-            "Connectez {a} une fois à claude.ai dans Chrome (sa session enregistrée manque ou n'est plus acceptée). Claude Bascule bascule ensuite Claude in Chrome tout seul.",
-            "Melden Sie {a} einmal in Chrome bei claude.ai an (die gespeicherte Sitzung fehlt oder wird nicht mehr akzeptiert). Danach wechselt Claude Bascule Claude in Chrome selbst.",
-            "Inicia sesión con {a} una vez en claude.ai en Chrome (su sesión guardada falta o ya no se acepta). Después Claude Bascule cambia Claude in Chrome solo.",
-            "Accedi con {a} una volta a claude.ai in Chrome (la sessione salvata manca o non è più accettata). Poi Claude Bascule sposta da solo Claude in Chrome.",
-            "Inicie sessão com {a} uma vez no claude.ai no Chrome (a sessão guardada falta ou já não é aceite). Depois o Claude Bascule muda o Claude in Chrome sozinho.",
+        "web_sign_in_body" => [
+            "{a} has to be signed in to claude.ai once in this browser. Claude Bascule does the rest by itself.",
+            "{a} doit être connecté une fois à claude.ai dans ce navigateur. Claude Bascule fait le reste tout seul.",
+            "{a} muss in diesem Browser einmal bei claude.ai angemeldet werden. Den Rest macht Claude Bascule selbst.",
+            "{a} debe iniciar sesión una vez en claude.ai en este navegador. Claude Bascule hace el resto solo.",
+            "{a} deve accedere una volta a claude.ai in questo browser. Al resto pensa Claude Bascule.",
+            "{a} tem de iniciar sessão uma vez no claude.ai neste navegador. O Claude Bascule faz o resto sozinho.",
         ],
         "renewed_title" => [
             "Signed in again",
@@ -203,14 +203,6 @@ pub(super) fn tr(lang: &str, key: &str) -> String {
             "claude.ai: inicia sesión para terminar",
             "claude.ai: accedi per finire",
             "claude.ai: inicie sessão para terminar",
-        ],
-        "cic_sign_in_body" => [
-            "claude.ai is signed out in Chrome: sign in to {a} in the tab that opened. Claude Bascule then moves Claude in Chrome by itself.",
-            "claude.ai est déconnecté dans Chrome : connectez {a} dans l'onglet ouvert. Claude Bascule bascule ensuite Claude in Chrome tout seul.",
-            "claude.ai ist in Chrome abgemeldet: Melden Sie {a} im geöffneten Tab an. Danach wechselt Claude Bascule Claude in Chrome selbst.",
-            "claude.ai no tiene sesión en Chrome: inicia sesión con {a} en la pestaña abierta. Claude Bascule cambia después Claude in Chrome solo.",
-            "claude.ai è disconnesso in Chrome: accedi con {a} nella scheda aperta. Poi Claude Bascule sposta da solo Claude in Chrome.",
-            "O claude.ai está sem sessão no Chrome: inicie sessão com {a} no separador aberto. Depois o Claude Bascule muda o Claude in Chrome sozinho.",
         ],
         "art_title" => [
             "Artifacts republished",

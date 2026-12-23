@@ -149,8 +149,8 @@ impl Daemon {
             }
         });
         self.step("last state", |d| {
-            d.web.lock().unwrap().cic_account = crate::web::load_cic(&d.paths);
             d.start_accounts();
+            d.followed_so_far();
         });
         if !self.observe_only {
             self.step("mod", |d| d.mod_start());
@@ -230,13 +230,14 @@ impl Daemon {
         self.event("clock.set", json!({"back_s": back / 1000}));
         let noted = [
             Some(&mut self.a11y_checked_ms),
-            self.web_tried.as_mut().map(|(_, t)| t),
             // A limit reached since would be taken for one of before the switch.
             self.last_switch.as_mut().map(|s| &mut s.at_ms),
         ];
         for t in noted.into_iter().flatten().filter(|t| **t > now) {
             *t -= back;
         }
+        // What the browser owes is tried now rather than so much later.
+        self.web.lock().unwrap().nudge(now);
     }
 }
 

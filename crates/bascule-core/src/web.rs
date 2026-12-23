@@ -8,12 +8,18 @@ use crate::kept::{stamp, Stamp};
 use crate::paths::Paths;
 use crate::store::atomic_write;
 use crate::sync::Mutex;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+pub mod devtools;
+pub(crate) mod moves;
+
+pub use crate::cdp::Jar;
+pub use moves::{moving, CicFlow, MOVE};
 
 /// The cookies that make a claude.ai session (both `claude.ai` and `.claude.ai` hosts).
 pub const SESSION_COOKIES: &[&str] = &[
@@ -67,8 +73,26 @@ pub fn load_for(paths: &Paths, name: &str, client: Option<&str>) -> Option<WebSe
     load(paths, name).filter(|s| theirs(s.client.as_deref(), client))
 }
 
+/// One nobody noted the browser of may be any one's, except a Flatpak browser's (`control::client`): it has
+/// to show one of them first (`adopt`).
 fn theirs(saved: Option<&str>, client: Option<&str>) -> bool {
-    saved.zip(client).is_none_or(|(a, b)| a == b)
+    match (saved, client) {
+        (Some(a), Some(b)) => a == b,
+        (None, Some(b)) => !b.contains('/'),
+        (_, None) => true,
+    }
+}
+
+/// The browser of the Connector `client` has shown a saved session nobody had noted the browser of: those
+/// that were saved the same way, before browsers had a name, are its own.
+pub fn adopt(paths: &Paths, list: &AccountList, client: &str) {
+    let _one = CHANGES.lock().unwrap();
+    for a in &list.accounts {
+        if let Some(mut s) = load(paths, &a.name).filter(|s| s.client.is_none()) {
+            s.client = Some(client.to_string());
+            let _ = save(paths, &a.name, &s);
+        }
+    }
 }
 
 /// What the service asks of a saved session at each of its turns: all but its cookies.
@@ -243,6 +267,17 @@ pub fn same_session(a: &[Value], b: &[Value]) -> bool {
     key(a).is_some_and(|k| Some(k) == key(b))
 }
 
+/// Whether `now` holds the session `saved`, with every key it has: half of one, left by a change that was cut
+/// short, says nothing of the whole.
+pub fn whole_session(saved: &[Value], now: &[Value]) -> bool {
+    let mut keys = saved.iter().filter(|c| is_key(c)).peekable();
+    keys.peek().is_some()
+        && keys.all(|k| {
+            let same = |c: &&Value| c["name"] == k["name"] && c["value"] == k["value"];
+            now.iter().any(|c| same(&c))
+        })
+}
+
 /// Which listed account a browser session belongs to: by the email the extension read, else by
 /// the `lastActiveOrg` cookie against each account's organisation (from its `.claude.json`).
 pub fn account_for(
@@ -312,8 +347,10 @@ pub struct WebHub {
     pub reload_for: Option<String>,
     /// When the browser first polled this service (a fresh extension says hello right away).
     pub first_poll_ms: i64,
-    /// The account claude.ai is signed in with in that browser, None when signed out or unknown.
+    /// The account claude.ai is signed in with in that browser: None when it is signed out, or on an account
+    /// outside the list or not known (`signed_in`).
     pub account: Option<String>,
+    pub signed_in: bool,
     /// claude.ai itself named `account` (its email), rather than a guess from the session cookies.
     pub account_checked: bool,
     /// The email of a session that is not one of the listed accounts.
@@ -321,13 +358,10 @@ pub struct WebHub {
     pub last_error: Option<String>,
     /// Events for the log, taken by the daemon.
     pub notes: VecDeque<(String, Value)>,
-    /// The account the Claude in Chrome extension is signed in with, as last moved by Claude
-    /// Bascule (it cannot be read from the extension), and a move in progress.
-    pub cic_account: Option<String>,
+    /// Where Claude in Chrome is, and what it and claude.ai owe across restarts (`keep_cic` changes it).
+    pub cic: crate::cic::Kept,
+    /// A move of Claude in Chrome in progress, or just ended.
     pub cic_flow: Option<CicFlow>,
-    /// The user moved Claude in Chrome to an account other than Claude Code's since the last
-    /// switch: it is left there.
-    pub cic_by_hand: bool,
     /// When the browser last reported its claude.ai session (0: not since the service started).
     pub captured_ms: i64,
     /// When the browser that is connected now first was (`seen`), and when one last closed.
@@ -354,7 +388,13 @@ pub struct WebHub {
     /// The move Claude in Chrome still owes, and why it is not running now (`cic::Decision::Hold`):
     /// shown in the window, nothing is asked.
     pub cic_pending: Option<crate::cic::Pending>,
-    pub cic_hold: Option<String>,
+    pub cic_hold: Option<crate::cic::Wait>,
+    /// Whether it is in this browser, when the browser's files say so (looked at in the background).
+    pub cic_here: Option<bool>,
+    /// The same for claude.ai (`cic::site`), and whether it goes there now.
+    pub web_pending: Option<crate::cic::Pending>,
+    pub web_hold: Option<crate::cic::Wait>,
+    pub web_goes: bool,
     /// A Claude Code sign-in renewal running or just ended (`renew.rs`), and the renewals to try again
     /// (by account).
     pub renew_flow: Option<crate::renew::Flow>,
@@ -365,6 +405,9 @@ pub struct WebHub {
     pub restoring: Option<crate::renew::Restoring>,
     /// How many times it was asked.
     pub restores: u32,
+    /// Nothing was opened nor changed in the browser yet since `renew_back` was noted: there is nothing to
+    /// put back.
+    pub untouched: bool,
     /// A service that stopped in the middle left it on another account: it goes back before anything
     /// else starts.
     pub restore_first: bool,
@@ -372,45 +415,6 @@ pub struct WebHub {
     pub signing: crate::login::Signing,
     /// The user signs accounts in, one after the other (`daemon/sitting.rs`).
     pub sitting: bool,
-}
-
-/// Moving Claude in Chrome to `to`: claude.ai carries `to`'s session while the user signs the
-/// extension out and in again; then claude.ai goes back to `restore` (unless it should stay).
-#[derive(Clone, Debug, Serialize)]
-pub struct CicFlow {
-    pub id: i64,
-    pub to: String,
-    pub restore: Option<String>,
-    pub started_ms: i64,
-    /// "waiting" (the user signs out and in), "working" (Claude Bascule does it), "sign_in"
-    /// (Claude Bascule waits for the user to sign in to claude.ai, then goes on), "done", "failed".
-    pub stage: String,
-    pub error: Option<String>,
-    /// "auto" (Chrome driven by Claude Bascule) or "guided".
-    pub mode: String,
-    /// When it ended (done or failed).
-    pub ended_ms: Option<i64>,
-    /// The user asked for this move (the window shows it); else Claude Bascule moves Claude in
-    /// Chrome on its own, without showing anything unless the user is needed.
-    pub by_user: bool,
-}
-
-/// A move still in progress.
-pub fn moving(f: &CicFlow) -> bool {
-    matches!(f.stage.as_str(), "waiting" | "working" | "sign_in")
-}
-
-fn cic_file(paths: &Paths) -> PathBuf {
-    paths.state.join("claude-in-chrome.json")
-}
-
-pub fn load_cic(paths: &Paths) -> Option<String> {
-    let v: Value = crate::kept::read(paths, &cic_file(paths))?;
-    v.get("account").and_then(Value::as_str).map(str::to_string)
-}
-
-pub fn save_cic(paths: &Paths, account: &str) {
-    let _ = atomic_write(&cic_file(paths), &json!({"account": account}));
 }
 
 impl WebHub {
@@ -462,7 +466,7 @@ impl WebHub {
         self.answers.clear();
         self.abilities.clear();
         (self.browser, self.version, self.account, self.unknown_email) = (None, None, None, None);
-        self.account_checked = false;
+        (self.account_checked, self.signed_in) = (false, false);
         (self.hello_ms, self.captured_ms) = (0, 0);
         self.restoring = None;
         // It is asked at once who it is.
@@ -504,6 +508,7 @@ impl WebHub {
             account: Some(to.to_string()),
             client: back.client,
         });
+        self.untouched = false;
         if let Some(f) = self
             .renew_flow
             .as_mut()
@@ -514,9 +519,11 @@ impl WebHub {
         true
     }
 
-    /// Its browser closed (the connection its native host waited on is gone).
+    /// Its browser closed (the connection its native host waited on is gone). What it was asked is worked out
+    /// again when it is back: Claude Code may be elsewhere by then.
     pub fn left(&mut self) {
         self.seen_ms = 0;
+        self.queue.clear();
         self.left_ms = crate::observe::now_ms();
     }
 
@@ -569,7 +576,10 @@ impl WebHub {
     /// The user has just signed `name` in to claude.ai: what waited for that may run at once, whatever
     /// else is under way and whichever account claude.ai was on before.
     pub fn signed_in(&mut self, name: &str, now_ms: i64) {
-        let waits = |p: &crate::cic::Pending| p.cause.is_some_and(crate::cic::Cause::is_sign_in);
+        let waits = |p: &crate::cic::Pending| {
+            p.wait == Some(crate::cic::Wait::SignIn)
+                || p.cause.is_some_and(crate::cic::Cause::is_sign_in)
+        };
         self.notes
             .push_back(("web.signed_in".into(), json!({"account": name})));
         if let Some(p) = self
@@ -584,132 +594,134 @@ impl WebHub {
         }
     }
 
-    /// Ask the browser to use `name`'s session (it saves its current one first).
-    pub fn push_switch(&mut self, paths: &Paths, name: &str) -> Result<()> {
-        let s = load_for(paths, name, self.client.as_deref()).with_context(|| {
-            format!("no claude.ai session saved for {name}: sign it in in the browser once")
-        })?;
-        self.queue
-            .retain(|c| c.get("type").and_then(Value::as_str) != Some("switch"));
-        self.queue.push_back(
-            json!({"type": "switch", "to": name, "email": s.email, "cookies": s.cookies}),
-        );
-        Ok(())
+    // ---- where claude.ai is ------------------------------------------------------------------
+
+    /// Where claude.ai is in the browser, as last said.
+    pub fn seat(&self) -> crate::cic::Seat {
+        use crate::cic::Seat;
+        match &self.account {
+            _ if self.captured_ms == 0 => Seat::Unknown,
+            Some(name) => Seat::On(name.clone()),
+            None if self.signed_in => Seat::Other,
+            None => Seat::Out,
+        }
     }
 
-    /// Put claude.ai on `name`'s session for a move (the Connector saves its current one first),
-    /// and have the Connector watch for Claude in Chrome's new sign-in. Without a saved session,
-    /// claude.ai is signed out instead and the user signs in on the page the move opens. claude.ai
-    /// goes back to its account when the move ends, unless `keep_web`.
-    fn begin_cic(&mut self, paths: &Paths, name: &str, keep_web: bool, id: i64) {
-        let session = load_for(paths, name, self.client.as_deref());
-        let cookies = session.map(|s| s.cookies).unwrap_or_default();
-        let restore = if keep_web {
-            None
-        } else {
-            self.account.clone().filter(|a| a != name)
-        };
-        if let Some(f) = self.cic_flow.as_mut().filter(|f| f.id == id) {
-            if f.restore.is_none() {
-                f.restore = restore;
+    /// Something is about to put claude.ai on another account for a moment: where it goes back is what the
+    /// first of them found, in this browser.
+    pub fn goes_back(&mut self) {
+        let here = |b: &crate::renew::Back| b.client.is_none() || b.client == self.client;
+        if !self.renew_back.as_ref().is_some_and(here) {
+            self.renew_back = Some(crate::renew::Back {
+                account: self.account.clone(),
+                client: self.client.clone(),
+                moved: false,
+            });
+            self.untouched = true;
+        }
+    }
+
+    /// claude.ai stays on `name` once what has the browser is done, and the user's pages are loaded with it.
+    fn stays(&mut self, name: &str) {
+        self.goes_back();
+        if let Some(b) = self.renew_back.as_mut() {
+            b.moved |= b.account.as_deref() != Some(name);
+            b.account = Some(name.to_string());
+        }
+    }
+
+    /// The user put claude.ai on `name` themselves (None: outside the list), Claude Code being on `active`: it
+    /// stays there until the next switch. Claude in Chrome went along where it follows claude.ai.
+    pub fn put_by_hand(&mut self, paths: &Paths, name: Option<&str>, active: Option<&str>) {
+        (self.web_pending, self.web_hold) = (None, None);
+        self.keep_cic(paths, |k| {
+            k.web_asked = None;
+            k.web_for = active.map(str::to_string);
+            if k.follows_site && name != active {
+                k.stays_by_hand(active.unwrap_or_default());
+                (k.account, k.out, k.other) = (None, false, true);
+            }
+        });
+    }
+
+    /// Something changed that may let what is owed go on.
+    pub fn nudge(&mut self, now_ms: i64) {
+        let owed = (self.cic_pending.iter_mut()).chain(self.web_pending.iter_mut());
+        for p in owed.chain(self.renew_pending.values_mut()) {
+            p.nudge(now_ms);
+        }
+    }
+
+    // ---- Claude in Chrome ----------------------------------------------------------------------
+
+    /// Change what is kept of Claude in Chrome, written at once when it did change.
+    pub fn keep_cic(&mut self, paths: &Paths, change: impl FnOnce(&mut crate::cic::Kept)) {
+        let before = self.cic.clone();
+        change(&mut self.cic);
+        if self.cic != before {
+            if let Err(e) = self.cic.save(paths) {
+                let e = json!({"where": "claude-in-chrome", "error": format!("{e:#}")});
+                self.notes.push_back(("error".into(), e));
             }
         }
-        self.queue
-            .retain(|c| c.get("type").and_then(Value::as_str) != Some("switch"));
-        self.queue
-            .push_back(json!({"type": "cic_begin", "id": id, "to": name, "cookies": cookies}));
     }
 
-    /// Start a guided move (the user signs Claude in Chrome out and in; only when they asked for
-    /// it and nothing can do it unattended): claude.ai gets `name`'s session, the extension's
-    /// options open, and the Connector watches for its new sign-in.
-    pub fn push_cic(
-        &mut self,
-        paths: &Paths,
-        name: &str,
-        keep_web: bool,
-        now_ms: i64,
-        by_user: bool,
-    ) -> Result<i64> {
-        if load_for(paths, name, self.client.as_deref()).is_none() {
-            anyhow::bail!("no claude.ai session saved for {name}: sign it in in the browser once");
-        }
-        let id = now_ms;
-        self.cic_flow = Some(CicFlow {
-            id,
-            to: name.to_string(),
-            restore: None,
-            started_ms: now_ms,
-            stage: "waiting".into(),
-            error: None,
-            mode: "guided".into(),
-            ended_ms: None,
-            by_user,
-        });
-        self.begin_cic(paths, name, keep_web, id);
-        Ok(id)
+    /// The move `id` is still the one in progress (not cancelled, not timed out).
+    fn moves(&self, id: i64) -> bool {
+        self.cic_flow
+            .as_ref()
+            .is_some_and(|f| f.id == id && moving(f))
     }
 
-    /// The Claude in Chrome move ended (signed in again, cancelled or failed): put claude.ai back.
-    /// A failure carries its cause (`cic::cause` of the error when not given).
-    pub fn end_cic(
-        &mut self,
-        paths: &Paths,
-        ok: bool,
-        error: Option<String>,
-        cause: Option<crate::cic::Cause>,
-    ) {
+    /// The move in progress ended: what is owed is updated at once (the daemon must not start the same one
+    /// again before it reads the note). claude.ai goes back by itself (`renew_back`).
+    pub(crate) fn end_cic(&mut self, paths: &Paths, end: moves::End) {
+        use moves::End;
         let Some(mut flow) = self.cic_flow.take() else {
             return;
         };
-        if ok {
-            self.cic_account = Some(flow.to.clone());
-            save_cic(paths, &flow.to);
-        }
-        if let Some(back) = flow.restore.clone() {
-            let _ = self.push_switch(paths, &back);
-        }
-        // The pages opened for the move go away.
-        self.queue.push_back(json!({"type": "cic_cleanup"}));
-        flow.stage = if ok { "done" } else { "failed" }.into();
-        flow.error = error;
-        flow.ended_ms = Some(crate::observe::now_ms());
-        let cause = (!ok).then(|| {
-            cause.unwrap_or_else(|| crate::cic::cause(flow.error.as_deref().unwrap_or("")))
-        });
-        // What Claude in Chrome still owes, updated with the outcome at once (the daemon must not
-        // start the same move again before it reads the note).
         let now = crate::observe::now_ms();
-        match (cause, self.cic_pending.as_mut()) {
-            (None, Some(p)) if p.to == flow.to => {
-                self.cic_pending = None;
-                self.cic_hold = None;
+        let owed = |hub: &mut WebHub| {
+            let p = hub.cic_pending.take().filter(|p| p.to == flow.to);
+            p.unwrap_or_else(|| crate::cic::Pending::new(&flow.to, now))
+        };
+        let (error, cause) = match end {
+            End::There => {
+                self.keep_cic(paths, |k| k.looked(crate::a11y::Who::Target, &flow.to));
+                (self.cic_pending, self.cic_hold) = (None, None);
+                (None, None)
             }
-            (None, _) => {}
-            (Some(c), Some(p)) if p.to == flow.to => {
-                p.failed(c, flow.error.as_deref().unwrap_or(""), now)
-            }
-            // A move the user asked for, to another account, leaves what is owed alone.
-            (Some(_), _) if flow.by_user => {}
-            (Some(c), _) => {
-                let mut p = crate::cic::Pending::new(&flow.to, now);
-                p.failed(c, flow.error.as_deref().unwrap_or(""), now);
+            // Nothing was done: there is nothing to show but what it waits for.
+            End::Waits(w) => {
+                let mut p = owed(self);
+                p.waits(w, now);
                 self.cic_pending = Some(p);
+                if self.cic_hold != Some(w) {
+                    let e = json!({"account": flow.to, "hold": w});
+                    self.notes.push_back(("cic.hold".into(), e));
+                }
+                self.cic_hold = Some(w);
+                if w == crate::cic::Wait::NotInstalled {
+                    self.cic_here = Some(false);
+                }
+                return;
             }
-        }
+            End::Failed(cause, error) => {
+                let mut p = owed(self);
+                p.failed(cause, &error, now);
+                self.cic_pending = Some(p);
+                (Some(error), Some(cause))
+            }
+        };
+        let ok = error.is_none();
         self.notes.push_back((
             if ok { "cic.switched" } else { "cic.failed" }.into(),
-            json!({"account": flow.to, "error": flow.error, "cause": cause, "by_user": flow.by_user}),
+            json!({"account": flow.to, "error": error, "cause": cause, "by_user": flow.by_user}),
         ));
+        flow.stage = if ok { "done" } else { "failed" }.into();
+        (flow.error, flow.ended_ms) = (error, Some(now));
         // Kept a moment so the window can show the outcome.
         self.cic_flow = Some(flow);
-    }
-
-    /// Ask the browser to sign out of claude.ai (keeping the current session) and open the
-    /// sign-in page, so the user signs `email` in.
-    pub fn push_login(&mut self, email: &str) {
-        self.queue
-            .push_back(json!({"type": "login", "email": email}));
     }
 }
 
@@ -759,476 +771,120 @@ pub fn ask(web: &Arc<Mutex<WebHub>>, command: Value, within: std::time::Duration
     }
 }
 
-/// Connect to the browser's DevTools (Chrome asks the user to allow it), keeping the connection.
-pub fn cdp_connect(web: &Arc<Mutex<WebHub>>) -> Result<()> {
-    let handle = web.lock().unwrap().cdp.clone();
-    let mut cdp = handle.lock().unwrap();
-    if cdp.as_mut().is_some_and(|c| c.alive()) {
-        web.lock().unwrap().cdp_state = "connected".into();
-        return Ok(());
-    }
-    *cdp = None;
-    web.lock().unwrap().cdp_state = "connecting".into();
-    match crate::cdp::Cdp::connect() {
-        Ok(c) => {
-            *cdp = Some(c);
-            web.lock().unwrap().cdp_state = "connected".into();
-            Ok(())
-        }
-        Err(e) => {
-            web.lock().unwrap().cdp_state = if crate::cdp::endpoint().is_some() {
-                format!("{e:#}")
-            } else {
-                "off".into()
-            };
-            Err(e)
-        }
-    }
-}
+// ---- claude.ai for good -------------------------------------------------------------------------
 
-/// Save the browser's current claude.ai session for its account, read through Chrome's DevTools
-/// (the same as a capture by the extension). Returns the account, when it is one of the list.
-pub fn cdp_capture(
-    cdp: &mut crate::cdp::Cdp,
+/// Put claude.ai on `to`'s saved session for good, in the background. `calm`: not while the user is on it. What
+/// came of it is noted at once (`web_moved`).
+pub fn go(
+    web: &Arc<Mutex<WebHub>>,
     paths: &Paths,
+    to: &crate::config::Account,
+    calm: bool,
     now_ms: i64,
-) -> Result<Option<String>> {
-    let cookies: Vec<Value> = cdp
-        .session_cookies()?
-        .iter()
-        .map(crate::cdp::to_extension)
-        .collect();
-    if !cookies.iter().any(|c| {
-        matches!(
-            c["name"].as_str(),
-            Some("sessionKey") | Some("sessionKeyV3")
-        )
-    }) {
-        return Ok(None);
-    }
-    let list = crate::config::AccountList::load(&paths.accounts_file())?;
-    let Some(name) = account_for(paths, &list, None, &cookies) else {
-        return Ok(None);
+) {
+    let connector = {
+        let mut hub = web.lock().unwrap();
+        hub.web_goes = true;
+        hub.connected(now_ms)
     };
-    let email = list
-        .by_name(&name)
-        .map(|a| a.email.clone())
-        .unwrap_or_default();
-    let fresh = !load(paths, &name).is_some_and(|s| same_session(&s.cookies, &cookies));
-    keep(paths, &name, email, cookies, None, fresh, now_ms)?;
-    Ok(Some(name))
+    let (hub, paths, to) = (web.clone(), paths.clone(), to.clone());
+    let begun = crate::alive::spawn("claude.ai", move || {
+        let web = hub;
+        let run = std::panic::AssertUnwindSafe(|| -> Result<_> {
+            match connector {
+                true => connector_goes(&web, &paths, &to, calm),
+                false if calm && devtools::in_use(&web, &paths)? => {
+                    Ok(Some(crate::cic::Wait::InUse))
+                }
+                false => devtools::switch(&web, &paths, &to).map(|_| None),
+            }
+        });
+        let r = std::panic::catch_unwind(run)
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("an internal error")));
+        web.lock().unwrap().web_moved(&to.name, r);
+    });
+    if begun.is_err() {
+        web.lock().unwrap().web_goes = false;
+    }
 }
 
-/// claude.ai to `name`'s saved session through Chrome's DevTools (when the extension is absent).
-pub fn cdp_switch(web: &Arc<Mutex<WebHub>>, paths: &Paths, name: &str) -> Result<()> {
-    let session = load(paths, name).with_context(|| {
-        format!("no claude.ai session saved for {name}: sign it in in the browser once")
-    })?;
-    let (web, paths, name) = (web.clone(), paths.clone(), name.to_string());
-    crate::alive::spawn("claude.ai", move || {
-        let r = (|| -> Result<()> {
-            cdp_connect(&web)?;
-            let handle = web.lock().unwrap().cdp.clone();
-            let mut guard = handle.lock().unwrap();
-            let cdp = guard.as_mut().context("not connected to Chrome")?;
-            let now = crate::observe::now_ms();
-            let _ = cdp_capture(cdp, &paths, now);
-            let target: Vec<Value> = session
-                .cookies
-                .iter()
-                .map(crate::cdp::from_extension)
-                .collect();
-            cdp.set_session(&target)?;
-            cdp.reload_claude_tabs()?;
-            Ok(())
-        })();
-        let mut hub = web.lock().unwrap();
+/// What it waits for, having changed nothing; None once claude.ai is on the account.
+fn connector_goes(
+    web: &Arc<Mutex<WebHub>>,
+    paths: &Paths,
+    to: &crate::config::Account,
+    calm: bool,
+) -> Result<Option<crate::cic::Wait>> {
+    use crate::cic::Wait;
+    let (client, knows) = {
+        let hub = web.lock().unwrap();
+        (hub.client.clone(), hub.can(MOVE))
+    };
+    let Some(s) = load_for(paths, &to.name, client.as_deref()) else {
+        return Ok(Some(Wait::SignIn));
+    };
+    let command = json!({"type": "switch", "to": to.name, "email": s.email,
+        "cookies": s.cookies, "calm": calm});
+    if !knows {
+        // A Connector from before does it, and says how it went without a number (`web.result`).
+        push(web, command);
+        return Ok(Some(Wait::Later));
+    }
+    let r = ask(web, command, std::time::Duration::from_secs(75))?;
+    if r["ok"] == true {
+        return Ok(None);
+    }
+    if r["in_use"] == true {
+        return Ok(Some(Wait::InUse));
+    }
+    if r["offline"] == true {
+        return Ok(Some(Wait::Offline));
+    }
+    if r["refused"] == true {
+        anyhow::bail!(
+            "claude.ai did not accept it: {}'s saved session has expired",
+            to.email
+        );
+    }
+    anyhow::bail!(
+        "{}",
+        r["error"].as_str().unwrap_or("claude.ai did not answer")
+    )
+}
+
+impl WebHub {
+    /// What came of putting claude.ai on `to`.
+    fn web_moved(&mut self, to: &str, r: Result<Option<crate::cic::Wait>>) {
+        self.web_goes = false;
+        let now = crate::observe::now_ms();
+        let owed = self.web_pending.take().filter(|p| p.to == to);
+        let mut p = owed.unwrap_or_else(|| crate::cic::Pending::new(to, now));
         match r {
-            Ok(()) => {
-                hub.account = Some(name.clone());
-                hub.account_checked = false;
-                hub.last_error = None;
-                hub.notes
-                    .push_back(("web.switched".into(), json!({"account": name})));
+            // Over once claude.ai says so (`cic::site`).
+            Ok(None) => {
+                (self.web_hold, self.last_error) = (None, None);
+                self.notes
+                    .push_back(("web.switched".into(), json!({"account": to})));
             }
+            Ok(Some(w)) => p.waits(w, now),
             Err(e) => {
-                let error = format!("{e:#}");
-                hub.last_error = Some(error.clone());
-                hub.notes.push_back((
+                let e = format!("{e:#}");
+                let cause = crate::cic::cause(&e);
+                p.failed(cause, &e, now);
+                self.last_error = Some(e.clone());
+                self.notes.push_back((
                     "web.switch_failed".into(),
-                    json!({"account": name, "error": error}),
+                    json!({"account": to, "error": e, "cause": cause}),
                 ));
             }
         }
-    })?;
-    Ok(())
-}
-
-/// Sign an account in to claude.ai in the browser through Chrome's DevTools: the current session
-/// is kept, claude.ai signs out and opens its sign-in page; the new session is saved once the user
-/// has signed in (within 10 minutes).
-pub fn cdp_login(web: &Arc<Mutex<WebHub>>, paths: &Paths) {
-    let (web, paths) = (web.clone(), paths.clone());
-    let _ = crate::alive::spawn("claude.ai sign-in", move || {
-        let r = (|| -> Result<Option<String>> {
-            cdp_connect(&web)?;
-            let handle = web.lock().unwrap().cdp.clone();
-            let mut guard = handle.lock().unwrap();
-            let cdp = guard.as_mut().context("not connected to Chrome")?;
-            let _ = cdp_capture(cdp, &paths, crate::observe::now_ms());
-            cdp.set_session(&[])?;
-            cdp.open_login()?;
-            let end = std::time::Instant::now() + std::time::Duration::from_secs(600);
-            while std::time::Instant::now() < end {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                let signed = cdp.session_cookies()?.iter().any(|c| {
-                    matches!(
-                        c["name"].as_str(),
-                        Some("sessionKey") | Some("sessionKeyV3")
-                    )
-                });
-                if signed {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-                    return cdp_capture(cdp, &paths, crate::observe::now_ms());
-                }
-            }
-            Ok(None)
-        })();
-        let mut hub = web.lock().unwrap();
-        if let Ok(Some(name)) = &r {
-            hub.account = Some(name.clone());
-            hub.account_checked = false;
-            hub.notes
-                .push_back(("web.account".into(), json!({"account": name})));
-        }
-    });
-}
-
-/// Whether Chrome's DevTools can drive the browser without asking anything: a connection Chrome
-/// already allowed is open, here or in the keeper. Never opens a new one (Chrome would ask the
-/// user to allow it).
-pub fn devtools_ready(web: &Arc<Mutex<WebHub>>, paths: &Paths) -> bool {
-    let handle = web.lock().unwrap().cdp.clone();
-    let Ok(mut g) = handle.try_lock() else {
-        // In use: by a move or a capture (connected), or a connection the user started and
-        // Chrome has not allowed yet.
-        return web.lock().unwrap().cdp_state == "connected";
-    };
-    if !g.as_mut().is_some_and(|c| c.alive()) {
-        *g = crate::cdp::Cdp::existing(paths);
+        self.web_pending = Some(p);
     }
-    let ready = g.is_some();
-    drop(g);
-    let mut hub = web.lock().unwrap();
-    if ready {
-        hub.cdp_state = "connected".into();
-    } else if hub.cdp_state == "connected" {
-        // Chrome closed (the keeper ends with it).
-        hub.cdp_state = String::new();
-    }
-    ready
-}
-
-/// The ways a move can take now (`cic::ways`).
-pub fn ways_now(web: &Arc<Mutex<WebHub>>, paths: &Paths, now_ms: i64) -> Vec<crate::cic::Way> {
-    let devtools = devtools_ready(web, paths);
-    let hub = web.lock().unwrap();
-    crate::cic::ways(crate::cic::Means {
-        extension: hub.connected(now_ms),
-        access: hub.a11y_state == "ready",
-        devtools,
-    })
-}
-
-/// Whether the move `id` is still the one in progress (not cancelled, not timed out).
-fn current(web: &Arc<Mutex<WebHub>>, id: i64) -> bool {
-    web.lock()
-        .unwrap()
-        .cic_flow
-        .as_ref()
-        .is_some_and(|f| f.id == id && moving(f))
-}
-
-/// Move Claude in Chrome to `name`, trying `ways` in turn until one works (DevTools through a
-/// connection Chrome already allowed, then the system's accessibility). Without any way, and only
-/// when the user asked (`by_user`), the move is guided: the user signs Claude in Chrome out and
-/// in. claude.ai goes back to its account afterwards unless `keep_web`. Returns "auto" or
-/// "guided"; the outcome comes as a `cic.switched` or `cic.failed` note (with its cause).
-pub fn start_cic(
-    web: &Arc<Mutex<WebHub>>,
-    paths: &Paths,
-    name: &str,
-    keep_web: bool,
-    now_ms: i64,
-    ways: &[crate::cic::Way],
-    by_user: bool,
-) -> Result<String> {
-    if web.lock().unwrap().cic_flow.as_ref().is_some_and(moving) {
-        anyhow::bail!("Claude in Chrome is already being moved");
-    }
-    if ways.is_empty() {
-        if !by_user {
-            anyhow::bail!("no way to move Claude in Chrome now");
-        }
-        web.lock()
-            .unwrap()
-            .push_cic(paths, name, keep_web, now_ms, by_user)?;
-        open_options(paths);
-        return Ok("guided".into());
-    }
-    let email = crate::config::AccountList::load(&paths.accounts_file())?
-        .by_name(name)
-        .map(|a| a.email.clone())
-        .context("unknown account")?;
-    let id = now_ms;
-    web.lock().unwrap().cic_flow = Some(CicFlow {
-        id,
-        to: name.to_string(),
-        restore: None,
-        started_ms: now_ms,
-        stage: "working".into(),
-        error: None,
-        mode: "auto".into(),
-        ended_ms: None,
-        by_user,
-    });
-    let (web, paths, name, ways) = (web.clone(), paths.clone(), name.to_string(), ways.to_vec());
-    let ends = MoveEnds {
-        web: web.clone(),
-        paths: paths.clone(),
-        id,
-    };
-    crate::alive::spawn("claude in chrome", move || {
-        let _ends = ends;
-        let mut errors: Vec<String> = Vec::new();
-        let mut causes = Vec::new();
-        let mut ok = false;
-        for way in &ways {
-            if !current(&web, id) {
-                return;
-            }
-            let r = match way {
-                crate::cic::Way::DevTools => devtools_move(&web, &paths, &name, keep_web, now_ms),
-                crate::cic::Way::Access => access_move(&web, &paths, id, &name, &email, keep_web),
-            };
-            match r {
-                Ok(()) => {
-                    ok = true;
-                    break;
-                }
-                Err(e) => {
-                    let e = format!("{e:#}");
-                    causes.push(crate::cic::cause(&e));
-                    errors.push(match way {
-                        crate::cic::Way::DevTools => format!("DevTools: {e}"),
-                        crate::cic::Way::Access => e,
-                    });
-                }
-            }
-        }
-        let mut hub = web.lock().unwrap();
-        if hub
-            .cic_flow
-            .as_ref()
-            .is_some_and(|f| f.id == id && moving(f))
-        {
-            hub.queue.push_back(json!({"type": "cic_stop"}));
-            let error = (!ok).then(|| errors.join("; "));
-            let cause = (!ok).then(|| crate::cic::worst(&causes));
-            hub.end_cic(&paths, ok, error, cause);
-        }
-    })?;
-    Ok("auto".into())
-}
-
-/// A move's thread: whatever stops it, the move ends with it, and is tried again later like any
-/// other that failed.
-struct MoveEnds {
-    web: Arc<Mutex<WebHub>>,
-    paths: Paths,
-    id: i64,
-}
-
-impl Drop for MoveEnds {
-    fn drop(&mut self) {
-        if current(&self.web, self.id) {
-            let error = "the move stopped on an error of its own (service.panic in the journal)";
-            let mut hub = self.web.lock().unwrap();
-            hub.queue.push_back(json!({"type": "cic_stop"}));
-            let cause = Some(crate::cic::Cause::Other);
-            hub.end_cic(&self.paths, false, Some(error.into()), cause);
-        }
-    }
-}
-
-/// Open Claude in Chrome's options in the browser Claude Bascule works with. Chrome does not let
-/// an extension open another extension's page: the service opens it itself, once claude.ai
-/// carries the account.
-fn open_options(paths: &Paths) {
-    let browser_id =
-        crate::platform::chosen_browser(paths).map_or("chrome".to_string(), |b| b.id.clone());
-    let _ = crate::alive::spawn("options page", move || {
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        let _ = crate::platform::open_in_browser(
-            &browser_id,
-            &format!("chrome-extension://{}/options.html", crate::cdp::CIC_ID),
-        );
-    });
-}
-
-/// A move through the system's accessibility. The Connector puts claude.ai on the account (or
-/// signs it out, its session saved first, when none is saved for it); Claude in Chrome is only
-/// touched once claude.ai is on that account, or signed out (the user then signs in on
-/// claude.ai's page, and the move goes on): signing it out while claude.ai is on another account
-/// would leave it signed out.
-fn access_move(
-    web: &Arc<Mutex<WebHub>>,
-    paths: &Paths,
-    id: i64,
-    name: &str,
-    email: &str,
-    keep_web: bool,
-) -> Result<()> {
-    web.lock().unwrap().begin_cic(paths, name, keep_web, id);
-    open_options(paths);
-    let launcher = crate::platform::chosen_browser(paths).map(|b| b.exe);
-    let started = std::time::Instant::now();
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    let other = loop {
-        let (here, now_on) = {
-            let hub = web.lock().unwrap();
-            (hub.account.as_deref() == Some(name), hub.account.clone())
-        };
-        if !current(web, id) {
-            anyhow::bail!("cancelled");
-        }
-        if here {
-            break None;
-        }
-        if started.elapsed() > std::time::Duration::from_secs(20) {
-            break now_on;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(400));
-    };
-    if let Some(other) = other {
-        anyhow::bail!(
-            "claude.ai stayed on {other} in the browser: {name}'s saved session has expired (sign {email} in to claude.ai once); Claude in Chrome was left as it was"
-        );
-    }
-    // Claude in Chrome's options page has had time to open.
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    crate::a11y::resign_cic(email, launcher.as_deref(), |stage| {
-        let mut hub = web.lock().unwrap();
-        if let Some(f) = hub.cic_flow.as_mut().filter(|f| f.id == id && moving(f)) {
-            f.stage = if stage == "sign_in" {
-                "sign_in"
-            } else {
-                "working"
-            }
-            .into();
-            if stage == "sign_in" {
-                let to = f.to.clone();
-                hub.notes
-                    .push_back(("cic.sign_in".into(), json!({"account": to})));
-            }
-        }
-    })
-}
-
-/// A move through Chrome's DevTools, on a connection Chrome already allowed (never a new one):
-/// claude.ai's session is set and put back by the protocol itself, Claude in Chrome's buttons are
-/// pressed in its pages.
-fn devtools_move(
-    web: &Arc<Mutex<WebHub>>,
-    paths: &Paths,
-    name: &str,
-    keep_web: bool,
-    now_ms: i64,
-) -> Result<()> {
-    let handle = web.lock().unwrap().cdp.clone();
-    let mut guard = handle.lock().unwrap();
-    if !guard.as_mut().is_some_and(|c| c.alive()) {
-        *guard = crate::cdp::Cdp::existing(paths);
-    }
-    let r = (|| -> Result<()> {
-        let cdp = guard.as_mut().context("not connected to Chrome")?;
-        // The browser's current session is kept for its account first.
-        if let Ok(Some(current)) = cdp_capture(cdp, paths, now_ms) {
-            let mut hub = web.lock().unwrap();
-            hub.account = Some(current);
-            hub.account_checked = false;
-        }
-        let session = load(paths, name).with_context(|| {
-            format!("no claude.ai session saved for {name}: sign it in in the browser once")
-        })?;
-        let before = cdp.session_cookies()?;
-        let target: Vec<Value> = session
-            .cookies
-            .iter()
-            .map(crate::cdp::from_extension)
-            .collect();
-        cdp.set_session(&target)?;
-        let moved = cdp.resign_claude_in_chrome(&session.email);
-        if !keep_web || moved.is_err() {
-            let _ = cdp.set_session(&before);
-        }
-        moved
-    })();
-    // A connection that failed midway is dropped; the keeper's is found again next time.
-    if r.is_err() && !guard.as_mut().is_some_and(|c| c.alive()) {
-        *guard = None;
-        drop(guard);
-        let mut hub = web.lock().unwrap();
-        hub.devtools = false;
-        hub.cdp_state = "available".into();
-    }
-    r
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A panic in a move's thread: it failed, and the next one may start.
-    #[test]
-    fn a_move_that_stops_on_an_error_is_over() {
-        let web: Arc<Mutex<WebHub>> = Default::default();
-        web.lock().unwrap().cic_flow = Some(CicFlow {
-            id: 7,
-            to: "pro".into(),
-            restore: None,
-            started_ms: 7,
-            stage: "working".into(),
-            error: None,
-            mode: "auto".into(),
-            ended_ms: None,
-            by_user: false,
-        });
-        assert!(current(&web, 7));
-        let mut paths = Paths::from_env();
-        paths.state = std::env::temp_dir().join(format!("bascule-move-{}", std::process::id()));
-        std::fs::create_dir_all(&paths.state).unwrap();
-        let ends = MoveEnds {
-            web: web.clone(),
-            paths: paths.clone(),
-            id: 7,
-        };
-        let thread = std::thread::spawn(move || {
-            let _ends = ends;
-            panic!("a bug");
-        });
-        assert!(thread.join().is_err());
-        assert!(!current(&web, 7));
-        assert!(web
-            .lock()
-            .unwrap()
-            .cic_flow
-            .as_ref()
-            .unwrap()
-            .error
-            .is_some());
-        let _ = std::fs::remove_dir_all(&paths.state);
-    }
 
     #[test]
     fn keeps_session_cookies_only() {
@@ -1427,6 +1083,32 @@ mod tests {
         assert!(same_session(&a, &b));
         assert!(!same_session(&a, &c));
         assert!(!same_session(&[], &[]));
+        // Half a session is not the session: it must not take the whole one with it.
+        let key = |n: &str| json!({"name": n, "value": "k"});
+        let whole = [key("sessionKey"), key("sessionKeyV3")];
+        assert!(whole_session(&whole, &whole) && !whole_session(&whole, &whole[1..]));
+        assert!(!whole_session(&[], &whole) && !whole_session(&a, &c));
+    }
+
+    #[test]
+    fn an_older_versions_sessions_are_the_browsers_that_shows_one() {
+        let root = std::env::temp_dir().join(format!("bascule-web-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut p = Paths::from_env();
+        p.vault = root.clone();
+        let mut list = AccountList::default();
+        for n in ["a", "b", "c"] {
+            list.add(&format!("{n}@x.io")).unwrap();
+            let key = vec![json!({"name": "sessionKey", "value": n, "session": true})];
+            let client = (n == "c").then_some("another");
+            keep(&p, n, format!("{n}@x.io"), key, client, false, 1).unwrap();
+        }
+        let flatpak = "org.chromium.Chromium/1234";
+        assert!(has_for(&p, "a", Some("1234")) && !has_for(&p, "a", Some(flatpak)));
+        adopt(&p, &list, flatpak);
+        assert!(has_for(&p, "a", Some(flatpak)) && has_for(&p, "b", Some(flatpak)));
+        assert!(!has_for(&p, "b", Some("1234")) && !has_for(&p, "c", Some(flatpak)));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1481,7 +1163,7 @@ mod tests {
         let mut hub = WebHub::default();
         hub.heard("b", 1_000);
         keep(&p, "x", "x@x.io".into(), key("k3"), Some("a"), false, 1).unwrap();
-        assert!(hub.push_switch(&p, "x").is_err() && hub.queue.is_empty());
+        assert!(!has_for(&p, "x", hub.client.as_deref()));
         let _ = std::fs::remove_dir_all(root);
     }
 }

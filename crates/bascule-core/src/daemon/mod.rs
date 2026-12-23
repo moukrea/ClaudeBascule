@@ -100,6 +100,13 @@ pub enum Cmd {
         by: String,
         reply: Reply,
     },
+    /// The user asked something of the browser: it is looked at now.
+    Follow,
+    /// The user asks for Claude in Chrome on an account.
+    MoveCic {
+        to: String,
+        reply: Reply,
+    },
     /// The user goes on without the account whose turn it is.
     SkipSignIn {
         reply: Reply,
@@ -133,6 +140,7 @@ impl Cmd {
             Cmd::Renew { .. } | Cmd::SkipSignIn { .. } => "sign-in",
             Cmd::Update { .. } => "update",
             Cmd::Restate => "accounts",
+            Cmd::Follow | Cmd::MoveCic { .. } => "browser",
             Cmd::Asked(cmd, _) => cmd.what(),
             Cmd::Wake => "wake",
         }
@@ -310,9 +318,6 @@ pub struct Daemon {
     /// A background look at Chrome's accessibility and DevTools is running.
     a11y_busy: Arc<std::sync::atomic::AtomicBool>,
     follow_override: Option<(bool, bool)>,
-    /// Accounts the user was asked to sign in to claude.ai for Claude in Chrome (once each), and
-    /// has not yet: a move needing it waits instead of asking again.
-    sign_in_asked: std::collections::HashSet<String>,
     /// macOS: the version the user was asked to give the Accessibility permission to (once each:
     /// macOS ties it to the program, and each version is another one).
     permission_asked: Option<String>,
@@ -320,8 +325,6 @@ pub struct Daemon {
     access_prepared: bool,
     /// The Connector was connected at the last look (a new connection is a chance to move).
     was_connected: bool,
-    /// The last time claude.ai, found signed out, was put on the active account's saved session.
-    web_tried: Option<(String, i64)>,
     /// What the renewals keep in the state folder (`renew::Kept`), and as it was last written.
     kept: crate::renew::Kept,
     kept_written: crate::renew::Kept,
@@ -376,6 +379,8 @@ struct Hands {
     run: Arc<RunFn>,
     /// Where notifications go in tests, instead of the desktop.
     tell: Option<Arc<TellFn>>,
+    /// What a move of Claude in Chrome asks of the browser.
+    moves: crate::web::moves::Hands,
 }
 
 impl Default for Hands {
@@ -389,6 +394,7 @@ impl Default for Hands {
                 let _ = alive::spawn("new sign-in", work);
             }),
             tell: None,
+            moves: Default::default(),
         }
     }
 }
@@ -409,6 +415,7 @@ impl Daemon {
             let mut hub = web.lock().unwrap();
             hub.renew_back = kept.back.clone();
             hub.restore_first = kept.back.is_some();
+            hub.cic = crate::cic::Kept::load(&paths);
         }
         Daemon {
             kept_written: kept.clone(),
@@ -488,11 +495,9 @@ impl Daemon {
             a11y_busy: Default::default(),
             follow_override: None,
             art: Arc::new(Mutex::new(ArtQueue::default())),
-            sign_in_asked: Default::default(),
             permission_asked: None,
             access_prepared: false,
             was_connected: false,
-            web_tried: None,
             updates: Arc::new(Mutex::new(crate::update::UpdateState {
                 current: env!("CARGO_PKG_VERSION").into(),
                 ..Default::default()
@@ -598,6 +603,7 @@ impl Daemon {
             }
             Cmd::Wake => {}
             Cmd::Restate => {
+                self.sessions_restored();
                 self.restate();
                 self.publish();
             }
@@ -706,6 +712,11 @@ impl Daemon {
                 by,
                 reply,
             } => self.sit(account.as_deref(), only, &by, Some(reply), now_ms()),
+            Cmd::Follow => self.cic_reconcile(),
+            Cmd::MoveCic { to, reply } => {
+                let r = self.move_cic(&to);
+                let _ = reply.send(r.map_err(|e| format!("{e:#}")));
+            }
             Cmd::SkipSignIn { reply } => {
                 let skip = json!({"type": "renew_skip"});
                 self.web.lock().unwrap().queue.push_front(skip);

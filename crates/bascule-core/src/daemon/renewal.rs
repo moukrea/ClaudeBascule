@@ -438,6 +438,10 @@ impl Daemon {
             hub.renew_back = None;
             hub.restores = 0;
         }
+        // What was to begin did not: nothing was opened nor changed.
+        if hub.untouched && !hub.restore_first && !started && !Self::browser_driven(&hub) {
+            hub.renew_back = None;
+        }
         if hub.renew_back.is_none() {
             hub.restore_first = false;
             return;
@@ -460,7 +464,7 @@ impl Daemon {
 
     /// Whether somebody is at the computer, looked at in the background once a minute while it matters;
     /// None until the first look.
-    fn somebody(&mut self, now: i64) -> Option<bool> {
+    pub(super) fn somebody(&mut self, now: i64) -> Option<bool> {
         let last = *self.here.lock().unwrap();
         let age = last.map_or(i64::MAX, |(at, _)| (now - at).abs());
         if age > 60_000 {
@@ -544,6 +548,7 @@ impl Daemon {
                 format!("{body} {}", tr(&lang, "ask_where"))
             },
             button: tr(&lang, "ask_action"),
+            account: None,
         });
     }
 

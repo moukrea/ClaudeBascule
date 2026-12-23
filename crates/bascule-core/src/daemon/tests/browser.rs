@@ -1,0 +1,507 @@
+//! claude.ai and Claude in Chrome follow Claude Code: when, what is waited for, what is asked, and what
+//! survives a restart. What a move does is in `web/moves_tests.rs`.
+
+use super::*;
+use crate::cic::{Cause, Kept, Wait};
+use crate::web::{moving, MOVE};
+
+/// Claude Code, claude.ai and Claude in Chrome on perso, a claude.ai session saved for perso and pro, the
+/// settings « claude.ai follows » and « Claude in Chrome follows » as given.
+struct Lab {
+    d: Daemon,
+    _t: Tmp,
+    told: Arc<Mutex<Vec<String>>>,
+    /// The accounts moves were started for.
+    moves: Arc<Mutex<Vec<String>>>,
+}
+
+fn save(d: &Daemon, name: &str) {
+    let key = vec![json!({"name": "sessionKey", "domain": ".claude.ai", "value": name})];
+    let email = format!("{name}@example.com");
+    crate::web::keep(&d.paths, name, email, key, None, false, now_ms()).unwrap();
+}
+
+fn lab(tag: &str, web: bool, cic: bool) -> Lab {
+    let (mut d, t) = daemon(&format!("br-{tag}"), false);
+    (d.settings.web_follow, d.settings.cic_follow) = (web, cic);
+    d.settings.language = "en".into();
+    save(&d, "perso");
+    save(&d, "pro");
+    d.web.lock().unwrap().cic.account = Some("perso".into());
+    let mut l = Lab {
+        d,
+        _t: t,
+        told: Default::default(),
+        moves: Default::default(),
+    };
+    l.hands();
+    l.d.followed_so_far();
+    l
+}
+
+impl Lab {
+    fn hands(&mut self) {
+        let (told, moves) = (self.told.clone(), self.moves.clone());
+        self.d.hands.tell = Some(Arc::new(move |title, body| {
+            told.lock().unwrap().push(format!("{title} | {body}"));
+        }));
+        // Each move ends as soon as it has begun.
+        self.d.hands.moves.open = Arc::new(move |a| {
+            let hub = a.web.lock().unwrap();
+            let to = hub.cic_flow.as_ref().unwrap().to.clone();
+            moves.lock().unwrap().push(to);
+            anyhow::bail!("a test")
+        });
+    }
+
+    /// The browser is there: its Connector said what it sees of claude.ai (None: signed out), and Claude in
+    /// Chrome can be reached.
+    fn opens(&mut self, on: Option<&str>) {
+        let now = now_ms();
+        let mut hub = self.d.web.lock().unwrap();
+        hub.left_ms = 0;
+        hub.seen(now);
+        hub.connected_ms = now - 2;
+        (hub.hello_ms, hub.captured_ms) = (now - 1, now);
+        hub.version = crate::web::folder_version();
+        hub.abilities = vec![renew_word(), MOVE.into()];
+        hub.a11y_state = "ready".into();
+        hub.account = on.map(str::to_string);
+        hub.signed_in = on.is_some();
+        *self.d.here.lock().unwrap() = Some((now, true));
+    }
+
+    fn switch(&mut self, to: &str, follow: Option<(bool, bool)>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.d.handle(Cmd::Switch {
+            to: to.into(),
+            follow,
+            reply: tx,
+        });
+        rx.recv().unwrap().unwrap();
+    }
+
+    /// A turn of the service, once the moves it started are over.
+    fn turn(&mut self) {
+        self.d.cic_reconcile();
+        for _ in 0..300 {
+            {
+                let mut hub = self.d.web.lock().unwrap();
+                if !hub.cic_flow.as_ref().is_some_and(moving) {
+                    break;
+                }
+                // Nobody uses claude.ai.
+                if let Some(i) = hub.queue.iter().position(|c| c["type"] == "move_look") {
+                    let id = hub.queue.remove(i).unwrap()["id"].as_i64().unwrap();
+                    hub.answered(id, json!({"ok": true, "in_use": false}));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.d.take_web_notes();
+        // claude.ai goes back to what it was, as far as this move is concerned.
+        self.d.web.lock().unwrap().renew_back = None;
+    }
+
+    fn moved(&self) -> Vec<String> {
+        std::mem::take(&mut self.moves.lock().unwrap())
+    }
+
+    /// The accounts claude.ai is sent to, by the commands the Connector finds; it carries them out.
+    fn goes(&mut self) -> Vec<String> {
+        std::thread::sleep(Duration::from_millis(60));
+        let mut hub = self.d.web.lock().unwrap();
+        let all: Vec<Value> = hub
+            .queue
+            .drain(..)
+            .filter(|c| c["type"] == "switch")
+            .collect();
+        let mut out = vec![];
+        for c in all {
+            let to = c["to"].as_str().unwrap().to_string();
+            hub.account = Some(to.clone());
+            hub.answered(c["id"].as_i64().unwrap(), json!({"ok": true}));
+            out.push(to);
+        }
+        drop(hub);
+        for _ in 0..300 {
+            if !self.d.web.lock().unwrap().web_goes {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        out
+    }
+
+    /// The next service on the same folders, the browser having to connect again.
+    fn restarts(&mut self) {
+        self.d.keep();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (paths, list) = (self.d.paths.clone(), self.d.list.clone());
+        let mut d = Daemon::new(
+            paths,
+            list,
+            self.d.settings.clone(),
+            false,
+            Default::default(),
+            rx,
+        );
+        d.hands = quiet_hands();
+        d.handle(Cmd::Restate);
+        self.d = d;
+        self.hands();
+        self.d.followed_so_far();
+    }
+
+    fn told(&self) -> Vec<String> {
+        std::mem::take(&mut self.told.lock().unwrap())
+    }
+
+    fn holds(&self) -> (Option<Wait>, Option<Wait>) {
+        let hub = self.d.web.lock().unwrap();
+        (hub.web_hold, hub.cic_hold)
+    }
+
+    /// As the Connector reports a sign-in the user made on a page of claude.ai's.
+    fn signs_in(&mut self, name: &str) {
+        save(&self.d, name);
+        let active = self.d.active();
+        let mut hub = self.d.web.lock().unwrap();
+        hub.account = Some(name.into());
+        hub.signed_in = true;
+        hub.signed_in(name, now_ms());
+        hub.put_by_hand(&self.d.paths, Some(name), active.as_deref());
+        hub.keep_cic(&self.d.paths, |k| {
+            k.told.remove(name);
+        });
+    }
+}
+
+fn renew_word() -> String {
+    crate::renew::SIGN_IN.into()
+}
+
+const NONE: Vec<String> = vec![];
+
+#[test]
+fn both_follow_a_switch_and_go_there_once() {
+    let mut l = lab("both", true, true);
+    l.opens(Some("perso"));
+    l.switch("pro", None);
+    assert_eq!(l.goes(), ["pro"]);
+    // Claude in Chrome's turn once claude.ai is there.
+    l.turn();
+    assert_eq!(l.moved(), ["pro"]);
+    l.turn();
+    assert_eq!((l.goes(), l.moved()), (NONE, NONE), "tried again later");
+    let hub = l.d.web.lock().unwrap();
+    let p = hub.cic_pending.clone().unwrap();
+    assert_eq!((p.failures, p.cause), (1, Some(Cause::Other)));
+    assert_eq!(hub.cic.web_for.as_deref(), Some("pro"));
+}
+
+#[test]
+fn a_switch_of_claude_code_alone_leaves_the_browser_alone() {
+    let mut l = lab("alone", true, true);
+    l.opens(Some("perso"));
+    l.switch("pro", Some((false, false)));
+    l.turn();
+    assert_eq!((l.goes(), l.moved()), (NONE, NONE));
+    // An update restarts the service: the choice was for this switch, which still holds.
+    l.restarts();
+    l.opens(Some("perso"));
+    l.turn();
+    assert_eq!((l.goes(), l.moved()), (NONE, NONE));
+    // The next switch is as the settings say.
+    l.switch("perso", None);
+    l.turn();
+    l.switch("pro", None);
+    assert_eq!(l.goes(), ["pro"]);
+}
+
+#[test]
+fn a_move_chosen_for_one_switch_waits_for_its_chance() {
+    let mut l = lab("once", false, false);
+    l.opens(Some("perso"));
+    l.d.web.lock().unwrap().a11y_state = "restart".into();
+    l.switch("pro", Some((false, true)));
+    l.turn();
+    assert_eq!(l.holds().1, Some(Wait::Chrome));
+    l.restarts();
+    l.opens(Some("perso"));
+    l.turn();
+    assert_eq!(l.moved(), ["pro"]);
+}
+
+#[test]
+fn claude_ai_follows_a_switch_made_with_the_browser_closed() {
+    for restarts in [false, true] {
+        let mut l = lab(if restarts { "night" } else { "closed" }, true, false);
+        l.switch("pro", None);
+        l.turn();
+        assert_eq!((l.goes(), l.holds().0), (NONE, Some(Wait::Browser)));
+        if restarts {
+            l.restarts();
+        }
+        l.opens(Some("perso"));
+        l.turn();
+        assert_eq!(l.goes(), ["pro"]);
+        // Once: where the user puts it afterwards is theirs.
+        l.turn();
+        l.signs_in("perso");
+        l.turn();
+        assert_eq!(l.goes(), NONE);
+    }
+}
+
+#[test]
+fn what_a_browser_that_left_was_asked_is_worked_out_again() {
+    let mut l = lab("stale", true, false);
+    l.opens(Some("perso"));
+    l.switch("pro", None);
+    // It closes before it took the command, and Claude Code goes back meanwhile.
+    std::thread::sleep(Duration::from_millis(50));
+    l.d.web.lock().unwrap().left();
+    std::thread::sleep(Duration::from_millis(250));
+    l.switch("perso", None);
+    l.opens(Some("perso"));
+    l.turn();
+    assert_eq!(l.goes(), NONE);
+    assert_eq!(
+        l.d.web.lock().unwrap().cic.web_for.as_deref(),
+        Some("perso")
+    );
+}
+
+#[test]
+fn an_account_outside_the_list_keeps_claude_ai() {
+    let mut l = lab("theirs", true, false);
+    l.opens(None);
+    {
+        let mut hub = l.d.web.lock().unwrap();
+        (hub.signed_in, hub.unknown_email) = (true, Some("work@example.org".into()));
+    }
+    l.turn();
+    assert_eq!((l.goes(), l.holds().0), (NONE, None));
+    l.switch("pro", None);
+    l.turn();
+    assert_eq!((l.goes(), l.holds().0), (NONE, Some(Wait::Theirs)));
+    // They signed out of it: claude.ai follows.
+    l.opens(None);
+    l.turn();
+    assert_eq!(l.goes(), ["pro"]);
+}
+
+#[test]
+fn claude_ai_signed_out_comes_back_and_is_not_tried_in_a_loop() {
+    let mut l = lab("out", true, false);
+    l.opens(None);
+    l.turn();
+    let id = {
+        std::thread::sleep(Duration::from_millis(60));
+        let hub = l.d.web.lock().unwrap();
+        let c = &hub.queue[0];
+        assert_eq!(
+            (&c["type"], &c["to"], &c["calm"]),
+            (&json!("switch"), &json!("perso"), &json!(true))
+        );
+        c["id"].as_i64().unwrap()
+    };
+    // claude.ai does not answer.
+    let bad = json!({"ok": false, "error": "claude.ai did not answer"});
+    l.d.web.lock().unwrap().answered(id, bad);
+    std::thread::sleep(Duration::from_millis(250));
+    l.d.web.lock().unwrap().queue.clear();
+    l.turn();
+    assert_eq!((l.goes(), l.holds().0), (NONE, Some(Wait::Later)));
+    assert!(l.d.web.lock().unwrap().last_error.is_some());
+}
+
+#[test]
+fn nothing_changes_while_they_use_claude_ai() {
+    let mut l = lab("used", true, false);
+    l.opens(Some("perso"));
+    l.switch("pro", None);
+    std::thread::sleep(Duration::from_millis(60));
+    {
+        let mut hub = l.d.web.lock().unwrap();
+        let c = hub.queue.pop_front().unwrap();
+        assert_eq!(c["calm"], true);
+        hub.answered(
+            c["id"].as_i64().unwrap(),
+            json!({"ok": false, "in_use": true}),
+        );
+    }
+    std::thread::sleep(Duration::from_millis(250));
+    l.turn();
+    assert_eq!((l.goes(), l.holds().0), (NONE, Some(Wait::InUse)));
+    assert!(
+        events_of(&l.d, "web.switch_failed").is_empty(),
+        "nothing failed"
+    );
+    // What they ask for does not wait.
+    {
+        let mut hub = l.d.web.lock().unwrap();
+        hub.web_pending = None;
+        hub.cic.web_asked = Some("pro".into());
+    }
+    l.d.cic_reconcile();
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(l.d.web.lock().unwrap().queue[0]["calm"], false);
+}
+
+#[test]
+fn claude_in_chrome_left_signed_out_is_signed_in_after_a_switch_back() {
+    let mut l = lab("left", false, true);
+    l.switch("pro", None);
+    l.d.web.lock().unwrap().cic = Kept {
+        out: true,
+        ..Kept::default()
+    };
+    l.switch("perso", None);
+    // Not on perso as it was before: a sign-in is owed.
+    l.opens(Some("perso"));
+    l.turn();
+    assert_eq!(l.moved(), ["perso"]);
+}
+
+#[test]
+fn without_a_claude_ai_session_they_are_asked_once() {
+    let mut l = lab("ask", false, true);
+    crate::web::forget(&l.d.paths, "pro");
+    l.opens(Some("perso"));
+    l.switch("pro", None);
+    l.turn();
+    assert_eq!(l.holds().1, Some(Wait::SignIn));
+    assert_eq!(l.moved(), NONE, "nothing is touched");
+    let told = l.told();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("pro@example.com"));
+    // Not again, after another switch there nor an update.
+    l.switch("perso", None);
+    l.switch("pro", None);
+    l.restarts();
+    l.opens(Some("perso"));
+    l.turn();
+    assert_eq!((l.told(), l.moved()), (NONE, NONE));
+    // They sign in: it goes there by itself.
+    l.signs_in("pro");
+    l.turn();
+    assert_eq!((l.told(), l.moved()), (NONE, vec!["pro".to_string()]));
+    // Its session is lost again later on: asked anew.
+    crate::web::forget(&l.d.paths, "pro");
+    l.turn();
+    assert_eq!(l.told().len(), 1);
+}
+
+#[test]
+fn a_claude_ai_sign_in_too_old_is_asked_for_and_kept() {
+    let mut l = lab("old", false, true);
+    l.opens(Some("perso"));
+    l.switch("pro", None);
+    l.turn();
+    l.moved();
+    {
+        let mut hub = l.d.web.lock().unwrap();
+        let p = hub.cic_pending.as_mut().unwrap();
+        p.failed(Cause::Reauth, crate::renew::REAUTH, now_ms());
+        let data = json!({"account": "pro", "cause": "reauth", "error": "x"});
+        hub.notes.push_back(("cic.failed".into(), data));
+    }
+    l.turn();
+    assert_eq!((l.told().len(), l.moved()), (1, NONE));
+    assert!(crate::web::has(&l.d.paths, "pro"), "it works for claude.ai");
+    // Nor is it tried again after a restart.
+    l.restarts();
+    l.opens(Some("perso"));
+    l.turn();
+    assert_eq!(
+        (l.told(), l.moved(), l.holds().1),
+        (NONE, NONE, Some(Wait::SignIn))
+    );
+    l.signs_in("pro");
+    l.turn();
+    assert_eq!(l.moved(), ["pro"]);
+}
+
+#[test]
+fn a_move_asked_for_stays_where_it_was_put() {
+    let mut l = lab("hand", false, true);
+    l.opens(Some("perso"));
+    let r = l.d.move_cic("pro").unwrap();
+    assert_eq!(r["mode"], "auto");
+    l.turn();
+    assert_eq!(l.moved(), ["pro"]);
+    // It failed: it is still what they asked for, after an update too.
+    l.restarts();
+    l.opens(Some("perso"));
+    l.turn();
+    assert_eq!(l.moved(), ["pro"]);
+    // Done: it stays there while Claude Code is on perso, after an update too.
+    let paths = l.d.paths.clone();
+    let there = |k: &mut Kept| k.looked(crate::a11y::Who::Target, "pro");
+    l.d.web.lock().unwrap().keep_cic(&paths, there);
+    l.turn();
+    l.restarts();
+    l.opens(Some("perso"));
+    l.turn();
+    assert_eq!(l.moved(), NONE);
+    // Until the next switch.
+    l.switch("pro", None);
+    l.switch("perso", None);
+    l.turn();
+    assert_eq!(l.moved(), ["perso"]);
+    assert!(l.d.move_cic("nobody").is_err());
+}
+
+#[test]
+fn a_move_asked_for_that_cannot_run_says_what_it_waits_for() {
+    let mut l = lab("why", false, true);
+    let r = l.d.move_cic("pro").unwrap();
+    assert_eq!(r, json!({"mode": "waits", "why": "browser"}));
+    l.opens(Some("perso"));
+    l.d.web.lock().unwrap().cic_here = Some(false);
+    let r = l.d.move_cic("pro").unwrap();
+    assert_eq!(r["why"], "not_installed");
+    assert_eq!(l.moved(), NONE);
+    l.d.web.lock().unwrap().cic_here = Some(true);
+    l.turn();
+    assert_eq!(l.moved(), ["pro"]);
+}
+
+#[test]
+fn where_claude_in_chrome_follows_claude_ai_the_two_go_together() {
+    let mut l = lab("site", false, true);
+    l.d.web.lock().unwrap().cic.follows_site = true;
+    l.opens(Some("perso"));
+    // claude.ai goes too, whatever its own setting.
+    l.switch("pro", None);
+    assert_eq!(l.goes(), ["pro"]);
+    l.turn();
+    assert_eq!(l.moved(), ["pro"], "and it is looked at");
+    // They sign claude.ai in elsewhere: Claude in Chrome went along, and both stay.
+    l.signs_in("perso");
+    l.turn();
+    assert_eq!((l.goes(), l.moved()), (NONE, NONE));
+    // claude.ai is on an account outside the list: neither is taken from there.
+    l.opens(None);
+    l.d.web.lock().unwrap().signed_in = true;
+    l.switch("perso", None);
+    l.turn();
+    assert_eq!((l.goes(), l.moved()), (NONE, NONE));
+    assert_eq!(l.holds(), (Some(Wait::Theirs), Some(Wait::Theirs)));
+}
+
+#[test]
+fn nothing_starts_while_an_update_is_installed_nor_when_only_observing() {
+    for observe in [false, true] {
+        let mut l = lab(if observe { "observe" } else { "update" }, true, true);
+        l.opens(Some("perso"));
+        l.d.updates.lock().unwrap().installing = (!observe).then(Default::default);
+        l.d.observe_only = observe;
+        l.d.web.lock().unwrap().cic.account = Some("pro".into());
+        l.d.web.lock().unwrap().cic.web_for = Some("pro".into());
+        l.turn();
+        assert_eq!((l.goes(), l.moved()), (NONE, NONE));
+    }
+}

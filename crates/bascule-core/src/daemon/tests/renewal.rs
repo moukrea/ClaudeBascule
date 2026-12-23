@@ -148,9 +148,10 @@ impl Lab {
         hub.seen(now);
         hub.hello_ms = hub.connected_ms.max(hub.hello_ms).max(1);
         hub.captured_ms = now;
-        hub.abilities = vec![renew::SIGN_IN.into()];
+        hub.abilities = vec![renew::SIGN_IN.into(), crate::web::MOVE.into()];
         hub.version = crate::web::folder_version();
         hub.account = Some(on.into());
+        hub.signed_in = true;
     }
 
     /// The user signs `name` in to claude.ai in their browser, as the Connector reports it.
@@ -1166,7 +1167,7 @@ fn nothing_else_drives_the_browser_during_a_sitting() {
         // claude.ai signed out for the sitting, a Claude in Chrome move owed.
         let mut hub = l.d.web.lock().unwrap();
         hub.a11y_state = "ready".into();
-        hub.cic_account = Some("work".into());
+        hub.cic.account = Some("work".into());
         hub.account = None;
     }
     l.d.cic_reconcile();
@@ -1188,7 +1189,7 @@ fn a_sign_in_by_hand_has_the_browser_to_itself() {
         // They signed claude.ai out on Claude Code's page; a Claude in Chrome move is owed.
         let mut hub = l.d.web.lock().unwrap();
         hub.a11y_state = "ready".into();
-        hub.cic_account = Some("work".into());
+        hub.cic.account = Some("work".into());
         hub.account = None;
         hub.signing.take("work").unwrap()
     };

@@ -17,6 +17,9 @@ pub struct Question {
     pub title: String,
     pub body: String,
     pub button: String,
+    /// The one account it is about; None: all those that are due.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 /// Put it to the user, in a program that lives until they answered or closed it.
@@ -88,7 +91,8 @@ pub fn answer() -> bool {
     // The service may be starting again just then.
     let mut started = false;
     for _ in 0..15 {
-        match crate::control::call(&paths, "renew.start", json!({"by": "notification"})) {
+        let what = json!({"account": q.account, "only": q.account.is_some(), "by": "notification"});
+        match crate::control::call(&paths, "renew.start", what) {
             Ok(r) => {
                 started = r["mode"] == "auto";
                 break;

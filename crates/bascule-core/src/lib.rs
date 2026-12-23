@@ -19,6 +19,7 @@ pub mod net;
 pub mod observe;
 pub mod opener;
 pub mod paths;
+pub mod place;
 pub mod platform;
 pub mod popup;
 pub mod presence;

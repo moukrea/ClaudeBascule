@@ -2,6 +2,7 @@
 
 mod accounts;
 mod alive;
+mod browser;
 mod custody;
 mod limits;
 mod renewal;
@@ -133,6 +134,11 @@ fn quiet_hands() -> Hands {
         program: Default::default(),
         run: Arc::new(|work| work()),
         tell: Some(Arc::new(|_, _| {})),
+        // No window opens and nothing looks at the desktop.
+        moves: crate::web::moves::Hands {
+            open: Arc::new(|_| anyhow::bail!("a test")),
+            look: Arc::new(Default::default),
+        },
     }
 }
 

@@ -145,19 +145,51 @@ mod fake {
         }
     }
 
-    /// The accessibility helper: `python3 -I - <what> ...`, its script on stdin.
+    /// The accessibility helper: `python3 -I - <what> ...`, its script on stdin; or `python3 -I -c <start>
+    /// <length> serve`, its requests after the script. The browser shows the last page opened: Claude in
+    /// Chrome's options, which follow the account claude.ai is on, or Claude Code's consent.
     pub fn python(args: &[String]) {
+        use std::io::BufRead;
         record("python3", args);
-        let mut script = String::new();
-        let _ = std::io::stdin().read_to_string(&mut script);
-        match args.get(2).map(String::as_str) {
-            Some("bus") => println!("{}", json!({"chrome": true})),
-            Some("authorize") => {
-                std::fs::write(dir().join("approved"), "").unwrap();
-                println!("{}", json!({"ok": true}));
+        let mut input = std::io::stdin().lock();
+        if args.last().map(String::as_str) != Some("serve") {
+            let mut script = String::new();
+            let _ = input.read_to_string(&mut script);
+            match args.get(2).map(String::as_str) {
+                Some("bus") => println!("{}", json!({"chrome": true})),
+                _ => println!("{}", json!({"ok": false, "error": "not in this test"})),
             }
-            Some("resign") => println!("{}", json!({"ok": true})),
-            _ => println!("{}", json!({"ok": false, "error": "not in this test"})),
+            return;
+        }
+        let mut script = vec![0; args[3].parse().unwrap()];
+        input.read_exact(&mut script).unwrap();
+        let approved = dir().join("approved");
+        for line in input.lines().map_while(Result::ok) {
+            let asked: Value = serde_json::from_str(&line).unwrap();
+            let opened = lines(&dir().join("calls.jsonl"));
+            let page = (opened.iter().rev())
+                .find(|c| c["program"] == "google-chrome")
+                .and_then(|c| c["args"].as_array()?.last()?.as_str())
+                .unwrap_or_default();
+            let consent = page.contains("client_id=");
+            let answer = match asked["do"].as_str() {
+                Some("documents") if consent && approved.exists() => json!([]),
+                Some("documents") => json!([[
+                    0,
+                    page.replace("https://claude.com/cai/", "https://claude.ai/")
+                ]]),
+                Some("page") => {
+                    let on = std::fs::read_to_string(dir().join("claude")).unwrap_or_default();
+                    let button = if consent { "Authorize" } else { "Log out" };
+                    json!({"controls": [[1, "button", button]], "text": format!("{on}@example.com")})
+                }
+                Some("press") => {
+                    std::fs::write(&approved, "").unwrap();
+                    json!(true)
+                }
+                _ => json!(true),
+            };
+            println!("{}", json!({"a": answer}));
         }
     }
 
@@ -1862,7 +1894,8 @@ fn a_sign_ins_browser_is_not_the_services() {
 }
 
 /// The Connector, as the service sees it: it says hello, polls, puts claude.ai on the account asked, and
-/// approves Claude Code's page. Returns the accounts it was asked for.
+/// approves Claude Code's page. Returns the accounts it was asked for. Claude in Chrome follows claude.ai here:
+/// no consent of its own comes.
 #[cfg(target_os = "linux")]
 fn connector(w: &World, accounts: &[&str]) -> Arc<Mutex<Vec<String>>> {
     let capture = |who: &str| {
@@ -1874,38 +1907,36 @@ fn connector(w: &World, accounts: &[&str]) -> Arc<Mutex<Vec<String>>> {
     w.call(
         "web.hello",
         json!({"client": "c1", "version": "0.0.0", "browser": "Chrome", "self_update": true,
-            "can": ["sign_in"]}),
+            "can": ["sign_in", "move"]}),
     )
     .unwrap();
+    let fake = w.root.join("fake");
     for a in accounts {
         w.call("web.capture", capture(a)).unwrap();
+        std::fs::write(fake.join("claude"), a).unwrap();
     }
     let asked = Arc::new(Mutex::new(vec![]));
-    let (a2, paths, fake) = (asked.clone(), w.paths.clone(), w.root.join("fake"));
+    let (a2, paths) = (asked.clone(), w.paths.clone());
     std::thread::spawn(move || loop {
         let next = json!({"timeout_ms": 1000, "client": "c1"});
-        match control::call(&paths, "web.next", next) {
-            // A renewal's commands, each answered by its number.
-            Ok(c) if c["type"].as_str().is_some_and(|t| t.starts_with("renew_")) => {
-                if let Some(to) = c["to"].as_str().filter(|_| c["type"] != "renew_consent") {
-                    a2.lock().unwrap().push(to.to_string());
-                    let _ = control::call(&paths, "web.capture", capture(to));
-                }
-                if c["type"] == "renew_consent" {
-                    assert!(c["url"].as_str().unwrap().contains("client_id="));
-                    std::fs::write(fake.join("approved"), "").unwrap();
-                }
-                let _ = control::call(&paths, "web.result", json!({"id": c["id"], "ok": true}));
+        let Ok(c) = control::call(&paths, "web.next", next) else {
+            return;
+        };
+        match (c["type"].as_str().unwrap_or_default(), c["to"].as_str()) {
+            ("switch" | "renew_put" | "renew_end", Some(to)) => {
+                std::fs::write(fake.join("claude"), to).unwrap();
+                let _ = control::call(&paths, "web.capture", capture(to));
+                a2.lock().unwrap().push(to.to_string());
             }
-            Ok(c) if c["type"] == "switch" || c["type"] == "cic_begin" => {
-                let to = c["to"].as_str().unwrap().to_string();
-                a2.lock().unwrap().push(to.clone());
-                let _ = control::call(&paths, "web.capture", capture(&to));
-                let _ = control::call(&paths, "web.result", json!({"ok": true, "to": to}));
+            ("renew_consent", _) => {
+                assert!(c["url"].as_str().unwrap().contains("client_id="));
+                std::fs::write(fake.join("approved"), "").unwrap();
             }
-            Ok(_) => {}
-            Err(_) => return,
+            ("move_look" | "move_page" | "renew_end", _) => {}
+            _ => continue,
         }
+        // Each is answered by its number.
+        let _ = control::call(&paths, "web.result", json!({"id": c["id"], "ok": true}));
     });
     asked
 }
@@ -1940,12 +1971,30 @@ fn a_sign_in_ending_soon_is_renewed() {
     });
 }
 
-/// The launcher of a Chrome whose accessibility answers (as `a11y::prepare` leaves it).
+/// A Chrome whose accessibility answers (its launcher as `a11y::prepare` leaves it), which runs, with the
+/// Connector and Claude in Chrome in its profile.
 #[cfg(target_os = "linux")]
 fn prepared_chrome(w: &World) {
+    let root = w.paths.home.join(".config/google-chrome");
+    std::fs::create_dir_all(root.join("Default")).unwrap();
+    let on = json!({"location": 4, "disable_reasons": []});
+    let mut all = json!({});
+    for id in [
+        bascule_core::flatpak::EXTENSION_ID,
+        bascule_core::cdp::CIC_ID,
+    ] {
+        all[id] = on.clone();
+    }
+    let prefs = json!({"extensions": {"ui": {"developer_mode": true}, "settings": all}});
+    write(&root.join("Default/Preferences"), &prefs);
+    let runs = format!("a-computer-{}", std::process::id());
+    std::os::unix::fs::symlink(runs, root.join("SingletonLock")).unwrap();
+    // The launcher's own program.
+    std::os::unix::fs::symlink("/usr/bin/env", w.root.join("bin/env")).unwrap();
     let apps = w.paths.home.join(".local/share/applications");
     std::fs::create_dir_all(&apps).unwrap();
-    let exec = "Exec=env ACCESSIBILITY_ENABLED=1 google-chrome --force-renderer-accessibility %U\n";
+    // Whole: another entry is looked for otherwise, down to the computer's own Chrome.
+    let exec = "[Desktop Entry]\nExec=env ACCESSIBILITY_ENABLED=1 google-chrome --force-renderer-accessibility %U\n";
     std::fs::write(apps.join("google-chrome.desktop"), exec).unwrap();
 }
 
@@ -1971,11 +2020,15 @@ fn claude_ai_alone_follows_a_switch() {
 /// themselves; a claude.ai session that died is forgotten, never restored.
 #[cfg(target_os = "linux")]
 fn the_browser_follows_a_switch() {
-    let w = World::new("follow", &["perso", "pro"]);
+    let mut w = World::new("follow", &["perso", "pro"]);
+    // What the page shows is in the service's output when this fails.
+    w.more = vec![("BASCULE_A11Y_DEBUG".into(), "1".into())];
     prepared_chrome(&w);
     let s = SETTINGS.replace("cic_follow = false", "cic_follow = true\nweb_follow = true");
     std::fs::write(w.paths.settings_file(), s).unwrap();
-    bascule_core::web::save_cic(&w.paths, "perso");
+    // As an older version left it.
+    let was = w.paths.state.join("claude-in-chrome.json");
+    write(&was, &json!({"account": "perso"}));
     w.start();
     let asked = connector(&w, &["pro", "perso"]);
     w.wait("both sessions saved", 5, |s| {
@@ -1990,6 +2043,8 @@ fn the_browser_follows_a_switch() {
     w.wait("claude.ai on the new account", 5, |s| {
         s["web"]["account"] == "pro"
     });
+    // The second time once the move is over: its pages close, and claude.ai stays.
+    w.wait("the move's end", 10, |_| asked.lock().unwrap().len() >= 2);
     assert!(asked.lock().unwrap().iter().all(|a| a == "pro"));
     // Known by its organisation when claude.ai does not say who it is; then refused: dead.
     let cookies = json!([{"name": "sessionKey", "value": "web-pro", "domain": ".claude.ai"},

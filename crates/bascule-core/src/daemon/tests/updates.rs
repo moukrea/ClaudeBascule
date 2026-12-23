@@ -238,7 +238,6 @@ fn a_restart_forgets_nothing_that_was_said_once() {
     d.exhausted
         .insert("gone".into(), d.exhausted["perso"].clone());
     d.waiting_return = Some(("perso".into(), later));
-    d.sign_in_asked.insert("pro".into());
     d.permission_asked = Some("0.0.0".into());
     d.remember();
     let again = |d: &Daemon| {
@@ -257,7 +256,6 @@ fn a_restart_forgets_nothing_that_was_said_once() {
     let n = again(&d);
     assert_eq!(n.exhausted.keys().collect::<Vec<_>>(), ["perso"]);
     assert_eq!(n.waiting_return, Some(("perso".into(), later)));
-    assert!(n.sign_in_asked.contains("pro"));
     assert_eq!(n.permission_asked.as_deref(), Some("0.0.0"));
     // A file cut by a full disk costs what it held, nothing else.
     std::fs::write(d.paths.state_file(), "{\"exhausted\": {").unwrap();
@@ -310,13 +308,9 @@ fn an_update_waits_for_a_switch_a_resume_a_move_or_the_mod() {
     let flow = |stage: &str| crate::web::CicFlow {
         id: 1,
         to: "pro".into(),
-        restore: None,
-        started_ms: now_ms(),
         stage: stage.into(),
-        error: None,
-        mode: "auto".into(),
-        ended_ms: None,
-        by_user: false,
+        started_ms: now_ms(),
+        ..Default::default()
     };
     d.web.lock().unwrap().cic_flow = Some(flow("working"));
     assert_eq!(d.update_blocker(), Some("claude_in_chrome"));
