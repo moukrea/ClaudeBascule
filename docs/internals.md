@@ -957,30 +957,6 @@ of them.
   nothing, and ticking it again is not enough: it has to be removed (**−**) and Claude Bascule allowed
   again, which the notification and the window say.
 
-### Signing the macOS app
-
-The releases have an ad-hoc signature, hence the lost permission. One self-signed certificate, the same for
-every release, would keep it, with no Apple account: the requirement becomes `identifier
-"io.github.moukrea.bascule" and certificate leaf = H"…"`. There is none yet. `dist/package.sh` signs with
-one when it is given one (`MACOS_CERTIFICATE`), and the release job warns until then.
-`tools/macos-certificate.sh`, run once by who may write the repository's secrets, makes it: its key goes to
-that secret and nowhere else, its public part to `dist/macos-certificate.pem`, to commit. The release
-workflow has then to give the secret to a step that packages and builds nothing: a crate's build script must
-never be able to read it. From then on CI also runs `tools/macos-permission-test.sh`: two versions packaged
-with a throwaway certificate, the second of which must have the permission given to the first (seen on
-macOS 15).
-
-What it would not do:
-
-- A permission given to an earlier version is lost one last time: its old line has to be removed.
-- Another certificate would lose it again, on every Mac: the first one is never replaced.
-- It is no Apple signature: a downloaded app is still refused by Gatekeeper (the installer removes the
-  quarantine mark, as before), and whoever holds the key could make a program that macOS takes for
-  Claude Bascule. An identity made on each Mac instead would leave such a key within reach of every
-  program there; naming the app alone as its requirement, with no certificate, would let any program
-  take the permission.
-- A build from source keeps an ad-hoc signature: macOS asks again after each build.
-
 ## For other programs
 
 `bascule usage --json` prints each account's windows as the service last read them, numbers only:
