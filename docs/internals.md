@@ -662,9 +662,12 @@ limit" (or "weekly limit") and then either:
   reset less than a day away: "set to continue automatically at <time>" and a footer with a
   countdown; the session is `idle` and a `$.prompt.submit` lands at once;
 - otherwise (that setting off, or a limit that resets more than a day later, such as a weekly
-  one): Claude Code runs `/rate-limit-options` by itself about 10 ms after the turn ends, at the
-  first limit with a given reset time in a process (and at times after a subagent's limit, once the
-  main loop is idle). The menu
+  one): Claude Code runs `/rate-limit-options` by itself half a second after the turn ends (2.1.352
+  and 2.1.355), at the first limit with a given reset time in a process (and at times after a
+  subagent's limit, once the main loop is idle). When another turn runs by then, it waits for its end
+  and looks again at the last limit status it knows: an answer brought a new one, and nothing opens;
+  a turn that failed on the API (529, 500, no network, 401) brought none, and the menu opens, for the
+  account Claude Bascule has left. The menu
   ("What do you want to do?": stop and wait for the reset, wait here and continue automatically at
   the reset, switch to usage credits) holds the session: `session.state` goes `busy`, then
   `waiting` with `waitingFor: "dialog open"`, and back to `idle` only once someone answers it or
@@ -679,14 +682,22 @@ hook's answer after `next(e)` "replaces a printed output, not a panel or prompt 
 the menu comes through `command.run` (`command: "rate-limit-options"`, `origin.kind: "composer"`,
 the same as when typed), and a hook that answers `{ text }` without calling `next(e)` runs no
 command: no menu opens, the text shows as the command's output under the mod's name, and the
-session goes back to `idle`. So the mod, for the first `rate-limit-options` run after a main-loop
-turn that stopped on a limit, waits for the service's answer to its limit report (8 s at most: a
-hook has 10) and, when it carries `menu`, answers with that text (`isTextDisplayOnly`: it goes in no
-request). Any other run, a later one or one with no `menu`, opens the menu as usual. `claude
---resume` of a stopped conversation runs it too, 40 ms after `session.start`: the mod waits for its
-own start, which told the stop, then for the same answer. Outside the terminal (`claude -p`, the SDK
-stream that IDE and desktop hosts use) no menu opens: the host gets a `rate_limit_event` and the
-session is `idle`.
+session goes back to `idle`. So the mod, when `rate-limit-options` runs after a main-loop turn that
+stopped on a limit, waits for the service's answer to its limit report (8 s at most: a hook has 10)
+and, when it carries `menu`, answers with that text (`isTextDisplayOnly`: it goes in no request). It
+does so until Claude answers a turn, whatever turn the run comes behind: the message of Claude Bascule
+takes about half a second to go too, and when its turn fails, the menu was behind it 4 times in 10
+(`after-…` in the lab). With no `menu`, the menu opens as usual.
+
+A run typed by hand opens the menu, at any time. `command.run` says the same of both, but Enter empties
+the prompt box, which the mod hears (`prompt.change`, origin `clear`) within a millisecond of the run;
+nothing does when Claude Code runs the command itself. As long as nothing was heard of the box, only
+the first run after a turn is taken for Claude Code's.
+
+`claude --resume` of a stopped conversation runs it too, 40 ms after `session.start`: the mod waits
+for its own start, which told the stop, then for the same answer. Outside the terminal (`claude -p`,
+the SDK stream that IDE and desktop hosts use) no menu opens: the host gets a `rate_limit_event` and
+the session is `idle`.
 
 **Claude Code's own continue** (Claude Code 2.1.337 and 2.1.352). After a usage limit that resets
 less than a day later, an interactive session shows « set to continue automatically » and continues

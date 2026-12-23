@@ -434,6 +434,55 @@ def outage(w):
     w.wait("Claude answers", lambda: w.api.prompts(RESUME, "two", ok=True), 120)
 
 
+def fails_there(w, trouble):
+    """The first turn on the new account fails. Claude Code comes to its usage-limit menu half a second after the
+    refusal, about when Claude Bascule's message does: behind it, the menu opens once that turn failed (4 times in 10
+    where nothing answers it)."""
+    write(f"{HOME}/.claude/settings.json", {"env": {"CLAUDE_CODE_MAX_RETRIES": "1"}})
+    s = w.ready()
+    w.one.limit("seven_day", 3 * DAY)
+    w.two.trouble = trouble
+    s.refused("Do the next step.", "one")
+    w.wait("the turn on the new account fails", lambda: any(kind == "resume.retry" for _, kind, _ in w.journal()), 60)
+    time.sleep(4)
+    if s.open_dialog():
+        raise Failed(f"the session is held by « {s.open_dialog()} »")
+    w.two.trouble = None
+    w.wait("it goes on once that is over", lambda: w.api.prompts(RESUME, "two", ok=True), 90)
+    s.rests()
+
+
+@scenario("The API is overloaded as the session goes on (529): no menu holds it, and it goes on")
+def after_overloaded(w):
+    fails_there(w, "overloaded")
+
+
+@scenario("The API fails as the session goes on (500): the same")
+def after_an_error(w):
+    fails_there(w, "broken")
+
+
+@scenario("The network is lost as the session goes on: the same")
+def after_no_network(w):
+    fails_there(w, "cut")
+
+
+@scenario("The sign-in is refused for a moment as the session goes on (401, tokens being renewed): the same")
+def after_a_refused_sign_in(w):
+    fails_there(w, "expired")
+
+
+@scenario("The person opens the usage-limit menu by hand while the session waits: it opens, and the session goes on once it is closed")
+def menu_by_hand(w):
+    s = waits(w)
+    s.write("/rate-limit-options", enter=True)
+    w.wait("the menu opens", s.open_dialog, 10)
+    two_is_back(w)
+    nothing_goes(w, 8)
+    s.escape()
+    s.goes_on("two", 50)
+
+
 # ---- switches ------------------------------------------------------------------------------------------
 
 
