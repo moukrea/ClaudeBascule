@@ -141,19 +141,18 @@ impl Lab {
         out
     }
 
-    /// The Connector's answer to where claude.ai was sent, taken by who waits for it.
-    fn answers(&mut self, how: Value) {
+    /// The Connector's answer to the command that sends claude.ai somewhere, taken by who waits for it.
+    fn answers(&mut self, how: Value) -> Value {
         let end = Instant::now() + Duration::from_secs(20);
-        let mut said = false;
+        let mut sent = Value::Null;
         loop {
             let mut hub = self.d.web.lock().unwrap();
             if let Some(i) = hub.queue.iter().position(|c| c["type"] == "switch") {
-                let id = hub.queue.remove(i).unwrap()["id"].as_i64().unwrap();
-                hub.answered(id, how.clone());
-                said = true;
+                sent = hub.queue.remove(i).unwrap();
+                hub.answered(sent["id"].as_i64().unwrap(), how.clone());
             }
-            if said && !hub.web_goes {
-                return;
+            if !sent.is_null() && !hub.web_goes {
+                return sent;
             }
             drop(hub);
             assert!(Instant::now() < end, "claude.ai is sent nowhere");
@@ -370,18 +369,17 @@ fn claude_ai_signed_out_comes_back_and_is_not_tried_in_a_loop() {
 fn nothing_changes_while_they_use_claude_ai() {
     let mut l = lab("used", true, false);
     l.opens(Some("perso"));
+    // Nobody was there three minutes ago: they are back.
+    *l.d.here.lock().unwrap() = Some((now_ms() - 170_000, false));
     l.switch("pro", None);
-    std::thread::sleep(Duration::from_millis(60));
-    {
-        let mut hub = l.d.web.lock().unwrap();
-        let c = hub.queue.pop_front().unwrap();
-        assert_eq!(c["calm"], true);
-        hub.answered(
-            c["id"].as_i64().unwrap(),
-            json!({"ok": false, "in_use": true}),
-        );
+    let end = Instant::now() + Duration::from_secs(20);
+    while !l.d.web.lock().unwrap().web_goes {
+        assert!(Instant::now() < end, "claude.ai is sent nowhere");
+        std::thread::sleep(Duration::from_millis(20));
+        l.d.cic_reconcile();
     }
-    std::thread::sleep(Duration::from_millis(250));
+    let calm = l.answers(json!({"ok": false, "in_use": true}));
+    assert_eq!(calm["calm"], true);
     l.turn();
     assert_eq!((l.goes(), l.holds().0), (NONE, Some(Wait::InUse)));
     assert!(

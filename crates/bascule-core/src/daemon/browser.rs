@@ -1,7 +1,7 @@
 //! The browser: claude.ai and Claude in Chrome follow each switch, and its notes are acted on. What is
 //! decided is in `cic.rs`; what is owed and where everything is, in `WebHub::cic`, written as it changes.
 
-use super::renewal::SEEN_MS;
+use super::renewal::JUST_MS;
 use super::strings::tr;
 use super::Daemon;
 use crate::alive;
@@ -137,13 +137,13 @@ impl Daemon {
         self.cic_drive(active.as_deref(), now);
     }
 
-    /// Whether claude.ai, about to change, has to mind somebody who is at the computer; None: not known yet,
-    /// the next turn says.
+    /// Whether claude.ai, about to change, has to mind somebody who is at the computer; None: they may be back
+    /// since the last look, and the next turn says.
     fn calm(&mut self, by_user: bool, now: i64) -> Option<bool> {
         if by_user {
             return Some(false);
         }
-        self.somebody(now, SEEN_MS)
+        self.somebody(now, JUST_MS)
     }
 
     /// Something else has the browser, or claude.ai goes back first.

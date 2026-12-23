@@ -17,7 +17,7 @@ const RESTORE_MS: i64 = 150_000;
 /// How old a look at who is at the computer may be: to ask them something, and to start what must not
 /// happen under their hands.
 pub(super) const SEEN_MS: i64 = 180_000;
-const JUST_MS: i64 = 5_000;
+pub(super) const JUST_MS: i64 = 5_000;
 
 /// Where an account's sign-in stands, worked out once a turn (`renew_drive_at`): how close its end is,
 /// what can be tried without the user, and whether it is theirs to do.
