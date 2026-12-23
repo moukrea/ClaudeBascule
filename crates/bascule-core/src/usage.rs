@@ -255,7 +255,7 @@ pub fn fetch(access_token: &str, with_resets: bool) -> Result<Usage> {
         None => (URL.to_string(), "bascule".to_string()),
     };
     let resp = crate::net::agent()
-        .get(&url)
+        .get(&crate::net::address(&url))
         .set("Authorization", &format!("Bearer {access_token}"))
         .set("anthropic-beta", "oauth-2025-04-20")
         .set("Accept", "application/json")

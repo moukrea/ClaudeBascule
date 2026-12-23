@@ -228,11 +228,15 @@ impl Daemon {
                 owe(&mut hub);
                 hub.cic_hold = Some(why.into());
                 drop(hub);
-                // Only the user grants it: asked once per run (not when Claude in Chrome is not
-                // installed), with macOS's own prompt; the move runs once it is granted
+                // Only the user grants it: asked once per version (not when Claude in Chrome is
+                // not installed), with macOS's own prompt; the move runs once it is granted
                 // (a11y_tick sees it).
-                if why == "permission" && !self.permission_asked && cfg!(target_os = "macos") {
-                    self.permission_asked = true;
+                let version = Some(env!("CARGO_PKG_VERSION").to_string());
+                if why == "permission"
+                    && self.permission_asked != version
+                    && cfg!(target_os = "macos")
+                {
+                    self.permission_asked = version;
                     if crate::cdp::cic_installed() == Some(false) {
                         return;
                     }
