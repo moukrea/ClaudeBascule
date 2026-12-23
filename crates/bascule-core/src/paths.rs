@@ -401,9 +401,10 @@ mod tests {
         assert_eq!(p.here(Some("relative".into())), Here::Same);
         // Nobody signed in to the default folder: this terminal says where Claude Code works.
         assert_eq!(p.here(Some(mine.clone())), Here::Take(mine.clone()));
-        // On Windows, somebody may be, out of reach.
+        // On Windows, somebody may be, out of reach; not once Anthropic turned that off again.
         let hidden = crate::credman::tests::turned_on_in(&p.main, || p.here(Some(mine.clone())));
         assert_eq!(hidden, Here::Other(mine.clone()));
+        assert_eq!(p.here(Some(mine.clone())), Here::Take(mine.clone()));
         // It cannot be read just now.
         std::fs::create_dir(&p.main.creds).unwrap();
         assert_eq!(p.here(Some(mine.clone())), Here::Other(mine.clone()));

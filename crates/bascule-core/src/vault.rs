@@ -445,11 +445,9 @@ mod tests {
             assert_eq!(s[1].place, Where::Resting);
             assert_eq!(s[1].credential_manager, None);
         });
-        // The same files on another system: a's new sign-in is all there is, and it goes in its place.
-        if !cfg!(windows) {
-            assert_eq!(states(&p, &list).unwrap()[0].place, Where::Resting);
-            assert_eq!(waiting(&p, &list).as_deref(), Some("a"));
-        }
+        // Turned off again: a's new sign-in is all there is, and it goes in its place.
+        assert_eq!(states(&p, &list).unwrap()[0].place, Where::Resting);
+        assert_eq!(waiting(&p, &list).as_deref(), Some("a"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
