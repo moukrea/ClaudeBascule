@@ -72,7 +72,7 @@
         $i = New-Object Diagnostics.ProcessStartInfo $exe, $arguments
         $i.UseShellExecute = $false; $i.CreateNoWindow = $true
         $i.RedirectStandardOutput = $true; $i.RedirectStandardError = $true
-        $i.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $i.StandardOutputEncoding = $i.StandardErrorEncoding = [Text.Encoding]::UTF8
         try { $p = [Diagnostics.Process]::Start($i) } catch { return @{ code = -1; out = ''; err = $_.Exception.Message } }
         $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
         if (-not $p.WaitForExit($seconds * 1000)) {
@@ -434,6 +434,19 @@
         try { Start-Process -FilePath $app @how } catch { Say "$_" } finally { $env:PSModulePath = $keep }
     }
 
+    # This session's Claude Code keeps its files elsewhere than in the user's .claude, which the service
+    # cannot see. `bascule status` compares the two folders, takes this one when nobody is signed in to the
+    # other, and says so (then fails when there is no account yet). The service ends to start again there:
+    # only once it is no longer watched, and where nothing else does it, it is started from here.
+    function TellFolder {
+        $folder = $env:CLAUDE_CONFIG_DIR
+        if ($byApp -or -not $folder) { return }
+        (Run $cli 'status' 60).err -split '\r?\n' | Where-Object { $_.Contains($folder) } | ForEach-Object { Say $_ }
+        if (Answers $run.want 60) { return }
+        StartService
+        if (-not (Answers $run.want 60)) { Say "Claude Bascule $($run.want) is installed, but $($run.why)" }
+    }
+
     # ---- the install -----------------------------------------------------------------------------------
 
     # One installer at a time: the service's, the window's, one run by hand. The open file is the lock:
@@ -521,6 +534,7 @@
         $id = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
         $there = 'HKLM:\SOFTWARE\WOW6432Node', 'HKLM:\SOFTWARE', 'HKCU:\Software' | Where-Object { (Get-ItemProperty -Path "$_\Microsoft\EdgeUpdate\Clients\$id" -ErrorAction SilentlyContinue).pv }
         if (-not $there) { Say 'The window needs the WebView2 runtime: https://developer.microsoft.com/microsoft-edge/webview2/' }
+        TellFolder
         Say 'Claude Bascule is installed.'
     }
 

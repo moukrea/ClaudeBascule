@@ -793,7 +793,8 @@ class Lab:
         if m.install() == 0 or "checksum" not in m.said or m.version() or m.answers():
             raise Failed(f"an archive that is not the published one was used: {m.version()}")
         self.site.faults(ARCHIVE, "cut", "silent")
-        if m.install() != 0:
+        # In a shell whose Claude Code keeps its files elsewhere than the one that is signed in.
+        if m.install(None, {"CLAUDE_CONFIG_DIR": str(HOME / "lab-claude")}) != 0:
             raise Failed("the README's command did not install it")
         m.settled()
         m.check(self.new, "from scratch, a download cut and a silent one")
