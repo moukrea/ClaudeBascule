@@ -351,7 +351,8 @@ no network, a throwaway `HOME` and `CLAUDE_CONFIG_DIR`, and a recording `xdg-ope
 - With `forceLoginOrgUUID` in its settings, it adds `orgUUID=<id>` to the address: a renewal that ended in
   another organization of the same address is tried once more that way.
 - It waits for the browser to come back for 20 minutes at least (stopped there, still waiting), so the
-  service gives up a sign-in by hand nobody touched for a quarter of an hour.
+  service gives up a sign-in by hand nobody touched for a quarter of an hour. « Sign in » pressed again (the
+  window was closed on it) ends it and starts over.
 - It also prints `Opening browser to sign in…`, `If the browser didn't open, visit:`, a shorter
   `https://claude.ai/oauth/authorize?z-…&login_hint=…` address whose page ends on a code to paste,
   and `Paste code here if prompted > ` (without a newline).

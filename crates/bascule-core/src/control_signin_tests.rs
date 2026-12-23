@@ -255,19 +255,66 @@ fn a_removed_account_takes_its_sign_in_folder_with_it() {
     assert!(!aside.dir.exists());
 }
 
+/// A Claude Code whose sign-in nobody finishes.
 #[cfg(unix)]
-#[test]
-fn a_sign_in_by_hand_nobody_finishes_is_given_up() {
+fn waits_for_ever(l: &mut Lab, patience: Duration) {
     use std::os::unix::fs::PermissionsExt;
-    let mut l = lab("patience");
     let program = l.root.join("claude");
     std::fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    {
-        let ctx = Arc::get_mut(&mut l.ctx).unwrap();
-        ctx.patience = Duration::from_millis(400);
-        ctx.program = login::Program(Some(program));
+    let ctx = Arc::get_mut(&mut l.ctx).unwrap();
+    ctx.patience = patience;
+    ctx.program = login::Program(Some(program));
+}
+
+/// Their window was closed on a sign-in by hand, and its dialog with it: « Sign in » starts over, for that
+/// account or another one, instead of « finish it or cancel it first » for a quarter of an hour.
+#[cfg(unix)]
+#[test]
+fn a_sign_in_left_behind_gives_way_to_the_next_one() {
+    let mut l = lab("left-behind");
+    waits_for_ever(&mut l, LOGIN_PATIENCE);
+    let runs = |l: &Lab| l.ctx.child.lock().unwrap().as_ref().map(|c| c.child.id());
+    let mut before = None;
+    for who in ["a", "b", "b"] {
+        login_start(&l.ctx, who).unwrap();
+        assert!(before.is_none_or(|p| !platform::pid_alive(p)));
+        assert_eq!(
+            l.ctx.web.lock().unwrap().signing.busy().as_deref(),
+            Some(who)
+        );
+        before = runs(&l);
+        assert!(before.is_some());
     }
+    // What is left of the ones before says nothing of it, nor ends it.
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(runs(&l), before);
+    let now = l.ctx.login.lock().unwrap().clone();
+    assert_eq!(
+        (now.account.as_deref(), &now.status[..]),
+        (Some("b"), "running")
+    );
+    assert!(!l.ctx.paths.signin_slot("a").dir.exists());
+    // The dialog of the one before says late that it was closed.
+    l.call("login.cancel", json!({"account": "a"})).unwrap();
+    assert!(before.is_some_and(platform::pid_alive));
+    l.call("login.cancel", json!({"account": "b"})).unwrap();
+    assert!(!before.is_some_and(platform::pid_alive));
+    // A renewal has the turn: it is not cut.
+    let turn = (0..100).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        l.ctx.web.lock().unwrap().signing.take("a").ok()
+    });
+    let said = login_start(&l.ctx, "b").unwrap_err().to_string();
+    assert!(said.contains("a sign-in is already running"), "{said}");
+    drop(turn);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sign_in_by_hand_nobody_finishes_is_given_up() {
+    let mut l = lab("patience");
+    waits_for_ever(&mut l, Duration::from_millis(400));
     login_start(&l.ctx, "a").unwrap();
     assert_eq!(
         l.ctx.web.lock().unwrap().signing.busy().as_deref(),

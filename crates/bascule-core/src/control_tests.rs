@@ -423,7 +423,7 @@ fn a_sign_in_that_stops_on_an_error_is_over() {
     let (tx, _rx) = channel();
     let ctx = ctx(&p, tx, None);
     ctx.login.lock().unwrap().status = "running".into();
-    let guard = SignIn(ctx.clone());
+    let guard = SignIn(ctx.clone(), 0);
     let ended = std::thread::spawn(move || {
         let _guard = guard;
         panic!("a bug");
