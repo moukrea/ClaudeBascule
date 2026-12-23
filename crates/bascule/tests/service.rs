@@ -1814,7 +1814,10 @@ fn a_model_limit_goes_where_the_model_has_room() {
     let a = w.report(
         json!({"kind": "limit", "session": "s1", "claim": null, "resets_at_ms": null, "at_ms": t}),
     );
-    assert_eq!(a["to"], "third", "{a}");
+    // Answered at once: it names the account only when the switch was over by then.
+    assert!(a["menu"].is_string(), "{a}");
+    let s = w.wait("the switch", 10, |s| s["active"] != "perso");
+    assert_eq!(s["active"], "third");
 }
 
 /// `bascule observe` records and changes nothing.
