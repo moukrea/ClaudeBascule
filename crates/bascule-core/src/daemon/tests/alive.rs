@@ -530,6 +530,7 @@ fn an_update_under_way_starts_no_move() {
         let mut hub = d.web.lock().unwrap();
         hub.seen_ms = now_ms();
         hub.a11y_state = "ready".into();
+        hub.cic.used_ms = Some(now_ms());
     }
     d.web_follow("pro");
     d.cic_reconcile();

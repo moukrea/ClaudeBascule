@@ -896,6 +896,20 @@ async def failed_move_stays(p):
     return "took too long" in text, text.replace("\n", " | ") or "no dialog"
 
 
+@check("a move of Claude in Chrome that nobody needs waits, says what it costs, and starts on a click only")
+async def unused_move(p):
+    await p.evaluate("Object.assign(STATE.web, { cic_pending: { to: 'lab', next_ms: Date.now() }, cic_hold: 'unused' }); refresh()")
+    await p.evaluate("openSettings('browser')")
+    await p.wait_for_timeout(300)
+    text = await p.evaluate("document.body.innerText")
+    before = await p.evaluate("LOG.filter((c) => c.m === 'web.cic_begin' || c[0] === 'web.cic_begin').length")
+    await p.click("text=Move it now")
+    await p.wait_for_timeout(300)
+    asked = await p.evaluate("JSON.stringify(LOG).includes('web.cic_begin')")
+    good = "no session has used it for a day" in text and "This removes the shortcuts" in text
+    return good and before == 0 and asked, text.replace("\n", " | ")[-600:] if not good else f"asked {asked}"
+
+
 @check("a guided move ticks its first step once claude.ai is on the account, and names buttons that exist")
 async def guided_move(p):
     flow = {"id": 9, "to": "lab", "restore": "alex", "started_ms": uc.NOW, "stage": "waiting", "mode": "manual", "by_user": True}

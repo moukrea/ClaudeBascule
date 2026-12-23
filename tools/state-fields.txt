@@ -123,6 +123,7 @@ web.cic_flow.mode
 web.cic_flow.restore
 web.cic_flow.stage
 web.cic_flow.to
+web.cic_follows_site
 web.cic_hold
 web.cic_pending.error
 web.cic_pending.next_ms

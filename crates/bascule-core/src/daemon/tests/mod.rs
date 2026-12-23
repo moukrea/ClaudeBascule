@@ -2,6 +2,7 @@
 
 mod accounts;
 mod alive;
+mod browser;
 mod custody;
 mod limits;
 mod mods;
