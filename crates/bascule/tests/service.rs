@@ -1792,6 +1792,15 @@ fn the_command_line_reaches_the_service() {
     assert_eq!(late["reason"], "already_switched", "{late}");
     assert_eq!(w.state()["active"], "pro");
     w.usage("perso", &[("five_hour", 10.0, HOUR)]);
+    // Seen before it is taken again: an account that its last read found at its limit is left at once,
+    // whoever chose it.
+    w.wait("its new numbers", 15, |s| {
+        let seen = percent(s, "perso", "five_hour") == Some(10.0);
+        if !seen {
+            w.reread();
+        }
+        seen
+    });
     run(&["switch", "perso", "--yes"]);
     assert_eq!(w.events("switch").last().unwrap()["reason"], "manual");
     assert_eq!(w.custody(&["perso", "pro"]), "perso");
