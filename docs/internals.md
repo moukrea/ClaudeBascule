@@ -1325,8 +1325,10 @@ bus, so that the next move can press in it:
   was written: one the user changed is theirs from then on. An entry of the user's, there or in
   `~/.config/autostart`, keeps its command, whatever wraps the browser, with the variable in front. A link is
   left alone. All this is read again only when one of these files changes.
-- Up to 0.19.0 the launchers also had `--force-renderer-accessibility`, right after the first word of the
-  command (which broke `prime-run chrome`: such an entry is repaired). It has Chrome build the accessibility
+- Up to 0.20.0 the launchers also had `--force-renderer-accessibility`: right after the first word of the command
+  up to 0.18.1 (which broke `prime-run chrome`: such an entry is repaired), then before the address, or last. In an
+  entry of the user's, where it may be their own choice, it is taken out of there at the first start only
+  (`launcher::take_over`; `took_over` in `reach.json`). It has Chrome build the accessibility
   of every page all the time. Measured with Chrome 159 on a page that replaces 400 rows 120 times, in seconds
   of processor: 11 off the bus, 12 on the bus, 24 with the flag. The helper turns the pages' accessibility on
   when a move reads them, and from then on, until Chrome's next start, it costs the same as the flag (20 to 25):

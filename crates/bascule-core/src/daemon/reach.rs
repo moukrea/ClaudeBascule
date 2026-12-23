@@ -33,6 +33,8 @@ pub(super) struct Reach {
     /// The browsers that have their link to this program, and when that was looked at.
     #[cfg(unix)]
     linked: Option<(Vec<String>, Instant)>,
+    /// What an older version had put in the user's launchers was taken out (`launcher::take_over`).
+    pub(super) took_over: bool,
 }
 
 /// How often things are looked at when nothing says that they moved, and while a browser that was started
@@ -45,6 +47,8 @@ const SOON: Duration = Duration::from_secs(3);
 #[serde(default)]
 pub(super) struct Kept {
     pub(super) asked: BTreeMap<String, Asked>,
+    /// Linux: what an older version had put in the user's launchers is gone, which is done once.
+    pub(super) took_over: bool,
 }
 
 /// A gesture the user was asked for: what it was about, when, and how many times in a row.
@@ -136,6 +140,10 @@ impl Daemon {
             self.reach_soon = self.reach_soon.max(Some(soon));
         }
         self.reach_pid = pid;
+        if !self.reach_kept.took_over && self.reach.try_lock().is_ok_and(|r| r.took_over) {
+            self.reach_kept.took_over = true;
+            self.reach_kept.save(&self.paths);
+        }
         let moved = || self.reach.try_lock().is_ok_and(|r| r.watch.moved());
         let soon = self.reach_soon.is_some_and(|t| Instant::now() < t);
         let every = if soon { SOON } else { EVERY };
@@ -152,8 +160,10 @@ impl Daemon {
         let now = now_ms();
         let (settings, active) = (self.follows(), self.active());
         let (reach, web) = (self.reach.clone(), self.web.clone());
-        // A second service in the user's own home sets nothing up there: the first one does.
-        let sets_up = !self.paths.isolated;
+        // One that only observes sets nothing up, nor does a second service in the user's own home: the first one
+        // does.
+        let sets_up = !self.observe_only && !self.paths.isolated;
+        let first = !self.reach_kept.took_over;
         let paths = self.paths.clone();
         let family = self
             .browser()
@@ -184,6 +194,9 @@ impl Daemon {
                 && crate::pages::cic_installed() != Some(false);
             let mut notes = vec![];
             if sets_up {
+                if first {
+                    notes.extend(reach.take_over(&paths));
+                }
                 notes.extend(reach.links(&paths));
                 notes.extend(reach.entries(browser.as_ref(), wanted));
             }
@@ -193,8 +206,7 @@ impl Daemon {
                 wanted,
             });
             if access.turned {
-                // Its removal turns it off again (`leave.rs`).
-                let _ = std::fs::write(crate::leave::turned_on(&paths), "");
+                crate::leave::note_turned_on(&paths);
             }
             let open = family.and_then(|f| crate::a11y::browser_open(&f)) == Some(true);
             // It was not in the browser when a move looked for it: it may be by now.
@@ -411,6 +423,25 @@ impl Reach {
     #[cfg(not(unix))]
     fn links(&mut self, _: &Paths) -> Vec<Note> {
         vec![]
+    }
+
+    /// Linux: what a version up to 0.20.0 put in the user's own launchers goes, once. That version had also
+    /// turned the desktop's accessibility on.
+    #[cfg(target_os = "linux")]
+    fn take_over(&mut self, paths: &Paths) -> Option<Note> {
+        self.took_over = true;
+        let (older, written) = crate::launcher::take_over(&crate::launcher::Places::here());
+        if older {
+            crate::leave::note_turned_on(paths);
+        }
+        let note = json!({"launchers": written.len(), "written": written});
+        (!written.is_empty()).then(|| ("cic.prepared".into(), note))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn take_over(&mut self, _: &Paths) -> Option<Note> {
+        self.took_over = true;
+        None
     }
 
     /// Linux: the browsers' desktop entries follow their packages, and the one Claude Bascule works with

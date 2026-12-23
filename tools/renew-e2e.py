@@ -32,6 +32,8 @@ lab, args = os.environ["LAB"], sys.argv[1:]
 with open(lab + "/calls", "a") as f: f.write("claude " + " ".join(args) + "\n")
 if args[:1] == ["--version"]: print("2.1.352 (Claude Code)")
 elif args[:2] == ["plugin", "list"]: print("[]")
+elif args[:2] == ["plugin", "uninstall"]: print('{"success": false, "failureCode": "not_installed"}')
+elif args[:3] == ["plugin", "marketplace", "remove"]: print('{"success": false, "failureCode": "not_configured"}')
 elif args[:2] == ["auth", "login"]:
     email, slot = args[args.index("--email") + 1], os.environ["CLAUDE_CONFIG_DIR"]
     got = {}

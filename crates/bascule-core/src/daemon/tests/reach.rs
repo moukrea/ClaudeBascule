@@ -115,6 +115,39 @@ fn what_is_missing_on_the_computer_is_named() {
     }
 }
 
+/// What an older version had put in their launchers goes at the first look, never again: they may want the same
+/// since.
+#[test]
+fn the_launchers_are_taken_over_once() {
+    let mut b = bench("took-over");
+    b.d.observe_only = false;
+    let look = |d: &mut Daemon| {
+        d.reach_at = None;
+        d.reach_tick();
+        let end = Instant::now() + Duration::from_secs(20);
+        while d.reach_busy.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(Instant::now() < end, "it never ends");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let kept = |d: &Daemon| crate::daemon::took_over(&d.paths);
+    look(&mut b.d);
+    look(&mut b.d);
+    assert!(kept(&b.d));
+    // The next service does not.
+    b.d.reach = Default::default();
+    b.d.reach_kept = crate::daemon::reach::Kept::load(&b.d.paths);
+    look(&mut b.d);
+    look(&mut b.d);
+    assert!(!b.d.reach.lock().unwrap().took_over);
+    // One that only observes leaves them, whatever version comes next.
+    let mut b = bench("took-over-observing");
+    b.d.observe_only = true;
+    look(&mut b.d);
+    look(&mut b.d);
+    assert!(!kept(&b.d));
+}
+
 #[test]
 fn nothing_is_asked_when_nothing_waits_for_it() {
     let mut b = bench("idle");

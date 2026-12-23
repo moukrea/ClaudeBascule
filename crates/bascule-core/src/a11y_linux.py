@@ -48,6 +48,16 @@ def session(method, args, rtype, iface="org.freedesktop.DBus.Properties"):
     return s.call_sync("org.a11y.Bus", "/org/a11y/bus", iface, method, args, GLib.VariantType(rtype) if rtype else None, flags, T, None)
 
 
+def unset():
+    # Versions up to 0.20.0 wrote this setting. at-spi2-core goes by it up to 2.60 (what `switch` writes changes it
+    # too), Chrome does with any.
+    have = Gio.SettingsSchemaSource.get_default()
+    have = have and have.lookup("org.gnome.desktop.interface", True)
+    if have and have.has_key("toolkit-accessibility"):
+        Gio.Settings.new_full(have, None, None).set_boolean("toolkit-accessibility", False)
+        Gio.Settings.sync()
+
+
 def switch(want=None):
     # The desktop's own switch (org.a11y.Status.IsEnabled): what Chrome goes by, at its start, when its
     # environment says nothing, however it is started. From at-spi2-core 2.61 on, it is on only while a
@@ -56,14 +66,15 @@ def switch(want=None):
     # Never the screen reader's own switch, nor off while it is on. (whether it is on, whether that changed)
     get = lambda what: session("Get", GLib.Variant("(ss)", ("org.a11y.Status", what)), "(v)").unpack()[0]
     on = get("IsEnabled")
-    if want is None or on == want:
-        return on, False
-    if not want:
+    if want is False:
         try:
             if get("ScreenReaderEnabled"):
                 return on, False
         except GLib.Error:  # not there any more from 2.61 on
             pass
+        unset()
+    if want is None or on == want:
+        return on, False
     session("Set", GLib.Variant("(ssv)", ("org.a11y.Status", "IsEnabled", GLib.Variant("b", want))), None)
     return want, True
 

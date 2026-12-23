@@ -22,9 +22,13 @@ fn part(what: &'static str, gone: Vec<String>) -> Part {
     }
 }
 
-/// Written when the desktop's accessibility was turned on by Claude Bascule (Linux).
-pub fn turned_on(paths: &Paths) -> PathBuf {
+/// There when the desktop's accessibility was turned on by Claude Bascule (Linux).
+fn turned_on(paths: &Paths) -> PathBuf {
     paths.state.join("accessibility-on")
+}
+
+pub fn note_turned_on(paths: &Paths) {
+    let _ = std::fs::write(turned_on(paths), "");
 }
 
 /// The files that name this program to the browsers, in these folders of profiles.
@@ -60,6 +64,10 @@ pub fn run(paths: &Paths) -> Vec<Part> {
     #[cfg(target_os = "linux")]
     {
         let places = crate::launcher::Places::here();
+        // After an update whose service never started, what the version before had put there is still whole.
+        if !crate::daemon::took_over(paths) && crate::launcher::take_over(&places).0 {
+            note_turned_on(paths);
+        }
         out.push(part("launchers", crate::launcher::undo(&places)));
         out.push(part("Flatpak browsers", flatpaks(&paths.home)));
         let mark = turned_on(paths);

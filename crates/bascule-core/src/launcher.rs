@@ -21,7 +21,7 @@ const ENV: &str = "ACCESSIBILITY_ENABLED=1";
 /// Older versions also had Chrome build the accessibility of every page, all the time. A move asks for
 /// it when it needs it (`wake` in a11y_linux.py): it only cost processor time.
 const FLAG: &str = "--force-renderer-accessibility";
-/// Begins the first line of a copy; then what was written, in brackets (`sum`). Up to 0.19.0, it was the
+/// Begins the first line of a copy; then what was written, in brackets (`sum`). Up to 0.20.0, it was the
 /// whole line.
 const MARK: &str = "# Claude Bascule: starts the browser with its accessibility on, for Claude in Chrome (Settings > Browser).";
 
@@ -187,8 +187,8 @@ fn is_flatpak(word: &str) -> bool {
 }
 
 /// A command without what Claude Bascule put in it, this version or an older one: exactly what the entry
-/// said before. Up to 0.19.0 the flag went after the first word, even when that one wraps the browser;
-/// anywhere else it is the user's.
+/// said before. Up to 0.18.1 the flag went after the first word, even when that one wraps the browser;
+/// anywhere else it may be the user's (`without_late`).
 fn without_access(cmd: &str) -> String {
     let mut words: Vec<&str> = cmd.split(' ').collect();
     let inside = format!("--env={ENV}");
@@ -213,6 +213,25 @@ fn without_access(cmd: &str) -> String {
         } else {
             0..2
         });
+    }
+    words.join(" ")
+}
+
+/// A command without what 0.19.0 and 0.20.0 put in it where the user may have the same: the flag before the
+/// address (the first field code) or last, the variable among the values of an `env` they name by its path. Only
+/// one that has the variable, and only once (`take_over`).
+fn without_late(cmd: &str) -> String {
+    let mut words: Vec<&str> = cmd.split(' ').collect();
+    if !words.contains(&ENV) {
+        return cmd.to_string();
+    }
+    let field = |w: &&str| w.starts_with('%') || *w == "@@u";
+    let end = words.iter().position(field).unwrap_or(words.len());
+    if end > 0 && words[end - 1] == FLAG {
+        words.remove(end - 1);
+    }
+    if words[0].ends_with("/env") && words[1] == ENV {
+        words.remove(1);
     }
     words.join(" ")
 }
@@ -337,7 +356,7 @@ fn is_ours(text: &str, at: &Path, sources: &[PathBuf]) -> bool {
     if !marked && !ours(text) {
         return false;
     }
-    // Up to 0.19.0 a copy did not say what was written. It is the system's entry with our words, or what
+    // Up to 0.20.0 a copy did not say what was written. It is the system's entry with our words, or what
     // that one was before the package changed it, after the copy was made.
     let plain = |c: &str| {
         let c = without_access(c);
@@ -451,6 +470,31 @@ pub fn prepare(p: &Places, wanted: impl Fn(&str) -> bool) -> Done {
         refresh(&p.own);
     }
     done
+}
+
+/// At the first start after a version up to 0.20.0, once: what it had put in the entries the user wrote, where
+/// `prepare` leaves it (`without_late`). A copy of ours is made anew by `prepare`. Whether such a version had
+/// prepared the launchers here, and the entries written.
+pub fn take_over(p: &Places) -> (bool, Vec<String>) {
+    let (mut older, mut out) = (false, vec![]);
+    for (_, id) in all() {
+        for (dir, name) in [(&p.own, ""), (&p.autostart, "autostart/")] {
+            let path = dir.join(id);
+            let text = std::fs::read_to_string(&path).ok();
+            let Some(text) = text.filter(|_| !is_link(&path)) else {
+                continue;
+            };
+            older |= text.contains(ENV) || text.starts_with(MARK);
+            if name.is_empty() && is_ours(&text, &path, &p.sources(id)) {
+                continue;
+            }
+            let new = commands(&text, without_late);
+            if new != text && atomic_write_text(&path, &new, 0o644).is_ok() {
+                out.push(format!("{name}{id}"));
+            }
+        }
+    }
+    (older, out)
 }
 
 /// Take out all that `prepare` wrote, this version or an older one: the copies go, the user's own entries
@@ -585,7 +629,77 @@ mod tests {
         assert_eq!(with_access("flatpak update"), "flatpak update");
     }
 
-    /// What 0.13 to 0.19.0 wrote, each with what the entry said before.
+    /// What 0.19.0 and 0.20.0 made of a command, word for word.
+    fn by_0_20(cmd: &str) -> String {
+        let mut words: Vec<&str> = cmd.split(' ').collect();
+        let with_env = words[0] == "env" || words[0].ends_with("/env");
+        if !words.contains(&FLAG) {
+            let field = words.iter().position(|w| w.starts_with('%') || *w == "@@u");
+            words.insert(field.unwrap_or(words.len()), FLAG);
+        }
+        if with_env {
+            words.insert(1, ENV);
+        } else {
+            words.splice(0..0, ["env", ENV]);
+        }
+        words.join(" ")
+    }
+
+    /// In the launchers the user wrote, those two put the flag before the address, or last: it goes at the first
+    /// start since, once. One they put there afterwards is theirs.
+    #[test]
+    fn what_0_20_put_in_the_users_own_launcher_goes_once() {
+        assert_eq!(
+            by_0_20("prime-run google-chrome-stable %U"),
+            "env ACCESSIBILITY_ENABLED=1 prime-run google-chrome-stable --force-renderer-accessibility %U"
+        );
+        let d = Desk::new("late");
+        let id = "google-chrome.desktop";
+        d.install(id, "google-chrome-stable", "");
+        for (dir, name) in [
+            (&d.p.own, id),
+            (&d.p.autostart, "autostart/google-chrome.desktop"),
+        ] {
+            for theirs in [
+                "prime-run google-chrome-stable %U",
+                "google-chrome-stable --ozone-platform=x11 --no-startup-window",
+                "env -u WAYLAND_DISPLAY google-chrome-stable %U",
+                "/usr/bin/env FOO=1 google-chrome-stable --incognito %U",
+                "sh -c \"google-chrome-stable\" @@u %U @@",
+            ] {
+                let entry = |cmd: &str| format!("[Desktop Entry]\nName=Mine\nExec={cmd}\n");
+                let read = || std::fs::read_to_string(dir.join(id)).unwrap();
+                d.put(&dir.join(id), &entry(&by_0_20(theirs)));
+                assert_eq!(take_over(&d.p), (true, vec![name.to_string()]), "{theirs}");
+                d.prepare();
+                assert_eq!(read(), entry(&format!("env {ENV} {theirs}")));
+                // As they want it since.
+                let end = if theirs.ends_with(" %U") { " %U" } else { "" };
+                let flagged = format!("{} {FLAG}{end}", theirs.strip_suffix(end).unwrap());
+                d.put(&dir.join(id), &entry(&format!("env {ENV} {flagged}")));
+                d.prepare();
+                assert_eq!(read(), entry(&format!("env {ENV} {flagged}")));
+                undo(&d.p);
+                assert_eq!(read(), entry(&flagged));
+                std::fs::remove_file(dir.join(id)).unwrap();
+            }
+        }
+        // Nothing of an older version: nothing to take over. A copy of its own is made anew by `prepare`.
+        d.prepare();
+        std::fs::remove_file(d.p.own.join(id)).unwrap();
+        d.put(
+            &d.p.autostart.join(id),
+            "[Desktop Entry]\nExec=google-chrome-stable --force-renderer-accessibility\n",
+        );
+        assert_eq!(take_over(&d.p), (false, vec![]));
+        let system = std::fs::read_to_string(d.p.system[1].join(id)).unwrap();
+        let copy = format!("{MARK}\n{}", commands(&system, by_0_20));
+        d.put(&d.p.own.join(id), &copy);
+        assert_eq!(take_over(&d.p), (true, vec![]));
+        assert_eq!(d.own(id).unwrap(), copy);
+    }
+
+    /// What 0.13 to 0.18.1 wrote, each with what the entry said before.
     #[test]
     fn what_older_versions_wrote_is_taken_out() {
         for (old, before) in [
@@ -821,18 +935,15 @@ mod tests {
         let id = "google-chrome.desktop";
         d.install(id, "google-chrome-stable", "");
         let system = std::fs::read_to_string(d.p.system[1].join(id)).unwrap();
-        // As 0.19.0 wrote them: the flag right after the first word.
+        // As 0.18.1 wrote them: the flag right after the first word.
         let flagged = commands(&system, |c| {
             let (program, rest) = c.split_once(' ').unwrap_or((c, ""));
             format!("env {ENV} {program} {FLAG} {rest}")
                 .trim_end()
                 .to_string()
         });
-        // 0.19.0: before the address.
-        let late = commands(&system, |c| match c.strip_suffix(" %U") {
-            Some(c) => format!("env {ENV} {c} {FLAG} %U"),
-            None => format!("env {ENV} {c} {FLAG}"),
-        });
+        // 0.19.0 and 0.20.0: before the address.
+        let late = commands(&system, by_0_20);
         for old in [
             format!("{MARK}\n{flagged}"),
             format!("{MARK}\n{late}"),
@@ -859,7 +970,7 @@ mod tests {
         d.install(id, "google-chrome-next", "");
         d.prepare();
         assert!(execs(&d.own(id).unwrap())[0].contains("google-chrome-next"));
-        // Their own launcher, which 0.19.0 broke, starts again.
+        // Their own launcher, which 0.18.1 broke, starts again.
         let broken =
             format!("[Desktop Entry]\nExec=env {ENV} prime-run {FLAG} google-chrome-stable %U\n");
         d.put(&d.p.own.join(id), &broken);
@@ -888,7 +999,7 @@ mod tests {
         assert!(execs(&text)[0].starts_with("/usr/bin/flatpak run --env=ACCESSIBILITY_ENABLED=1 "));
         assert!(main_value(&text, "TryExec")
             .is_some_and(|p| p.ends_with("exports/bin/com.google.Chrome")));
-        // As 0.19.0 left it: made from the package's, though the Flatpak was there.
+        // As 0.20.0 left it: made from the package's, though the Flatpak was there.
         let alias = std::fs::read_to_string(d.p.system[1].join(id)).unwrap();
         d.put(
             &d.p.own.join(id),

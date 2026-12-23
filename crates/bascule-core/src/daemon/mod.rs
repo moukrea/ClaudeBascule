@@ -1047,6 +1047,11 @@ fn left_alone(file: &std::path::Path, since: &mut Option<Instant>, held: bool) -
     since.get_or_insert_with(Instant::now).elapsed() < kept::LEFT
 }
 
+/// Whether what an older version had put in the user's launchers was taken out (`launcher::take_over`).
+pub fn took_over(paths: &Paths) -> bool {
+    reach::Kept::load(paths).took_over
+}
+
 /// Whether the mini-app's window runs.
 pub fn app_running(paths: &Paths) -> bool {
     crate::window::running(paths)

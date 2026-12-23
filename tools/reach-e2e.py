@@ -257,6 +257,45 @@ def scenario_developer_mode(l):
     journal(l)
 
 
+def scenario_after_an_update(l):
+    """0.20.0 had prepared the launchers they wrote: its option goes, once, and an uninstall gives everything back."""
+    l.computer("a", "b", on="a", cic={})
+    own, auto = l.home + "/.local/share/applications/google-chrome.desktop", l.home + "/.config/autostart/google-chrome.desktop"
+    env, flag, theirs = "env ACCESSIBILITY_ENABLED=1 ", "--force-renderer-accessibility", "prime-run " + CHROME
+
+    def command(path):
+        with open(path) as f:
+            return next(x[5:-1] for x in f if x.startswith("Exec="))
+
+    # As it left them, with the desktop's accessibility on.
+    l.write(own, f"[Desktop Entry]\nName=Mine\nExec={env}{theirs} {flag} %U\n")
+    l.write(auto, f"[Desktop Entry]\nName=Mine\nExec={env}{theirs} --no-startup-window {flag}\n")
+    l.env["GSETTINGS_BACKEND"] = "keyfile"
+    setting = lambda *v: subprocess.run(["/usr/bin/gsettings", v[0], "org.gnome.desktop.interface", "toolkit-accessibility", *v[1:]], env=l.env, capture_output=True, text=True, timeout=20).stdout.strip()
+    setting("set", "true")
+    switch(True)
+    l.start()
+    looks = lambda n: len(l.events("cic.access")) >= n
+    l.wait("the service looks at them", lambda: looks(1), 60)
+    check((command(own), command(auto)) == (f"{env}{theirs} %U", f"{env}{theirs} --no-startup-window"), f"its option is gone, their commands are as they wrote them {command(own)}")
+    # They want that option since: it stays, for the next service too.
+    with open(own) as f:
+        asked = f.read().replace(" %U", f" {flag} %U")
+    l.write(own, asked)
+    l.stop()
+    l.start()
+    l.wait("the next one looks at them", lambda: looks(2), 60)
+    time.sleep(2)
+    check(command(own) == f"{env}{theirs} {flag} %U", "one they put there since stays")
+    l.stop()
+    out = subprocess.run([l.program, "uninstall"], env=l.env, capture_output=True, text=True, timeout=120)
+    print("   " + "\n   ".join((out.stdout + out.stderr).replace(l.dir, "").strip().splitlines()))
+    check(out.returncode == 0, "`bascule uninstall`")
+    check((command(own), command(auto)) == (f"{theirs} {flag} %U", f"{theirs} --no-startup-window"), "their launchers are theirs again")
+    check(not switch() and setting("get") != "true", "the desktop's accessibility is off again")
+    check(not os.path.exists(l.profiles + "/NativeMessagingHosts/io.github.moukrea.claudebascule.json"), "the browser has no link to it left")
+
+
 def scenario_later_browser(l):
     """Chrome was installed after Claude Bascule: it gets its link to it by itself."""
     # Where the installer puts everything: a service run from elsewhere leaves the browsers alone.
