@@ -199,6 +199,41 @@ jobs:
         with:
           version: stable
 
+  today:
+    # The browser's tests on the desktop people have now: GNOME's compositor on Wayland, and an accessibility
+    # bus whose switch works otherwise since at-spi2-core 2.61. The job below has the one of 2022, on a bare X
+    # server.
+    name: Browser on today's desktop
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-today-${{ hashFiles('Cargo.lock') }}
+      - name: Build
+        run: cargo build -p bascule
+      - name: The desktop
+        run: docker build -q -t today -f tools/today.Containerfile tools
+      - name: How the browser is reached, and moves with a window out of view
+        run: |
+          play() {
+            docker run --rm --init --network none --cap-add SYS_ADMIN --security-opt seccomp=unconfined \
+              --security-opt apparmor=unconfined --shm-size 1g -v "$PWD:/src:ro" -w /src -e RENEW_E2E_JOBS=3 \
+              -e BASCULE_BIN=/src/target/debug/bascule -e BASCULE_E2E_DESKTOP=wayland today tools/cic-e2e-linux.sh "$@"
+          }
+          bad=0
+          play --reach || bad=1
+          play --moves move move-minimized move-devtools-minimized move-profile || bad=1
+          exit $bad
+
   cic:
     # The unattended Claude in Chrome move, end to end: a real Chrome (throwaway profile) shows
     # fixture pages that stand in for Claude in Chrome's options and claude.ai's consent, and the
@@ -258,6 +293,11 @@ jobs:
         env:
           RENEW_E2E_JOBS: "3"
         run: tools/cic-e2e-linux.sh --moves
+      - name: How the browser is reached (Linux)
+        if: runner.os == 'Linux' && !cancelled()
+        env:
+          RENEW_E2E_JOBS: "3"
+        run: tools/cic-e2e-linux.sh --reach
       - name: Run
         if: runner.os != 'Linux'
         shell: bash

@@ -115,7 +115,7 @@ class Lab(base.Lab):
         check(r["ok"], f"Claude Code goes to {to} {r.get('error', '')}")
 
     def cic_on(self, who, secs=120):
-        self.wait(f"Claude in Chrome is on {who}", lambda: self.web.cic["signed"] and self.web.cic["account"] == who + "@example.com", secs, lambda: json.dumps(self.web.cic))
+        self.wait(f"Claude in Chrome is on {who}", lambda: self.web.cic["signed"] and self.web.cic["account"] == who + "@example.com", secs, lambda: json.dumps(self.web.cic) + " " + self.where())
         self.wait("the service knows", lambda: self.state()["web"]["cic_account"] == who, secs, self.where)
 
     def tidy(self):
@@ -143,7 +143,7 @@ class Lab(base.Lab):
     def allowed(self):
         """They turned Chrome's remote debugging on, and allow the connection."""
         self.ask("cdp.connect")
-        self.wait("DevTools are allowed", lambda: self.state()["web"]["cdp"] == "connected", 40, self.where)
+        self.wait("DevTools are allowed", lambda: self.state()["web"].get("cdp") == "connected", 40, self.where)
 
     def windows(self):
         """The pages in each window of their browser."""

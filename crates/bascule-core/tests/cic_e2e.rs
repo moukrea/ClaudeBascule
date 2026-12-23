@@ -234,14 +234,13 @@ fn chrome_program() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// How a Linux Chrome starts: as a prepared launcher starts it (its accessibility on and the
-/// flag), with its accessibility on but without the flag (started by another launcher on a
-/// desktop whose accessibility is on), or with its accessibility off (not on the bus at all).
+/// How a Linux Chrome starts: as a prepared launcher starts it (it joins the accessibility bus, and builds
+/// its pages' accessibility once a move asks for it), or with its accessibility off (not on the bus at
+/// all).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum Access {
     Prepared,
-    NoFlag,
     Off,
 }
 
@@ -303,10 +302,6 @@ impl Chrome {
             match access {
                 // What a prepared launcher gives the browser.
                 Access::Prepared => {
-                    cmd.arg("--force-renderer-accessibility")
-                        .env("ACCESSIBILITY_ENABLED", "1");
-                }
-                Access::NoFlag => {
                     cmd.env("ACCESSIBILITY_ENABLED", "1");
                 }
                 // Chromium then stays off the bus, whatever the desktop says.
@@ -368,16 +363,6 @@ const PLAN: Plan = Plan {
 
 /// One move: Claude in Chrome on `cic`, claude.ai on `claude`, moving to `target`.
 fn run(lang: &str, cic: Option<&str>, claude: Option<&str>, target: &str) -> Outcome {
-    run_with(lang, cic, claude, target, Access::Prepared)
-}
-
-fn run_with(
-    lang: &str,
-    cic: Option<&str>,
-    claude: Option<&str>,
-    target: &str,
-    access: Access,
-) -> Outcome {
     let server = Server::start(State {
         cic: cic.map(str::to_string),
         claude: claude.map(str::to_string),
@@ -389,7 +374,7 @@ fn run_with(
         ..Pages::default()
     };
     let url = format!("{}?lang={lang}", pages.options);
-    let chrome = Chrome::start_with(&url, &[], access);
+    let chrome = Chrome::start(&url, &[]);
     let mut stages = vec![];
     let started = std::time::Instant::now();
     let result = Hand::new(pages, &chrome.browser).and_then(|mut h| {
@@ -561,7 +546,7 @@ fn devtools_endpoint(chrome: &Chrome) -> (u16, String) {
 
 /// macOS: the test program needs the Accessibility permission, which a CI runner may not give.
 fn allowed() -> bool {
-    let st = bascule_core::a11y::state();
+    let st = bascule_core::a11y::look(&Default::default()).state;
     println!("accessibility state: {st}");
     if st == "permission" {
         println!("::warning::This program is not allowed to use the macOS accessibility (System Settings > Privacy & Security > Accessibility): the end-to-end moves were not run.");
@@ -716,27 +701,6 @@ fn devtools_never_approves_another_account() {
     assert!(o.state.approved.is_empty());
 }
 
-/// Linux: a Chrome that joined the accessibility bus without `--force-renderer-accessibility` (a
-/// launcher Claude Bascule did not prepare, on a desktop whose accessibility is on) shows no page
-/// there until an assistive technology uses it: the move turns its pages' accessibility on and
-/// goes on, no restart needed.
-#[test]
-#[cfg(target_os = "linux")]
-#[ignore = "needs Chrome and a desktop session"]
-fn linux_turns_on_the_pages_of_a_chrome_started_without_the_flag() {
-    let o = run_with(
-        "en",
-        Some("alice@example.com"),
-        Some("bob@example.com"),
-        "bob@example.com",
-        Access::NoFlag,
-    );
-    o.result.unwrap();
-    assert_eq!(o.state.logouts, 1);
-    assert_eq!(o.state.approved, vec!["bob@example.com"]);
-    assert_eq!(o.state.cic.as_deref(), Some("bob@example.com"));
-}
-
 /// Linux: a Chrome started with its accessibility off is not on the bus (Claude Bascule's state
 /// then says it follows from Chrome's next start), and a move fails with the cause that makes it
 /// wait instead of asking anything.
@@ -744,7 +708,7 @@ fn linux_turns_on_the_pages_of_a_chrome_started_without_the_flag() {
 #[cfg(target_os = "linux")]
 #[ignore = "needs Chrome and a desktop session"]
 fn linux_a_chrome_off_the_bus_is_told_apart() {
-    let on = Chrome::start_with("about:blank", &[], Access::NoFlag);
+    let on = Chrome::start_with("about:blank", &[], Access::Prepared);
     assert_eq!(
         bascule_core::a11y::on_bus(&on.browser.pids),
         Some(true),

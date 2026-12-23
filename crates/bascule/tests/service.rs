@@ -156,13 +156,21 @@ mod fake {
             let mut script = String::new();
             let _ = input.read_to_string(&mut script);
             match args.get(2).map(String::as_str) {
-                Some("bus") => println!("{}", json!({"chrome": true})),
+                Some("bus") => {
+                    let pid = std::fs::read_to_string(dir().join("browser")).unwrap_or_default();
+                    let pid: u32 = pid.trim().parse().unwrap_or(0);
+                    println!(
+                        "{}",
+                        json!({"bus": true, "on": true, "browsers": [["Google Chrome", pid]]})
+                    )
+                }
                 _ => println!("{}", json!({"ok": false, "error": "not in this test"})),
             }
             return;
         }
         let mut script = vec![0; args[3].parse().unwrap()];
         input.read_exact(&mut script).unwrap();
+        println!("{}", json!({"a": "ready"}));
         let approved = dir().join("approved");
         for line in input.lines().map_while(Result::ok) {
             let asked: Value = serde_json::from_str(&line).unwrap();
@@ -523,6 +531,7 @@ impl World {
                 "BASCULE_TEST_SERVER",
                 format!("http://127.0.0.1:{}", self.port),
             )
+            .env("BASCULE_TEST_PYTHON", self.root.join("bin/python3"))
             .env("FAKE_DIR", self.root.join("fake"))
             .env("TMPDIR", std::env::temp_dir())
             .envs(self.more.clone());
@@ -1971,7 +1980,7 @@ fn a_sign_in_ending_soon_is_renewed() {
     });
 }
 
-/// A Chrome whose accessibility answers (its launcher as `a11y::prepare` leaves it), which runs, with the
+/// A Chrome whose accessibility answers (its launcher as `launcher::prepare` leaves it), which runs, with the
 /// Connector and Claude in Chrome in its profile.
 #[cfg(target_os = "linux")]
 fn prepared_chrome(w: &World) {
@@ -1994,8 +2003,11 @@ fn prepared_chrome(w: &World) {
     let apps = w.paths.home.join(".local/share/applications");
     std::fs::create_dir_all(&apps).unwrap();
     // Whole: another entry is looked for otherwise, down to the computer's own Chrome.
-    let exec = "[Desktop Entry]\nExec=env ACCESSIBILITY_ENABLED=1 google-chrome --force-renderer-accessibility %U\n";
+    let exec = "[Desktop Entry]\nExec=env ACCESSIBILITY_ENABLED=1 google-chrome %U\n";
     std::fs::write(apps.join("google-chrome.desktop"), exec).unwrap();
+    // The browser is what started the program that speaks for its Connector: here, this one.
+    let browser = std::os::unix::process::parent_id().to_string();
+    std::fs::write(w.root.join("fake/browser"), browser).unwrap();
 }
 
 /// claude.ai alone follows a switch when only that is asked.
