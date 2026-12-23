@@ -772,7 +772,7 @@ open_window() {
   fi
   set -- "$window" ${by_app:+--after-update}
   if ! { command -v systemd-run >/dev/null 2>&1 \
-    && systemd-run --user --collect --quiet --unit "claude-bascule-app-$$-$(date +%s)" \
+    && systemd-run --user --collect --quiet --unit "claude-bascule-app-$$-$(date +%s)" -p KillMode=process \
       ${DISPLAY:+"--setenv=DISPLAY=$DISPLAY"} ${WAYLAND_DISPLAY:+"--setenv=WAYLAND_DISPLAY=$WAYLAND_DISPLAY"} \
       ${XAUTHORITY:+"--setenv=XAUTHORITY=$XAUTHORITY"} "$@" >/dev/null 2>&1; }; then
     leave "$@"
