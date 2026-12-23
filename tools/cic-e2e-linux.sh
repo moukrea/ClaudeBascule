@@ -9,18 +9,23 @@
 #                                                  BASCULE_BIN: a program already built
 #   tools/cic-e2e-linux.sh --moves [scenario...]   the whole service, claude.ai and Claude in Chrome following a
 #                                                  switch (tools/moves-e2e.py), the same way
+# BASCULE_E2E_DESKTOP=wayland: in GNOME's compositor without a screen (mutter), where a window can be
+# minimized or covered, rather than on a bare X server. BASCULE_E2E_LAUNCHER: another at-spi-bus-launcher.
 #
 # at-spi-bus-launcher binds $XDG_RUNTIME_DIR/at-spi/bus, whatever D-Bus session it runs in: started
 # with the desktop's runtime folder, it would replace the desktop's accessibility bus socket. It is
 # only started once XDG_RUNTIME_DIR is a private folder, the bus address it gives is checked to be
-# in there, and the run fails if the desktop's socket changed.
+# in there, and the run fails if the desktop's socket changed. It also keeps its switch in the desktop's
+# settings: the home folder is another one here, and the private bus starts nothing by itself.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-launcher=/usr/libexec/at-spi-bus-launcher
+launcher=${BASCULE_E2E_LAUNCHER:-/usr/libexec/at-spi-bus-launcher}
 registry=/usr/libexec/at-spi2-registryd
-for p in "$launcher" "$registry" dbus-run-session xvfb-run python3; do
-  command -v "$p" >/dev/null || { echo "missing: $p (at-spi2-core, dbus, xvfb, python3)" >&2; exit 1; }
+screen=xvfb-run
+[ "${BASCULE_E2E_DESKTOP:-}" != wayland ] || screen=mutter
+for p in "$launcher" "$registry" dbus-run-session "$screen" python3; do
+  command -v "$p" >/dev/null || { echo "missing: $p (at-spi2-core, dbus, xvfb or mutter, python3)" >&2; exit 1; }
 done
 
 desktop="/run/user/$(id -u)/at-spi/bus"
@@ -36,18 +41,35 @@ case "$rt" in
   /run/user/*) echo "refusing: $rt is in the desktop's runtime folder" >&2; exit 1 ;;
 esac
 
-if [ "${1:-}" = --renew ] || [ "${1:-}" = --moves ]; then
+case "${1:-}" in --renew | --moves | --reach) whole=1 ;; *) whole= ;; esac
+if [ -n "$whole" ]; then
   command -v openssl >/dev/null || { echo "missing: openssl" >&2; exit 1; }
   [ -n "${BASCULE_BIN:-}" ] || { cargo build -p bascule; BASCULE_BIN="${CARGO_TARGET_DIR:-target}/debug/bascule"; }
-  export BASCULE_BIN
+  export BASCULE_BIN whole
 else
   cargo test -p bascule-core --test cic_e2e --no-run
 fi
 
+mkdir -m 700 "$rt/home"
+cat > "$rt/bus.conf" <<'CONF'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+CONF
+
 status=0
 env -u DBUS_SESSION_BUS_ADDRESS -u AT_SPI_BUS_ADDRESS -u DISPLAY -u WAYLAND_DISPLAY \
-  -u XDG_SESSION_TYPE XDG_RUNTIME_DIR="$rt" \
-  dbus-run-session -- bash -c '
+  -u XDG_SESSION_TYPE -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_CACHE_HOME -u XDG_STATE_HOME \
+  CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+  HOME="$rt/home" GSETTINGS_BACKEND=keyfile XDG_RUNTIME_DIR="$rt" \
+  dbus-run-session --config-file="$rt/bus.conf" -- bash -c '
     launcher=$1 registry=$2; shift 2
     "$launcher" --launch-immediately & bus=$!
     for _ in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/at-spi/bus" ] && break; sleep 0.1; done
@@ -63,15 +85,24 @@ print(s.call_sync(\"org.a11y.Bus\", \"/org/a11y/bus\", \"org.a11y.Bus\", \"GetAd
     esac
     "$registry" & reg=$!
     sleep 1
-    if [ "${1:-}" = --renew ] || [ "${1:-}" = --moves ]; then
+    if [ -n "$whole" ]; then
       program=tools/${1#--}-e2e.py; shift
       set -- python3 -I "$program" "$BASCULE_BIN" "$@"
     else
       set -- cargo test -p bascule-core --test cic_e2e -- --ignored --nocapture --test-threads=1 "$@"
     fi
-    xvfb-run -a -s "-screen 0 1280x900x24" "$@"
+    shell=
+    if [ "${BASCULE_E2E_DESKTOP:-}" = wayland ]; then
+      mutter --headless --wayland --no-x11 --virtual-monitor 1280x900 --wayland-display bascule-e2e \
+        >"$XDG_RUNTIME_DIR/mutter.log" 2>&1 & shell=$!
+      for _ in $(seq 600); do [ -S "$XDG_RUNTIME_DIR/bascule-e2e" ] && break; sleep 0.1; done
+      [ -S "$XDG_RUNTIME_DIR/bascule-e2e" ] || { tail -5 "$XDG_RUNTIME_DIR/mutter.log" >&2; kill "$reg" "$bus"; exit 1; }
+      WAYLAND_DISPLAY=bascule-e2e XDG_SESSION_TYPE=wayland "$@"
+    else
+      xvfb-run -a -s "-screen 0 1280x900x24" "$@"
+    fi
     code=$?
-    kill "$reg" "$bus" 2>/dev/null
+    kill "$reg" "$bus" $shell 2>/dev/null
     wait 2>/dev/null
     exit $code' bash "$launcher" "$registry" "$@" || status=$?
 

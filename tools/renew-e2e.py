@@ -17,6 +17,7 @@ CC_CLIENT = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 HOSTS = ["claude.ai", "claude.com", "platform.claude.com", "api.anthropic.com"]
 CHROME = os.environ.get("BASCULE_TEST_CHROME") or shutil.which("google-chrome-stable") or shutil.which("google-chrome")
 DAY = 86_400_000
+WAYLAND = bool(os.environ.get("WAYLAND_DISPLAY"))
 PAGES = ["https://claude.ai/one", "https://claude.ai/two"]  # the person's own
 
 
@@ -68,7 +69,7 @@ FAKE = {
     "notify-send": '#!/bin/sh\necho "notify-send $*" >> "$LAB/calls"\ncase "$*" in *--wait*) while [ -d "$LAB" ]; do [ -e "$LAB/click" ] && echo open && exit; sleep 0.2; done;; esac\n',
     "gsettings": "#!/bin/sh\nexit 0\n",
     "update-desktop-database": "#!/bin/sh\nexit 0\n",
-    "systemctl": '#!/bin/sh\n[ "$2" = show-environment ] && printf "DISPLAY=%s\\nXDG_CURRENT_DESKTOP=TEST\\nXDG_SESSION_TYPE=x11\\n" "$DISPLAY"\n',
+    "systemctl": '#!/bin/sh\n[ "$2" = show-environment ] && env | grep -E "^(DISPLAY|WAYLAND_DISPLAY|XDG_CURRENT_DESKTOP|XDG_SESSION_TYPE)="\n',
     # A unit of its own is a process group of its own here.
     "systemd-run": '''#!/usr/bin/python3 -I
 import os, subprocess, sys
@@ -265,17 +266,17 @@ class Lab:
         self.certificates()
         self.web = self.WEB(self)
         self.env = {"HOME": self.home, "LAB": self.dir, "PATH": self.bin + ":/usr/bin:/bin", "LANG": "en_US.UTF-8", "TMPDIR": self.dir,
-            "DISPLAY": os.environ["DISPLAY"], "XDG_RUNTIME_DIR": os.environ["XDG_RUNTIME_DIR"], "DBUS_SESSION_BUS_ADDRESS": os.environ["DBUS_SESSION_BUS_ADDRESS"],
+            "XDG_SESSION_TYPE": "wayland" if WAYLAND else "x11", "XDG_RUNTIME_DIR": os.environ["XDG_RUNTIME_DIR"], "DBUS_SESSION_BUS_ADDRESS": os.environ["DBUS_SESSION_BUS_ADDRESS"],
             "XDG_CURRENT_DESKTOP": "TEST", "BASCULE_STATE": self.dir + "/state", "BASCULE_CONFIG": self.dir + "/config", "BASCULE_CLAUDE_DIR": self.dir + "/main",
             "HTTPS_PROXY": "http://127.0.0.1:%d" % self.web.proxy.getsockname()[1], "SSL_CERT_FILE": self.dir + "/ca.pem", "DISABLE_AUTOUPDATER": "1",
-            **{k: os.environ[k] for k in ("XAUTHORITY",) if k in os.environ}}
+            **{k: os.environ[k] for k in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY") if k in os.environ}}
         # The Connector where the installer puts it, its native host, and the launcher the user has.
         shutil.copytree(ROOT + "/extension/chrome", self.home + "/.local/share/claude-bascule/chrome-extension")
         self.ext = self.home + "/.local/share/claude-bascule/chrome-extension"
         self.write(self.profiles + "/NativeMessagingHosts/io.github.moukrea.claudebascule.json", json.dumps({"name": "io.github.moukrea.claudebascule",
             "description": "Claude Bascule", "path": self.program, "type": "stdio", "allowed_origins": [f"chrome-extension://{EXT}/"]}))
         rules = ", ".join(f"MAP {h}:443 127.0.0.1:{self.web.port}" for h in HOSTS) + ", MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1"
-        self.flags = ["--password-store=basic", "--no-first-run", "--no-default-browser-check", "--ignore-certificate-errors", "--ozone-platform=x11", f"--host-resolver-rules={rules}"]
+        self.flags = ["--password-store=basic", "--no-first-run", "--no-default-browser-check", "--ignore-certificate-errors", "--ozone-platform=" + ("wayland" if WAYLAND else "x11"), f"--host-resolver-rules={rules}"]
         self.launcher(CHROME)
         self.service, self.chrome, self.pid = None, None, None
 
@@ -334,7 +335,7 @@ class Lab:
     # ---- the browser, as the person used it before ----
     def pipe(self, *args, access="0"):
         """Chrome driven through its DevTools pipe (this test's own steps only). It refuses that on a
-        user's usual folder: from another home, this one is not."""
+        user's usual folder: from another home, this one is not. `access`: its accessibility variable."""
         r3, w3 = os.pipe()
         r4, w4 = os.pipe()
 
@@ -345,7 +346,7 @@ class Lab:
 
         log = open(self.dir + "/chrome.log", "a")
         p = subprocess.Popen([CHROME, *self.flags, "--user-data-dir=" + self.profiles, "--remote-debugging-pipe", "--enable-unsafe-extension-debugging", *args],
-            env={**self.env, "HOME": self.dir + "/elsewhere", "ACCESSIBILITY_ENABLED": access},
+            env={**self.env, "HOME": self.dir + "/elsewhere", **({"ACCESSIBILITY_ENABLED": access} if access else {})},
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, preexec_fn=fds, close_fds=False, start_new_session=True)
         os.close(r3)
         os.close(w4)
@@ -441,7 +442,7 @@ class Lab:
 
     def open_browser(self, access="0", forget=True):
         """The person's own Chrome, open with their pages (their first load is forgotten: `loaded`)."""
-        self.chrome, self.cdp = self.pipe(*([] if access == "0" else ["--force-renderer-accessibility"]), access=access)
+        self.chrome, self.cdp = self.pipe(access=access)
         self.wait("the person's pages are back", lambda: self.pages() == PAGES and self.loaded() == PAGES and self.session(), 90, lambda: f"{self.pages()} {self.loaded()} {self.session()}")
         time.sleep(1)
         if forget:
@@ -1110,7 +1111,7 @@ def main(scenarios=SCENARIOS, lab=Lab):
     if len(sys.argv) < 2 or not CHROME:
         sys.exit("usage: renew-e2e.py <bascule program> [scenario...] (and Chrome installed)")
     rt = os.environ.get("XDG_RUNTIME_DIR", "")
-    if not rt or rt.startswith("/run/user/") or not os.environ.get("DISPLAY") or "/run/user/" in os.environ.get("DBUS_SESSION_BUS_ADDRESS", "/run/user/"):
+    if not rt or rt.startswith("/run/user/") or not (WAYLAND or os.environ.get("DISPLAY")) or "/run/user/" in os.environ.get("DBUS_SESSION_BUS_ADDRESS", "/run/user/"):
         sys.exit("run it through tools/cic-e2e-linux.sh: it needs a session of its own")
     os.umask(0o077)
     names, jobs = sys.argv[2:] or list(scenarios), int(os.environ.get("RENEW_E2E_JOBS", "1"))
