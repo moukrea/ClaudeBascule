@@ -44,10 +44,13 @@
   sign-in is theirs alone, never worked around.
 - **Claude in Chrome's Log out wipes what the person saved in it** (shortcuts, scheduled tasks). A move
   (`web/moves.rs`) looks first whom it is signed in with and lets it follow claude.ai by itself; it presses Log out
-  only when they asked, or when a session needs it (`cic::Kept::used`), and reads whom it is on again right before.
-  It is never left signed out: claude.ai itself said before that it takes the account's session, and it is signed in
-  again where it was when the rest fails. Never write in its storage, never give a site permission back.
-- **Nothing opens nor changes while they are on claude.ai or type**, no browser is started for a move (`place.rs`),
+  only when they asked, or when a session needs it (`cic::Kept::used`), and reads whom it is on again right before,
+  on the page of the very profile the Connector is in: the accessibility reads all of a browser's windows together.
+  It is pressed only once claude.ai itself said that it takes the account's session; when the rest fails, Claude in
+  Chrome is signed in again where it was, and is not signed out twice for nothing (`Kept::tried`). The account's menu,
+  which holds Log out, is open only while it is read: our window may have the keyboard. Never write in its storage,
+  never give a site permission back.
+- **Nothing opens nor changes while they are on claude.ai or type**, however late it is, no browser is started for a move (`place.rs`),
   and what is missing is waited for, with a word for it (`cic::Wait`), never guessed: « sign in again » is said only
   when claude.ai said so. What is owed and where claude.ai goes back is written before anything changes.
 - **Chrome is driven through the Connector and the system's accessibility only.** Never through its DevTools: the
