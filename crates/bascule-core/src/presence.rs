@@ -31,12 +31,12 @@ pub fn look() -> Presence {
     #[cfg(windows)]
     return Presence {
         idle_ms: win_idle(),
-        locked: false,
+        locked: win_locked().unwrap_or(false),
     };
     #[cfg(target_os = "macos")]
     return Presence {
         idle_ms: mac_idle(),
-        locked: false,
+        locked: mac_locked().unwrap_or(false),
     };
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     Presence::default()
@@ -168,6 +168,45 @@ fn win_idle() -> Option<i64> {
         .then(|| i64::from(now.wrapping_sub(info.dwTime)))
 }
 
+/// None: Windows does not say.
+#[cfg(windows)]
+fn win_locked() -> Option<bool> {
+    use windows::Win32::System::RemoteDesktop::*;
+    let (mut buffer, mut len) = (windows::core::PWSTR::null(), 0u32);
+    // SAFETY: what is given back is a `WTSINFOEXW`, checked by its size and level, and freed once.
+    unsafe {
+        let ask = (WTS_CURRENT_SESSION, WTSSessionInfoEx);
+        WTSQuerySessionInformationW(None, ask.0, ask.1, &mut buffer, &mut len).ok()?;
+        let info = buffer.0 as *const WTSINFOEXW;
+        let whole = len as usize >= std::mem::size_of::<WTSINFOEXW>() && (*info).Level == 1;
+        let locked = whole.then(|| (*info).Data.WTSInfoExLevel1.SessionFlags as u32);
+        WTSFreeMemory(buffer.0 as *mut _);
+        locked.map(|flags| flags == WTS_SESSIONSTATE_LOCK)
+    }
+}
+
+/// None: no session of the desktop's, or it does not say, which is so while it is not locked.
+#[cfg(target_os = "macos")]
+fn mac_locked() -> Option<bool> {
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::CFString;
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
+    }
+    // SAFETY: a dictionary of ours to release, or none.
+    let of: CFDictionary<CFString, CFType> = unsafe {
+        let of = CGSessionCopyCurrentDictionary();
+        (!of.is_null()).then(|| CFDictionary::wrap_under_create_rule(of))?
+    };
+    let v = of.find(CFString::from_static_string("CGSSessionScreenIsLocked"))?;
+    let number = || v.downcast::<CFNumber>()?.to_i32().map(|n| n != 0);
+    v.downcast::<CFBoolean>().map(bool::from).or_else(number)
+}
+
 #[cfg(target_os = "macos")]
 fn mac_idle() -> Option<i64> {
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -193,6 +232,14 @@ mod tests {
         assert!(!here(Some(QUIET_MS), false));
         assert!(!here(Some(0), true), "locked");
         assert!(here(None, false), "what is not said counts as somebody");
+    }
+
+    /// Whether the computer that runs this test is locked is not known here; that Windows says it is. macOS does while it
+    /// is locked only (`tools/winmac-e2e.py` locks both).
+    #[cfg(windows)]
+    #[test]
+    fn windows_says_whether_it_is_locked() {
+        assert!(win_locked().is_some());
     }
 
     #[test]
