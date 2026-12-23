@@ -1815,13 +1815,14 @@ function openSettings(startTab = "switch", focusKeys = []) {
       if (none) return out;
       const list = el("div", { class: "acct-list" });
       for (const a of orderedAccounts()) {
-        const here = w.account === a.name, has = webHas(a.name);
+        // One they were asked to sign in to needs that, whatever session is saved for it.
+        const here = w.account === a.name, has = webHas(a.name), asked = (w.asked || []).includes(a.name);
         list.append(el("div", { class: "acct-item web-item", "data-k": a.name },
           avatar(a, "sm"),
           el("span", { class: "em ellipsis", text: a.label, "data-tip": a.email }),
           el("span", { class: "chip" + (here ? " live" : has ? "" : " off"), text: here ? tr("web_here") : has ? tr("web_saved") : tr("web_none") }),
-          webCan(a) ? el("button", { class: "btn", type: "button", disabled: runs("web"), onclick: () => switchWeb(a) }, runs("web:" + a.name) ? el("span", { class: "spinner" }) : icon("swap"), tr("web_switch"))
-            : el("button", { class: "btn" + (has ? "" : " ink"), type: "button", disabled: !webOn() || here || runs("weblogin"), onclick: () => act(() => call("web.login", { account: a.name }), tr("web_login_sent"), { key: "weblogin", account: a.name }) }, icon("key"), tr("web_login"))));
+          webCan(a) && !asked ? el("button", { class: "btn", type: "button", disabled: runs("web"), onclick: () => switchWeb(a) }, runs("web:" + a.name) ? el("span", { class: "spinner" }) : icon("swap"), tr("web_switch"))
+            : el("button", { class: "btn" + (has && !asked ? "" : " ink"), type: "button", disabled: !webOn() || (here && !asked) || runs("weblogin"), onclick: () => act(() => call("web.login", { account: a.name }), tr("web_login_sent"), { key: "weblogin", account: a.name }) }, icon("key"), tr("web_login"))));
       }
       out.push(row("web_accounts", list, { stack: true }));
       out.push(el("p", { class: "muted small", text: tr("web_cic_note") }));

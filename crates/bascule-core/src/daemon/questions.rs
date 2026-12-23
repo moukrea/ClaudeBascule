@@ -49,9 +49,13 @@ pub(super) fn look(paths: &Paths, all: &Mutex<Vec<Put>>) {
 impl Daemon {
     /// A new one takes the place of those on the same subject.
     pub(super) fn replaces(&self, asks: &Asks) {
-        let subject = std::mem::discriminant(asks);
+        let same = |q: &Asks| match (q, asks) {
+            // Each account has its own.
+            (Asks::OneSignIn { account: old }, Asks::OneSignIn { account: new }) => old == new,
+            _ => std::mem::discriminant(q) == std::mem::discriminant(asks),
+        };
         for p in self.questions.lock().unwrap().iter_mut() {
-            p.over |= p.q.asks.as_ref().map(std::mem::discriminant) == Some(subject);
+            p.over |= p.q.asks.as_ref().is_some_and(same);
         }
     }
 

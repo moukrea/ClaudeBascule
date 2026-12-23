@@ -409,7 +409,7 @@ impl Daemon {
 
     /// claude.ai needs the user to sign `name` in, for itself or for Claude in Chrome: asked once, with a
     /// button that opens the sign-in (`sitting.rs`). What waits for it goes on by itself then.
-    fn ask_web_sign_in(&mut self, name: &str) {
+    pub(super) fn ask_web_sign_in(&mut self, name: &str) {
         let mut hub = self.web.lock().unwrap();
         if hub.cic.sign_in_told.contains(name) {
             return;
@@ -427,7 +427,7 @@ impl Daemon {
             body: if cfg!(target_os = "linux") {
                 body
             } else {
-                format!("{body} {}", tr(&lang, "ask_where"))
+                format!("{body} {}", tr(&lang, "web_ask_where"))
             },
             button: tr(&lang, "ask_action"),
             asks: Asks::OneSignIn {
@@ -539,7 +539,7 @@ impl Daemon {
             "cic_account": hub.cic.account, "cic_follows_site": hub.cic.follows_site, "cic_out": hub.cic.out, "cic_flow": hub.cic_flow, "a11y": hub.a11y_state,
             "a11y_error": hub.a11y_error, "developer_off": hub.developer_off, "restarting": hub.restarting,
             "web_pending": hub.web_pending, "web_hold": hub.web_hold,
-            "cic_pending": hub.cic_pending, "cic_hold": hub.cic_hold,
+            "cic_pending": hub.cic_pending, "cic_hold": hub.cic_hold, "asked": hub.cic.sign_in_told,
             "account": hub.account, "unknown_email": hub.unknown_email, "last_error": hub.last_error,
             "pending": !hub.queue.is_empty(), "sessions": sessions, "elsewhere": hub.elsewhere(now_ms()),
             "extension_dir": crate::platform::extension_dir().map(|p| p.display().to_string())})

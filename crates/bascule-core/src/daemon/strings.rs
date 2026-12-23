@@ -839,6 +839,14 @@ pub(crate) fn tr(lang: &str, key: &str) -> String {
             "Premi “Accedi” in Claude Bascule.",
             "Prima «Iniciar sessão» no Claude Bascule.",
         ],
+        "web_ask_where" => [
+            "Press “Sign in in the browser” for it in Claude Bascule, Settings → Browser.",
+            "Cliquez sur « Se connecter dans le navigateur » pour ce compte dans Claude Bascule, Réglages → Navigateur.",
+            "Klicken Sie für dieses Konto auf „Im Browser anmelden“, in Claude Bascule unter Einstellungen → Browser.",
+            "Pulsa «Iniciar sesión en el navegador» para esa cuenta en Claude Bascule, Ajustes → Navegador.",
+            "Premi “Accedi nel browser” per quell'account in Claude Bascule, Impostazioni → Browser.",
+            "Prima «Iniciar sessão no navegador» para essa conta no Claude Bascule, Definições → Navegador.",
+        ],
         "ask_action" => [
             "Sign in",
             "Se connecter",
@@ -888,12 +896,12 @@ pub(crate) fn tr(lang: &str, key: &str) -> String {
             "Claude in Chrome: uma permissão",
         ],
         "cic_permission_body" => [
-            "Allow Claude Bascule once in System Settings → Privacy & Security → Accessibility: Claude in Chrome then follows each switch by itself. Already ticked there? Remove it (−), then press “Allow” in Claude Bascule, Settings → Browser.",
-            "Autorisez Claude Bascule une fois dans Réglages Système → Confidentialité et sécurité → Accessibilité : Claude in Chrome suit ensuite chaque bascule toute seule. Déjà coché ? Retirez-le (−), puis cliquez sur « Autoriser » dans Claude Bascule, Réglages → Navigateur.",
-            "Erlauben Sie Claude Bascule einmal in Systemeinstellungen → Datenschutz & Sicherheit → Bedienungshilfen: Danach folgt Claude in Chrome jedem Wechsel selbst. Schon angehakt? Entfernen Sie es (−) und klicken Sie in Claude Bascule unter Einstellungen → Browser auf „Erlauben“.",
-            "Permite Claude Bascule una vez en Ajustes del Sistema → Privacidad y seguridad → Accesibilidad: después Claude in Chrome sigue cada cambio sola. ¿Ya está marcado? Quítalo (−) y pulsa «Permitir» en Claude Bascule, Ajustes → Navegador.",
-            "Consenti Claude Bascule una volta in Impostazioni di Sistema → Privacy e sicurezza → Accessibilità: poi Claude in Chrome segue ogni cambio da sola. È già selezionato? Rimuovilo (−), poi premi “Consenti” in Claude Bascule, Impostazioni → Browser.",
-            "Permita o Claude Bascule uma vez em Definições do Sistema → Privacidade e segurança → Acessibilidade: depois o Claude in Chrome segue cada troca sozinho. Já está assinalado? Retire-o (−) e prima «Permitir» no Claude Bascule, Definições → Navegador.",
+            "Allow Claude Bascule in System Settings → Privacy & Security → Accessibility: Claude in Chrome then follows each switch by itself. macOS asks again after each update of Claude Bascule. Already ticked there? Remove it (−), then press “Allow” in Claude Bascule, Settings → Browser.",
+            "Autorisez Claude Bascule dans Réglages Système → Confidentialité et sécurité → Accessibilité : Claude in Chrome suit ensuite chaque bascule toute seule. macOS le redemande après chaque mise à jour de Claude Bascule. Déjà coché ? Retirez-le (−), puis cliquez sur « Autoriser » dans Claude Bascule, Réglages → Navigateur.",
+            "Erlauben Sie Claude Bascule in Systemeinstellungen → Datenschutz & Sicherheit → Bedienungshilfen: Danach folgt Claude in Chrome jedem Wechsel selbst. macOS fragt nach jedem Update von Claude Bascule erneut. Schon angehakt? Entfernen Sie es (−) und klicken Sie in Claude Bascule unter Einstellungen → Browser auf „Erlauben“.",
+            "Permite Claude Bascule en Ajustes del Sistema → Privacidad y seguridad → Accesibilidad: después Claude in Chrome sigue cada cambio sola. macOS vuelve a pedirlo tras cada actualización de Claude Bascule. ¿Ya está marcado? Quítalo (−) y pulsa «Permitir» en Claude Bascule, Ajustes → Navegador.",
+            "Consenti Claude Bascule in Impostazioni di Sistema → Privacy e sicurezza → Accessibilità: poi Claude in Chrome segue ogni cambio da sola. macOS lo chiede di nuovo dopo ogni aggiornamento di Claude Bascule. È già selezionato? Rimuovilo (−), poi premi “Consenti” in Claude Bascule, Impostazioni → Browser.",
+            "Permita o Claude Bascule em Definições do Sistema → Privacidade e segurança → Acessibilidade: depois o Claude in Chrome segue cada troca sozinho. O macOS volta a pedi-lo após cada atualização do Claude Bascule. Já está assinalado? Retire-o (−) e prima «Permitir» no Claude Bascule, Definições → Navegador.",
         ],
         "cic_sign_in_title" => [
             "claude.ai: sign in to finish",

@@ -513,6 +513,11 @@ fn without_a_claude_ai_session_they_are_asked_once() {
     let told = l.told();
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains("pro@example.com"));
+    // Where a notification takes no click, it names the button that serves: the window has it for this account.
+    let button =
+        told[0].contains("“Sign in in the browser”") && told[0].contains("Settings → Browser");
+    assert_eq!(button, !cfg!(target_os = "linux"), "{told:?}");
+    assert_eq!(l.d.web_view()["asked"], json!(["pro"]));
     // Not again, after another switch there nor an update.
     l.switch("perso", None);
     l.switch("pro", None);
@@ -538,7 +543,13 @@ fn what_they_were_asked_leaves_the_screen_once_it_is_done() {
     l.switch("pro", None);
     l.turn();
     assert_eq!(on_screen(&mut l.d), 1);
+    // Asked about another account too: neither takes the place of the other.
+    crate::web::forget(&l.d.paths, "perso");
+    l.d.ask_web_sign_in("perso");
+    assert_eq!(on_screen(&mut l.d), 2);
     l.signs_in("pro");
+    assert_eq!(on_screen(&mut l.d), 1);
+    l.signs_in("perso");
     assert_eq!(on_screen(&mut l.d), 0);
 }
 

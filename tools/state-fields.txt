@@ -124,6 +124,7 @@ version
 web.a11y
 ?web.a11y_error
 web.account
+web.asked
 web.browser
 web.browser_name
 web.cic_account

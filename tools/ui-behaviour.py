@@ -977,6 +977,17 @@ async def unused_move(p):
     return before == 0 and asked, f"asked {before} times before, then {asked}"
 
 
+@check("an account they were asked to sign in to has its button in the browser's settings, whatever is saved for it")
+async def asked_to_sign_in(p):
+    await p.evaluate("Object.assign(STATE.web, { account: S.accounts[1].name, asked: [S.accounts[1].name, S.accounts[2].name] }); refresh()")
+    await p.evaluate("openSettings('browser')")
+    await p.wait_for_timeout(2 * POLL + 300)
+    rows = await p.evaluate("[...document.querySelectorAll('.web-item')].map((r) => [r.dataset.k, r.querySelector('button').innerText.trim(), r.querySelector('button').disabled])")
+    asked = [r for r in rows if r[0] in await p.evaluate("STATE.web.asked")]
+    good = len(asked) == 2 and all(r[1] == "Sign in in the browser" and not r[2] for r in asked)
+    return good and any(r[1] == "Switch claude.ai here" for r in rows), str(rows)
+
+
 @check("a move asked for that cannot run yet says what it waits for")
 async def move_waits(p):
     await p.evaluate("RESULT['web.cic_begin'] = { mode: 'waits', why: 'not_installed' }; startCic(S.accounts[2])")
