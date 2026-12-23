@@ -427,6 +427,12 @@ impl Daemon {
         if let Some(to) = self.switching_to() {
             return Moved::Waits(to.to_string());
         }
+        // It was signed out at the last look, which may be over: /logout in Claude Code, then /login with
+        // the same account.
+        let known = self.accounts.get(&active).map(|v| &v.state.place);
+        if known == Some(&Where::SignedOut) {
+            self.restate();
+        }
         let started = Instant::now();
         let mut checked: Vec<String> = vec![];
         let mut failed: Vec<(String, String)> = vec![];
