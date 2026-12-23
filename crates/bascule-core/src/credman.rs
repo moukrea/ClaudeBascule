@@ -165,6 +165,13 @@ pub mod tests {
             assert_eq!(took(&slot), Some(Credman::Anthropic));
             let why = refuse_write(&slot).unwrap_err().to_string();
             assert!(why.contains("(turned on by Anthropic)"), "{why}");
+            // Whoever writes it; not in a folder of the vault, which only Claude Bascule reads.
+            assert!(slot.set_oauth(Some(&sign_in)).is_err());
+            assert!(!slot.creds.exists());
+            let mut ours = slot.clone();
+            ours.ours = true;
+            ours.set_oauth(Some(&sign_in)).unwrap();
+            std::fs::remove_file(&slot.creds).unwrap();
         });
         assert_eq!(took(&slot).is_some(), cfg!(windows));
         std::fs::remove_dir_all(d).unwrap();

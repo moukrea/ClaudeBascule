@@ -254,9 +254,6 @@ impl<'a> Desk<'a> {
         to: &Slot,
         kept: Option<(Slot, Ready)>,
     ) -> Result<()> {
-        if to.dir == self.paths.main.dir {
-            credman::refuse_write(to)?;
-        }
         let ready = to.ready_oauth(Some(value))?;
         let (from, account) = (self.entry(&m.from), m.account.clone());
         let (incoming, outgoing) = (m.incoming.clone(), m.outgoing.clone());

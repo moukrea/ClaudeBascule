@@ -128,6 +128,9 @@ impl Slot {
     /// others and only to be put in their place (`Ready::put`): a full disk is found here, before
     /// anything changes. The caller holds `creds_lock`.
     pub(crate) fn ready_oauth(&self, oauth: Option<&Value>) -> Result<Ready> {
+        if oauth.is_some() && !self.ours {
+            crate::credman::refuse_write(self)?;
+        }
         let mut doc = self.creds_to_change()?;
         doc.set("claudeAiOauth", oauth)?;
         if let Some((service, account)) = &self.keychain {
