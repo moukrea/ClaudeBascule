@@ -29,7 +29,8 @@ pub(super) enum Why {
     /// These windows were read at their wall, or over their threshold.
     Wall(Vec<String>),
     Over(Vec<(String, f64)>),
-    /// A limit was met: by a session, or as another program (`source`) reports.
+    /// A limit was met: by a session, or as another program (`source`) reports. The window it names, and
+    /// those the account is out on; none when nothing says it.
     Limit {
         source: Option<String>,
         claim: Option<String>,
@@ -50,11 +51,19 @@ impl std::fmt::Display for Why {
                 let all = over.iter().map(|(w, p)| format!("{w} {p:.0}%"));
                 write!(f, "anticipate: {}", all.collect::<Vec<_>>().join(", "))
             }
-            Why::Limit { source, claim, .. } => {
-                let claim = claim.as_deref().unwrap_or("unknown");
+            Why::Limit {
+                source,
+                claim,
+                windows,
+            } => {
+                let what = match claim {
+                    Some(c) => c.clone(),
+                    None if windows.is_empty() => "unknown".into(),
+                    None => windows.join(", "),
+                };
                 match source {
-                    Some(s) => write!(f, "limit ({s}): {claim}"),
-                    None => write!(f, "limit: {claim}"),
+                    Some(s) => write!(f, "limit ({s}): {what}"),
+                    None => write!(f, "limit: {what}"),
                 }
             }
         }

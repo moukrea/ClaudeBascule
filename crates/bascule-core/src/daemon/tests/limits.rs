@@ -307,6 +307,12 @@ fn the_refusals_own_words_name_the_model() {
         let to = if moves { "pro" } else { "perso" };
         assert_eq!(d.active().as_deref(), Some(to), "{tag}: {:?}", d.exhausted);
         assert_eq!(d.exhausted.is_empty(), !moves, "{tag}");
+        // The mod names no window: the journal says the one the service found.
+        let said = events_of(&d, "switch")
+            .first()
+            .map(|e| &e["data"]["reason"]);
+        let reason = json!("limit: model:Fable");
+        assert_eq!(said, moves.then_some(&reason), "{tag}");
     }
 }
 
@@ -461,6 +467,21 @@ fn an_account_nobody_can_read_is_left_for_ten_minutes() {
     stands(&d, "s1", json!({"stop": stop}));
     turn(&mut d);
     assert_eq!(d.exhausted["perso"].windows, ["model:Fable"]);
+    // Nothing names it: which one it was is not said.
+    let (mut d, _t) = daemon("unread-unnamed", true);
+    let u = d.accounts.get_mut("perso").unwrap().usage.as_mut().unwrap();
+    u.fetched_at = old;
+    stopped(&d, "s1", now_ms(), None, None, json!({}));
+    turn(&mut d);
+    assert_eq!(
+        events_of(&d, "switch")[0]["data"]["reason"],
+        "limit: unknown"
+    );
+    let said = told(&d);
+    assert!(
+        said[0].contains("perso@example.com reached a usage limit."),
+        "{said:?}"
+    );
 }
 
 /// Its numbers cannot be had for hours, and it is full: taken back after ten minutes, it refuses again with the

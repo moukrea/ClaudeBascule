@@ -167,6 +167,7 @@ impl Daemon {
         what: &Refused,
         source: Option<String>,
     ) -> Value {
+        let mut known = true;
         let (windows, until) = match self.is_out(active, at_ms, what) {
             Out::Until(windows, until) => (windows, until),
             Out::No => return json!({"switched": false, "reason": "room", "active": active}),
@@ -174,6 +175,7 @@ impl Daemon {
             Out::Unknown => {
                 let model = (what.words.as_ref()).and_then(|w| self.window_in_words(w));
                 let claim = what.claim.as_deref();
+                known = claim.is_some() || model.is_some();
                 let window = model.unwrap_or_else(|| engine::window_of_claim(claim).into());
                 let until = self.out_unread(active, &window, what.resets_at_ms);
                 (vec![window], until)
@@ -186,7 +188,8 @@ impl Daemon {
         let why = Why::Limit {
             source,
             claim: what.claim.clone(),
-            windows: windows.clone(),
+            // Nothing names it, and the numbers cannot be had: the week is a guess, not to be told.
+            windows: if known { windows.clone() } else { vec![] },
         };
         self.limit_met(active, windows, until, why)
     }
