@@ -6,7 +6,7 @@ use crate::observe::now_ms;
 use crate::vault;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 impl Daemon {
     pub(super) fn publish(&self) {
@@ -96,11 +96,39 @@ impl Daemon {
                 }
             }
         }
-        if let Ok(mut g) = self.shared.lock() {
-            crate::live::put(&mut g, v.clone());
-        }
+        crate::live::put(&mut self.shared.lock().unwrap(), v.clone());
         crate::live::wake();
-        let _ = crate::store::atomic_write(&self.paths.snapshot_file(), &v);
+        self.save_snapshot(v);
+    }
+
+    /// `snapshot.json`: what the next start remembers (`kept`), and a look from outside. The
+    /// service itself answers from memory. Written when something changed, every 30 s at most (new
+    /// settings at once, and at the end of the service), and not flushed to the disk.
+    fn save_snapshot(&self, mut state: Value) {
+        // What tells the time or a new line of the journal is no reason to write it.
+        let (at, journal) = (state["at"].take(), state["journal"].take());
+        let mut saved = self.saved.borrow_mut();
+        let later = |t: &Instant, old: &Value| {
+            t.elapsed() < Duration::from_secs(30) && old["settings"] == state["settings"]
+        };
+        if saved
+            .as_ref()
+            .is_some_and(|(t, old)| *old == state || later(t, old))
+        {
+            return;
+        }
+        *saved = Some((Instant::now(), state.clone()));
+        (state["at"], state["journal"]) = (at, journal);
+        // Settings nobody chose are not made again as if somebody had.
+        state["settings_file"] = json!(self.paths.settings_file().exists());
+        let _ = crate::kept::write_cache(&self.paths.snapshot_file(), &state);
+    }
+
+    /// The last state, before the service ends, and what its last turn learned.
+    pub(super) fn publish_last(&mut self) {
+        self.remember();
+        *self.saved.borrow_mut() = None;
+        self.publish();
     }
 
     /// How a re-read of every account went: the ones that could not be read and why, and the ones

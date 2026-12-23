@@ -268,7 +268,9 @@ fn a_read_a_renewal_and_a_sign_in_show_in_the_state_too() {
         log(&d.paths, "accounts.add", json!({"name": "new"}));
         let (tx, rx) = std::sync::mpsc::channel();
         d.handle(make(tx));
-        rx.recv().unwrap().unwrap();
+        // A re-read is answered at a later turn, once its reads are over (none here).
+        d.take_reads();
+        rx.try_recv().unwrap().unwrap();
         assert_ne!(d.shared.lock().unwrap()["rev"], rev, "command {i}");
     }
 }

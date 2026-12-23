@@ -622,7 +622,8 @@ class Machine:
         """As at a logout; the system starts it again."""
         before = self.ask()
         run(["launchctl", "kill", "TERM", self.unit] if MAC else ["systemctl", "--user", "restart", "claude-bascule"])
-        self.wait("another service is there", 100, lambda: (self.ask() or before)["pid"] != before["pid"])
+        # One that has just started answers before it has a state to give.
+        self.wait("another service is there", 100, lambda: (self.ask() or {}).get("pid", before["pid"]) != before["pid"])
 
     def stop_service(self):
         """The system no longer runs the service."""
@@ -851,8 +852,7 @@ class Lab:
             m.ask_to_end()
             m.wait("the service that was asked to end is back", 60, lambda: m.answers() == self.next)
             if len(m.journal("daemon.stop")) == stops:
-                say("this service does not hear that it is asked to end")
-                break
+                raise Failed("the service did not hear that it was asked to end")
         time.sleep(5)
         if given_up():
             raise Failed("a healthy version was given up for services that were asked to end")

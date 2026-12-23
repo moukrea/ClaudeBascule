@@ -4,9 +4,9 @@
 
 | Path | What |
 | --- | --- |
-| `crates/bascule-core` | Everything that matters: vault and switch (`store`, `vault`), quotas (`usage`), rules (`engine`), the service (`daemon/`, one file per part; `control`, its socket), the Claude Code mod's install and sessions (`claude_mod`), platform specifics (`platform`), self-update (`update`). |
+| `crates/bascule-core` | Everything that matters: vault and switch (`store`, `vault`), quotas (`usage`), rules (`engine`), the service (`daemon/`, one file per part, `daemon/turns.rs` its loop; `control`, its socket; `alive`, `revive` and `kept`, what keeps it there), the Claude Code mod's install and sessions (`claude_mod`), platform specifics (`platform`), self-update (`update`). |
 | `crates/bascule` | The `bascule` command line (status, switch, login, daemon…). |
-| `app` | The window (Tauri 2, static HTML/CSS/JS in `app/ui`, no build step). `bascule-app --service` runs the service without a window. |
+| `app` | The window (Tauri 2, static HTML/CSS/JS in `app/ui`, no build step). `bascule-app --service` keeps the service running without a window (Windows). |
 | `mod` | Claude Bascule's mod for Claude Code (a local marketplace with the `bascule` plugin), embedded in the binary. Its tests: `claude plugin test` in `mod/bascule`. |
 | `extension/chrome` | Claude Bascule Connector, the browser extension for claude.ai, and its toolbar popup (loaded unpacked; no build step: `tools/sync-extension.sh` copies the app's strings, icons and fonts into `shared/`, CI checks the copies). |
 | `dist` | Installers and packaging used by the release. The machines already out update with the installers of the next release. |
@@ -17,7 +17,7 @@
 ## Build and try
 
 ```sh
-cargo test --workspace
+cargo test --workspace      # crates/bascule/tests/service.rs runs the real service, in throwaway folders
 cargo clippy --workspace --all-targets -- -D warnings
 (cd mod/bascule && claude plugin validate . && claude plugin test)   # the Claude Code mod
 node tools/strings-check.js # the texts, in six languages

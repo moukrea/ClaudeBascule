@@ -1,16 +1,19 @@
 //! Claude Bascule's mini-app: one window over the service's local endpoint (bascule-core::control).
-//! `bascule-app --service` runs the service itself, without a window (used at login on Windows,
-//! where a console program would show a terminal).
+//! `bascule-app --service` keeps the service running, without a window (used at login on Windows,
+//! where a console program would show a terminal): it starts `bascule-app --service-run`, the
+//! service itself, and starts it again when it ends. `--start-service` starts that parent and ends.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use bascule_core::config::{AccountList, Settings};
+use bascule_core::alive;
 use bascule_core::control;
 use bascule_core::paths::Paths;
 use bascule_core::platform;
+use bascule_core::revive;
+use bascule_core::sync::Mutex;
 use bascule_core::window::{self, Place, Silence};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tauri::Manager;
 
@@ -19,11 +22,24 @@ static QUIET: AtomicU32 = AtomicU32::new(0);
 /// The window was moved, resized or left since its place was last kept.
 static MOVED: AtomicBool = AtomicBool::new(false);
 
-/// Any service method (state, switch, resume.*, settings.*, login.*, accounts.*, update.*), off the main thread.
+/// Any service method (state, switch, resume.*, settings.*, login.*, accounts.*, update.*), off the
+/// main thread. A service that is gone is started again: the window asks for its state all the time,
+/// and finds it back a moment later.
 #[tauri::command]
 async fn call(method: String, params: Value) -> Result<Value, String> {
     QUIET.store(0, Ordering::Relaxed);
-    off_main(move || control::call(&Paths::from_env(), &method, params)).await
+    off_main(move || {
+        let paths = Paths::from_env();
+        let r = control::call(&paths, &method, params);
+        if r.as_ref().is_err_and(|e| e.is::<control::NotThere>()) {
+            // On the side: it waits for the service it starts, and the page for its answer.
+            let _ = alive::spawn("revive", move || {
+                revive::missed_for(&paths, "window", Duration::from_secs(5));
+            });
+        }
+        r
+    })
+    .await
 }
 
 async fn off_main<T: Send + 'static>(
@@ -35,17 +51,10 @@ async fn off_main<T: Send + 'static>(
         .map_err(|e| format!("{e:#}"))
 }
 
-/// Start the service, which stopped answering. A file it reads first and cannot understand stops it
-/// each time: that is what is said then.
+/// Start the service because the person asks for it: one they had stopped, too.
 #[tauri::command]
 async fn start_service() -> Result<(), String> {
-    off_main(|| {
-        let paths = Paths::from_env();
-        AccountList::load(&paths.accounts_file())?;
-        Settings::load(&paths.settings_file())?;
-        platform::start_service()
-    })
-    .await
+    off_main(|| revive::asked(&Paths::from_env())).await
 }
 
 /// Open a page (sign-in, source code) in the default browser.
@@ -200,7 +209,7 @@ fn place(w: &tauri::WebviewWindow, before: Option<Place>) -> Option<Place> {
 fn reload(w: &tauri::WebviewWindow, why: &str) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     {
-        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut last = LAST.lock().unwrap();
         if last.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
             return;
         }
@@ -261,12 +270,24 @@ fn watch(w: tauri::WebviewWindow, mut held: window::Held, paths: Paths) {
     }
 }
 
-fn service() -> anyhow::Result<()> {
+/// The service itself, in this process. Its exit code: 0 when it was asked to end.
+fn service() -> i32 {
+    bascule_core::daemon::run_service(Paths::from_env(), false).unwrap_or_else(|e| {
+        eprintln!("claude-bascule: {e:#}");
+        1
+    })
+}
+
+/// The service in a process of its own, started again each time it ends: Windows starts it with the
+/// session, and nothing else there would.
+fn keep_service() -> anyhow::Result<()> {
     let paths = Paths::from_env();
-    bascule_core::update::on_start(&paths);
-    let list = AccountList::load(&paths.accounts_file())?;
-    let settings = Settings::load(&paths.settings_file())?;
-    bascule_core::daemon::run_service(paths, list, settings, false)
+    let me = std::env::current_exe()?;
+    let start = || {
+        let mut c = std::process::Command::new(&me);
+        platform::detach(c.arg("--service-run")).spawn()
+    };
+    alive::keep(&paths, start)
 }
 
 fn main() {
@@ -275,14 +296,25 @@ fn main() {
     if bascule_core::login::take_url() {
         return;
     }
+    let asked = |what: &str| std::env::args().any(|a| a == what);
     // The installer tries the program before it puts it in place (a window has no output: it ended
     // well, which is all there is to say).
-    if std::env::args().any(|a| a == "--version") {
+    if asked("--version") {
         println!("bascule-app {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    if std::env::args().any(|a| a == "--service") {
-        if let Err(e) = service() {
+    if asked("--service-run") {
+        std::process::exit(service());
+    }
+    // The parent of the service, started for a program that may end with all it started (`revive`):
+    // this one ends at once, and nothing leads from one to the other any more.
+    if asked("--start-service") {
+        let started = std::env::current_exe()
+            .and_then(|me| platform::start_apart(std::process::Command::new(me).arg("--service")));
+        std::process::exit(i32::from(started.is_err()));
+    }
+    if asked("--service") {
+        if let Err(e) = keep_service() {
             eprintln!("claude-bascule: {e:#}");
             std::process::exit(1);
         }
@@ -363,7 +395,7 @@ fn main() {
                         });
                 });
             }
-            std::thread::spawn(move || watch(w, held, paths));
+            alive::spawn("watch", move || watch(w, held, paths))?;
             Ok(())
         });
     #[cfg(target_os = "macos")]

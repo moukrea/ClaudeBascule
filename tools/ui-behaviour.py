@@ -884,21 +884,27 @@ async def guided_move(p):
 
 
 # ---------- the service away ----------
-@check("a service that does not answer for a few seconds is « restarting », then the window starts it")
+@check("a service that stays away is said, with a button that starts it and says why it does not start")
 async def service_away(p):
     await p.evaluate("FAIL.state = 'the Claude Bascule service is not running'")
     await p.wait_for_timeout(2 * POLL)
-    first = await p.evaluate("document.getElementById('banner').innerText")
-    await p.evaluate("away.since -= 60000; FAIL.start_service = 'parse /home/user/.config/bascule/config.toml: TOML parse error at line 3, column 1'")
+    banner = "document.getElementById('banner').innerText"
+    first = await p.evaluate(banner)
+    await p.evaluate("away.since -= 60000; FAIL.start_service = 'it is not installed here'")
     await p.wait_for_timeout(POLL + 300)
-    calls, text = await p.evaluate("[LOG.filter((c) => c[0] === 'start_service').length, document.getElementById('banner').innerText]")
-    return "restarting" in first and calls == 1 and "config.toml cannot be read (line 3)" in text and "Start it again" in text, f"{first!r}, asked {calls}: {text!r}"
+    # Its program starts it by itself, as long as nobody turned it off: the page only when asked.
+    asked = "LOG.filter((c) => c[0] === 'start_service').length"
+    before, down = await p.evaluate(f"[{asked}, {banner}]")
+    await p.click("#banner .btn")
+    await p.wait_for_timeout(300)
+    calls, text = await p.evaluate(f"[{asked}, {banner}]")
+    return "restarting" in first and before == 0 and "is not running" in down and calls == 1 and "install command" in text and "Start it again" in text, f"{first!r}, {down!r}, asked {before} then {calls}: {text!r}"
 
 
 @check("without the service the page can still be read to its end, and not used", st=state(5))
 async def away_scrolls(p):
     await p.set_viewport_size({"width": 720, "height": 480})
-    await p.evaluate("FAIL.state = 'the Claude Bascule service is not running'; away = { since: Date.now() - 60000, phase: 'down', tried: Date.now(), why: null }")
+    await p.evaluate("FAIL.state = 'the Claude Bascule service is not running'; away = { since: Date.now() - 60000, phase: 'down', why: null }")
     await p.wait_for_timeout(POLL)
     await p.mouse.move(360, 300)
     await p.mouse.wheel(0, 600)
@@ -916,8 +922,9 @@ async def mute_service(p):
     first = await p.evaluate("!!away")
     await p.evaluate("away && (away.since -= 60000)")
     await p.wait_for_timeout(3000)
-    text, cards = await p.evaluate("[document.getElementById('banner').innerText, document.querySelectorAll('.card').length]")
-    return first and "does not answer" in text and cards == 3, f"away {first}, banner {text!r}, {cards} cards"
+    text, button, cards = await p.evaluate("[document.getElementById('banner').innerText, !!document.querySelector('#banner .btn'), document.querySelectorAll('.card').length]")
+    # It runs: there is nothing to start.
+    return first and "does not answer" in text and not button and cards == 3, f"away {first}, banner {text!r}, button {button}, {cards} cards"
 
 
 @check("without a service from the start, the window says so and throws nothing", before="FAIL.state = 'the Claude Bascule service is not running';", silent=True)
@@ -926,10 +933,10 @@ async def no_service(p):
     text = await p.evaluate("document.body.innerText")
     await p.evaluate("away.since -= 60000")
     await p.wait_for_timeout(POLL)
-    calls = await p.evaluate("LOG.filter((c) => c[0] === 'start_service').length")
+    down = await p.evaluate("document.body.innerText")
     await p.evaluate("delete FAIL.state")
     await p.wait_for_timeout(POLL + 300)
-    return "Connecting" in text and calls == 1 and await p.evaluate("document.querySelectorAll('.card').length") == 3, f"{text!r}, started {calls}"
+    return "Connecting" in text and "is not running" in down and "Start it again" in down and await p.evaluate("document.querySelectorAll('.card').length") == 3, f"{text!r}, then {down!r}"
 
 
 # ---------- what it says ----------

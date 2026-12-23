@@ -193,6 +193,9 @@ const INTERNAL = [
   /unexpected sign-in address|the installer is not text|no release published yet|a page without file|supporting file outside/,
   /^a new sign-in is made in a folder|^there is no new sign-in to move/,
   /^no release in its address|^swap the folders|^which version/,
+  /^open (keeper\.lock|7)$|^start the endpoint's thread|state folder is not the usual|service's endpoint is gone/,
+  // Why nobody but the person starts the service again: in the journal's file, and the Log's tooltip.
+  /^no way to start it on|^systemd looks after it|^it was turned off in/,
   /no launcher found|browser launcher found|no way to move Claude in Chrome now/,
   // Quoted in the Log, after « A notification could not be shown ».
   /^the desktop did not show the notification|^no notifications on this system/,
@@ -202,6 +205,10 @@ const said = [];
 for (const [f, t] of Object.entries(core)) {
   for (const re of [/(?:bail!|anyhow!|\b(?:Err|Failed)\(\s*format!)\(\s*"((?:[^"\\]|\\.|\\\n)*)"/g, /\b(?:Err|Failed)\(\s*"((?:[^"\\]|\\.)*)"/g, /\.context\(\s*"((?:[^"\\]|\\.)*)"/g, /with_context\(\|\|[\s{]*format!\(\s*"((?:[^"\\]|\\.|\\\n)*)"/g]) {
     for (const m of t.matchAll(re)) said.push([f, text(m[1])]);
+  }
+  for (const [, name] of t.matchAll(/\bbail!\(([A-Z_]+)\)/g)) {
+    const m = t.match(new RegExp(`const ${name}: &str = "((?:[^"\\\\]|\\\\.)*)"`));
+    said.push([f, m ? text(m[1]) : name]);
   }
   // The text of an `ensure!` is its last one: what it checks may have some too.
   for (const m of t.matchAll(/\bensure!\(([\s\S]*?)\);/g)) {

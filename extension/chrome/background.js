@@ -32,6 +32,7 @@ function connect() {
     pending.clear();
   });
   hostError = null;
+  serviceIs(true);
   hello();
   capture();
 }
@@ -73,11 +74,20 @@ function rpc(method, params) {
 }
 
 function onMessage(m) {
+  if (m && m.push && m.push.type === "service") { serviceIs(m.push.up); return; }
   if (m && m.push) { handle(m.push); return; }
   const p = m && pending.get(m.id);
   if (!p) return;
   pending.delete(m.id);
   if (m.error) p.reject(new Error(m.error)); else p.resolve(m.result);
+}
+
+// The host runs and Claude Bascule's service does not, for two minutes: the icon says so, since nothing
+// else on the computer does then. The popup says what it means.
+function serviceIs(up) {
+  if (!chrome.action) return;
+  chrome.action.setBadgeBackgroundColor({ color: "#c0392b" });
+  chrome.action.setBadgeText({ text: up ? "" : "!" });
 }
 
 const urlOf = (c) => `https://${c.domain.replace(/^\./, "")}${c.path || "/"}`;

@@ -1412,7 +1412,7 @@ let filter = "all";
 const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.withdrawn": "warn", "resume.needs_you": "lim", all_exhausted: "lim",
   "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "cic.switched": "sw", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn",
   "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim", "update.error": "lim", "update.waits": "warn", "update.repaired": "ok", "update.went_back": "lim", "update.check_failed": "warn", "claude.missing": "lim", "renew.done": "ok", "renew.failed": "lim",
-  "notify.failed": "warn", error: "lim" };
+  "notify.failed": "warn", "file.unreadable": "warn", "accounts.rebuilt": "warn", "service.revived": "warn", keychain: "warn", "step.failing": "lim", error: "lim" };
 const group = (k) => (k.startsWith("switch") ? "switch" : k.includes("limit") || k === "all_exhausted" || k.startsWith("anticipate.") ? "limit" : k.startsWith("resume") ? "resume" : "system");
 // The pages an event names (artifacts published again), as links opened in the browser.
 function evLinks(e) {
@@ -1472,6 +1472,12 @@ function evText(e) {
     case "accounts.import": return trn("ev_imported", (d.accounts || []).length);
     case "mod.install": return tr(d.ok === false ? "ev_mod_not_installed" : "ev_mod_installed");
     case "mod.remove": return tr(d.ok === false ? "ev_mod_not_removed" : "mod_removed");
+    case "accounts.rebuilt": return tr("ev_accounts_rebuilt", { n: d.accounts });
+    case "settings.rebuilt": return tr("ev_settings_rebuilt");
+    case "file.unreadable": return tr("ev_file_unreadable", { f: d.file });
+    case "keychain": return tr(d.locked ? "ev_keychain_locked" : "ev_keychain_open");
+    case "service.revived": return tr(d.up ? "ev_service_revived" : "ev_service_not_revived");
+    case "step.failing": return tr("ev_step_failing");
     case "notify.failed": return tr("ev_notify_failed");
     case "window.reloaded": return tr("ev_window_reloaded");
     case "error": return tr(I18N.en["ev_error_" + d.where] ? "ev_error_" + d.where : "ev_error");
@@ -1482,7 +1488,7 @@ function evText(e) {
 // is a code elsewhere).
 const evWhy = (e) => { const d = e.data || {}; return String(d.error || (e.kind.startsWith("update.") && d.why) || ""); };
 // Its reason is in the tooltip only: the line says it, or the reason is the system's own words.
-const LINE_SAYS_IT = ["update.went_back", "update.check_failed", "notify.failed"];
+const LINE_SAYS_IT = ["update.went_back", "update.check_failed", "notify.failed", "file.unreadable", "service.revived"];
 function evReason(e, why) {
   if (!why || LINE_SAYS_IT.includes(e.kind)) return "";
   const d = e.data || {};
@@ -1790,7 +1796,7 @@ function showBanner() {
   const down = !!away && away.phase !== "back";
   frame.classList.toggle("away", down);
   for (const id of ["page-in", "auto", "upd"]) { const e = document.getElementById(id); if (e) e.inert = down; }
-  if (away && away.phase === "down") say("bad", [tr(away.mute ? "b_mute" : "b_down"), away.why ? sayError(away.why) : null, S && S.at ? tr("b_last", { t: fmtSeen(S.at) }) : null].filter(Boolean).join(" "), el("button", { class: "btn", type: "button", onclick: startService }, icon("refresh"), tr("b_start")));
+  if (away && away.phase === "down") say("bad", [tr(away.mute ? "b_mute" : "b_down"), away.why ? sayError(away.why) : null, S && S.at ? tr("b_last", { t: fmtSeen(S.at) }) : null].filter(Boolean).join(" "), away.mute ? null : el("button", { class: "btn", type: "button", onclick: startService }, icon("refresh"), tr("b_start")));
   else if (away) say("calm", tr(updating ? "b_updating" : away.phase === "back" ? "b_restarting" : "b_starting"));
   else if (!S) say("", "");
   else if (busy(S)) say("", tr("b_busy", { t: fmtTime(S.at) }));
@@ -1903,22 +1909,22 @@ function until(seen, ms) {
     watching.add(look);
   });
 }
-// The service does not answer. An update or a crash repairs itself within seconds; past that, the
-// window starts it, and tries again every minute.
-let away = null; // { since, phase: "back", "starting" or "down", tried, why, mute: it runs, and says nothing }
+// The service does not answer. It starts again by itself, or the window's program starts it (`call`),
+// within some twenty seconds; past that, the person is told, and has a button.
+let away = null; // { since, phase: "back", "starting" (asked here) or "down", why, mute: it runs, and says nothing }
 function lost(mute) {
   const now = Date.now();
-  if (!away) away = { since: now, phase: "back", tried: 0, why: null };
+  if (!away) away = { since: now, phase: "back", why: null };
   away.mute = !!mute;
-  const patience = updating ? 120000 : everOk ? 12000 : 5000;
-  if (away.phase !== "starting" && now - away.since > patience && now - away.tried > 60000) startService();
+  if (away.phase === "back" && now - away.since > (updating ? 120000 : 25000)) away.phase = "down";
   if (!everOk) booting();
   showBanner();
 }
+// The button: a service the person had stopped, too.
 async function startService() {
   const mine = away;
   if (!mine || mine.phase === "starting") return;
-  Object.assign(mine, { phase: "starting", tried: Date.now(), why: null });
+  Object.assign(mine, { phase: "starting", why: null });
   showBanner();
   try { await invoke("start_service"); } catch (e) { mine.why = String(e); }
   setTimeout(() => { if (away === mine) { mine.phase = "down"; if (!everOk) booting(); showBanner(); } }, mine.why ? 0 : 15000);

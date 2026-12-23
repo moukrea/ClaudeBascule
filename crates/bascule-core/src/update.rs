@@ -422,8 +422,7 @@ pub fn log_file(paths: &Paths) -> PathBuf {
 }
 
 pub fn load_attempt(paths: &Paths) -> Option<Attempt> {
-    let text = std::fs::read_to_string(attempt_file(paths)).ok()?;
-    serde_json::from_str(&text).ok()
+    crate::kept::read(paths, &attempt_file(paths))
 }
 
 pub fn save_attempt(paths: &Paths, a: &Attempt) -> Result<()> {

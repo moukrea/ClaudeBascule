@@ -164,11 +164,10 @@ fn a_backup_says_which_accounts_it_has_no_sign_in_of() {
 }
 
 #[test]
-fn a_service_that_ends_before_it_answers_is_said_to_be_away() {
-    let said = |a: &str| answer(a.as_bytes()).map_err(|e| e.to_string());
-    assert!(said("").unwrap_err().contains("not running"));
-    assert_eq!(said("{\"ok\":true,\"result\":1}\n"), Ok(json!(1)));
-    assert_eq!(said("{\"ok\":false,\"error\":\"no\"}\n"), Err("no".into()));
+fn a_loop_that_is_stuck_is_news_for_who_waits() {
+    let rev = |s: u64| rev_of("7", &LoginState::default(), Duration::from_secs(s));
+    assert_eq!(rev(0), rev(59));
+    assert_ne!(rev(59), rev(60));
 }
 
 #[cfg(unix)]

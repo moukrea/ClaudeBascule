@@ -155,7 +155,7 @@ pub fn state() -> String {
     .into();
     #[cfg(target_os = "linux")]
     {
-        use std::sync::Mutex;
+        use crate::sync::Mutex;
         use std::time::{Duration, Instant};
         static SEEN: Mutex<Option<(Vec<u32>, String, Instant)>> = Mutex::new(None);
         if !prepared() {

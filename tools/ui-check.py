@@ -244,10 +244,9 @@ VIEWS = {
     "accounts-offline": "page = 'accounts'; showDisabled = false; render(true);",
     "accounts-closed": "page = 'accounts'; showDisabled = false; render(true);",
     "accounts-no-claude": "page = 'accounts'; showDisabled = false; render(true);",
-    # The service: on its way back, being started, not starting (with its reason).
-    "service-back": "away = { since: Date.now(), phase: 'back', tried: 0, why: null }; showBanner();",
-    "service-down": ("away = { since: Date.now(), phase: 'down', tried: Date.now(), "
-                     "why: 'parse /home/user/.config/bascule/config.toml: TOML parse error at line 3, column 1' }; showBanner();"),
+    # The service: on its way back, then away (with why it does not start).
+    "service-back": "away = { since: Date.now(), phase: 'back', why: null }; showBanner();",
+    "service-down": "away = { since: Date.now(), phase: 'down', why: 'it is not installed here' }; showBanner();",
     "accounts-renew": "page = 'accounts'; showDisabled = false; render(true);",
     "accounts-ended": "page = 'accounts'; showDisabled = false; render(true);",
     "menu": "page = 'accounts'; render(true); const b = document.querySelectorAll('.card .more'); b[b.length - 1].click();",

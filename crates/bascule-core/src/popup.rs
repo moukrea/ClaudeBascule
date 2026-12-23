@@ -199,6 +199,9 @@ pub fn view(state: &Value) -> Value {
     let update = &state["update"];
     json!({
         "at": state["at"],
+        // Since when the service's loop is in one step, once that is worth saying (to the minute).
+        "busy_since": state["busy_ms"].as_i64().filter(|b| *b > 60_000)
+            .map(|b| (crate::observe::now_ms() - b) / 60_000 * 60_000),
         "version": state["version"],
         "language": state["language"],
         "observe_only": state["observe_only"],
@@ -286,6 +289,13 @@ mod tests {
         assert_eq!(v["sessions"], 1);
         assert_eq!(v["update"], "0.15.0");
         assert_eq!(v["language"], "fr");
+        // A turn of the loop is nothing to say; minutes in one step are.
+        assert_eq!(v["busy_since"], Value::Null);
+        let mut busy = state();
+        busy["busy_ms"] = json!(120_000);
+        let since = view(&busy)["busy_since"].as_i64().unwrap();
+        let ago = crate::observe::now_ms() - since;
+        assert!((120_000..=180_000).contains(&ago), "{ago}");
     }
 
     #[test]

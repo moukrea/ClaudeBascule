@@ -12,10 +12,13 @@ use std::path::Path;
 /// Every other kind has some (`evText` in app/ui/app.js; tools/strings-check.js reads this list).
 const LEFT_OUT: &[&str] = &[
     "claude_mod.status",
+    "clock.set",
     "daemon.stop",
+    "endpoint.trouble",
     "heal",
     "moves.approved",
     "notified",
+    "request.dropped",
     "session",
     "settings.set",
     "switch.account_rewritten",
