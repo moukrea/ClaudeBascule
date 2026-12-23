@@ -192,6 +192,57 @@ fn developer_mode_off_is_said_once_each_time() {
     assert_eq!(away(&mut b, 7).len(), 1);
 }
 
+/// What only the Connector does is off: whether it runs is no concern of theirs.
+#[test]
+fn developer_mode_matters_to_who_uses_the_connector() {
+    for (web, cic, renews) in [
+        (false, false, false),
+        (true, false, false),
+        (false, false, true),
+    ] {
+        let mut b = bench("developer-needed");
+        let s = &mut b.d.settings;
+        (s.web_follow, s.cic_follow, s.auto_renew) = (web, cic, renews);
+        let now = now_ms();
+        let mut said = 0;
+        for m in [0, 2] {
+            b.d.web.lock().unwrap().developer_off = true;
+            *b.d.here.lock().unwrap() = Some((now + m * MIN, true));
+            b.d.reach_ask(now + m * MIN);
+            said += told(&b.d).len();
+        }
+        assert_eq!(said, usize::from(web || cic || renews));
+    }
+}
+
+fn click(b: &mut Bench) -> Result<Value, String> {
+    let (reply, answer) = std::sync::mpsc::channel();
+    b.d.handle(Cmd::RestartBrowser { reply });
+    answer.recv().unwrap()
+}
+
+/// They clicked « Restart Chrome », and it is not back: they are told what to do.
+#[test]
+fn a_restart_that_fails_is_said() {
+    use crate::opener::Not;
+    for (why, gesture) in [
+        (Not::Failed("the browser is still open".into()), "Close it"),
+        (Not::Closed("nothing runs".into()), "Open it yourself"),
+        (Not::NoSession, "Close it"),
+    ] {
+        let mut b = bench("restart-fails");
+        b.turn(now_ms(), true, "restart");
+        b.d.hands.restart = Arc::new(move |_, _| Err(why.clone()));
+        click(&mut b).unwrap();
+        b.d.take_web_notes();
+        let told = told(&b.d);
+        assert_eq!(told.len(), 1, "{told:?}");
+        let right = told[0].contains("could not be started again") && told[0].contains(gesture);
+        assert!(right, "{told:?}");
+        assert!(!b.d.web.lock().unwrap().restarting);
+    }
+}
+
 #[test]
 fn a_click_starts_the_browser_again_and_nothing_else_does() {
     let mut b = bench("restart-click");
@@ -200,11 +251,6 @@ fn a_click_starts_the_browser_again_and_nothing_else_does() {
         b.turn(now + m * MIN, true, "restart");
     }
     assert!(b.restarted.lock().unwrap().is_empty());
-    let click = |b: &mut Bench| {
-        let (reply, answer) = std::sync::mpsc::channel();
-        b.d.handle(Cmd::RestartBrowser { reply });
-        answer.recv().unwrap()
-    };
     // Something is under way in it.
     b.d.web.lock().unwrap().restore_first = true;
     assert!(click(&mut b).is_err());

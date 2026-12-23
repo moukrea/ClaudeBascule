@@ -50,7 +50,9 @@ fn in_browsers(all: Vec<(PathBuf, Browser)>) -> Vec<Place> {
 fn locked_by(root: &Path) -> Option<u32> {
     let lock = std::fs::read_link(root.join("SingletonLock")).ok()?;
     let pid = lock.to_str()?.rsplit_once('-')?.1.parse().ok()?;
-    crate::platform::pid_alive(pid).then_some(pid)
+    // One that ended is no more, even when its parent has not looked. The lock may stay.
+    let runs = crate::platform::pid_alive(pid) && crate::opener::run_of(pid).is_some();
+    runs.then_some(pid)
 }
 
 /// Whether a browser runs on this folder of profiles. Windows: its lock is there for as long as it does, and
@@ -166,6 +168,17 @@ mod tests {
             let lock = t.0.join("chrome/SingletonLock");
             std::os::unix::fs::symlink(format!("a-computer-{me}"), &lock).unwrap();
             assert_eq!(all[0].pid(), Some(me));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // It ended a moment ago: this test, its parent, has not looked yet.
+            let mut ended = std::process::Command::new("true").spawn().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let lock = t.0.join("edge/SingletonLock");
+            let named = format!("a-computer-{}", ended.id());
+            std::os::unix::fs::symlink(named, &lock).unwrap();
+            assert_eq!(all[1].pid(), None);
+            ended.wait().unwrap();
         }
         #[cfg(windows)]
         std::fs::write(t.0.join("chrome/lockfile"), "").unwrap();

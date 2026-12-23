@@ -234,6 +234,30 @@ def scenario_restart(l):
     check(len(run) == 1 and "ACCESSIBILITY_ENABLED=1" in run[0], "through their launcher, out of the service's unit")
 
 
+def scenario_restart_fails(l):
+    """Chrome closes on their click, and what starts it does nothing: they are told, and what to do."""
+    l.computer("a", "b", on="a", cic={}, notify=True)
+    l.idle(0)
+    l.without = ("DBUS_SESSION_BUS_ADDRESS",)
+    l.go(access=None)
+    l.without = ()
+    l.wait("the service cannot reach it", lambda: l.access() == "restart", 60, l.access)
+    l.launcher("true")
+    check(l.ask("browser.restart")["ok"], "they click « Restart Chrome »")
+    l.wait("Chrome closes", lambda: not l.chromes(), 60, l.chromes)
+    told = lambda: [c for c in l.calls("notify-send") if "could not be started again" in c]
+    l.wait("they are told", told, 90, lambda: str(l.calls("notify-send")))
+    check("Open it yourself" in told()[0] and not l.events("browser.restarted"), "and what to do")
+    # They do.
+    l.launcher(CHROME)
+    l.idle(30)
+    l.open_browser(access=None)
+    l.reached()
+    l.switch("b")
+    l.cic_on("b")
+    journal(l)
+
+
 def scenario_developer_mode(l):
     """Developer mode is turned off: Chrome stops the Connector, the service knows why, and it follows once it is on again."""
     l.computer("a", "b", on="a", cic={})
@@ -314,6 +338,10 @@ def scenario_later_browser(l):
     l.start()
     base.connected(l)
     check(l.events("web.linked"), "the service wrote it")
+    # Lost since: made again within a minute, as the popup says.
+    link = l.profiles + "/NativeMessagingHosts/io.github.moukrea.claudebascule.json"
+    os.remove(link)
+    l.wait("the link is there again", lambda: os.path.exists(link), 90)
     l.reached()
     l.switch("b")
     l.cic_on("b")

@@ -1115,7 +1115,8 @@ as soon as it changes. When the accessibility cannot work on a computer and the 
 
 Up to 0.19.0 a move could also go through Chrome's DevTools, once the user had allowed the connection: Chrome asked
 again each time it started, so that way is gone. A small process kept that connection (`bascule cdp-keeper`): the
-service ends the one an older version left, at its start, with its `cdp.json` and `cdp.sock` (`web::end_keeper`).
+service ends the one an older version left, at its start, with its `cdp.json` and `cdp.sock` (`web::end_keeper`), and
+says once that Chrome's remote debugging can be turned off again.
 
 #### What Claude in Chrome does (read in its published package 1.0.121, and seen with it in a throwaway Chrome)
 
@@ -1287,7 +1288,8 @@ it has to change accounts, slowly or not, used by a session or not, a call that 
 seconds later, a session that is missing or refused, claude.ai that does not answer or is in use, an account outside
 the list, another profile, the service killed in the middle, the browser closed. `tools/reach-e2e.py` (`--reach`) does
 the same for the next section: Chrome started by another program, through a launcher the user wrapped, with no word
-of the desktop's bus, installed after Claude Bascule, with Developer mode turned off, under another program's window.
+of the desktop's bus, then not coming back when it is restarted, installed after Claude Bascule, with Developer mode
+turned off, under another program's window; and an update from 0.20.0 followed by an uninstall.
 The CI job « Browser on today's desktop » plays it on the last Fedora (`tools/today.Containerfile`), with some of the
 moves: GNOME's compositor on Wayland, where a window can be minimized or covered, and an accessibility bus whose
 switch works otherwise.
@@ -1357,7 +1359,8 @@ worked, the next time is a first one.
   systemd unit of its own, and the move runs. One profile was open: `--profile-directory=<it>
   --restore-last-session`. Several: with those options Chrome opens its choice of a profile, or one of them with
   a new tab over its former windows; `was.restarted` set to true in `Local State`, as Chrome's own restart does,
-  brings them all back (`opener::windows_back`).
+  brings them all back (`opener::windows_back`). It is over once the browser runs again, which its lock says; not
+  closed or not back within a minute, the user is told, with what is left to do by hand (`restart_failed`).
 - something missing: its name, and the package's in the main distributions.
 - Developer mode turned off (« Updating the Connector »).
 

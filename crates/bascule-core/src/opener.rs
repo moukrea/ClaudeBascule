@@ -42,6 +42,8 @@ pub enum Not {
     Missing,
     /// No graphical session of this user here.
     NoSession,
+    /// It closed, and did not start again (`restart`).
+    Closed(String),
     /// The system refused.
     Failed(String),
 }
@@ -53,6 +55,7 @@ impl Not {
             Not::Off => "connector",
             Not::Missing => "missing",
             Not::NoSession => "no_session",
+            Not::Closed(_) => "closed",
             Not::Failed(_) => "start",
         }
     }
@@ -60,7 +63,7 @@ impl Not {
     /// What the system said, when it said something.
     pub fn said(&self) -> Option<&str> {
         match self {
-            Not::Failed(e) => Some(e),
+            Not::Failed(e) | Not::Closed(e) => Some(e),
             _ => None,
         }
     }
@@ -286,12 +289,12 @@ mod start {
         rest.nth(18).map(str::to_string)
     }
 
-    /// Close the browser `pid` and start it again with its windows.
-    pub fn restart(b: &Browser, home: &Path, pid: u32, env: &[(String, String)]) -> Result<()> {
+    /// Close the browser `pid`. The folder of profiles it ran on, and the option that names it when it is not the
+    /// usual one.
+    pub fn close(b: &Browser, home: &Path, pid: u32) -> Result<(Option<PathBuf>, Vec<String>)> {
         let me = born(pid).context("the browser is closed")?;
         let (_, args) = crate::a11y::command_of(pid).context("the browser is closed")?;
-        // The folder of profiles it runs on, when it is not the usual one.
-        let mut more: Vec<String> = args
+        let more: Vec<String> = args
             .into_iter()
             .filter(|a| {
                 a.strip_prefix("--user-data-dir=")
@@ -313,8 +316,33 @@ mod start {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        more.extend(root.map(|r| windows_back(&r)).unwrap_or_default());
-        run(command(b, &more), env)
+        Ok((root, more))
+    }
+
+    /// Start it again on that folder, with the windows it had. Done once it runs: what is asked to start it may take
+    /// the command, and nothing come of it.
+    pub fn again(
+        b: &Browser,
+        root: Option<PathBuf>,
+        mut more: Vec<String>,
+        env: &[(String, String)],
+    ) -> Result<()> {
+        more.extend(root.as_deref().map(windows_back).unwrap_or_default());
+        let gone = "the browser did not start again";
+        run(command(b, &more), env).context(gone)?;
+        let runs = || match &root {
+            _ if b.id.ends_with("-flatpak") => crate::a11y::runs(b),
+            Some(r) => crate::place::in_use(r),
+            None => true,
+        };
+        let start = std::time::Instant::now();
+        while !runs() {
+            if start.elapsed() > Duration::from_secs(60) {
+                anyhow::bail!(gone);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(())
     }
 
     /// Start the browser with this command, on its own.
@@ -544,7 +572,7 @@ pub fn of_process(pid: Option<u32>) -> Option<Browser> {
 
 /// Close the browser whose process is `pid` and start it again through the user's own launcher, with its
 /// windows: it then joins the desktop's accessibility bus (`a11y.rs`). On their click only: private windows
-/// and what is being typed in a page are lost.
+/// and what is being typed in a page are lost. Over once it runs again.
 pub fn restart(paths: &Paths, pid: Option<u32>) -> std::result::Result<(), Not> {
     crate::platform::not_in_a_test().map_err(|e| Not::Failed(e.to_string()))?;
     #[cfg(target_os = "linux")]
@@ -553,7 +581,9 @@ pub fn restart(paths: &Paths, pid: Option<u32>) -> std::result::Result<(), Not> 
             return Err(Not::Missing);
         };
         let env = session_env().ok_or(Not::NoSession)?;
-        start::restart(&b, &paths.home, pid, &env).map_err(|e| Not::Failed(format!("{e:#}")))
+        let closed = start::close(&b, &paths.home, pid);
+        let (root, more) = closed.map_err(|e| Not::Failed(format!("{e:#}")))?;
+        start::again(&b, root, more, &env).map_err(|e| Not::Closed(format!("{e:#}")))
     }
     #[cfg(not(target_os = "linux"))]
     {

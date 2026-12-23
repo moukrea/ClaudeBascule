@@ -110,10 +110,10 @@ impl Gesture {
 }
 
 /// What to ask for, from what is known of the browser. A move waits for its accessibility: it runs by
-/// itself once the user has done it.
-fn missing(hub: &WebHub, now: i64) -> Option<Gesture> {
+/// itself once the user has done it. `needed`: something goes through the Connector.
+fn missing(hub: &WebHub, needed: bool, now: i64) -> Option<Gesture> {
     if hub.developer_off {
-        return Some(Gesture::Developer);
+        return needed.then_some(Gesture::Developer);
     }
     if !hub.connected(now) || hub.restarting || hub.cic_hold != Some(crate::cic::Wait::Chrome) {
         return None;
@@ -233,10 +233,13 @@ impl Daemon {
     /// Ask the user for the gesture that is missing (`missing`), once: with its button where a
     /// notification takes a click, while somebody is at the computer, and not twice in a day.
     pub(super) fn reach_ask(&mut self, now: i64) {
+        // claude.ai or Claude in Chrome following, or a sign-in to renew.
+        let s = &self.settings;
+        let needed = s.web_follow || s.cic_follow || s.auto_renew;
         let (wants, connected, whole) = {
             let hub = self.web.lock().unwrap();
             let whole = !crate::a11y::is_missing(&hub.a11y_state);
-            (missing(&hub, now), hub.connected(now), whole)
+            (missing(&hub, needed, now), hub.connected(now), whole)
         };
         if connected {
             self.reach_done("developer");
@@ -291,8 +294,8 @@ impl Daemon {
         }
     }
 
-    /// Its title and its text, and its button where a click makes that gesture.
-    fn reach_words(&self, g: &Gesture) -> (String, String, Option<String>) {
+    /// A text of this part, with the name of the browser it is about.
+    fn about_reach(&self, key: &str) -> String {
         let lang = self.lang();
         let pid = self.web.lock().unwrap().browser_pid;
         let browser = crate::opener::of_process(pid)
@@ -302,7 +305,12 @@ impl Daemon {
             .iter()
             .find_map(|maker| browser.strip_prefix(maker))
             .unwrap_or(&browser);
-        let t = |k: &str| tr(&lang, k).replace("{b}", short);
+        tr(&lang, key).replace("{b}", short)
+    }
+
+    /// Its title and its text, and its button where a click makes that gesture.
+    fn reach_words(&self, g: &Gesture) -> (String, String, Option<String>) {
+        let t = |k: &str| self.about_reach(k);
         match g {
             Gesture::Restart(_) => (
                 t("reach_restart"),
@@ -356,6 +364,26 @@ impl Daemon {
         Ok(json!({"mode": "auto"}))
     }
 
+    /// Older versions could drive Chrome through its remote debugging, which the user had allowed: nothing uses it
+    /// any more. Said once, since what they left goes with it.
+    pub(super) fn end_keeper(&self) {
+        if crate::web::end_keeper(&self.paths) {
+            let (title, body) = ("debugging_title", "debugging_body");
+            self.notify(&self.about_reach(title), &self.about_reach(body), false);
+        }
+    }
+
+    /// They clicked, and it is not back: what is left to do by hand, said at once.
+    pub(super) fn restart_failed(&self, why: &Value) {
+        let body = if why["why"] == "closed" {
+            "reach_failed_closed"
+        } else {
+            "reach_failed_open"
+        };
+        let title = self.about_reach("reach_failed");
+        self.notify_you(&title, &self.about_reach(body), true);
+    }
+
     /// It started again: it joins the bus a moment later, and what waited for it runs.
     pub(super) fn browser_restarted(&mut self) {
         self.reach_at = None;
@@ -398,7 +426,7 @@ impl Reach {
     }
 
     /// Each browser installed can start this program for the Connector (`hosts.rs`), one that came after
-    /// Claude Bascule too: looked at when there is a new one, and every ten minutes.
+    /// Claude Bascule too: looked at when there is a new one, and every minute.
     #[cfg(unix)]
     fn links(&mut self, paths: &Paths) -> Vec<Note> {
         // The installed one only: a build run beside it must not take its browsers.
@@ -408,7 +436,7 @@ impl Reach {
         };
         let all = crate::platform::browsers();
         let ids: Vec<String> = all.iter().map(|b| b.id.clone()).collect();
-        let lately = |at: &Instant| at.elapsed() < Duration::from_secs(600);
+        let lately = |at: &Instant| at.elapsed() < Duration::from_secs(50);
         if matches!(&self.linked, Some((seen, at)) if *seen == ids && lately(at)) {
             return vec![];
         }

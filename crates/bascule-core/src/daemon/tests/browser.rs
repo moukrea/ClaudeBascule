@@ -653,7 +653,8 @@ fn what_it_lost_is_said_once() {
     assert!(Kept::load(&l.d.paths).told);
 }
 
-/// Up to 0.19.0, a small program of ours kept a connection to Chrome's DevTools.
+/// Up to 0.20.0, a small program of ours kept a connection to Chrome's DevTools, which they had allowed there: they
+/// are told once that it can be turned off.
 #[test]
 fn what_the_keeper_left_goes() {
     let l = lab("keeper", false, false);
@@ -662,8 +663,14 @@ fn what_the_keeper_left_goes() {
     let gone = json!({"pid": std::process::id()});
     std::fs::write(state.join("cdp.json"), gone.to_string()).unwrap();
     std::fs::write(state.join("cdp.sock"), "").unwrap();
-    crate::web::end_keeper(&l.d.paths);
+    l.d.end_keeper();
     assert!(!state.join("cdp.json").exists() && !state.join("cdp.sock").exists());
+    let said = told(&l.d);
+    let where_ = "chrome://inspect/#remote-debugging";
+    assert!(said.len() == 1 && said[0].contains(where_), "{said:?}");
+    // The next service has nothing to say.
+    l.d.end_keeper();
+    assert!(told(&l.d).is_empty());
     // One that still answers where it said is ended.
     #[cfg(unix)]
     {

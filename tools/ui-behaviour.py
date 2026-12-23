@@ -993,6 +993,21 @@ async def browser_waits(p):
     return good and "Next try" not in left and "leave its pages" not in left, text.replace("\n", " | ")[-900:]
 
 
+@check("with Developer mode off, the settings ask for that and do not say that the browser is closed", st=state(3, variant="a11y_developer"))
+async def developer_mode_off(p):
+    await p.evaluate("""Object.assign(STATE.web, { web_pending: { to: 'lab' }, web_hold: 'browser', cic_pending: { to: 'lab' }, cic_hold: 'browser' });
+      STATE.settings.web_follow = true; refresh()""")
+    await p.evaluate("openSettings('browser')")
+    await p.wait_for_timeout(300)
+    asked = await p.evaluate("document.querySelector('.modal').innerText")
+    # On again: what is owed waits for the browser, if it does.
+    await p.evaluate("STATE.web.developer_off = false; refresh()")
+    await p.wait_for_timeout(2 * POLL)
+    then = await p.evaluate("document.querySelector('.modal').innerText")
+    closed = "when the browser is open"
+    return "Developer mode" in asked and closed not in asked and then.count(closed) == 2, asked.replace("\n", " | ")[-700:]
+
+
 @check("a guided move ticks its first step once claude.ai is on the account, and names buttons that exist")
 async def guided_move(p):
     flow = {"id": 9, "to": "lab", "started_ms": uc.NOW, "stage": "waiting", "mode": "manual", "by_user": True}
@@ -1442,6 +1457,16 @@ async def popup_down(p):
     await p.wait_for_timeout(200)
     text, inert = await p.evaluate("[document.getElementById('banner').innerText, page.children.length > 0 && [...page.children].every((e) => e.inert)]")
     return "is not running" in text and inert, f"{text!r}, inert {inert}"
+
+
+@check("the popup: on Windows, where only the installer makes the link, it asks for nothing else", popup=popup_view())
+async def popup_no_link(p):
+    said = []
+    for system in ("Windows NT 10.0; Win64; x64", "X11; Linux x86_64"):
+        await p.evaluate("(s) => { Object.defineProperty(navigator, 'userAgent', { value: `Mozilla/5.0 (${s})`, configurable: true }); down = 'host'; paintBanner(); }", system)
+        said.append(await p.evaluate("document.getElementById('banner').innerText"))
+    right = "Install Claude Bascule again" in said[0] and "by itself" not in said[0] and "by itself within a minute" in said[1]
+    return right, " / ".join(said)
 
 
 async def one(browser, name, kw, run):

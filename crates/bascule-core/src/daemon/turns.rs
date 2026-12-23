@@ -127,7 +127,7 @@ impl Daemon {
             d.recall();
             d.update_start();
             if !d.observe_only {
-                crate::web::end_keeper(&d.paths);
+                d.end_keeper();
             }
         });
         if let Some(why) = crate::proxy::current().unusable() {

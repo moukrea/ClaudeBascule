@@ -565,6 +565,9 @@ impl Daemon {
             if kind == "browser.restarted" {
                 self.browser_restarted();
             }
+            if kind == "browser.restart_failed" {
+                self.restart_failed(&data);
+            }
             if kind == "cic.switched" {
                 self.reach_done("restart");
             }

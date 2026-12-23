@@ -1783,7 +1783,8 @@ function openSettings(startTab = "switch", focusKeys = []) {
       if (all.length > 1) out.push(row("browser", select({ value: mine.id, options: all.map((b) => ({ value: b.id, label: b.name })), onChange: (v) => put("browser", v) })));
       const waits = (what) => {
         const p = w[what + "_pending"], hold = w[what + "_hold"];
-        if (!p || !hold) return;
+        // With Developer mode off the browser is open: it is not the browser that is waited for.
+        if (!p || !hold || (w.developer_off && hold === "browser")) return;
         out.push(el("p", { class: "muted small row-note", "data-k": what + "-waits", text: owed(what, p, hold), "data-tip": p.error || null }));
         // For them to choose, since it can cost what is saved in it.
         if (hold === "unused") out.push(el("div", { class: "btn-row row-note" },

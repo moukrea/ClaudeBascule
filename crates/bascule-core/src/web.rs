@@ -893,9 +893,9 @@ impl WebHub {
     }
 }
 
-/// Up to 0.19.0, a small program of ours kept a connection to Chrome's DevTools open, which nothing uses any more:
-/// it is ended, and what it left goes.
-pub fn end_keeper(paths: &Paths) {
+/// Up to 0.20.0, a small program of ours kept a connection to Chrome's DevTools open, which nothing uses any more:
+/// it is ended, and what it left goes. Whether there was one: the person had allowed it in their browser.
+pub fn end_keeper(paths: &Paths) -> bool {
     use std::io::{BufRead, BufReader, Write};
     let (file, sock) = (paths.state.join("cdp.json"), paths.state.join("cdp.sock"));
     let read = std::fs::read(&file).ok();
@@ -924,9 +924,8 @@ pub fn end_keeper(paths: &Paths) {
             crate::platform::end_process(pid as u32);
         }
     }
-    for left in [file, sock] {
-        let _ = std::fs::remove_file(left);
-    }
+    let _ = std::fs::remove_file(sock);
+    std::fs::remove_file(file).is_ok()
 }
 
 /// Queue a command the Connector answers; its id.
