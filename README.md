@@ -195,7 +195,14 @@ is saved for it or claude.ai no longer accepts the saved one. It then finishes o
 An artifact belongs to the account that published it. Turn on **Republish the artifacts with each
 switch** (the page icon next to the accounts' title, or Settings → Switching): after each switch,
 the pages the open sessions published under the previous account are published again under the new
-one, from their files on your computer, by Claude Code itself. The Log lists the new links.
+one, from their files on your computer, by Claude Code itself. It asks no model anything, so it uses
+none of the new account's usage limits; each copy counts in that account's artifacts of the day. Each
+account has a page once: when you come back to one, its own link gets what changed meanwhile, unless others
+may see it there: that is then yours to decide. A copy is private and has its own link, which its session goes on with; the
+comments, the earlier versions and the sharing stay with the first one. The Log lists the new links,
+and the pages that could not follow with the reason (a file that is gone, a page made from a claude.ai
+template or that keeps data there). It needs the Claude Code mod, which is how Claude Bascule sees the
+open sessions.
 
 ## Back up your accounts
 
@@ -205,12 +212,14 @@ rotation, claude.ai session and Claude Code sign-in. **Import a backup** (same p
 **Add an account**) adds the accounts that are missing and never overwrites what is already here.
 
 The file holds those accounts' sign-ins: keep it like a password. An import puts an account's
-Claude Code sign-in back when it has none on this computer (or one that ended). The claude.ai session only comes back
+Claude Code sign-in back when it has none on this computer (or one that ended), tries it, and says what it
+found; on a computer where Claude Code was never signed in, Claude Code then uses one of the accounts, with
+nothing else to do. The claude.ai session only comes back
 on the computer that made the backup: claude.ai refuses a session moved to another browser, so
 on another computer sign the account in to claude.ai once there. Claude Code renews its sign-in every
 few hours and each renewal retires the previous one: the sign-in in a backup works as long as it
-was not renewed since the export, and when two computers hold the same one, the first to renew
-keeps it and the other has to sign in again. From a terminal: `bascule export` and
+was not renewed since the export (the import says when it was), and when two computers hold the same one,
+the first to renew keeps it and the other has to sign in again. From a terminal: `bascule export` and
 `bascule import <file>`.
 
 ## Uninstall

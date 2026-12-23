@@ -7,7 +7,7 @@
 | `crates/bascule-core` | Everything that matters: vault and switch (`store`, `vault`), quotas (`usage`), rules (`engine`), the service (`daemon/`, one file per part, `daemon/turns.rs` its loop; `control`, its socket; `alive`, `revive` and `kept`, what keeps it there), the Claude Code mod's install and sessions (`claude_mod`), platform specifics (`platform`), self-update (`update`). |
 | `crates/bascule` | The `bascule` command line (status, switch, login, daemon…). |
 | `app` | The window (Tauri 2, static HTML/CSS/JS in `app/ui`, no build step). `bascule-app --service` keeps the service running without a window (Windows). |
-| `mod` | Claude Bascule's mod for Claude Code (a local marketplace with the `bascule` plugin), embedded in the binary. Its tests: `claude plugin test` in `mod/bascule`. |
+| `mod` | Claude Bascule's mod for Claude Code (a local marketplace with the `bascule` plugin), embedded in the binary. Its tests: `claude plugin test` in `mod/bascule`. `mod/pages`: the module that has Claude Code publish pages again after a switch, loaded by the service in a run of its own, never installed; same tests. |
 | `extension/chrome` | Claude Bascule Connector, the browser extension for claude.ai, and its toolbar popup (loaded unpacked; no build step: `tools/sync-extension.sh` copies the app's strings, icons and fonts into `shared/`, CI checks the copies). |
 | `dist` | Installers and packaging used by the release. The machines already out update with the installers of the next release. |
 | `tools` | Icons, README images, version calculation, local install, the checks of the window and its texts, the life of a machine through its updates (`update-lab.py`). |
@@ -20,6 +20,7 @@
 cargo test --workspace      # crates/bascule/tests/service.rs runs the real service, in throwaway folders
 cargo clippy --workspace --all-targets -- -D warnings
 (cd mod/bascule && claude plugin validate . && claude plugin test)   # the Claude Code mod
+(cd mod/pages && claude plugin validate . && claude plugin test)     # the pages published again
 node tools/strings-check.js # the texts, in six languages
 tools/ui-behaviour.py       # what the window and the popup do (needs Playwright), tools/ui-check.py: their layout
 xvfb-run -a tools/window-e2e.py target/debug/bascule-app   # Linux: the window itself
