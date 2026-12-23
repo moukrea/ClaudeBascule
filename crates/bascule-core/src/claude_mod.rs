@@ -560,6 +560,33 @@ pub struct Session {
     #[serde(skip)]
     pub answered: Option<Value>,
     pub last_turn: LastTurn,
+    /// What its last answer said of the account's usage windows, and when it came (the mod's clock):
+    /// of the account in use then, and only ever behind the account's own numbers.
+    #[serde(skip)]
+    pub limits: Vec<SessionLimit>,
+    #[serde(skip)]
+    pub limits_at_ms: Option<i64>,
+}
+
+/// A usage window as a session was last told: `five_hour` or `seven_day`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionLimit {
+    pub kind: String,
+    pub percent: f64,
+    pub resets_at_ms: Option<i64>,
+}
+
+/// The windows in a report (`limits`), when it has some.
+fn limits_in(r: &Value) -> Option<Vec<SessionLimit>> {
+    let all = r.get("limits")?.as_array()?;
+    let read = |l: &Value| {
+        Some(SessionLimit {
+            kind: text(l, "kind", 40)?,
+            percent: l.get("percent").and_then(Value::as_f64)?,
+            resets_at_ms: l.get("resets_at_ms").and_then(Value::as_i64),
+        })
+    };
+    Some(all.iter().take(10).filter_map(read).collect())
 }
 
 impl Session {
@@ -635,6 +662,9 @@ pub struct ModHub {
     pub status: Option<ModStatus>,
     /// An install, a removal or a look at the mod is under way (`working`).
     pub working: bool,
+    /// From how many percent of a window a session's mod reports each point more, at once (0: not
+    /// said yet). In the answers to its reports.
+    pub watch: f64,
     /// What a look at the mod has to say, for the daemon's journal and notifications.
     pub notes: Vec<(&'static str, Value)>,
 }
@@ -687,6 +717,10 @@ impl ModHub {
         // Since protocol 2, every report says it all: none depends on one that was lost.
         if protocol >= 2 || kind == "hello" {
             self.stands(&id, r, protocol, now);
+            if let (Some(s), Some(limits)) = (self.sessions.get_mut(&id), limits_in(r)) {
+                s.limits = limits;
+                s.limits_at_ms = r.get("limits_at_ms").and_then(Value::as_i64).or(Some(now));
+            }
             return true;
         }
         let Some(s) = self.sessions.get_mut(&id) else {

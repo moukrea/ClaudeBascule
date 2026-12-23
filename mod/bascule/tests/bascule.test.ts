@@ -211,6 +211,8 @@ test('registers the session and starts the link', async ($, on) => {
     code: '',
     stop: null,
     request: null,
+    limits: null,
+    limits_at_ms: null,
   })
   expect(s.runs[0].argv).toEqual(['bascule', 'mod', 'report'])
   expect(s.spawns[0].argv).toEqual(['bascule', 'mod', 'link'])
@@ -1227,6 +1229,59 @@ test('while Claude Code holds one message, a second one is not submitted', async
   await s.clock.advance(20000)
   expect(s.prompts).toHaveLength(1)
   expect(last(s).request).toEqual({ id: 'r2', outcome: 'busy', note: null })
+})
+
+// ---- the usage figures ---------------------------------------------------------------------
+
+const five = (percentUsed: number, resetsAt = '2026-12-21T09:30:00.000Z') => [{ kind: 'five_hour', percentUsed, resetsAt }]
+const over = (turnId: string) => ({ turnId, reason: 'answer', answer: 'Done.', durationMs: 5, isAborted: false })
+
+test('while a turn runs, each point more of a window that nears its limit is told at once', async ($, on) => {
+  const o: Opts = { limits: five(83.2), says: '{"ok":true,"watch":85}' }
+  const s = stubs(on, o)
+  await start($, s.clock)
+  const told = () => s.reports.filter((r) => r.kind === 'usage').map((r) => r.limits[0].percent)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  for (const percent of [84.9, 85.1, 85.6, 86, 99.5]) {
+    o.limits = five(percent)
+    await s.clock.advance(20000)
+  }
+  expect(told()).toEqual([85.1, 86, 99.5])
+  // Another turn while one is watched: once each all the same.
+  await $.turn.start({ text: 'go on', turnId: 't2' })
+  o.limits = five(100)
+  await s.clock.advance(20000)
+  expect(told()).toEqual([85.1, 86, 99.5, 100])
+  // The turn is over: nothing moves until the next one.
+  await $.turn.complete(over('t2'))
+  await s.clock.advance(20000)
+  o.limits = five(85, '2026-12-21T14:30:00.000Z')
+  await s.clock.advance(60000)
+  expect(told()).toHaveLength(4)
+})
+
+test('each report has the last figures, and since when', async ($, on) => {
+  const o: Opts = { limits: five(40) }
+  const s = stubs(on, o)
+  await start($, s.clock)
+  const reset = Date.parse('2026-12-21T09:30:00.000Z')
+  expect(last(s).limits).toEqual([{ kind: 'five_hour', percent: 40, resets_at_ms: reset }])
+  expect(last(s).limits_at_ms).toBe(1000)
+  // The same ones later: they are still those of an answer of then.
+  await s.clock.advance(5000)
+  await $.session.state({ status: 'busy' })
+  await s.clock.settle()
+  expect(last(s).limits_at_ms).toBe(1000)
+  o.limits = five(41)
+  await $.session.state({ status: 'idle' })
+  await s.clock.settle()
+  expect(last(s).limits_at_ms).toBe(6000)
+})
+
+test('without figures (an API key), a report has none', async ($, on) => {
+  const s = stubs(on, {})
+  await start($, s.clock)
+  expect(last(s).limits).toBe(null)
 })
 
 // ---- the service's other commands -----------------------------------------------------------
