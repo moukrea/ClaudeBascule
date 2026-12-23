@@ -316,6 +316,35 @@ fn a_read_under_way_does_not_put_an_account_back() {
     assert_eq!(d.accounts["pro"].state.place, Where::Active);
 }
 
+/// Somebody signs in to another account in Claude Code, and back at once: between two looks of the
+/// service, which notices neither. A read that looked in between found the first account signed out: that
+/// is over, and Claude Code stays on it.
+#[test]
+fn a_read_of_a_moment_ago_does_not_leave_the_account_signed_in_again() {
+    let (mut d, _t) = daemon("reads-again", false);
+    d.backoff.clear();
+    d.accounts.get_mut("perso").unwrap().usage = Some(good());
+    let (main, first) = (d.paths.main.clone(), d.paths.main.oauth().unwrap());
+    let second = d.paths.account_slot("pro").oauth().unwrap();
+    d.reader.how = Arc::new(move |job: &Job| {
+        job.renewing(false);
+        if job.name() != "perso" {
+            return Read::made(job, Ok(good()));
+        }
+        main.set_oauth(second.as_ref()).unwrap();
+        let between = Read::made(job, Err("signed out".into()));
+        main.set_oauth(first.as_ref()).unwrap();
+        between
+    });
+    d.read_account("perso");
+    read_all(&mut d);
+    assert_eq!(d.accounts["perso"].state.place, Where::Active);
+    d.review();
+    let switches = events_of(&d, "switch");
+    assert!(switches.is_empty(), "{switches:?}");
+    assert_eq!(d.active().as_deref(), Some("perso"));
+}
+
 /// With nobody free, the resting accounts are read as often as the one in use.
 #[test]
 fn while_everybody_waits_the_resting_accounts_are_read_more_often() {

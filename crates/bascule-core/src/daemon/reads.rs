@@ -509,8 +509,11 @@ impl Daemon {
         if self.list.by_name(&name).is_none() {
             return;
         }
-        // A switch since the read began: where the account is now counts, not where it was.
-        let moved = since.is_none_or(|t| self.switched_at.is_some_and(|s| s >= t));
+        // A switch since the read began, or a sign-in made in Claude Code meanwhile, which nobody has
+        // noticed yet: where the account is now counts, not where it was.
+        let in_use = self.active().as_deref() == Some(name.as_str());
+        let moved = since.is_none_or(|t| self.switched_at.is_some_and(|s| s >= t))
+            || (r.state.as_ref()).is_some_and(|s| (s.place == Where::Active) != in_use);
         let state = if moved || r.state.is_none() {
             let now = vault::state_of(&self.paths, &self.list, &name);
             now.ok().flatten().or(r.state)
@@ -533,7 +536,6 @@ impl Daemon {
             }
         };
         let now = now_ms();
-        let in_use = self.active().as_deref() == Some(name.as_str());
         let kept = known.and_then(|v| v.usage.clone());
         let kind = r.error.as_deref().map(usage::error_kind);
         self.plan_retry(&name, kind, r.error.as_deref(), r.token, r.renewed);
