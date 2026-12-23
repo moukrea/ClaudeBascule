@@ -665,6 +665,25 @@ fn where_claude_in_chrome_follows_claude_ai_the_two_go_together() {
     assert_eq!(l.holds(), (Some(Wait::Theirs), Some(Wait::Theirs)));
 }
 
+/// The service starts, and claude.ai takes its time to say whose session it has.
+#[test]
+fn a_move_waits_to_know_whose_claude_ai_is() {
+    let mut l = lab("slow", false, true);
+    l.d.web.lock().unwrap().cic.follows_site = true;
+    l.opens(None);
+    let captured = std::mem::take(&mut l.d.web.lock().unwrap().captured_ms);
+    l.switch("pro", None);
+    l.turn();
+    assert_eq!((l.goes(), l.moved()), (NONE, NONE));
+    // An account of theirs outside the list.
+    let mut hub = l.d.web.lock().unwrap();
+    (hub.captured_ms, hub.signed_in) = (captured, true);
+    drop(hub);
+    l.turn();
+    assert_eq!((l.goes(), l.moved()), (NONE, NONE));
+    assert_eq!(l.holds(), (Some(Wait::Theirs), Some(Wait::Theirs)));
+}
+
 #[test]
 fn nothing_starts_while_an_update_is_installed_nor_when_only_observing() {
     for observe in [false, true] {

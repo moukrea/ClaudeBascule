@@ -233,6 +233,7 @@ impl Daemon {
     /// claude.ai session of the account.
     fn cic_drive(&mut self, active: Option<&str>, now: i64) {
         let settings = self.follows();
+        let folder = crate::web::folder_version();
         let mut hub = self.web.lock().unwrap();
         let (web, cic) = hub.cic.follow(settings, active, now);
         let (kept, pending) = (hub.cic.clone(), hub.cic_pending.clone());
@@ -248,7 +249,8 @@ impl Daemon {
             seen: kept.seen(),
             busy: self.browser_taken(&hub, now),
             means: Means {
-                extension: hub.connected(now) && hub.can(crate::web::MOVE),
+                // It has said whose account claude.ai is on: theirs, outside the list, is never taken.
+                extension: hub.settled(now, folder.as_deref()) && hub.can(crate::web::MOVE),
                 access: access == "ready",
             },
             access: &access,
