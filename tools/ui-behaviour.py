@@ -939,7 +939,7 @@ async def sign_in_cut(p):
 
 @check("a Claude in Chrome move that failed stays on screen once the service has forgotten it")
 async def failed_move_stays(p):
-    flow = {"id": 9, "to": "lab", "restore": None, "started_ms": uc.NOW, "stage": "working", "mode": "auto", "by_user": True}
+    flow = {"id": 9, "to": "lab", "started_ms": uc.NOW, "stage": "working", "mode": "auto", "by_user": True}
     await p.evaluate("(f) => { STATE.web.cic_flow = f; return refresh(); }", flow)
     await p.evaluate("Object.assign(STATE.web.cic_flow, { stage: 'failed', error: 'timeout' }); refresh()")
     await p.wait_for_timeout(100)
@@ -963,9 +963,39 @@ async def unused_move(p):
     return good and before == 0 and asked, text.replace("\n", " | ")[-600:] if not good else f"asked {asked}"
 
 
+@check("a move asked for that cannot run yet says what it waits for")
+async def move_waits(p):
+    await p.evaluate("RESULT['web.cic_begin'] = { mode: 'waits', why: 'not_installed' }; startCic(S.accounts[2])")
+    await p.wait_for_timeout(300)
+    text = await p.evaluate("(document.querySelector('.toast') || {}).innerText || ''")
+    return "is not installed in Chrome" in text, text or "nothing is said"
+
+
+@check("claude.ai asked for on another account while it does not answer: said at once, not after 45 s")
+async def web_waits(p):
+    await p.evaluate("switchWeb(S.accounts[2]); setTimeout(() => { Object.assign(STATE.web, { web_pending: { to: S.accounts[2].name }, web_hold: 'offline' }); }, 300)")
+    await p.wait_for_timeout(2 * POLL + 600)
+    text = await p.evaluate("(document.querySelector('.toast') || {}).innerText || ''")
+    return "once it answers" in text, text or "nothing is said"
+
+
+@check("the browser's settings say what claude.ai and Claude in Chrome wait for, and why claude.ai goes along")
+async def browser_waits(p):
+    await p.evaluate("""Object.assign(STATE.web, { web_pending: { to: 'lab' }, web_hold: 'in_use', cic_pending: { to: 'lab', next_ms: Date.now() + 60000, error: 'timeout' },
+      cic_hold: 'later', cic_follows_site: true }); STATE.settings.web_follow = false; refresh()""")
+    await p.evaluate("openSettings('browser')")
+    await p.wait_for_timeout(300)
+    text = await p.evaluate("document.body.innerText")
+    good = all(x in text for x in ("once you leave its pages", "claude.ai switches with it", "Next try, by itself"))
+    await p.evaluate("Object.assign(STATE.web, { web_hold: null, web_pending: null, cic_hold: null, cic_pending: null }); refresh()")
+    await p.wait_for_timeout(2 * POLL)
+    left = await p.evaluate("document.body.innerText")
+    return good and "Next try" not in left and "leave its pages" not in left, text.replace("\n", " | ")[-900:]
+
+
 @check("a guided move ticks its first step once claude.ai is on the account, and names buttons that exist")
 async def guided_move(p):
-    flow = {"id": 9, "to": "lab", "restore": "alex", "started_ms": uc.NOW, "stage": "waiting", "mode": "manual", "by_user": True}
+    flow = {"id": 9, "to": "lab", "started_ms": uc.NOW, "stage": "waiting", "mode": "manual", "by_user": True}
     await p.evaluate("(f) => { STATE.language = 'fr'; STATE.settings.language = 'fr'; STATE.web.cic_flow = f; return refresh(); }", flow)
     await p.wait_for_timeout(100)
     before, text = await p.evaluate("[!!document.querySelector('.modal .sn.done'), document.querySelector('.modal').innerText]")
