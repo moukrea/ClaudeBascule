@@ -347,13 +347,43 @@ fn the_persons_hand_ends_a_stop_for_good() {
     assert_eq!(why, "the person went on");
 }
 
+/// Seen on a fast machine: the switch was over a tenth of a second after the limit, before Claude Code
+/// had written it. The transcript still ended on the prompt that was refused, or on what followed an
+/// earlier stop.
+#[test]
+fn what_came_before_the_limit_is_not_the_persons_hand() {
+    let now = now_ms();
+    let first = [refusal(now - 60_000), cancels(now - 50_000)];
+    let refused = prompt("human", now - 20_000);
+    let before = [
+        ("prompt", vec![answer(now - 30_000), refused.clone()]),
+        ("again", vec![first[0].clone(), refused.clone()]),
+        (
+            "cancelled",
+            vec![first[0].clone(), first[1].clone(), refused],
+        ),
+    ];
+    for (what, rows) in before {
+        let (mut d, _t) = daemon(&format!("unwritten-{what}"), true);
+        stands(&d, "s1", json!({}));
+        writes(&d, "c-s1", &rows);
+        turn(&mut d);
+        stands(&d, "s1", json!({"stop": week(now)}));
+        turn(&mut d);
+        assert_eq!(asked(&d, "s1")["type"], "resume", "{what}");
+        // Written a moment later, and then they go on by themselves.
+        writes(&d, "c-s1", &[refusal(now), prompt("human", now + 500)]);
+        listed(&mut d, "s1").state = EntryState::Pending;
+        due(&mut d, "s1");
+        assert!(d.resume.is_empty(), "{what}");
+    }
+}
+
 /// Escape on « set to continue automatically · esc to cancel »: they do not want it to go on.
 #[test]
 fn a_cancelled_continue_is_shown_and_sent_on_their_word_only() {
     let (mut d, _t, at) = waits("cancelled");
-    let cancel = "Automatic continue cancelled · /rate-limit-options to wait again";
-    let notice = json!({"subtype": "informational", "content": cancel});
-    writes(&d, "c-s1", &[row("system", at + 5_000, notice)]);
+    writes(&d, "c-s1", &[cancels(at + 5_000)]);
     back(&mut d);
     turn(&mut d);
     due(&mut d, "s1");

@@ -30,10 +30,10 @@ pub struct End {
     /// The last prompt since, whoever gave it (Claude Bascule, Claude Code's own continue, a
     /// background agent): a turn started then.
     pub prompt_ms: Option<i64>,
-    /// The person did something since: a prompt, or Escape on the turn that followed.
-    pub touched: bool,
-    /// They cancelled Claude Code's own continue at the reset.
-    pub cancelled: bool,
+    /// When the person last did something since: a prompt, or Escape on the turn that followed.
+    pub touched_ms: Option<i64>,
+    /// When they cancelled Claude Code's own continue at the reset.
+    pub cancelled_ms: Option<i64>,
     /// Claude's last answer is one: a text, or a tool call that came back. When.
     pub answered_ms: Option<i64>,
     /// The API failed the last turn: when, and Claude Code's name for it (`server_error`…).
@@ -71,12 +71,16 @@ pub fn end(transcript: &str, ours: &str) -> End {
             Some("continued-in") => {
                 end.moved_to = row["continuedInSessionId"].as_str().map(str::to_string);
             }
-            Some("system") => end.cancelled |= cancels(row["content"].as_str().unwrap_or_default()),
+            Some("system") if cancels(row["content"].as_str().unwrap_or_default()) => {
+                end.cancelled_ms = end.cancelled_ms.or(Some(at));
+            }
             Some("user") if is_result(&row) => came_back = came_back.or(Some(at)),
             Some("user") if is_local(&row) => {}
             Some("user") => {
                 end.prompt_ms = end.prompt_ms.or(Some(at));
-                end.touched |= by_the_person(&row, ours);
+                if by_the_person(&row, ours) {
+                    end.touched_ms = end.touched_ms.or(Some(at));
+                }
             }
             Some("assistant") => {
                 let words = words(&row);
@@ -215,13 +219,14 @@ mod tests {
             "week call",
         ] {
             let e = of(names);
-            assert!(e.stop.is_some() && !e.touched && !e.cancelled, "{names}");
+            let hand = e.touched_ms.or(e.cancelled_ms);
+            assert!(e.stop.is_some() && hand.is_none(), "{names}");
             assert_eq!(e.answered_ms, None, "{names}");
         }
         // Our message as a version that does not say where a prompt comes from writes it.
         let bare =
             r#"{"type":"user","message":{"content":"Continue, the limits have been reset."}}"#;
-        assert!(!end(&(rows("week") + bare), OURS).touched);
+        assert_eq!(end(&(rows("week") + bare), OURS).touched_ms, None);
         for (names, prompted) in [
             ("week shell menu", false),
             ("week ours", true),
@@ -239,14 +244,14 @@ mod tests {
             "week prompt overloaded",
             "week shell prompt shell",
         ] {
-            assert!(of(names).touched, "{names}");
+            assert!(of(names).touched_ms.is_some(), "{names}");
         }
-        assert!(of("five armed cancelled").cancelled);
-        assert!(!of("five armed cancelled").touched);
+        assert!(of("five armed cancelled").cancelled_ms.is_some());
+        assert_eq!(of("five armed cancelled").touched_ms, None);
         // Before the limit: nothing to do with it.
         let e = of("prompt escape prompt week");
-        assert!(!e.touched && e.stop.is_some());
-        assert!(!of("five armed cancelled prompt week").cancelled);
+        assert!(e.touched_ms.is_none() && e.stop.is_some());
+        assert_eq!(of("five armed cancelled prompt week").cancelled_ms, None);
     }
 
     #[test]

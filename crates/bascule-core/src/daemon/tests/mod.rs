@@ -277,6 +277,16 @@ fn prompt(by: &str, at_ms: i64) -> Value {
     )
 }
 
+/// The person cancels Claude Code's own continue at the reset.
+fn cancels(at_ms: i64) -> Value {
+    let cancel = "Automatic continue cancelled · /rate-limit-options to wait again";
+    row(
+        "system",
+        at_ms,
+        json!({"subtype": "informational", "content": cancel}),
+    )
+}
+
 fn answer(at_ms: i64) -> Value {
     let text = json!([{"type": "text", "text": "Done."}]);
     row(

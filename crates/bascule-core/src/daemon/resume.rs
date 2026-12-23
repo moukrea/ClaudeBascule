@@ -171,7 +171,7 @@ impl Daemon {
             }),
             ..Default::default()
         });
-        let Some(stop) = end.stop.filter(|_| !end.touched) else {
+        let Some(stop) = end.stop.filter(|_| end.touched_ms.is_none()) else {
             return false;
         };
         // The list has it, or the person dismissed it.
@@ -179,7 +179,8 @@ impl Daemon {
             return !e.dismissed() && e.shown.is_none();
         }
         let copy = unwritten || self.has_a_copy(&c, &stop);
-        let shown = resume::why_only_shown(stop.at_ms, end.cancelled, copy, now);
+        let cancelled = end.cancelled_ms.is_some();
+        let shown = resume::why_only_shown(stop.at_ms, cancelled, copy, now);
         let data = json!({"limit_kind": stop.limit_kind, "at_ms": stop.at_ms, "before": true, "shown": shown});
         let opened = s.last_turn.before;
         let e = Entry {
@@ -550,9 +551,13 @@ impl Daemon {
             l.unsure = older;
             return l;
         };
-        l.answered |= end.answered_ms.is_some_and(|t| t > e.blocked_at_ms);
-        l.touched |= end.touched && !e.by_hand;
-        l.cancelled = end.cancelled;
+        // The mod tells a limit before Claude Code writes it: until then the transcript ends on the very
+        // prompt that was refused, or on what followed an earlier stop.
+        let at = e.blocked_at_ms;
+        let since_it = |t: Option<i64>| t.is_some_and(|t| t > at);
+        l.answered |= since_it(end.answered_ms);
+        l.touched |= since_it(end.touched_ms) && !e.by_hand;
+        l.cancelled = since_it(end.cancelled_ms);
         l.went_on |= older && end.prompt_ms.is_some_and(|t| t > since);
         if let Some((_, name)) = end.error.filter(|(t, _)| *t > since) {
             l.error = Some(name);
