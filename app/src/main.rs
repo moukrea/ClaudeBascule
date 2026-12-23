@@ -50,30 +50,48 @@ fn open_folder(path: String) -> Result<(), String> {
     platform::open_folder(std::path::Path::new(&path)).map_err(|e| format!("{e:#}"))
 }
 
-/// Install the latest release over this one: the platform's install command, on its own
-/// (`bascule_core::update::spawn_detached`), which replaces the binaries, restarts the service and
-/// opens the app again. `version`: the one offered, recorded so that the service does not start
-/// its own update meanwhile and the next one says it installed.
+/// Install a release over this one (`version`, else the latest): the service does it, as it does
+/// its own updates (`update.install`); without a service that answers, this window does the same
+/// itself. The installer closes the window and opens it again on the new version.
 #[tauri::command]
-fn apply_update(version: Option<String>) -> Result<(), String> {
-    use bascule_core::update;
-    let paths = Paths::from_env();
-    if let Some(v) = version.as_deref().filter(|v| !v.is_empty()) {
-        let _ = update::begin(&paths, v, false);
-    }
-    let (program, args) = update::install_command();
-    update::spawn_detached(
-        &program,
-        &args,
-        &[("CLAUDE_BASCULE_RELAUNCH", "1".into())],
-        &update::log_file(&paths),
-    )
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+async fn apply_update(version: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use bascule_core::update;
+        let paths = Paths::from_env();
+        let asked = control::call(
+            &paths,
+            "update.install",
+            serde_json::json!({"version": version}),
+        );
+        // A service that answers has the last word, unless it is from before this method.
+        match asked {
+            Ok(_) => return Ok(()),
+            Err(e) if control::is_running(&paths) && !e.to_string().contains("unknown method") => {
+                return Err(format!("{e:#}"))
+            }
+            Err(_) => {}
+        }
+        let current = env!("CARGO_PKG_VERSION");
+        let version = match version.filter(|v| !v.is_empty()) {
+            Some(v) => v,
+            None => {
+                let st = update::check(current);
+                st.latest
+                    .ok_or(st.error.unwrap_or_else(|| "no release found".into()))?
+            }
+        };
+        let package = update::fetch(&paths, &version).map_err(|(why, _)| why)?;
+        update::begin(&paths, &version, false).map_err(|e| format!("{e:#}"))?;
+        update::install(&paths, &package, true, true);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn service() -> anyhow::Result<()> {
     let paths = Paths::from_env();
+    bascule_core::update::on_start(&paths);
     let list = AccountList::load(&paths.accounts_file())?;
     let settings = Settings::load(&paths.settings_file())?;
     bascule_core::daemon::run_service(paths, list, settings, false)
@@ -83,6 +101,12 @@ fn main() {
     // Started by Claude Code as `$BROWSER <address>` during a sign-in renewal the service runs:
     // hand the address over (login::take_url) and open nothing.
     if bascule_core::login::take_url() {
+        return;
+    }
+    // The installer tries the program before it puts it in place (a window has no output: it ended
+    // well, which is all there is to say).
+    if std::env::args().any(|a| a == "--version") {
+        println!("bascule-app {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     if std::env::args().any(|a| a == "--service") {

@@ -79,7 +79,7 @@ impl Daemon {
         let resume = self.resume.values().filter(|e| !e.dismissed());
         let resume: Vec<Value> = resume.map(|e| e.view()).collect();
         let v = json!({
-            "at": now_ms(), "version": env!("CARGO_PKG_VERSION"), "observe_only": self.observe_only,
+            "at": now_ms(), "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "observe_only": self.observe_only,
             "language": self.lang(), "system_language": crate::config::system_language(), "default_message": self.settings.resume_text(),
             "settings": self.settings, "active": active, "last_switch": self.last_switch,
             "waiting_return": self.waiting_return, "accounts": accounts, "sessions": sessions,

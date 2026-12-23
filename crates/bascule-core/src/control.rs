@@ -2,7 +2,7 @@
 //! One JSON object per line: `{id, method, params}` → `{id, ok, result|error}`.
 //! Methods: state, switch, reread, limit.report, resume.add, resume.send, resume.dismiss, settings.get,
 //! settings.set, renew.start, login.start, login.code, login.cancel, accounts.add, accounts.remove,
-//! accounts.export, accounts.import; the browser's (`BROWSER_METHODS`) and its popup's
+//! accounts.export, accounts.import, update.check, update.install, window.used; the browser's (`BROWSER_METHODS`) and its popup's
 //! (`POPUP_METHODS`); the Claude Code mod's mod.* (its sessions' reports and polls; install,
 //! remove, status).
 
@@ -892,6 +892,21 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             let mut g = ctx.updates.lock().unwrap();
             g.refresh(st);
             Ok(serde_json::to_value(&*g)?)
+        }
+        // The « Update » button: the service installs that version as it installs its own updates.
+        "update.install" => {
+            let version = p.get("version").and_then(Value::as_str).map(str::to_string);
+            ask(
+                ctx,
+                |reply| Cmd::Update { version, reply },
+                Duration::from_secs(60),
+            )
+        }
+        // Someone uses the window (said every half minute at most): an automatic update, which
+        // closes it, waits for a pause.
+        "window.used" => {
+            ctx.updates.lock().unwrap().used = Some(std::time::Instant::now());
+            Ok(json!({"ok": true}))
         }
         "login.code" => {
             let code = p

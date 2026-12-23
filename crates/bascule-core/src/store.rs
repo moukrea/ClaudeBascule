@@ -837,6 +837,13 @@ pub(crate) fn pause(d: Duration) -> Duration {
     t.elapsed()
 }
 
+/// The time. It does not pass in the model, however long the computer takes.
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn now() -> SystemTime {
+    SystemTime::now()
+}
+
 /// Whether the simulated program was killed: it cleans nothing up.
 #[cfg(not(test))]
 #[inline]
@@ -845,20 +852,38 @@ pub(crate) fn stopped() -> bool {
 }
 
 #[cfg(test)]
-pub(crate) use sim::{pause, simulated, step, stopped};
+pub(crate) use sim::{now, pause, simulated, step, stopped};
 
 #[cfg(test)]
 pub(crate) mod sim {
     use super::Step;
     use std::cell::{Cell, RefCell};
     use std::io;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
 
     type Hook = Box<dyn FnMut(Step) -> io::Result<()>>;
 
     thread_local! {
         static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static STOPPED: Cell<bool> = const { Cell::new(false) };
+        static CLOCK: Cell<Option<SystemTime>> = const { Cell::new(None) };
+    }
+
+    /// The model's time from now on, until the next world.
+    pub fn stop_the_clock() {
+        CLOCK.set(Some(SystemTime::now()));
+    }
+
+    /// Where the model's clock stopped: what is made since is new.
+    pub fn clock() -> SystemTime {
+        CLOCK.get().expect("no world yet")
+    }
+
+    pub fn now() -> SystemTime {
+        match CLOCK.get().filter(|_| simulated()) {
+            Some(t) => t,
+            None => SystemTime::now(),
+        }
     }
 
     /// The program was killed at a step.

@@ -1075,7 +1075,7 @@ function renderSessions(root) {
       list.append(el("div", { class: "tile" },
         el("div", { style: "min-width:0;display:grid;gap:4px" },
           el("div", { class: "t" }, el("span", { class: "ellipsis", text: e.title || e.session, "data-tip": e.title || e.session, "data-tip-sub": e.cwd || null }), el("span", { class: "state " + cls, text: tr("st_" + e.state) })),
-          el("div", { class: "s ellipsis", text: [tr("blocked", { t: fmtTime(e.blocked_at_ms) }), e.note].filter(Boolean).join(" · ") })),
+          el("div", { class: "s ellipsis", text: [tr("blocked", { t: fmtTime(e.blocked_at_ms) }), e.note].filter(Boolean).join(" · "), "data-tip": e.note || null })),
         more,
         canSend ? el("div", { class: "composer" }, input, el("button", { class: "btn ink", type: "button", onclick: () => sendAll([e]) }, icon("send"), tr("send"))) : null));
     }

@@ -3,7 +3,7 @@
 
 use crate::config::Settings;
 use crate::usage::Usage;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Windows shared by every model. Model-scoped windows are named `model:<display name>`.
@@ -18,7 +18,7 @@ pub struct Candidate {
 }
 
 /// An account known to be at its wall on some windows, until a time (ms).
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Exhausted {
     pub windows: Vec<String>,
     pub until_ms: i64,

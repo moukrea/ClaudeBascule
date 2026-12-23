@@ -11,12 +11,15 @@
 //! Whatever the order: the server never refuses a token, each account's last one is in one place,
 //! which is its own, and nobody's change of a file is lost.
 //!
+//! No time passes but what the model says: on a slow computer one order can last longer than Claude
+//! Code leaves a lock untouched.
+//!
 //! `BASCULE_SIM_RUNS` sets how many orders are tried, `BASCULE_SIM_SEED` the first one (a failure
 //! names its own, and tells its story).
 
 use super::*;
 use crate::claude_locks;
-use crate::store::sim::{kill, run};
+use crate::store::sim::{clock, kill, run, stop_the_clock};
 use crate::store::Step;
 use serde_json::json;
 use std::cell::RefCell;
@@ -78,9 +81,12 @@ fn set_time(lock: &Path, t: SystemTime) {
     }
 }
 
+/// So many seconds pass for this lock. The part of a second in its time stays: it says whose it is.
 fn aged(lock: &Path, by: u64) {
     if let Some(t) = time_of(lock) {
-        set_time(lock, t - Duration::from_secs(by));
+        // Made since the clock stopped: that was just now.
+        let since = t.duration_since(clock()).map_or(0, |d| d.as_secs() + 1);
+        set_time(lock, t - Duration::from_secs(since + by));
     }
 }
 
@@ -92,7 +98,7 @@ fn time_of(lock: &Path) -> Option<SystemTime> {
 /// `first`: of this process.
 fn take(lock: &Path, stale: u64, first: bool) -> Option<(PathBuf, SystemTime)> {
     if std::fs::create_dir(lock).is_err() {
-        let age = SystemTime::now().duration_since(time_of(lock)?).ok()?;
+        let age = clock().duration_since(time_of(lock)?).ok()?;
         if age < Duration::from_secs(stale) {
             return None;
         }
@@ -317,6 +323,17 @@ impl Model {
             }
             self.say(format!("   {:?} ends in {}", p.does, self.place(&p.at.dir)));
         }
+    }
+
+    /// The programs take their turns until it is so.
+    fn until(&mut self, it: impl Fn(&Model) -> bool) {
+        for _ in 0..200_000 {
+            if it(self) {
+                return;
+            }
+            self.turn();
+        }
+        self.wrong("a session waits for ever".into());
     }
 
     fn touch_held(&mut self) {
@@ -605,6 +622,7 @@ impl Seen for Slot {
 type Shared = Rc<RefCell<Model>>;
 
 fn world(seed: u64, root: &Path) -> Shared {
+    stop_the_clock();
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     for _ in 0..4 {
         rng.below(2);
@@ -785,15 +803,7 @@ fn start_again(m: &Shared, calmly: bool) {
 }
 
 fn everybody_ends(m: &Shared) {
-    for _ in 0..200_000 {
-        let mut m = m.borrow_mut();
-        if m.programs.is_empty() {
-            return;
-        }
-        m.turn();
-    }
-    let mut m = m.borrow_mut();
-    m.wrong("a session waits for ever".into());
+    m.borrow_mut().until(|m| m.programs.is_empty());
 }
 
 fn one(seed: u64, root: &Path) -> (Count, Vec<String>, Vec<String>) {
@@ -874,9 +884,7 @@ fn one(seed: u64, root: &Path) -> (Count, Vec<String>, Vec<String>) {
                     m.start(Does::Login(to), aside.clone());
                     let making =
                         |p: &Program| matches!(p.does, Does::Login(_)) && p.at.dir == aside.dir;
-                    while m.programs.iter().any(making) {
-                        m.turn();
-                    }
+                    m.until(|m| !m.programs.iter().any(making));
                     aside
                 };
                 // Until it is in place: a sign-in just made is worth it.

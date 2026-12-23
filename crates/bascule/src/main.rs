@@ -83,6 +83,12 @@ enum Cmd {
     },
     /// The running daemon's state (JSON).
     State,
+    /// What dist/install.sh and dist/install.ps1 have the program they install do.
+    #[command(hide = true)]
+    SetupStep {
+        #[command(subcommand)]
+        step: SetupStep,
+    },
     /// Keep the connection to Chrome's DevTools open (started by the service when needed).
     #[command(hide = true)]
     CdpKeeper,
@@ -121,6 +127,23 @@ enum Cmd {
     Mod {
         #[command(subcommand)]
         cmd: ModCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SetupStep {
+    /// Swap two folders in a single step (macOS: the app and the one that replaces it).
+    Swap {
+        a: std::path::PathBuf,
+        b: std::path::PathBuf,
+    },
+    /// The version just installed did not work here and the one before is back: say it.
+    WentBack {
+        version: String,
+        back_to: String,
+        why: String,
+        #[arg(long)]
+        notify: bool,
     },
 }
 
@@ -577,6 +600,7 @@ fn run() -> Result<()> {
         Cmd::Daemon { observe_only } => {
             // Starts with no account too: the first run imports the signed-in one, the app adds more.
             let paths = Paths::from_env();
+            bascule_core::update::on_start(&paths);
             let list = AccountList::load(&paths.accounts_file())?;
             let settings = Settings::load(&paths.settings_file())?;
             run_daemon(paths, list, settings, observe_only)?;
@@ -667,6 +691,18 @@ fn run() -> Result<()> {
                 }
             }
         }
+        Cmd::SetupStep { step } => match step {
+            SetupStep::Swap { a, b } => bascule_core::platform::swap_folders(&a, &b)?,
+            SetupStep::WentBack {
+                version,
+                back_to,
+                why,
+                notify,
+            } => {
+                let paths = Paths::from_env();
+                bascule_core::update::went_back(&paths, &version, &back_to, &why, notify);
+            }
+        },
         Cmd::CdpKeeper => {
             bascule_core::cdp::run_keeper(&Paths::from_env())?;
         }

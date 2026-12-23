@@ -598,14 +598,15 @@ differ (`--check`).
 ### Updating the Connector
 
 The extension is loaded unpacked from a folder that each update of Claude Bascule rewrites in
-place: `install.sh` on Linux (`~/.local/share/claude-bascule/chrome-extension`) and macOS
-(`~/Library/Application Support/ClaudeBascule/chrome-extension`), `install.ps1` on Windows (the
-release's zip over `%LOCALAPPDATA%\Programs\ClaudeBascule`, `chrome-extension` included), and, for
+place, file by file, the manifest last: `install.sh` on Linux
+(`~/.local/share/claude-bascule/chrome-extension`) and macOS
+(`~/Library/Application Support/ClaudeBascule/chrome-extension`), `install.ps1` on Windows
+(`chrome-extension` in `%LOCALAPPDATA%\Programs\ClaudeBascule`), and, for
 Flatpak browsers, the service itself at each start (from the first folder). The browser keeps
 running the code it loaded, so:
 
-- The manifest's version is the app's: `0.0.0` in the repository, set by the release with
-  `Cargo.toml` (`release.yml`, "Set the version"). Every release thus changes it.
+- The manifest's version is the app's: `0.0.0` in the repository, set when it is packaged
+  (`dist/package.sh`, `dist/package.ps1`). Every release thus changes it.
 - `web.hello` answers with the folder's version (`folder_version`). When it differs from the
   running one, the extension calls `chrome.runtime.reload()`, at most once per change of version
   and three times in ten minutes (`chrome.storage.local`), and only when it was loaded unpacked
@@ -613,8 +614,7 @@ running the code it loaded, so:
   through its store.
 - After an update the service restarts while the browser may keep its host running: polls
   without a hello make the service send `reload` once, which the extension answers with a new
-  hello. On Windows the installer stops the host; the extension connects again within a minute
-  and says hello.
+  hello. The host goes on with the program it was started from, on Windows too (its file is renamed).
 - A Connector from before this mechanism (no `self_update` in its hello) is sent `reload` by the
   service when the versions differ, once per version.
 - Observed with Chromium 156 (December 2026): `chrome.runtime.reload()` of an unpacked extension
@@ -753,7 +753,7 @@ in `cic.rs` (tested on every system); the daemon applies them every second (`Dae
   session saved for the account, or claude.ai no longer accepts it; one notification per account,
   or the claude.ai page the move opened, and the move runs again as soon as claude.ai is signed in
   with that account), and on macOS the Accessibility permission (one notification and macOS's
-  prompt per run). A move needing a claude.ai sign-in already asked for does not start again.
+  prompt per version: macOS ties the permission to the program). A move needing a claude.ai sign-in already asked for does not start again.
 - A move Claude Bascule makes on its own never opens the window, the guided steps or a
   notification; the window shows a move the user asked for, and the claude.ai sign-in a move
   waits for. The guided move (the user signs Claude in Chrome out and in) only runs when the user
@@ -813,42 +813,154 @@ what an existing account lacks (sign-in, session, display name, icon).
 
 ## Updates
 
-The service looks for a new release on GitHub every hour (`check_updates`), and the window when
-it opens. Every release carries `install.sh`, `install.ps1`, the archives and `SHA256SUMS`. The
-installer checks the archive against `SHA256SUMS` and stops before it replaces anything when they
-differ; it then replaces the programs, restarts the service and, unless
-`CLAUDE_BASCULE_NO_LAUNCH` is set, opens the window again.
+Every machine installs each release by itself, so an update may never leave one without its
+service: a release that does not work there gives way to the version before, for good, and an
+install stopped at any moment leaves a whole version, which starts with the next session at the
+latest. Three guards: the release is tried before it is published, the installer watches over the
+version it puts in place, and that version's service watches over itself.
 
-**The « Update » button** runs the latest release's installer (`irm … | iex`, `curl … | sh`).
+### What is offered, and when
 
-**Automatic updates** (`auto_update`, on by default; off when `check_updates` is off). The service
-installs a newer release on its own when:
+The service asks GitHub for the releases every hour (`check_updates`), and the window when it
+opens. It asks again after 1, 2, 5, 15, then 60 minutes when GitHub does not answer (a laptop that
+has just woken up has no network yet), and forgets nothing it knew meanwhile; when GitHub's API
+refuses (60 requests an hour for an address), the latest version comes from where the website sends
+`releases/latest`. Drafts, pre-releases and releases without this system's archive do not count.
 
-- it runs from where the installer puts it (the Programs row of the table under
-  [Folders](#folders)); a build run from a source tree never updates itself;
-- no update is under way, and that version did not fail in the last day;
+**Automatic updates** (`auto_update`, on by default; off when `check_updates` is off) install a
+newer release (`update::due`) when:
+
+- the service runs from where the installer puts it (the Programs row of the table under
+  [Folders](#folders)), on its usual state folder; a build from source (0.0.0) never updates
+  itself, wherever it sits;
+- the release is old enough for this machine: each takes it within three hours of its publication,
+  at a moment of its own (`update::share_ms`, from the machine's key and the version), so that one
+  that does harm can be taken back before it reached them all. When only GitHub's website answers,
+  which gives no date, the three hours count from when the service heard of that version;
+- it never turned out not to work here (`update-bad.txt`, below), and did not fail in the last day.
+  The network does not count as a failure: 5, 15, then 60 minutes later it is tried again; a full
+  disk, an hour later;
 - nothing an update would cut short is under way: a switch (until `collect_seconds` + 60 s after
-  it, its quota re-reads and the artifacts published again), a Claude in Chrome move, a sign-in, or
-  the Claude Code mod's install. Not a session to resume: the list outlives the service.
+  it, its quota re-reads and the artifacts published again), a Claude in Chrome move, a sign-in, the
+  Claude Code mod's install, or someone using the window (until it is left alone for five minutes,
+  an hour at most). Something that has been under way for a day is stuck, and no longer waited for.
+  A session to resume holds nothing back: the list outlives the service.
 
-It downloads that exact version's installer and `SHA256SUMS` (`releases/download/v<version>/`),
-runs the installer only when its checksum is listed, and runs it with
-`CLAUDE_BASCULE_VERSION=<version>`, so that the archive installed is the one checked. The installer
-runs on its own: a systemd unit of its own on Linux (the service's unit stops all its processes
-when it restarts), a process group of its own on macOS (launchd stops the service's group), and a
-process group of its own, out of the window's job, on Windows. When the window is closed, it stays
-closed (`CLAUDE_BASCULE_NO_LAUNCH=1`); when it is open, it shows the update being installed and
-opens again on the new version.
+The service downloads everything first, while it works as usual (`update::fetch`: that version's
+`SHA256SUMS`, installer and archive, in `<state>/update`), and installs only files whose checksum is
+listed. When what it knows of the releases is older than two minutes, it asks once more: a release
+taken back meanwhile is not installed. Then it runs the installer with
+`CLAUDE_BASCULE_VERSION=<version>` and `CLAUDE_BASCULE_ARCHIVE=<the file>`, which stops the service for
+a second or two. The installer runs on its own: a systemd unit of its own on Linux (the service's
+unit stops all its processes when it restarts), a process group of its own on macOS (launchd stops
+the service's group), and a process group of its own, out of the window's job, on Windows, started
+as `Get-Content … | Invoke-Expression`: where a group policy asks for signed scripts, PowerShell
+runs no script file, whatever `-ExecutionPolicy` says.
 
-**What the service says.** `update.json` (state folder) records the update under way: the version
-it starts from, the one it installs, when, and who started it (the button records it too, so that
-the service does not start its own meanwhile). The installer's output goes to `update.log`, and on
-Linux and macOS its exit code to `update.exit` (Windows: the service waits for it). The service the
-installer starts journals `update.installed` when it runs a newer version than the one recorded;
-the app then shows « updated to <version> » once. An installer that stops with an error, cannot be
-downloaded or does not match its checksum, or a service still on the old version 10 minutes later,
-is journaled as `update.failed` with the reason. The service does not install that version again
-on its own for a day; a newer release goes at once.
+**The « Update » button** (`update.install` on the local endpoint) takes the same way, without the
+waits: no turn, no day after a failure, and a version that did not work here is given another
+chance. Without a service that answers, the window does it itself.
+
+### The installers
+
+`install.sh` and `install.ps1` come with each release, and the versions already out update with
+them. In this order:
+
+1. On Linux it looks for the user's systemd first. One that is there and does not answer is waited
+   for, a minute and a half, then nothing is changed (75): taken for absent, its service would give
+   way to a copy that ends with the installer's own unit.
+2. One installer at a time: it holds the folder `<state>/update-lock`, with its process number in
+   `pid`, from its first second to its last, however it ends. That folder is what says that an
+   install is under way (`update::installer_runs`), to whatever would start a service it finds
+   stopped. The installer touches it before each step in which the service may be stopped: one left
+   by a computer that was turned off is not believed for longer than ten minutes, even when that
+   number is another program's since. Started by the service for a version listed in
+   `update-bad.txt`, the installer stops there (services up to 0.18.1 do not read that list).
+3. The archive is downloaded when it is not given (five tries, a line silent for a minute is given
+   up), checked against `SHA256SUMS`, and unpacked beside what is installed, once the disk is seen
+   to have the room. The new program must run (`--version`) and be the version asked: one built for
+   a newer glibc changes nothing.
+4. The programs in place and the extension are kept (`previous/`: hard links on Linux, a clone on
+   macOS, a copy on Windows). `<state>/update-trial/` says which version is on trial, over which
+   one.
+5. The service's program is replaced in one step: a rename on Linux, a swap of the two apps on
+   macOS (`renamex_np`, by `bascule setup-step swap`), a replacing rename on Windows once the
+   service is stopped. The window's program and the extension follow, the extension's manifest
+   last. At any moment the program that starts with the session is a whole one, old or new; a
+   service whose extension folder is of another version than its own (`update::whole`) knows that
+   its install was cut, and has that version installed again (`update.repaired`; when it does not
+   help, a day later, then each week).
+6. The service starts again, in the place of the one that runs, however that one was started: by
+   the system, or by hand (it is the process that listens on the service's endpoint). A Claude Code
+   it runs is waited for first (a minute and a half at most): it may be refreshing a token, and
+   services up to 0.18.1 do not wait when they are asked to end. On macOS, `launchctl bootout`
+   comes back before the service is gone, and `bootstrap` is then refused: the script waits, and
+   tries again.
+7. The new service must answer with its version within two minutes, and be the same process, still
+   answering, a minute later. (One look that gets no answer says nothing.) The window opens again
+   in between, when it was open (`--after-update`: as it was, without taking the keyboard).
+8. Otherwise the previous programs come back, the previous service starts and must answer, and the
+   version joins `update-bad.txt`: the service never installs it again by itself, only a newer one.
+   It does not join it when the version is not what is wrong: its programs could not be put in
+   place, or the service from before could not be ended. Going back by hand
+   (`CLAUDE_BASCULE_VERSION=<older>`) lists the version left as well, so it holds. Installing a
+   version by hand takes it off the list. Versions up to 0.18.1 do not know `switch.json` ([The
+   vault](#the-vault)), and switch accounts without it: when one comes back, by itself or by hand,
+   the installer removes that note, and the version that follows looks for whose sign-in is in
+   place as it does after 0.18.1.
+
+Their exit codes: 0 installed; 1, 3 (no room) and 75 (the network, a systemd that is busy): nothing
+changed; 4: the version does not work here, the one before is back; 5: refused, it did not work here
+before; 6: no service answers. The last line of the output says why.
+
+### A version on trial
+
+The installer watches for a minute; what comes later is the service's to see (`update/trial.rs`).
+Its start is counted before anything else runs, unless another service runs already: that start
+ends at once, and says nothing of the version. Two minutes later that run counts as good: after the
+second good run (a version can start once, then fail on what it wrote), or a week, the previous
+programs are deleted (installing that version again meanwhile keeps them). At the third start in a
+row that did not last two minutes, with no installer at work, the service journals
+`update.giving_up` and starts the installer kept with the trial, which puts the previous version
+back as above. A service that is asked to end does not count.
+
+### What is said
+
+`update.json` (state folder) records the update under way: the version it starts from, the one it
+installs, when, and who started it. The installer's output goes to `update.log`, its exit code to
+`update.exit`. The service the installer starts journals `update.installed` once the installer has made
+sure of it, and the app then shows « updated to <version> » once. Otherwise `update.failed` says why:
+the installer stopped, or did not finish within 20 minutes; the attempt then stays in `update.json`
+with the time of the next try, and in the window (`update.failed` in the service's state) until a
+newer version runs. A version that gave way is journaled `update.went_back` by the program that was
+taken away (`bascule setup-step went-back`), so that it is said, in the user's language, whatever the
+version that came back knows. A notification comes when a version does not install, when one gave
+way, and when the machine has been behind for three days. A check that fails four times in a row is
+journaled `update.check_failed`.
+
+`tools/update-lab.py` tries all of this for real, on the three systems: CI runs it when a change
+touches the updates, and the release workflow with the packages it is about to publish, from the
+version people have. A release that fails there is not published. On Apple silicon
+(`apple-silicon.yml`) it is tried just after, and made a pre-release if it fails.
+
+## What a restart remembers
+
+Every update restarts the service. `state.json` (state folder) keeps what must not be said or found
+out again each time: the accounts at their limit and until when, that « no account left » was said,
+the accounts the user was asked to sign in to claude.ai, and, on macOS, the version the
+Accessibility permission was asked for. It holds no token.
+
+## Proxies
+
+A machine that reaches the internet through a proxy only gives it to Claude Code in the shell's
+variables or in `env` of its settings; the service sees neither. `proxy.rs` looks in the service's
+environment, in the company's then the user's Claude Code settings (`managed-settings.json`,
+`settings.json`: only the proxy's variables are read), then in `proxy.env` (settings folder, 0600),
+where the installer keeps those of the shell it was run from. `HTTPS_PROXY`, `ALL_PROXY`,
+`HTTP_PROXY`, `NO_PROXY`, `NODE_EXTRA_CA_CERTS` and `SSL_CERT_FILE` count, in either case for the first
+four. Only `http://` proxies can be used; another kind is said in the journal and left out. The
+Claude Code the service runs in an account's own folder, where the user's settings are not, is told
+of them.
 
 ## For other programs
 
@@ -913,4 +1025,5 @@ The service answers the app, the CLI and the Claude Code mod's `bascule mod` pro
 | State (vault, log) | `~/.local/state/bascule` | `~/Library/Application Support/ClaudeBascule` | `%LOCALAPPDATA%\ClaudeBascule` |
 | Settings, accounts | `~/.config/bascule` | same as state | `%APPDATA%\ClaudeBascule` |
 | Programs | `~/.local/bin` | `~/Applications/Claude Bascule.app` | `%LOCALAPPDATA%\Programs\ClaudeBascule` |
+| The version before, while the new one is on trial | `~/.local/share/claude-bascule/previous` | `~/Applications/.claude-bascule/previous` | `previous` in the programs' folder |
 | Service | systemd user unit `claude-bascule` | LaunchAgent `io.github.moukrea.claudebascule` | `HKCU\…\Run\ClaudeBascule` |

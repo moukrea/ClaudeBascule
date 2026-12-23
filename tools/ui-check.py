@@ -119,7 +119,7 @@ def fake_state(lang, n, variant=""):
     """The service's `state` answer, made up. variant: "" (all in rotation), "hidden" (one account out of
     rotation, shown), "banner" (every account out, waiting for one), "cic" (a Claude in Chrome move),
     "offline" (the browser not reachable and the Claude Code mod to update: the top bar's longest labels),
-    "mod_absent" (Claude Code without the mod), "a11y_<state>" (the unattended Claude in Chrome move's
+    "mod_absent" (Claude Code without the mod), "mod_broken" (it cannot load it), "a11y_<state>" (the unattended Claude in Chrome move's
     readiness: ready, restart, permission), "renew" (the active account's sign-in ends in a day and is
     being renewed), "ended" (the active account's sign-in ended: Claude Code is signed out; its renewal
     failed and is tried again later)."""
@@ -148,9 +148,9 @@ def fake_state(lang, n, variant=""):
                               "reason": "limit" if i == 2 else None, "resets_at_ms": NOW + 2 * DAY if i == 2 else None}}
                 for i, (t, c, st) in enumerate(SESSION_TITLES)]
     resume = [{"session": "s0", "title": SESSION_TITLES[0][0], "cwd": SESSION_TITLES[0][1], "state": "ready", "blocked_at_ms": NOW - 2 * HOUR,
-               "note": "limit: seven_day on " + names[0], "text": None},
+               "note": "Sie haben die automatische Fortsetzung abgebrochen", "text": None},
               {"session": "s2", "title": SESSION_TITLES[2][0], "cwd": SESSION_TITLES[2][1], "state": "needs_you", "blocked_at_ms": NOW - 3 * HOUR,
-               "note": "a permission dialog is open", "text": None},
+               "note": "die Sitzung ist beschäftigt: die Nachricht geht, sobald sie frei ist", "text": None},
               {"session": "s3", "title": SESSION_TITLES[3][0], "cwd": SESSION_TITLES[3][1], "state": "resumed", "blocked_at_ms": NOW - 5 * HOUR, "note": None, "text": None}]
     a0, a1 = names[0], names[min(1, n - 1)]
     events = [{"at": NOW - 9 * HOUR, "kind": "daemon.start", "data": {}},
@@ -180,12 +180,15 @@ def fake_state(lang, n, variant=""):
                               "error": "DevTools: not connected to Chrome; the desktop's accessibility did not answer in time"}
     if variant == "cic":
         web["cic_flow"] = {"id": 7, "to": names[-1], "restore": a0, "started_ms": NOW - 20_000, "stage": "waiting", "mode": "manual"}
-    # The Claude Code mod: installed and current; older than the app ("offline"); missing ("mod_absent").
+    # The Claude Code mod: installed and current; older than the app ("offline"); missing ("mod_absent"); not
+    # loaded by this Claude Code ("mod_broken").
     mod = {"claude": "2.1.337", "supported": True, "installed": "1.0.0", "enabled": True, "current": True, "checked_ms": NOW, "error": None}
     if variant == "offline":
         mod.update(installed="0.9.0", current=False)
     if variant == "mod_absent":
         mod.update(installed=None, enabled=False, current=False)
+    if variant == "mod_broken":
+        mod.update(error="hooks/register.js: this version of Claude Code has no $.prompt.submit (made-up)")
     notes = ("# 1.1.0\n## New\n- The window stays tidy with five accounts or more, at every size.\n- Claude in Chrome moves on macOS and Windows too.\n"
              "## Fixes\n- A long account name no longer pushes the switch button out of its card.\n- Quotas read again after waking from sleep.")
     return {"accounts": accts, "active": a0, "at": NOW, "default_message": "Continue.", "events": events,
@@ -232,8 +235,8 @@ VIEWS = {
     "journal": "page = 'journal'; render(true);",
     **{f"settings:{t}": f"openSettings('{t}');" for t in SETTINGS_TABS},
     "settings:claude_code-absent": "openSettings('claude_code');",
+    "settings:claude_code-broken": "openSettings('claude_code');",
     **{f"settings:browser-{ax}": "openSettings('browser');" for ax in ("ready", "restart", "permission")},
-    "mod-offer": "openModOffer();",
     "switch": "confirmSwitch(S.accounts.find((a) => a.place === 'resting') || S.accounts[0]);",
     "cic": "",
     "resets": "openResets(S.accounts.find((a) => a.usage && a.usage.resets) || S.accounts[0]);",
@@ -252,7 +255,7 @@ VIEWS = {
 }
 VARIANT = {"accounts-hidden": "hidden", "accounts-banner": "banner", "accounts-offline": "offline", "cic": "cic",
            "accounts-renew": "renew", "accounts-ended": "ended",
-           "settings:claude_code-absent": "mod_absent", "mod-offer": "mod_absent",
+           "settings:claude_code-absent": "mod_absent", "settings:claude_code-broken": "mod_broken",
            **{f"settings:browser-{ax}": f"a11y_{ax}" for ax in ("ready", "restart", "permission")}}
 # Views whose content changes with the number of accounts.
 PER_COUNT = ["accounts", "accounts-hidden", "accounts-renew", "accounts-ended", "menu", "settings:accounts", "settings:browser", "switch", "import"]
