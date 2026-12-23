@@ -282,15 +282,15 @@ impl Daemon {
             "cic.ask",
             json!({"what": kind, "state": self.web.lock().unwrap().a11y_state}),
         );
-        let (title, body, button) = self.reach_words(&g);
-        match button {
-            Some(button) => self.put_question(Question {
+        let (title, body) = self.reach_words(&g);
+        match g {
+            Gesture::Restart(run) => self.put_question(Question {
                 title,
                 body,
-                button,
-                asks: Asks::Restart,
+                button: self.about_reach("reach_restart_go"),
+                asks: Asks::Restart { run },
             }),
-            None => self.notify_you(&title, &body, true),
+            _ => self.notify_you(&title, &body, true),
         }
     }
 
@@ -308,15 +308,11 @@ impl Daemon {
         tr(&lang, key).replace("{b}", short)
     }
 
-    /// Its title and its text, and its button where a click makes that gesture.
-    fn reach_words(&self, g: &Gesture) -> (String, String, Option<String>) {
+    /// Its title and its text.
+    fn reach_words(&self, g: &Gesture) -> (String, String) {
         let t = |k: &str| self.about_reach(k);
         match g {
-            Gesture::Restart(_) => (
-                t("reach_restart"),
-                t("reach_restart_body"),
-                Some(t("reach_restart_go")),
-            ),
+            Gesture::Restart(_) => (t("reach_restart"), t("reach_restart_body")),
             Gesture::Missing(what) => {
                 let body = match what.as_str() {
                     "no_python" => "reach_no_python",
@@ -324,25 +320,37 @@ impl Daemon {
                     "no_bus" => "reach_no_bus",
                     _ => "reach_no_answer",
                 };
-                (t("reach_missing"), t(body), None)
+                (t("reach_missing"), t(body))
             }
-            Gesture::Developer => (t("reach_developer"), t("reach_developer_body"), None),
+            Gesture::Developer => (t("reach_developer"), t("reach_developer_body")),
         }
     }
 
-    /// The user clicked « Restart Chrome »: it closes, and starts again with its tabs, on its own.
-    pub(super) fn restart_browser(&mut self) -> Result<Value, String> {
+    /// The user clicked « Restart Chrome »: it closes, and starts again with its tabs, on its own. One that can be
+    /// reached, or is not the run the question was about any more, is left as it is: they did it themselves.
+    pub(super) fn restart_browser(&mut self, run: Option<&str>) -> Result<Value, String> {
         let now = now_ms();
+        let over = Ok(json!({"mode": "auto"}));
+        if run.is_some_and(|r| !crate::opener::still(r)) {
+            return over;
+        }
+        // This service ends in the middle.
+        if self.updating() {
+            return Err("an update is being installed".into());
+        }
         let pid = {
             let mut hub = self.web.lock().unwrap();
-            if hub.restarting {
-                return Ok(json!({"mode": "auto"}));
+            if hub.restarting || hub.a11y_state == "ready" {
+                return over;
             }
             if self.browser_taken(&hub, now) {
                 return Err("the browser is busy with something else".into());
             }
             let pid = hub.browser_pid.filter(|_| hub.connected(now));
             let pid = pid.ok_or("the browser is not connected")?;
+            if run.is_some() && crate::opener::run_of(pid).as_deref() != run {
+                return over;
+            }
             hub.restarting = true;
             pid
         };
@@ -350,6 +358,8 @@ impl Daemon {
         let (web, restart) = (self.web.clone(), self.hands.restart.clone());
         let paths = self.paths.clone();
         (self.hands.run)(Box::new(move || {
+            // Asked to end meanwhile, this service waits: nobody else would start it again.
+            let _whole = crate::stop::hold();
             let r = restart(&paths, Some(pid));
             let mut hub = web.lock().unwrap();
             hub.restarting = false;

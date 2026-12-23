@@ -147,8 +147,9 @@ pub enum Cmd {
         version: Option<String>,
         reply: Reply,
     },
-    /// The user clicked « Restart Chrome » (`reach.rs`).
+    /// The user clicked « Restart Chrome » (`reach.rs`); `run`: the run of it the question was about.
     RestartBrowser {
+        run: Option<String>,
         reply: Reply,
     },
     /// Accounts or their sign-ins changed on disk (an import, an account added or removed):
@@ -796,8 +797,8 @@ impl Daemon {
                 let r = self.move_cic(&to);
                 let _ = reply.send(r.map_err(|e| format!("{e:#}")));
             }
-            Cmd::RestartBrowser { reply } => {
-                let _ = reply.send(self.restart_browser());
+            Cmd::RestartBrowser { run, reply } => {
+                let _ = reply.send(self.restart_browser(run.as_deref()));
             }
             Cmd::SkipSignIn { reply } => {
                 let skip = json!({"type": "renew_skip"});

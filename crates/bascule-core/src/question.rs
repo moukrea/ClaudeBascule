@@ -34,8 +34,8 @@ pub enum Asks {
     OneSignIn { account: String },
     /// This offered reset (`usage::Grant::id`).
     Reset { account: String, grant: String },
-    /// The browser started again, with its tabs, so that its pages can be reached (`daemon/reach.rs`).
-    Restart,
+    /// This run of the browser started again, with its tabs, so that its pages can be reached (`daemon/reach.rs`).
+    Restart { run: String },
 }
 
 impl Asks {
@@ -50,14 +50,16 @@ impl Asks {
                 "reset.use",
                 json!({"account": account, "grant": grant, "by": "notice"}),
             ),
-            Asks::Restart => ("browser.restart", json!({"by": "notification"})),
+            Asks::Restart { run } => ("browser.restart", json!({"run": run, "by": "notification"})),
         }
     }
 
     /// Whether the service does it. Else the window opens, which says why and has the other ways.
     fn done(&self, answer: &serde_json::Value) -> bool {
         match self {
-            Asks::SignIn | Asks::OneSignIn { .. } | Asks::Restart => answer["mode"] == "auto",
+            Asks::SignIn | Asks::OneSignIn { .. } | Asks::Restart { .. } => {
+                answer["mode"] == "auto"
+            }
             // One that serves no more is told by the service.
             Asks::Reset { .. } => answer["started"].is_boolean(),
         }

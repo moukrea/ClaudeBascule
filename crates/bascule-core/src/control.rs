@@ -1441,11 +1441,11 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
         }
         // Close the browser and start it again with its windows, so that a move can press in it (Linux,
         // `opener::restart`): on the user's click only.
-        "browser.restart" => ask(
-            ctx,
-            |reply| Cmd::RestartBrowser { reply },
-            Duration::from_secs(10),
-        ),
+        "browser.restart" => {
+            let run = p.get("run").and_then(Value::as_str).map(str::to_string);
+            let cmd = |reply| Cmd::RestartBrowser { run, reply };
+            ask(ctx, cmd, Duration::from_secs(10))
+        }
         // A Connector from before says it of any move, from the consent page alone: Claude in Chrome's own page
         // is read since.
         "web.cic_done" => Ok(json!({"ok": true})),

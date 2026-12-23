@@ -212,9 +212,10 @@ pub(crate) fn data_dir(b: &Browser, home: &Path) -> Option<PathBuf> {
 
 // ---- the command that opens it -----------------------------------------------------------------
 
-/// What has the browser, closed a moment ago, open the windows it had (seen with Chrome 159). In one
-/// profile, its options say so. In several, it would show its choice of a profile and none of them: Chrome's
-/// own restart notes one word in its folder, which brings them all back; the same is done here.
+/// What has the browser, closed a moment ago, open the windows it had (seen with Chrome 159). Chrome's own
+/// restart notes one word in its folder, which brings them all back, those of web apps too, in each profile
+/// that was open; the same is done here. Where that cannot be, its options bring back the tabs of one profile (of
+/// several, it would show its choice of a profile and none of them).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn windows_back(root: &Path) -> Vec<String> {
     let file = root.join("Local State");
@@ -231,7 +232,7 @@ fn windows_back(root: &Path) -> Vec<String> {
         r#""was":{"restarted":false}"#,
         r#""was":{"restarted":true}"#,
     );
-    if open.len() > 1 && text.matches(no).count() == 1 {
+    if !open.is_empty() && text.matches(no).count() == 1 {
         let marked = text.replacen(no, yes, 1);
         if crate::store::atomic_write_text(&file, &marked, 0o600).is_ok() {
             return vec![];
@@ -242,6 +243,28 @@ fn windows_back(root: &Path) -> Vec<String> {
     let profile = profile.map(|p| format!("--profile-directory={p}"));
     let restore = "--restore-last-session".to_string();
     profile.into_iter().chain([restore]).collect()
+}
+
+/// The folder of profiles a browser's arguments name, when they name one. Chrome writes its command line over with
+/// spaces between the words (`a11y::words`): one that has some in its name is put together again. An error when
+/// none is there by that name: it is not known where this browser runs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn folder_named(args: &[String]) -> Result<Option<PathBuf>> {
+    let option = |a: &String| Some(a.strip_prefix("--user-data-dir=")?.to_string());
+    let Some((i, first)) = (args.iter().enumerate()).find_map(|(i, a)| Some((i, option(a)?)))
+    else {
+        return Ok(None);
+    };
+    let more = args[i + 1..].iter().scan(first.clone(), |name, w| {
+        *name += &format!(" {w}");
+        Some(name.clone())
+    });
+    std::iter::once(first)
+        .chain(more)
+        .map(PathBuf::from)
+        .find(|d| d.is_dir())
+        .map(Some)
+        .context("the browser cannot be closed: its folder is not known")
 }
 
 /// Another window of the browser, on `page`.
@@ -294,15 +317,10 @@ mod start {
     pub fn close(b: &Browser, home: &Path, pid: u32) -> Result<(Option<PathBuf>, Vec<String>)> {
         let me = born(pid).context("the browser is closed")?;
         let (_, args) = crate::a11y::command_of(pid).context("the browser is closed")?;
-        let more: Vec<String> = args
-            .into_iter()
-            .filter(|a| {
-                a.strip_prefix("--user-data-dir=")
-                    .is_some_and(|d| Path::new(d).is_dir())
-            })
-            .collect();
-        let named = more.first().and_then(|a| a.split_once('='));
-        let root = named.map(|(_, d)| PathBuf::from(d)).or(root(b, home));
+        let named = folder_named(&args)?;
+        let option = |d: &PathBuf| format!("--user-data-dir={}", d.display());
+        let more: Vec<String> = named.iter().map(option).collect();
+        let root = named.or(root(b, home));
         // As the system asks it when the session ends: it keeps its windows, and goes. Once: asked again, it
         // would end without keeping them.
         // SAFETY: a number and a signal.
@@ -561,6 +579,12 @@ pub fn run_of(pid: u32) -> Option<String> {
     Some(pid.to_string())
 }
 
+/// Whether this run of a browser (`run_of`) goes on.
+pub fn still(run: &str) -> bool {
+    let pid = run.split(':').next().and_then(|p| p.parse().ok());
+    pid.and_then(run_of).as_deref() == Some(run)
+}
+
 /// The browser a process is, by its program (Linux: `web::WebHub::browser_pid`).
 pub fn of_process(pid: Option<u32>) -> Option<Browser> {
     #[cfg(target_os = "linux")]
@@ -734,26 +758,41 @@ mod tests {
             text
         };
         let was = r#""was":{"restarted":false},"#;
-        // One profile was open: not the choice of a profile Chrome shows when there are several.
-        let text = state(r#"["Default"]"#, was);
+        // One profile was open, or two: marked as Chrome's own restart does, which opens the windows of web apps
+        // again too, and nothing else changes.
+        for open in [r#"["Default"]"#, r#"["Default","Profile 1"]"#] {
+            let text = state(open, was);
+            assert!(windows_back(&t.0).is_empty());
+            let marked = text.replace("false", "true");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), marked);
+        }
+        // A Chrome that writes it otherwise: the first of them, not the choice of a profile it shows when there are
+        // several.
+        let text = state(r#"["Default","Profile 1"]"#, "");
         let one = ["--profile-directory=Default", "--restore-last-session"];
         assert_eq!(windows_back(&t.0), one);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
-        // Two: marked as Chrome's own restart does, and nothing else changes.
-        let text = state(r#"["Default","Profile 1"]"#, was);
-        assert!(windows_back(&t.0).is_empty());
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            text.replace("false", "true")
-        );
-        // A Chrome that writes it otherwise: the first of them.
-        state(r#"["Default","Profile 1"]"#, "");
-        assert_eq!(windows_back(&t.0), one);
         // Nothing is known of them.
         state("[]", was);
         assert_eq!(windows_back(&t.0)[0], "--profile-directory=Profile 1");
         std::fs::remove_file(&file).unwrap();
         assert_eq!(windows_back(&t.0), ["--restore-last-session"]);
+    }
+
+    #[test]
+    fn the_folder_a_browser_runs_on_may_have_spaces_in_its_name() {
+        let t = profiles("Chrome of mine");
+        let dir = t.0.display().to_string();
+        let args = |line: &str| -> Vec<String> { line.split(' ').map(String::from).collect() };
+        // As Chrome writes its command line over: spaces between the words.
+        let line = format!("--no-first-run --user-data-dir={dir} --flag about:blank");
+        assert!(args(&line).len() > 4);
+        assert_eq!(folder_named(&args(&line)).unwrap(), Some(t.0.clone()));
+        let whole = [format!("--user-data-dir={dir}"), "--flag".into()];
+        assert_eq!(folder_named(&whole).unwrap(), Some(t.0.clone()));
+        assert_eq!(folder_named(&args("--flag about:blank")).unwrap(), None);
+        // Not known: it is not closed.
+        assert!(folder_named(&args("--user-data-dir=/gone away --flag")).is_err());
     }
 
     #[test]

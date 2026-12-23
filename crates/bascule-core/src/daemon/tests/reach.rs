@@ -215,10 +215,61 @@ fn developer_mode_matters_to_who_uses_the_connector() {
     }
 }
 
-fn click(b: &mut Bench) -> Result<Value, String> {
+/// On « Restart Chrome »: in the window, or in the notification about this run of it.
+fn click_on(b: &mut Bench, run: Option<String>) -> Result<Value, String> {
     let (reply, answer) = std::sync::mpsc::channel();
-    b.d.handle(Cmd::RestartBrowser { reply });
+    b.d.handle(Cmd::RestartBrowser { run, reply });
     answer.recv().unwrap()
+}
+
+fn click(b: &mut Bench) -> Result<Value, String> {
+    click_on(b, None)
+}
+
+/// The notification stays on their screen: by the time they click, they may have started Chrome again themselves.
+#[test]
+fn a_late_click_closes_no_chrome_that_is_not_the_one_asked_about() {
+    let me = crate::opener::run_of(std::process::id()).unwrap();
+    let done = json!({"mode": "auto"});
+    let mut b = bench("late-click");
+    // It can be reached.
+    b.turn(now_ms(), true, "ready");
+    assert_eq!(click_on(&mut b, Some(me.clone())).unwrap(), done);
+    assert_eq!(click(&mut b).unwrap(), done);
+    // Another run of it cannot; the one asked about is over.
+    b.turn(now_ms(), true, "restart");
+    for run in ["4000000:1", "nobody"] {
+        assert_eq!(click_on(&mut b, Some(run.into())).unwrap(), done);
+    }
+    assert!(b.restarted.lock().unwrap().is_empty());
+    assert_eq!(click_on(&mut b, Some(me)).unwrap(), done);
+    assert_eq!(b.restarted.lock().unwrap().len(), 1);
+    // The question says which one it is about.
+    let asks = crate::question::Asks::Restart { run: "7:8".into() };
+    let kept = serde_json::to_string(&asks).unwrap();
+    assert_eq!(
+        serde_json::from_str::<crate::question::Asks>(&kept).unwrap(),
+        asks
+    );
+}
+
+/// An update restarts the service: between Chrome's end and its start, nobody else would start it.
+#[test]
+fn a_restart_is_whole_or_does_not_begin() {
+    let mut b = bench("whole");
+    b.turn(now_ms(), true, "restart");
+    b.d.updates.lock().unwrap().installing = Some("9.9.9".into());
+    assert!(click(&mut b).unwrap_err().contains("update"));
+    assert!(b.restarted.lock().unwrap().is_empty());
+    b.d.updates.lock().unwrap().installing = None;
+    let held = Arc::new(Mutex::new(vec![]));
+    let h = held.clone();
+    b.d.hands.restart = Arc::new(move |_, _| {
+        h.lock().unwrap().push(crate::stop::held());
+        Ok(())
+    });
+    click(&mut b).unwrap();
+    assert_eq!(*held.lock().unwrap(), [true]);
 }
 
 /// They clicked « Restart Chrome », and it is not back: they are told what to do.

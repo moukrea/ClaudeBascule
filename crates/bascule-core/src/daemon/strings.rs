@@ -1374,12 +1374,12 @@ pub(crate) fn tr(lang: &str, key: &str) -> String {
             "O {b} tem de reiniciar uma vez",
         ],
         "reach_restart_body" => [
-            "Until then Claude in Chrome cannot follow your Claude Code account. {b} closes and comes back with its tabs. Private windows, and what is being typed in a page, are lost.",
-            "D'ici là, Claude in Chrome ne peut pas suivre votre compte Claude Code. {b} se ferme et revient avec ses onglets. Les fenêtres privées, et ce qui est en train d'être écrit dans une page, sont perdus.",
-            "Bis dahin kann Claude in Chrome Ihrem Claude-Code-Konto nicht folgen. {b} schließt sich und öffnet sich mit seinen Tabs wieder. Private Fenster und was gerade in eine Seite getippt wird gehen verloren.",
-            "Hasta entonces Claude in Chrome no puede seguir tu cuenta de Claude Code. {b} se cierra y vuelve con sus pestañas. Las ventanas privadas, y lo que se esté escribiendo en una página, se pierden.",
-            "Fino ad allora Claude in Chrome non può seguire il tuo account Claude Code. {b} si chiude e torna con le sue schede. Le finestre private, e ciò che si sta scrivendo in una pagina, vanno persi.",
-            "Até lá o Claude in Chrome não pode seguir a sua conta do Claude Code. O {b} fecha e volta com os seus separadores. As janelas privadas, e o que estiver a ser escrito numa página, perdem-se.",
+            "Until then Claude in Chrome cannot follow your Claude Code account. {b} closes and comes back with its tabs. Private windows, downloads under way and what is being typed in a page are lost.",
+            "D'ici là, Claude in Chrome ne peut pas suivre votre compte Claude Code. {b} se ferme et revient avec ses onglets. Les fenêtres privées, les téléchargements en cours et ce qui est en train d'être écrit dans une page sont perdus.",
+            "Bis dahin kann Claude in Chrome Ihrem Claude-Code-Konto nicht folgen. {b} schließt sich und öffnet sich mit seinen Tabs wieder. Private Fenster, laufende Downloads und was gerade in eine Seite getippt wird gehen verloren.",
+            "Hasta entonces Claude in Chrome no puede seguir tu cuenta de Claude Code. {b} se cierra y vuelve con sus pestañas. Las ventanas privadas, las descargas en curso y lo que se esté escribiendo en una página se pierden.",
+            "Fino ad allora Claude in Chrome non può seguire il tuo account Claude Code. {b} si chiude e torna con le sue schede. Le finestre private, i download in corso e ciò che si sta scrivendo in una pagina vanno persi.",
+            "Até lá o Claude in Chrome não pode seguir a sua conta do Claude Code. O {b} fecha e volta com os seus separadores. As janelas privadas, as transferências em curso e o que estiver a ser escrito numa página perdem-se.",
         ],
         "reach_restart_go" => [
             "Restart {b}",

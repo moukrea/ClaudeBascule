@@ -234,6 +234,26 @@ def scenario_restart(l):
     check(len(run) == 1 and "ACCESSIBILITY_ENABLED=1" in run[0], "through their launcher, out of the service's unit")
 
 
+def scenario_restart_one(l):
+    """One profile is open, the usual case, with a web app in a window of its own: one click, and both windows are back."""
+    l.computer("a", "b", on="a", cic={})
+    l.idle(0)
+    l.without = ("DBUS_SESSION_BUS_ADDRESS",)
+    l.go(access=None)
+    l.without = ()
+    subprocess.run([CHROME, *l.flags, "--user-data-dir=" + l.profiles, "--app=https://claude.ai/three"], env={**l.env, "HOME": l.dir + "/elsewhere"}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    l.wait("the web app is open", lambda: "https://claude.ai/three" in l.pages(), 30, l.pages)
+    l.wait("the service cannot reach it", lambda: l.access() == "restart", 60, l.access)
+    time.sleep(3)  # Chrome writes its windows down every few seconds
+    before = l.chromes()
+    l.web.seen.clear()
+    check(l.ask("browser.restart")["ok"], "they click « Restart Chrome »")
+    l.wait("another Chrome runs", lambda: l.chromes() and l.chromes() != before, 60, l.chromes)
+    seen = lambda: {u for u, _ in l.web.seen}
+    l.wait("its pages are back, the web app's too", lambda: seen() >= {"claude.ai/one", "claude.ai/two", "claude.ai/three"}, 60, lambda: str(seen()))
+    l.reached()
+
+
 def scenario_restart_fails(l):
     """Chrome closes on their click, and what starts it does nothing: they are told, and what to do."""
     l.computer("a", "b", on="a", cic={}, notify=True)

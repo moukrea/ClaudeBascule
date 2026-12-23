@@ -1361,10 +1361,12 @@ worked, the next time is a first one.
   (`browser.restart`). On that click only, the browser's main process gets SIGTERM, once: seen with Chrome 159,
   it closes in a moment as when the session ends (`exit_type` `SessionEnded`), its windows kept, without
   asking about text being typed in a page. When it is gone, it starts again through the user's launcher, in a
-  systemd unit of its own, and the move runs. One profile was open: `--profile-directory=<it>
-  --restore-last-session`. Several: with those options Chrome opens its choice of a profile, or one of them with
-  a new tab over its former windows; `was.restarted` set to true in `Local State`, as Chrome's own restart does,
-  brings them all back (`opener::windows_back`). It is over once the browser runs again, which its lock says; not
+  systemd unit of its own, and the move runs. `was.restarted` set to true in `Local State`, as Chrome's own restart
+  does, brings back the windows of each profile that was open, those of web apps too (`opener::windows_back`). With
+  options (`--profile-directory=<it> --restore-last-session`), which are left for a Chrome that writes it otherwise,
+  the web apps' stay closed, and with several profiles Chrome opens its choice of one. A download under way is cut.
+  The service does not end meanwhile (`stop::hold`), and none begins while an update installs. The question says which
+  run of the browser it is about: a click on it later, once they have started Chrome again, does nothing. It is over once the browser runs again, which its lock says; not
   closed or not back within a minute, the user is told, with what is left to do by hand (`restart_failed`).
 - something missing: its name, and the package's in the main distributions.
 - Developer mode turned off (« Updating the Connector »).
