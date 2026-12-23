@@ -238,7 +238,8 @@ impl Daemon {
         let needed = s.web_follow || s.cic_follow || s.auto_renew;
         let (wants, connected, whole) = {
             let hub = self.web.lock().unwrap();
-            let whole = !crate::a11y::is_missing(&hub.a11y_state);
+            // Said by a look: right after a start, nothing is known.
+            let whole = matches!(hub.a11y_state.as_str(), "ready" | "restart");
             (missing(&hub, needed, now), hub.connected(now), whole)
         };
         if connected {
@@ -252,11 +253,18 @@ impl Daemon {
             return;
         };
         let (kind, about) = g.key();
-        // Right after a start, or a switch, it may be about to come by itself.
+        // Right after a start, or a switch, it may be about to come by itself. A computer that is busy may not answer
+        // at a look or two: they would close their session for nothing.
+        let lasts = if about == "no_answer" {
+            180_000
+        } else {
+            60_000
+        };
+        let key = format!("{kind} {about}");
         let since = match &self.reach_since {
-            Some((k, at)) if k == kind => *at,
+            Some((k, at)) if *k == key => *at,
             _ => {
-                self.reach_since = Some((kind.to_string(), now));
+                self.reach_since = Some((key, now));
                 now
             }
         };
@@ -266,7 +274,7 @@ impl Daemon {
             || self.sitting.is_some()
             || self.opening.is_some()
             || (now - self.started_ms).abs() < self.quiet_start_ms
-            || (now - since).abs() < 60_000
+            || (now - since).abs() < lasts
             || self.somebody(now, super::renewal::SEEN_MS) != Some(true)
         {
             return;

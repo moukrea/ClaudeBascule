@@ -58,12 +58,21 @@ def unset():
         Gio.Settings.sync()
 
 
+def listened_to():
+    # A screen reader, or another program that uses the accessibility: each one asks the bus's registry for its events.
+    try:
+        events = conn().call_sync("org.a11y.atspi.Registry", "/org/a11y/atspi/registry", "org.a11y.atspi.Registry", "GetRegisteredEvents", None, None, 0, T, None).unpack()[0]
+    except GLib.Error:
+        return False
+    return len(events) > 0
+
+
 def switch(want=None):
     # The desktop's own switch (org.a11y.Status.IsEnabled): what Chrome goes by, at its start, when its
     # environment says nothing, however it is started. From at-spi2-core 2.61 on, it is on only while a
     # screen reader or the like listens, or once it was asked for, until the last of them leaves or the
     # session ends; before, it was the setting `toolkit-accessibility`, which this write changes too.
-    # Never the screen reader's own switch, nor off while it is on. (whether it is on, whether that changed)
+    # Never the screen reader's own switch, nor off while a program uses it. (whether it is on, whether that changed)
     get = lambda what: session("Get", GLib.Variant("(ss)", ("org.a11y.Status", what)), "(v)").unpack()[0]
     on = get("IsEnabled")
     if want is False:
@@ -72,6 +81,8 @@ def switch(want=None):
                 return on, False
         except GLib.Error:  # not there any more from 2.61 on
             pass
+        if on and listened_to():
+            return on, False
         unset()
     if want is None or on == want:
         return on, False

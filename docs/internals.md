@@ -1312,8 +1312,9 @@ bus, so that the next move can press in it:
   launcher of 2.62.2, seen with it). The desktop says so itself (`PropertiesChanged`), which the service hears on a
   connection of its own that only waits (`a11y_ear.rs`): it is on again a second or two later. It is asked for too
   when the bus's socket changes (`$XDG_RUNTIME_DIR/at-spi`), when the browser's processes change and every ten
-  minutes. A look asks the bus which processes are on it, never a program (a busy Chrome does not answer in time,
-  and is there all the same), and runs the helper for a tenth of a second; between two looks nothing runs. Without a
+  minutes, or every half minute while something is missing. A look asks the bus which processes are on it, never a program (a busy Chrome does not answer in time,
+  and is there all the same), and runs the helper for a tenth of a second (one or two on a computer that is very
+  busy); between two looks nothing runs. Without a
   desktop (no display) the bus is not started.
 - Being an assistive technology ourselves was measured and left. A connection that listens to one event nobody sends
   turns the switch on from 2.61 on, and every Chrome started from then on joins, with no launcher to edit; with 2.60
@@ -1368,7 +1369,8 @@ worked, the next time is a first one.
   The service does not end meanwhile (`stop::hold`), and none begins while an update installs. The question says which
   run of the browser it is about: a click on it later, once they have started Chrome again, does nothing. It is over once the browser runs again, which its lock says; not
   closed or not back within a minute, the user is told, with what is left to do by hand (`restart_failed`).
-- something missing: its name, and the package's in the main distributions.
+- something missing: its name, and the package's in the main distributions. A desktop that does not answer
+  (`no_answer`) is only said after three minutes of it: the way out is to log out and in.
 - Developer mode turned off (« Updating the Connector »).
 
 Settings → Browser says it in one line (`reachable` in `app.js`): ready, or that gesture, with its button. Before
@@ -1465,7 +1467,7 @@ which would put it back, and before the programs are removed. The accounts and s
 | | Where | When |
 | --- | --- | --- |
 | Desktop entries (Linux) | `~/.local/share/applications`, `~/.config/autostart` | Claude in Chrome follows |
-| The desktop's accessibility (Linux) | `org.a11y.Status.IsEnabled` | the same; turned off again only when it was off before (`accessibility-on`) and no screen reader is on |
+| The desktop's accessibility (Linux) | `org.a11y.Status.IsEnabled` | the same; turned off again only when it was off before, or an older version had turned it on (`accessibility-on`), and nobody listens to the bus (a screen reader) |
 | Native messaging hosts | the browser's folder; on Windows the registry | a browser is installed |
 | Flatpak browsers (Linux) | `~/.var/app/<id>/data/claude-bascule` and its host | one is installed |
 | The mod | Claude Code's plugins | the user installed it |

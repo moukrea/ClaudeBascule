@@ -81,7 +81,9 @@ fn a_restart_that_does_not_help_is_asked_for_less_and_less() {
         if let Some(a) = b.d.reach_kept.asked.get_mut("restart") {
             a.about = "another".into();
         }
-        b.d.reach_since = Some(("restart".into(), 0));
+        // For a while.
+        let run = crate::opener::run_of(std::process::id()).unwrap();
+        b.d.reach_since = Some((format!("restart {run}"), 0));
         !b.turn(now + m * MIN, true, "restart").is_empty()
     };
     let days: Vec<i64> = (0..40).filter(|d| asked(&mut b, d * day)).collect();
@@ -106,13 +108,41 @@ fn what_is_missing_on_the_computer_is_named() {
         let mut b = bench(state);
         let now = now_ms();
         b.turn(now, true, state);
-        let told = b.turn(now + 2 * MIN, true, state);
+        let told = b.turn(now + 4 * MIN, true, state);
         assert!(
             told.len() == 1 && told[0].contains(word),
             "{state}: {told:?}"
         );
-        assert!(b.turn(now + 3 * MIN, true, state).is_empty());
+        assert!(b.turn(now + 5 * MIN, true, state).is_empty());
+        // An update restarts the service, which knows nothing of the desktop before its first look.
+        b.d.reach_kept = crate::daemon::reach::Kept::load(&b.d.paths);
+        b.turn(now + 6 * MIN, true, "");
+        for m in [7, 8, 12] {
+            assert!(b.turn(now + m * MIN, true, state).is_empty(), "{state}");
+        }
     }
+}
+
+/// A computer that is busy does not answer at a look or two. Closing their session would end all they have open.
+#[test]
+fn nobody_is_asked_to_log_out_for_a_look_that_had_no_answer() {
+    let mut b = bench("busy");
+    let now = now_ms();
+    for (m, state) in [
+        (0, "ready"),
+        (10, "no_answer"),
+        (12, "no_answer"),
+        (13, "ready"),
+    ] {
+        assert!(b.turn(now + m * MIN, true, state).is_empty());
+    }
+    // Nor is a package they had to install counted for it.
+    for (m, state) in [(20, "no_gi"), (21, "no_answer"), (23, "no_answer")] {
+        let told = b.turn(now + m * MIN, true, state);
+        assert!(told.iter().all(|t| !t.contains("Log out")), "{told:?}");
+    }
+    let told = b.turn(now + 25 * MIN, true, "no_answer");
+    assert!(told.len() == 1 && told[0].contains("Log out"), "{told:?}");
 }
 
 /// What an older version had put in their launchers goes at the first look, never again: they may want the same

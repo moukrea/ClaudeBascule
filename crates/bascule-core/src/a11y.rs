@@ -185,7 +185,8 @@ pub struct Whose {
 }
 
 /// Looks at the browser's accessibility, without a cost while nothing moves. On Linux the desktop is asked
-/// again when its bus started anew, when the browser's processes changed, and every ten minutes: which
+/// again when its bus started anew, when the browser's processes changed, and every ten minutes (at each look
+/// while something is missing: a computer too busy to answer once, a package they install): which
 /// applications are on the bus, never a browser's pages (a periodic walk over a big browser can wedge it).
 #[derive(Default)]
 pub struct Watch {
@@ -285,8 +286,6 @@ mod desk {
             pids: Vec<u32>,
             /// A browser is there through the program that filters a Flatpak's bus.
             proxied: bool,
-            /// The switch was turned on by this look.
-            turned: bool,
         },
         /// What is missing, in a word (`Access`), and as it was said.
         Not(&'static str, String),
@@ -320,6 +319,8 @@ mod desk {
             let young = now.duration_since(self.first) < Duration::from_secs(180);
             let every = if young && !reached(&self.bus, &self.ours) && !self.ours.is_empty() {
                 3
+            } else if matches!(self.bus, Bus::Not(..)) {
+                25
             } else {
                 600
             };
@@ -367,17 +368,21 @@ mod desk {
         })
     }
 
-    pub fn ask(turn_on: bool) -> Bus {
+    /// What the helper says, and whether it turned the switch on, which it may have done though the rest failed.
+    pub fn ask(turn_on: bool) -> (Bus, bool) {
         let desktop = crate::opener::session_env().unwrap_or_default();
         let env: Vec<(&str, String)> = desktop
             .iter()
             .map(|(k, v)| (k.as_str(), v.clone()))
             .collect();
         let args: &[&str] = if turn_on { &["bus", "on"] } else { &["bus"] };
-        match read(run(args, &env)) {
+        let said = run(args, &env);
+        let turned = said.as_ref().is_ok_and(|v| v["turned"] == true);
+        let bus = match read(said) {
             Bus::Not("no_bus" | "no_answer", _) if desktop.is_empty() => Bus::NoDesktop,
             b => b,
-        }
+        };
+        (bus, turned)
     }
 
     pub fn read(said: Result<Value>) -> Bus {
@@ -406,7 +411,6 @@ mod desk {
             on: v["on"] == true,
             pids: all.filter_map(|p| Some(p.as_u64()? as u32)).collect(),
             proxied: v["proxied"] == true,
-            turned: v["turned"] == true,
         }
     }
 
@@ -433,7 +437,7 @@ mod desk {
         whose: &Whose,
         prepared: bool,
         now: Instant,
-        ask: &dyn Fn(bool) -> Bus,
+        ask: &dyn Fn(bool) -> (Bus, bool),
     ) -> Access {
         // Nobody needs it, and it was never seen to: nothing is asked.
         if !whose.wanted && !prepared {
@@ -449,8 +453,7 @@ mod desk {
         }
         // Its sockets first: a bus that starts meanwhile is asked again.
         let sockets = sockets();
-        let bus = ask(whose.wanted);
-        let turned = matches!(bus, Bus::There { turned: true, .. });
+        let (bus, turned) = ask(whose.wanted);
         let access = stands(&bus, &ours, prepared);
         *seen = Some(Seen {
             bus,
@@ -474,7 +477,6 @@ mod desk {
                 on,
                 pids: pids.to_vec(),
                 proxied: false,
-                turned: false,
             }
         }
 
@@ -545,7 +547,7 @@ mod desk {
                     at(s),
                     &|on| {
                         asked.borrow_mut().push(on);
-                        says.clone()
+                        (says.clone(), false)
                     },
                 );
                 (a.state, asked.borrow().len() - before)
@@ -580,14 +582,14 @@ mod desk {
             let n = std::cell::Cell::new(0);
             let ask = |_: bool| {
                 n.set(n.get() + 1);
-                there(true, &[7])
+                (there(true, &[7]), false)
             };
             for (heard, s) in [(false, 0), (false, 1), (true, 2), (false, 3)] {
                 super::look(&mut seen, heard, vec![7], &wanted, true, at(s), &ask);
             }
             assert_eq!(n.get(), 2);
             // Nor is anything asked where it never did.
-            let ask = |_: bool| -> Bus { panic!("asked") };
+            let ask = |_: bool| -> (Bus, bool) { panic!("asked") };
             let a = super::look(
                 &mut None,
                 false,
@@ -598,6 +600,32 @@ mod desk {
                 &ask,
             );
             assert_eq!(a.state, "off");
+        }
+
+        /// A computer too busy to answer once, or a package they install: known at the next looks, not ten minutes
+        /// later. What the look had turned on is noted all the same.
+        #[test]
+        fn what_was_missing_is_asked_again_soon() {
+            let now = Instant::now();
+            let whose = Whose {
+                wanted: true,
+                ..Whose::default()
+            };
+            for what in ["no_answer", "no_gi"] {
+                let mut seen = None;
+                let mut look = |s: u64, says: Bus, turned: bool| {
+                    let at = now + Duration::from_secs(s);
+                    let ask = |_: bool| (says.clone(), turned);
+                    super::look(&mut seen, false, vec![7], &whose, true, at, &ask)
+                };
+                assert_eq!(look(0, there(true, &[7]), false).state, "ready");
+                let not = || Bus::Not(what, "x".into());
+                let a = look(601, not(), true);
+                assert_eq!((a.state.as_str(), a.turned), (what, true));
+                assert_eq!(look(631, there(true, &[7]), false).state, "ready");
+                // Then every ten minutes again.
+                assert_eq!(look(661, not(), false).state, "ready");
+            }
         }
     }
 }
@@ -783,17 +811,18 @@ pub fn on_bus(pids: &[u32]) -> Option<bool> {
     }
 }
 
-/// Turn the desktop's accessibility off again, unless a screen reader is on (Linux).
+/// Turn the desktop's accessibility off again, unless a screen reader or the like uses it (Linux). Whether it is off.
 #[cfg(target_os = "linux")]
-pub fn turn_off() -> Result<()> {
+pub fn turn_off() -> Result<bool> {
     let desktop = crate::opener::session_env().unwrap_or_default();
     let env: Vec<(&str, String)> = desktop
         .iter()
         .map(|(k, v)| (k.as_str(), v.clone()))
         .collect();
-    match run(&["bus", "off"], &env)?["error"].as_str() {
+    let said = run(&["bus", "off"], &env)?;
+    match said["error"].as_str() {
         Some(e) => anyhow::bail!("{e}"),
-        None => Ok(()),
+        None => Ok(said["on"] != true),
     }
 }
 

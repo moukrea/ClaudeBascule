@@ -73,13 +73,17 @@ pub fn run(paths: &Paths) -> Vec<Part> {
         let mark = turned_on(paths);
         if mark.is_file() {
             let r = crate::a11y::turn_off();
-            let done = r.is_ok() && std::fs::remove_file(&mark).is_ok();
+            let now = match r {
+                Ok(true) => vec!["off".into()],
+                Ok(false) => vec!["left on: a screen reader or the like uses it".into()],
+                Err(_) => vec![],
+            };
+            if r.is_ok() {
+                let _ = std::fs::remove_file(&mark);
+            }
             out.push(Part {
                 error: r.err().map(|e| format!("{e:#}")),
-                ..part(
-                    "accessibility",
-                    if done { vec!["off".into()] } else { vec![] },
-                )
+                ..part("accessibility", now)
             });
         }
     }
