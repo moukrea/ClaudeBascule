@@ -69,17 +69,23 @@ starts with your session, and starts again by itself if it ever stops.
 2. Click **Add an account** and sign in to each of your other Claude accounts in your browser.
 3. That's it: automatic switching is on (the lightning toggle at the top).
 
-A Claude Code sign-in lasts 30 days; using it does not extend it. Three days before an account's
-sign-in ends, its card asks you to sign in again and has the button for it; once it ended, the
-account counts as signed out, is never switched to, and its card offers the same button. When the
-account in use is the one whose sign-in ended, Claude Code is signed out: with automatic switching
-on, Claude Bascule moves it to another account.
+A Claude Code sign-in lasts about 30 days, using it does not extend it, and Anthropic only gives a new
+one to somebody who signed in to claude.ai recently. So on each of your computers, each account needs
+one sign-in to claude.ai about once a month; with its Connector in your browser (below), Claude Bascule
+does the rest:
 
-When it can drive your browser (as for Claude in Chrome: Chrome's accessibility with the Connector,
-or a DevTools connection you allowed), Claude Bascule signs the account in again by itself during
-those three days, with the claude.ai session it keeps for that account, and puts claude.ai back as
-it was. The card says what it waits for when it cannot yet; if claude.ai itself needs you to sign
-in to that account, you are asked once.
+- Each time you sign an account in to claude.ai, for whatever reason, its Claude Code sign-in is made
+  again behind your page. Nothing is asked.
+- Otherwise, three days before the first sign-in ends, one notification says how many accounts to sign in
+  again, and before when. Its button, an account's card, the window's or the Connector's banner, or
+  `bascule renew`, opens one small window in your browser (which opens if it is closed) on claude.ai's
+  sign-in, with the address filled in. You sign in; the next account that ends within ten days follows,
+  so that they all end together, a month later; then claude.ai goes back to the account it was on. A bar
+  over the page lets you skip an account; closing the window stops there.
+
+An account whose sign-in ended counts as signed out and is never switched to. When it is the one Claude
+Code uses, Claude Code is signed out: with automatic switching on, Claude Bascule moves it to another
+account. Without the Connector, the same buttons sign the account in by hand.
 
 Claude Code holds a session whose account changed since it started, until you say whether it
 goes on with the new one, which then receives its history. Claude Bascule answers yes for your
