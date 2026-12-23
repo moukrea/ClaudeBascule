@@ -23,6 +23,36 @@ impl Stream {
             Stream::Tcp(s) => Stream::Tcp(s.try_clone()?),
         })
     }
+    /// Whether the other side closed the connection. For a side that waits for its answer and sends
+    /// nothing meanwhile: something read here would be lost.
+    pub fn gone(&self) -> bool {
+        let look = |r: std::io::Result<usize>| match r {
+            Ok(n) => n == 0,
+            Err(e) => !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::Interrupted
+            ),
+        };
+        let mut byte = [0u8; 1];
+        match self {
+            #[cfg(unix)]
+            Stream::Unix(s) => {
+                let _ = s.set_nonblocking(true);
+                let gone = look((&*s).read(&mut byte));
+                let _ = s.set_nonblocking(false);
+                gone
+            }
+            Stream::Tcp(s) => {
+                let _ = s.set_nonblocking(true);
+                let gone = look(s.peek(&mut byte));
+                let _ = s.set_nonblocking(false);
+                gone
+            }
+        }
+    }
+
     pub fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
         or_closed(match self {
             #[cfg(unix)]
@@ -874,7 +904,7 @@ pub fn claude_that_opens() -> Command {
 
 /// The variables that say where the desktop is.
 #[cfg(target_os = "linux")]
-const DESKTOP: [&str; 9] = [
+pub(crate) const DESKTOP: [&str; 9] = [
     "DISPLAY",
     "WAYLAND_DISPLAY",
     "XAUTHORITY",

@@ -131,6 +131,12 @@ impl Paths {
         }
     }
 
+    /// Where a sign-in of the account runs (`login.rs`): a folder of its own, so that what the
+    /// account has stays untouched until the new sign-in is known to work.
+    pub fn signin_slot(&self, name: &str) -> Slot {
+        self.account_slot(&format!(".signin-{name}"))
+    }
+
     pub fn settings_file(&self) -> PathBuf {
         self.config_dir.join("config.toml")
     }

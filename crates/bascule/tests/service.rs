@@ -170,6 +170,14 @@ mod fake {
                 _ => std::process::exit(1),
             }
         }
+        // Somebody is at the computer, unless the test says so.
+        if name == "loginctl" {
+            let away = dir().join("away").exists();
+            match args.iter().any(|a| a == "show-user") {
+                true => println!("1"),
+                false => println!("LockedHint={}", if away { "yes" } else { "no" }),
+            }
+        }
         // No systemd here, unless the test says so: what it would have started is started directly.
         if name == "systemd-run" {
             let scope = args.iter().position(|a| a == "--");
@@ -330,6 +338,7 @@ const STAND_INS: &[&str] = &[
     "powershell",
     "systemd-run",
     "systemctl",
+    "loginctl",
     "bascule-app",
     "gsettings",
     "google-chrome",
@@ -1852,27 +1861,42 @@ fn a_sign_ins_browser_is_not_the_services() {
     assert_eq!(login["display"], ":7");
 }
 
-/// The Connector, as the service sees it: it says hello, polls, and puts claude.ai on the account
-/// asked. Returns the accounts it was asked for.
+/// The Connector, as the service sees it: it says hello, polls, puts claude.ai on the account asked, and
+/// approves Claude Code's page. Returns the accounts it was asked for.
 #[cfg(target_os = "linux")]
 fn connector(w: &World, accounts: &[&str]) -> Arc<Mutex<Vec<String>>> {
     let capture = |who: &str| {
-        json!({"email": format!("{who}@example.com"), "session": "valid", "cookies": [
+        json!({"client": "c1", "email": format!("{who}@example.com"), "session": "valid",
+            "signed_in": false, "cookies": [
             {"name": "sessionKey", "value": format!("web-{who}"), "domain": ".claude.ai"},
             {"name": "lastActiveOrg", "value": format!("o-{who}"), "domain": ".claude.ai"}]})
     };
     w.call(
         "web.hello",
-        json!({"version": "0.0.0", "browser": "Chrome", "self_update": true}),
+        json!({"client": "c1", "version": "0.0.0", "browser": "Chrome", "self_update": true,
+            "can": ["sign_in"]}),
     )
     .unwrap();
     for a in accounts {
         w.call("web.capture", capture(a)).unwrap();
     }
     let asked = Arc::new(Mutex::new(vec![]));
-    let (a2, paths) = (asked.clone(), w.paths.clone());
+    let (a2, paths, fake) = (asked.clone(), w.paths.clone(), w.root.join("fake"));
     std::thread::spawn(move || loop {
-        match control::call(&paths, "web.next", json!({"timeout_ms": 1000})) {
+        let next = json!({"timeout_ms": 1000, "client": "c1"});
+        match control::call(&paths, "web.next", next) {
+            // A renewal's commands, each answered by its number.
+            Ok(c) if c["type"].as_str().is_some_and(|t| t.starts_with("renew_")) => {
+                if let Some(to) = c["to"].as_str().filter(|_| c["type"] != "renew_consent") {
+                    a2.lock().unwrap().push(to.to_string());
+                    let _ = control::call(&paths, "web.capture", capture(to));
+                }
+                if c["type"] == "renew_consent" {
+                    assert!(c["url"].as_str().unwrap().contains("client_id="));
+                    std::fs::write(fake.join("approved"), "").unwrap();
+                }
+                let _ = control::call(&paths, "web.result", json!({"id": c["id"], "ok": true}));
+            }
             Ok(c) if c["type"] == "switch" || c["type"] == "cic_begin" => {
                 let to = c["to"].as_str().unwrap().to_string();
                 a2.lock().unwrap().push(to.clone());
@@ -1886,16 +1910,16 @@ fn connector(w: &World, accounts: &[&str]) -> Arc<Mutex<Vec<String>>> {
     asked
 }
 
-/// A sign-in ending in two days is renewed with nobody asked: claude.ai goes to the account, Claude
-/// Code's page opens in the browser, its consent is approved, the new sign-in reaches Claude Code,
-/// claude.ai goes back.
+/// A sign-in ends in two days and nobody is at the computer: claude.ai goes to the account, the
+/// Connector approves Claude Code's page, the new sign-in reaches Claude Code once it has worked, and
+/// claude.ai goes back. Nobody is asked, and no browser is started.
 #[cfg(target_os = "linux")]
 fn a_sign_in_ending_soon_is_renewed() {
     let w = World::new("renew", &["perso", "pro"]);
     let mut o = sign_in("perso");
     o["refreshTokenExpiresAt"] = json!(now() + 2 * DAY);
     write(&w.paths.main.creds, &json!({"claudeAiOauth": o}));
-    prepared_chrome(&w);
+    std::fs::write(w.root.join("fake/away"), "").unwrap();
     w.start();
     // claude.ai has been on perso, and is on pro.
     let asked = connector(&w, &["perso", "pro"]);
@@ -1907,19 +1931,10 @@ fn a_sign_in_ending_soon_is_renewed() {
         w.paths.main.oauth().unwrap().unwrap()["refreshToken"] == "RT.perso.101"
     });
     assert_eq!(w.custody(&["perso", "pro"]), "perso");
-    // The browser is a program of its own: it may note its start after all this.
-    w.wait("the page in the browser", 10, |_| {
-        !w.calls("google-chrome").is_empty()
-    });
-    let opened = w.calls("google-chrome");
-    assert_eq!(opened.len(), 1, "{opened:?}");
-    assert!(opened[0]["args"][0]
-        .as_str()
-        .unwrap()
-        .contains("client_id="));
     w.wait("claude.ai back on its account", 5, |_| {
         *asked.lock().unwrap() == ["perso", "pro"]
     });
+    assert!(w.calls("google-chrome").is_empty());
     w.wait("nothing owed", 5, |s| {
         s["accounts"][0]["renew_by"].is_null()
     });
@@ -1982,13 +1997,13 @@ fn the_browser_follows_a_switch() {
     let r = w
         .call(
             "web.capture",
-            json!({"cookies": cookies, "session": "unknown"}),
+            json!({"client": "c1", "cookies": cookies, "session": "unknown"}),
         )
         .unwrap();
     assert_eq!(r["account"], "pro");
     w.call(
         "web.capture",
-        json!({"cookies": cookies, "session": "invalid"}),
+        json!({"client": "c1", "cookies": cookies, "session": "invalid"}),
     )
     .unwrap();
     w.wait("the dead session forgotten", 5, |s| {

@@ -11,23 +11,14 @@ use std::time::{Duration, Instant};
 impl Daemon {
     pub(super) fn publish(&self) {
         let active = self.active();
-        // Where each owed renewal stands (`renew_drive`): running, or why it waits, and its last
-        // failure.
-        let renewals: HashMap<String, Value> = {
-            let hub = self.web.lock().unwrap();
-            let running = hub
-                .renew_flow
-                .as_ref()
-                .filter(|f| crate::renew::running(f))
-                .map(|f| f.account.clone());
-            hub.renew_pending
-                .iter()
-                .map(|(n, p)| {
-                    (n.clone(), json!({"running": running.as_deref() == Some(n.as_str()),
-                        "hold": hub.renew_hold.get(n), "cause": p.cause, "error": p.error, "next_ms": p.next_ms}))
-                })
-                .collect()
-        };
+        let now = now_ms();
+        let to_sign_in = self.to_sign_in(now);
+        let renewals: HashMap<String, Value> = self
+            .list
+            .accounts
+            .iter()
+            .filter_map(|a| Some((a.name.clone(), self.renew_view(&a.name, now)?)))
+            .collect();
         let accounts: Vec<Value> = self
             .list
             .accounts
@@ -45,7 +36,7 @@ impl Daemon {
                     // a new sign-in.
                     "ended": v.and_then(|v| v.state.ended.clone()),
                     "renew_by": v.and_then(|v| vault::renew_by(&v.state, now_ms(), self.settings.refresh_days_before)),
-                    // A renewal owed: Claude Bascule signs it in again by itself (`renew.rs`).
+                    // Where its next sign-in stands (`renew_view`).
                     "renew": renewals.get(&a.name),
                     // Plan tier (e.g. default_claude_max_20x): the mini-app greys the 5 h row on Max 20x.
                     "tier": v.and_then(|v| v.state.token.as_ref()).and_then(|t| t.tier.clone()).or_else(|| self.tiers.get(&a.name).cloned()),
@@ -80,6 +71,12 @@ impl Daemon {
             "at": now_ms(), "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "observe_only": self.observe_only,
             "language": self.lang(), "system_language": crate::config::system_language(), "default_message": self.settings.resume_text(),
             "settings": self.settings, "active": active, "last_switch": self.last_switch,
+            // What one click signs in again, for the banner, and the sitting under way.
+            "sign_in": to_sign_in.map(|all| {
+                let (n, ended, before_ms) = self.asked(&all);
+                json!({"accounts": all, "n": n, "ended": ended, "before_ms": before_ms})
+            }),
+            "sitting": self.sitting_view(),
             "waiting_return": self.waiting_return, "accounts": accounts, "sessions": sessions,
             "resume": self.resume.values().collect::<Vec<_>>(), "events": self.events, "claude_mod": claude_mod,
             "update": *self.updates.lock().unwrap(), "platform": std::env::consts::OS, "web": self.web_view(),
@@ -115,5 +112,38 @@ impl Daemon {
         self.remember();
         *self.saved.borrow_mut() = None;
         self.publish();
+    }
+
+    /// Where an account's next sign-in stands, for its card, the popup and `bascule status`: running
+    /// (`sitting`: it is the user's turn in the window), being checked, tried again later, or left to
+    /// the user (`asks`). None while its end is far and nothing runs.
+    fn renew_view(&self, name: &str, now: i64) -> Option<Value> {
+        if self.on_its_way(name) {
+            let next = self.signins.get(name).map(|k| k.next_ms);
+            return Some(json!({"running": false, "hold": "check", "next_ms": next}));
+        }
+        let (flow, pending) = {
+            let hub = self.web.lock().unwrap();
+            let flow = hub.renew_flow.as_ref().filter(|f| f.account == name);
+            (
+                flow.filter(|f| crate::renew::running(f)).cloned(),
+                hub.renew_pending.get(name).cloned(),
+            )
+        };
+        if let Some(f) = flow {
+            return Some(json!({"running": true, "sitting": f.sitting}));
+        }
+        let super::renewal::Stood { own, asks, .. } = *self.stood.get(name)?;
+        let later = pending.filter(|p| {
+            p.next_ms.is_some_and(|t| t > now) && own == Some(crate::renew::Try::Fresh)
+        });
+        if !asks && later.is_none() {
+            return None;
+        }
+        Some(
+            json!({"running": false, "asks": asks, "hold": later.as_ref().map(|_| "later"),
+            "error": later.as_ref().and_then(|p| p.error.clone()),
+            "next_ms": later.and_then(|p| p.next_ms)}),
+        )
     }
 }

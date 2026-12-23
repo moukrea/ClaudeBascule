@@ -312,6 +312,8 @@ pub fn import(paths: &Paths, backup: &Backup) -> Result<Report> {
                             .unwrap_or_default(),
                         cookies,
                         saved_at: w.saved_at,
+                        sign_in: Default::default(),
+                        client: None,
                     },
                 )?;
                 web_done = "restored";
@@ -428,6 +430,8 @@ mod tests {
                 email: "pro@example.com".into(),
                 cookies: vec![cookie("sessionKey", "s1"), cookie("_ga", "tracking")],
                 saved_at: 7,
+                sign_in: Default::default(),
+                client: None,
             },
         )
         .unwrap();

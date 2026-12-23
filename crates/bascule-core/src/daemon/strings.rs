@@ -28,21 +28,157 @@ pub(super) fn tr(lang: &str, key: &str) -> String {
             "Accedi con {a} una volta a claude.ai in Chrome (la sessione salvata manca o non è più accettata). Poi Claude Bascule sposta da solo Claude in Chrome.",
             "Inicie sessão com {a} uma vez no claude.ai no Chrome (a sessão guardada falta ou já não é aceite). Depois o Claude Bascule muda o Claude in Chrome sozinho.",
         ],
-        "renew_sign_in_title" => [
-            "claude.ai: sign in once",
-            "claude.ai : une connexion",
-            "claude.ai: einmal anmelden",
-            "claude.ai: inicia sesión una vez",
-            "claude.ai: accedi una volta",
-            "claude.ai: inicie sessão uma vez",
+        "renewed_title" => [
+            "Signed in again",
+            "Reconnecté",
+            "Wieder angemeldet",
+            "Sesión renovada",
+            "Accesso rinnovato",
+            "Sessão renovada",
         ],
-        "renew_sign_in_body" => [
-            "Sign {a} in to claude.ai once in Chrome (its saved session is missing or no longer accepted). Claude Bascule then renews its Claude Code sign-in by itself.",
-            "Connectez {a} une fois à claude.ai dans Chrome (sa session enregistrée manque ou n'est plus acceptée). Claude Bascule renouvelle ensuite sa connexion Claude Code tout seul.",
-            "Melden Sie {a} einmal in Chrome bei claude.ai an (die gespeicherte Sitzung fehlt oder wird nicht mehr akzeptiert). Danach erneuert Claude Bascule seine Claude-Code-Anmeldung selbst.",
-            "Inicia sesión con {a} una vez en claude.ai en Chrome (su sesión guardada falta o ya no se acepta). Después Claude Bascule renueva solo su sesión de Claude Code.",
-            "Accedi con {a} una volta a claude.ai in Chrome (la sessione salvata manca o non è più accettata). Poi Claude Bascule rinnova da solo il suo accesso a Claude Code.",
-            "Inicie sessão com {a} uma vez no claude.ai no Chrome (a sessão guardada falta ou já não é aceite). Depois o Claude Bascule renova sozinho a sessão do Claude Code.",
+        "renewed_body" => [
+            "Signed in again for {d} days: {a}.",
+            "Reconnecté pour {d} jours : {a}.",
+            "Für {d} Tage wieder angemeldet: {a}.",
+            "Sesión renovada por {d} días: {a}.",
+            "Accesso rinnovato per {d} giorni: {a}.",
+            "Sessão renovada por {d} dias: {a}.",
+        ],
+        "renewed_body_plain" => [
+            "Signed in again: {a}.",
+            "Reconnecté : {a}.",
+            "Wieder angemeldet: {a}.",
+            "Sesión renovada: {a}.",
+            "Accesso rinnovato: {a}.",
+            "Sessão renovada: {a}.",
+        ],
+        "ask_one" => [
+            "1 account to sign in again: one minute",
+            "1 compte à reconnecter : une minute",
+            "1 Konto neu anmelden: eine Minute",
+            "1 cuenta por volver a iniciar sesión: un minuto",
+            "1 account a cui accedere di nuovo: un minuto",
+            "1 conta para iniciar sessão de novo: um minuto",
+        ],
+        "ask_other" => [
+            "{n} accounts to sign in again: a minute each",
+            "{n} comptes à reconnecter : une minute chacun",
+            "{n} Konten neu anmelden: je eine Minute",
+            "{n} cuentas por volver a iniciar sesión: un minuto cada una",
+            "{n} account a cui accedere di nuovo: un minuto ciascuno",
+            "{n} contas para iniciar sessão de novo: um minuto cada",
+        ],
+        "ask_before_one" => [
+            "1 account to sign in again before {t}: one minute",
+            "1 compte à reconnecter avant le {t} : une minute",
+            "1 Konto vor dem {t} neu anmelden: eine Minute",
+            "1 cuenta por volver a iniciar sesión antes del {t}: un minuto",
+            "1 account a cui accedere di nuovo prima del {t}: un minuto",
+            "1 conta para iniciar sessão de novo antes de {t}: um minuto",
+        ],
+        "ask_before_other" => [
+            "{n} accounts to sign in again before {t}: a minute each",
+            "{n} comptes à reconnecter avant le {t} : une minute chacun",
+            "{n} Konten vor dem {t} neu anmelden: je eine Minute",
+            "{n} cuentas por volver a iniciar sesión antes del {t}: un minuto cada una",
+            "{n} account a cui accedere di nuovo prima del {t}: un minuto ciascuno",
+            "{n} contas para iniciar sessão de novo antes de {t}: um minuto cada",
+        ],
+        "ask_mixed_one" => [
+            "{n} accounts to sign in again: 1 has ended, the next one ends on {t}",
+            "{n} comptes à reconnecter : 1 a pris fin, le prochain le {t}",
+            "{n} Konten neu anmelden: 1 ist abgelaufen, das nächste am {t}",
+            "{n} cuentas por volver a iniciar sesión: 1 ya terminó, la siguiente el {t}",
+            "{n} account a cui accedere di nuovo: 1 è scaduto, il prossimo il {t}",
+            "{n} contas para iniciar sessão de novo: 1 já terminou, a próxima a {t}",
+        ],
+        "ask_mixed_other" => [
+            "{n} accounts to sign in again: {e} have ended, the next one ends on {t}",
+            "{n} comptes à reconnecter : {e} ont pris fin, le prochain le {t}",
+            "{n} Konten neu anmelden: {e} sind abgelaufen, das nächste am {t}",
+            "{n} cuentas por volver a iniciar sesión: {e} ya terminaron, la siguiente el {t}",
+            "{n} account a cui accedere di nuovo: {e} sono scaduti, il prossimo il {t}",
+            "{n} contas para iniciar sessão de novo: {e} já terminaram, a próxima a {t}",
+        ],
+        "bar_who" => [
+            "Sign in to claude.ai with {a}",
+            "Connectez-vous à claude.ai avec {a}",
+            "Melden Sie sich bei claude.ai mit {a} an",
+            "Inicia sesión en claude.ai con {a}",
+            "Accedi a claude.ai con {a}",
+            "Inicie sessão no claude.ai com {a}",
+        ],
+        "bar_who_of" => [
+            "Sign in to claude.ai with {a} ({n} of {of})",
+            "Connectez-vous à claude.ai avec {a} ({n} sur {of})",
+            "Melden Sie sich bei claude.ai mit {a} an ({n} von {of})",
+            "Inicia sesión en claude.ai con {a} ({n} de {of})",
+            "Accedi a claude.ai con {a} ({n} di {of})",
+            "Inicie sessão no claude.ai com {a} ({n} de {of})",
+        ],
+        "bar_wait" => [
+            "Your other claude.ai pages wait until this is done.",
+            "Vos autres pages claude.ai attendent que ce soit fini.",
+            "Ihre anderen claude.ai-Seiten warten, bis das erledigt ist.",
+            "Tus otras páginas de claude.ai esperan a que esto termine.",
+            "Le tue altre pagine di claude.ai aspettano che sia finito.",
+            "As suas outras páginas do claude.ai esperam até isto terminar.",
+        ],
+        "bar_skip" => [
+            "Skip this account",
+            "Passer ce compte",
+            "Dieses Konto überspringen",
+            "Saltar esta cuenta",
+            "Salta questo account",
+            "Saltar esta conta",
+        ],
+        "ask_body" => [
+            "{a}. Anthropic asks for a new sign-in to claude.ai about once a month; Claude Bascule does the rest.",
+            "{a}. Anthropic demande une nouvelle connexion à claude.ai environ une fois par mois ; Claude Bascule fait le reste.",
+            "{a}. Anthropic verlangt etwa einmal im Monat eine neue Anmeldung bei claude.ai; den Rest macht Claude Bascule.",
+            "{a}. Anthropic pide iniciar sesión de nuevo en claude.ai más o menos una vez al mes; Claude Bascule hace el resto.",
+            "{a}. Anthropic chiede un nuovo accesso a claude.ai circa una volta al mese; al resto pensa Claude Bascule.",
+            "{a}. A Anthropic pede um novo início de sessão no claude.ai cerca de uma vez por mês; o Claude Bascule faz o resto.",
+        ],
+        "ask_where" => [
+            "Press “Sign in” in Claude Bascule.",
+            "Cliquez sur « Se connecter » dans Claude Bascule.",
+            "Klicken Sie in Claude Bascule auf „Anmelden“.",
+            "Pulsa «Iniciar sesión» en Claude Bascule.",
+            "Premi “Accedi” in Claude Bascule.",
+            "Prima «Iniciar sessão» no Claude Bascule.",
+        ],
+        "ask_action" => [
+            "Sign in",
+            "Se connecter",
+            "Anmelden",
+            "Iniciar sesión",
+            "Accedi",
+            "Iniciar sessão",
+        ],
+        "sitting_failed_title" => [
+            "A sign-in did not finish",
+            "Une connexion n'a pas abouti",
+            "Eine Anmeldung wurde nicht abgeschlossen",
+            "Un inicio de sesión no terminó",
+            "Un accesso non è riuscito",
+            "Um início de sessão não terminou",
+        ],
+        "sitting_failed_body" => [
+            "{a}: the button to try again is on its card in Claude Bascule.",
+            "{a} : le bouton pour réessayer est sur sa carte dans Claude Bascule.",
+            "{a}: Auf der Karte in Claude Bascule können Sie es erneut versuchen.",
+            "{a}: el botón para volver a intentarlo está en su tarjeta en Claude Bascule.",
+            "{a}: il pulsante per riprovare è sulla sua scheda in Claude Bascule.",
+            "{a}: o botão para tentar de novo está no seu cartão no Claude Bascule.",
+        ],
+        "connector_silent" => [
+            "Claude Bascule Connector does not answer in the browser yet. If it stays so, check in chrome://extensions that it is on, and Developer mode too: the sign-in then starts by itself.",
+            "Claude Bascule Connector ne répond pas encore dans le navigateur. Si cela dure, vérifiez dans chrome://extensions qu'il est activé, ainsi que le mode développeur : la connexion démarre alors toute seule.",
+            "Claude Bascule Connector antwortet im Browser noch nicht. Bleibt es dabei, prüfen Sie unter chrome://extensions, ob er und der Entwicklermodus eingeschaltet sind: Die Anmeldung beginnt dann von selbst.",
+            "Claude Bascule Connector todavía no responde en el navegador. Si sigue así, comprueba en chrome://extensions que está activado, y también el modo de desarrollador: el inicio de sesión empieza entonces solo.",
+            "Claude Bascule Connector non risponde ancora nel browser. Se continua così, controlla in chrome://extensions che sia attivo, e anche la modalità sviluppatore: l'accesso parte poi da solo.",
+            "O Claude Bascule Connector ainda não responde no navegador. Se continuar assim, verifique em chrome://extensions que está ativado, e o modo de programador também: o início de sessão começa então sozinho.",
         ],
         "cic_permission_title" => [
             "Claude in Chrome: one permission",
@@ -315,6 +451,23 @@ pub(super) fn tr(lang: &str, key: &str) -> String {
         .position(|l| *l == lang)
         .unwrap_or(0);
     row[i].to_string()
+}
+
+/// A coming day as each language writes it, with the hour when it is less than a day away.
+pub(super) fn day(lang: &str, ms: i64, now: i64) -> String {
+    let date = match lang {
+        "en" => "%-d %b",
+        "de" => "%d.%m.",
+        _ => "%d/%m",
+    };
+    let format = if ms - now < 86_400_000 {
+        format!("{date} %H:%M")
+    } else {
+        date.to_string()
+    };
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| d.with_timezone(&chrono::Local).format(&format).to_string())
+        .unwrap_or_default()
 }
 
 pub(super) fn hhmm(ms: i64) -> String {

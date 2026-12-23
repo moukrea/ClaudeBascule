@@ -526,12 +526,17 @@ pub struct Placed {
 /// account's tokens belong now: Claude Code's place for the active account, else its vault entry.
 /// Then `from` holds it no more. Refused, with nothing changed, when it is not the account's or when
 /// another account's sign-in is in the way. `claude_locks::busy` errors: try again in a moment.
+///
+/// `works`: Anthropic has just accepted it (`login::prove`). It then takes the place of one that ends
+/// later too, which may be revoked without a sign of it here, and gives way only to this very sign-in,
+/// used there since, or to one made a moment after it (a `/login` in a session).
 pub fn place(
     paths: &Paths,
     list: &AccountList,
     name: &str,
     from: &Slot,
     wait: Duration,
+    works: bool,
 ) -> Result<Placed> {
     let account = list
         .by_name(name)
@@ -581,7 +586,11 @@ pub fn place(
         }
         // A later sign-in was made there; or this very one, by a try that was cut short, and Claude
         // Code has used it since.
-        if good && (o.refresh == incoming.refresh || o.outlives(&incoming)) {
+        let same = o.same_sign_in(&incoming) == Some(true);
+        let after = o.ends.zip(incoming.ends);
+        let after = after.is_some_and(|(o, new)| o - new < 86_400_000);
+        let later = o.outlives(&incoming) && (!works || same || after);
+        if good && (o.refresh == incoming.refresh || later) {
             from.drop_oauth(&incoming.refresh)?;
             return Ok(done(&o.refresh));
         }

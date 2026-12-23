@@ -441,13 +441,7 @@ impl Daemon {
         let active = self.active();
         let mut names: Vec<String> = self.list.accounts.iter().map(|a| a.name.clone()).collect();
         names.sort_by_key(|n| Some(n) != active.as_ref());
-        // A sign-in runs in a resting account's vault entry: a read could refresh its tokens
-        // there meanwhile; it is read once the sign-in ends.
-        let signing = crate::login::busy().filter(|n| Some(n) != active.as_ref());
         for name in names {
-            if signing.as_ref() == Some(&name) {
-                continue;
-            }
             let period = if Some(&name) == active.as_ref() {
                 Duration::from_secs(self.settings.active_poll_seconds.max(15))
             } else {

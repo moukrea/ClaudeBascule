@@ -505,8 +505,8 @@ function renderAccounts(root) {
     const find = (n) => wins.find((w) => w.name === n);
     const is20x = /max_20x/.test(a.tier || "");
     // Where each Claude is (Claude Code, claude.ai, Claude in Chrome) shows as icons, top right.
-    // A Claude Code sign-in lasts 30 days: one that ended (a.ended, Claude Code's reason) is
-    // signed out; one that ends within a few days (a.renew_by) is renewed from the card.
+    // A Claude Code sign-in lasts about 30 days: one that ended (a.ended, Claude Code's reason) is
+    // signed out; one that ends within a few days (a.renew_by) is made again from the card.
     const badges = a.place === "signed_out" ? [el("span", { class: "badge" + (a.ended ? " warn" : ""), text: tr(a.ended ? "signin_ended" : "signed_out") })] : [];
     if (plan(a)) badges.push(el("span", { text: plan(a) }));
     if (a.exhausted && a.exhausted.until_ms > Date.now()) badges.push(el("span", { class: "badge warn", text: tr("until", { t: fmtWhen(a.exhausted.until_ms) }) }));
@@ -523,7 +523,7 @@ function renderAccounts(root) {
         { icon: "download", label: tr("export_account"), onClick: () => exportAccounts([a.name]) },
         webCan(a) ? { icon: "globe", label: tr("web_switch"), onClick: () => act(() => call("web.switch", { to: a.name }), tr("web_switch_sent")) } : null,
         cicCan(a) ? { icon: "puzzle", label: tr("cic_switch"), onClick: () => startCic(a) } : null,
-        { icon: "key", label: a.place === "signed_out" && !a.ended ? tr("sign_in") : tr("sign_in_again"), onClick: () => startLogin(a) },
+        { icon: "key", label: a.place === "signed_out" && !a.ended ? tr("sign_in") : tr("sign_in_again"), onClick: () => signIn(a, { by: "card" }) },
         "sep",
         { icon: "rotate", label: inRot ? tr("from_rot") : tr("to_rot"), onClick: () => {
           let next = inRot ? rotationOf(S.settings).filter((n) => n !== a.name) : [...rotationOf(S.settings), a.name];
@@ -548,17 +548,17 @@ function renderAccounts(root) {
     const resetsBtn = rs ? el("button", { class: "resets" + (left ? " has" : ""), type: "button", onclick: () => openResets(a) }, icon("gift"), left ? trn("resets", left) : tr("resets_none")) : el("span", {});
     const action = active ? el("span", { class: "muted", text: trn("active", sessions) })
       : a.place === "resting" ? el("button", { class: "btn ink", type: "button", onclick: () => confirmSwitch(a) }, icon("swap"), tr("switch_here"))
-      : el("button", { class: "btn ink", type: "button", onclick: () => (a.ended ? renewNow(a) : startLogin(a)) }, icon("key"), tr(a.ended ? "sign_in_again" : "sign_in"));
+      : el("button", { class: "btn ink", type: "button", onclick: () => signIn(a, { by: "card" }) }, icon("key"), tr(a.ended ? "sign_in_again" : "sign_in"));
     const err = a.usage_error && a.place !== "signed_out" ? el("div", { class: "err", text: usageError(a.usage_error, a.usage && a.usage.fetched_at), "data-tip": a.usage_error }) : null;
-    // Claude Bascule renews a sign-in by itself (a.renew): running, or what it waits for.
-    const rn = a.renew, renewing = rn && rn.running;
-    const renewLine = renewing ? el("span", { class: "renew-state" }, el("span", { class: "spinner" }), tr("renew_running"))
-      : rn && rn.hold && rn.hold !== "busy" ? el("span", { class: "renew-state", text: rn.hold === "later" ? tr("renew_hold_later", { t: fmtTime(rn.next_ms) }) : tr("renew_hold_" + rn.hold), "data-tip": rn.error || null })
-      : null;
-    const notice = a.ended ? el("div", { class: "notice" }, el("span", { text: tr(a.ended === "time_limit" ? "ended_time_limit" : "ended_other") }), renewLine)
-      : a.renew_by && a.place !== "signed_out" ? el("div", { class: "notice" }, el("span", { text: tr("renew_before", { d: fmtDeadline(a.renew_by) }) }), renewLine,
-        renewing ? null : el("button", { class: "btn", type: "button", onclick: () => renewNow(a) }, icon("key"), tr("sign_in_again")))
-      : null;
+    // Its next sign-in (a.renew): under way, being checked, tried again later, or a minute of the user's
+    // time. One renewed long before its end says nothing but that it runs.
+    const rn = a.renew, going = rn && (rn.running || rn.hold === "check");
+    const line = !rn ? null : rn.running ? el("span", { class: "renew-state" }, el("span", { class: "spinner" }), tr(rn.sitting ? "renew_sitting" : "renew_running"))
+      : el("span", { class: "renew-state", text: rn.hold === "check" ? tr("renew_hold_check") : rn.hold === "later" ? tr("renew_hold_later", { t: rn.next_ms ? fmtWhen(rn.next_ms) : "…" }) : tr("renew_minute"), "data-tip": rn.error || null });
+    const notice = a.ended ? el("div", { class: "notice" }, el("span", { text: tr("signin_over") }), line)
+      : a.renew_by && a.place !== "signed_out" ? el("div", { class: "notice" }, el("span", { text: tr("renew_ends", { d: fmtDeadline(a.renew_by) }) }), line,
+        going ? null : el("button", { class: "btn", type: "button", onclick: () => signIn(a, { by: "card" }) }, icon("key"), tr("sign_in_again")))
+      : going ? el("div", { class: "notice" }, line) : null;
     const card = el("article", { class: "card" + (active ? " active" : ""), style: `--hue:${hueOf(a.name)}` }, head, body, notice, err, el("div", { class: "c-foot" }, resetsBtn, action));
     // The card hovered last is on top; the one left behind finishes shrinking underneath it.
     card.addEventListener("mouseenter", () => { card.style.zIndex = String(++cardZ); });
@@ -839,7 +839,7 @@ function showImport(r) {
       el("div", { class: "imp-text" }, el("span", { class: "em ellipsis", text: a.label, "data-tip": a.email || "" }),
         el("span", { class: "muted small", text: tr("imp_cli_" + x.cli) }), el("span", { class: "muted small", text: tr("imp_web_" + x.web) })),
       el("span", { class: "chip" + (x.status === "added" ? " live" : ""), text: tr("import_" + x.status) }),
-      toSign ? el("button", { class: "btn ink", type: "button", onclick: () => { m.close(); startLogin(a); } }, icon("key"), tr("sign_in")) : el("span"));
+      toSign ? el("button", { class: "btn ink", type: "button", onclick: () => { m.close(); signIn(a, { by: "import" }); } }, icon("key"), tr("sign_in")) : el("span"));
   });
   const toSign = r.accounts.some((x) => (acct(x.name) || {}).place === "signed_out" && !x.cli.startsWith("restored"));
   const body = rows.length
@@ -856,7 +856,7 @@ function openAddAccount() {
       const r = await call("accounts.add", { email });
       m.close();
       await refresh();
-      startLogin({ name: r.name, label: email });
+      signIn({ name: r.name, label: email }, { only: true, by: "add" });
     } catch (e) { toast(String(e), "bad"); }
   };
   input.addEventListener("input", () => input.classList.remove("bad"));
@@ -1018,13 +1018,20 @@ function openResets(a) {
 }
 
 // ---------- sign-in ----------
-// Sign an account in again: Claude Bascule renews it by itself in the browser when it can (its
-// card shows the progress), else the user signs in by hand.
-async function renewNow(a) {
-  let r = null;
-  try { r = await call("renew.start", { account: a.name }); } catch (e) { r = null; }
-  if (r && r.mode === "auto") { toast(tr("renew_running")); refresh(); return; }
-  startLogin(a);
+// Sign in again: one window opens in the browser, for `a` first, then for the other accounts whose
+// sign-in ends soon (`only`: an account just added). The user signs in to claude.ai there, Claude
+// Bascule does the rest. Where the browser has no Connector, they sign `a` in by hand.
+async function signIn(a, { only = false, by = "window" } = {}) {
+  let r;
+  try { r = await call("renew.start", { account: a ? a.name : null, only, by }); } catch (e) { toast(String(e), "bad"); return; }
+  // Which browser, when several have the Connector.
+  const w = S.web || {};
+  if (r.mode === "auto") toast(w.elsewhere ? tr("sit_opens_in", { b: browserName(w.browser) }) : tr("sit_opens"));
+  if (r.mode === "manual") {
+    if (r.why === "connector" || r.why === "start") toast(tr("sit_by_hand"));
+    startLogin((a && a.name === r.account && a) || acct(r.account) || a);
+  }
+  refresh();
 }
 let loginModal = null, loginFor = null, loginKey = "";
 function startLogin(a) {
@@ -1119,7 +1126,8 @@ function renderSessions(root) {
 let filter = "all";
 const KIND = { switch: "sw", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.withdrawn": "warn", "resume.needs_you": "lim", all_exhausted: "lim",
   "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "cic.switched": "sw", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn",
-  "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim" };
+  "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim",
+  "renew.done": "ok", "renew.failed": "lim", "renew.again": "warn", "renew.ask": "warn", "sitting.end": "ok" };
 const group = (k) => (k.startsWith("switch") ? "switch" : k.includes("limit") || k === "all_exhausted" || k.startsWith("anticipate.") ? "limit" : k.startsWith("resume") ? "resume" : "system");
 // The pages an event names (artifacts published again), as links opened in the browser.
 function evLinks(e) {
@@ -1143,7 +1151,17 @@ function evText(e) {
     case "anticipate.no_room": return tr("ev_no_room", { w: prettyWindows(d.over) });
     case "anticipate.model_idle": return tr("ev_model_idle", { w: prettyWindows(d.over) });
     case "login": return tr("ev_login", { a: lab(d.account || d.name) });
-    case "login.adopted": return tr("ev_adopted", { a: lab(d.account) });
+    case "login.adopted": return d.ok === false ? tr("ev_login_refused", { a: lab(d.account) }) + (d.error ? ` · ${d.error}` : "") : tr("ev_adopted", { a: lab(d.account) });
+    case "login.waits": return tr("ev_login_waits", { a: lab(d.account) });
+    // Sign-ins: what was renewed by itself, and with the user (each account of a sitting: its end says it).
+    case "web.signed_in": return tr("ev_web_signed_in", { a: lab(d.account) });
+    case "renew.done": return d.sitting ? null : tr("ev_renew_done", { a: lab(d.account) });
+    case "renew.failed": return d.sitting ? null : tr("ev_renew_failed", { a: lab(d.account) }) + (d.error ? ` · ${d.error}` : "");
+    case "renew.again": return tr("ev_renew_again", { a: lab(d.account) });
+    case "renew.ask": return tr("ev_renew_ask", { a: (d.accounts || []).map(lab).join(", ") });
+    case "sitting.start": return tr("ev_sitting_start", { a: (d.accounts || []).map(lab).join(", ") });
+    case "sitting.end": return (d.done || []).length ? tr("ev_sitting_done", { a: d.done.map(lab).join(", ") })
+      : (d.skipped || []).length ? tr("ev_sitting_skipped", { a: d.skipped.map(lab).join(", ") }) : tr("ev_sitting_stop");
     case "settings.reloaded": return tr("ev_settings");
     case "daemon.start": return tr("ev_start");
     case "switch.failed": return tr("ev_switch_failed", { a: lab(d.to) });
@@ -1279,12 +1297,14 @@ function openSettings(startTab = "switch", focusKeys = []) {
       if (!w.connected) {
         out.push(el("div", {}, el("button", { class: "btn ink", type: "button", onclick: () => { m.close(); openBrowserGuide(); } }, icon("globe"), tr("guide_title"))));
       }
+      // Another browser has it too: which one counts.
+      if (w.elsewhere) out.push(el("p", { class: "muted small", text: tr("two_browsers") }));
       // Which browser Claude Bascule works with, when there is a choice.
       if (BROWSERS.length > 1) {
         const cur = BROWSERS.find((b) => b.id === d.browser) || BROWSERS.find((b) => d.browser && b.id.split("-")[0] === d.browser.split("-")[0]) || BROWSERS[0];
         out.push(row("browser", select({ value: cur.id, options: BROWSERS.map((b) => ({ value: b.id, label: b.name })), onChange: (v) => { d.browser = v; touch(); } })));
       }
-      out.push(tg("web_follow"), tg("cic_follow"));
+      out.push(tg("auto_renew"), tg("web_follow"), tg("cic_follow"));
       // Unattended moves through the system's accessibility: the recommended way.
       const ax = w.a11y || "unsupported";
       if (ax !== "unsupported") {
@@ -1438,6 +1458,24 @@ function banner(text, bad) {
   b.className = "banner" + (bad ? " bad" : "");
   fill(b, icon("alert"), el("span", { text: text || "" }));
 }
+// The accounts to sign in again, all with one click; or the window where that goes on.
+function askBanner() {
+  const b = document.getElementById("ask"), q = S.sign_in, s = S.sitting, w = S.web || {};
+  b.hidden = !(q || s);
+  if (b.hidden) return;
+  const soon = q && q.before_ms && q.before_ms - Date.now() < 86400000;
+  const day = q && q.before_ms && new Date(q.before_ms).toLocaleString(lang, { day: "numeric", month: "long", ...(soon ? { hour: "2-digit", minute: "2-digit" } : {}) });
+  b.className = "banner" + (!s && q.accounts.some((n) => (acct(n) || {}).ended) ? " bad" : "");
+  fill(b, s ? el("span", { class: "spinner" }) : icon("key"),
+    el("span", { text: s ? tr(w.elsewhere ? "b_sitting_in" : "b_sitting", { n: s.n, of: s.of, b: browserName(w.browser) }) : askText(q, day) }),
+    s && s.account && s.of > 1 ? el("button", { class: "btn flat", type: "button", onclick: () => act(() => call("renew.skip")) }, tr("sit_skip")) : null,
+    el("button", { class: "btn ink", type: "button", onclick: () => signIn(null) }, tr(s ? "sit_show" : "sign_in")));
+}
+// « 5 accounts to sign in again »: before when, and how many have already ended.
+function askText(q, day) {
+  if (day && q.ended && q.n > 1) return tr(q.ended === 1 ? "b_sign_in_mixed_one" : "b_sign_in_mixed_other", { n: q.n, e: q.ended, d: day });
+  return day ? trn("b_sign_in_by", q.n, { d: day }) : trn("b_sign_in", q.n);
+}
 let lastReady = 0, lastLang = null;
 function render(force, pageChanged) {
   lang = I18N[S.language] ? S.language : "en";
@@ -1449,6 +1487,7 @@ function render(force, pageChanged) {
   if (S.observe_only) banner(tr("b_observe"));
   else if (S.waiting_return) banner(tr("b_all_out", { a: lab(S.waiting_return[0]), t: fmtWhen(S.waiting_return[1]) }), true);
   else banner("");
+  askBanner();
   const main = document.getElementById("page");
   const typing = main.contains(document.activeElement) && document.activeElement.tagName === "INPUT";
   if (!openPop && (force || !typing)) {

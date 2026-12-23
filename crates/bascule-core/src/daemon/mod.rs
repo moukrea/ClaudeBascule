@@ -11,6 +11,8 @@ mod memory;
 mod reads;
 mod renewal;
 mod resume;
+mod signin;
+mod sitting;
 mod strings;
 mod turns;
 mod updates;
@@ -83,15 +85,23 @@ pub enum Cmd {
         sessions: Vec<String>,
         reply: Reply,
     },
-    /// A sign-in finished for the active account: move its new tokens into the main slot.
+    /// A sign-in finished in the account's sign-in folder: it takes the account's place (Claude
+    /// Code's for the active one) once it has worked.
     AdoptLogin {
         account: String,
         reply: Reply,
     },
-    /// The user asks to sign an account in again: renewed unattended when a way is there
-    /// (`renew.rs`), else they sign in by hand.
+    /// The user asks to sign accounts in again: `account` first (the card they clicked), then those
+    /// that end soon unless `only`; `by`: where they asked. One window opens for all of them
+    /// (`sitting.rs`), else they sign in by hand.
     Renew {
-        account: String,
+        account: Option<String>,
+        only: bool,
+        by: String,
+        reply: Reply,
+    },
+    /// The user goes on without the account whose turn it is.
+    SkipSignIn {
         reply: Reply,
     },
     /// The « Update » button: install that version (the latest when none is named).
@@ -120,7 +130,7 @@ impl Cmd {
             Cmd::Dismiss { .. } => "dismiss",
             Cmd::Add { .. } => "resume list",
             Cmd::AdoptLogin { .. } => "new sign-in",
-            Cmd::Renew { .. } => "renewal",
+            Cmd::Renew { .. } | Cmd::SkipSignIn { .. } => "sign-in",
             Cmd::Update { .. } => "update",
             Cmd::Restate => "accounts",
             Cmd::Asked(cmd, _) => cmd.what(),
@@ -312,6 +322,75 @@ pub struct Daemon {
     was_connected: bool,
     /// The last time claude.ai, found signed out, was put on the active account's saved session.
     web_tried: Option<(String, i64)>,
+    /// What the renewals keep in the state folder (`renew::Kept`), and as it was last written.
+    kept: crate::renew::Kept,
+    kept_written: crate::renew::Kept,
+    /// New sign-ins on their way to their place (`signin.rs`): those that could not take it yet, those
+    /// being checked with who waits for them, and what came of the checks.
+    signins: BTreeMap<String, signin::Kept>,
+    proving: BTreeMap<String, signin::Waiter>,
+    proofs: Arc<Mutex<Vec<signin::Proved>>>,
+    /// The user signs accounts in to claude.ai, one after the other (`sitting.rs`); the browser being
+    /// opened for it, and how that went.
+    sitting: Option<sitting::Sitting>,
+    opening: Option<sitting::Opening>,
+    opened: Arc<Mutex<Option<Result<(), crate::opener::Not>>>>,
+    /// Where each account's sign-in stands, as the last turn worked it out.
+    stood: BTreeMap<String, renewal::Stood>,
+    /// Whether somebody is at the computer, when it was last looked at, in the background.
+    here: Arc<Mutex<Option<(i64, bool)>>>,
+    here_busy: Arc<std::sync::atomic::AtomicBool>,
+    /// Since when a question waits for somebody to be there.
+    ask_since: Option<i64>,
+    /// The Connector was connected at the renewals' last turn.
+    renew_linked: bool,
+    /// Why each renewal that needs nobody waits, as last journaled.
+    hold_said: BTreeMap<String, String>,
+    /// Accounts whose renewal ended in another organization: named in the next one's address.
+    name_org: std::collections::HashSet<String>,
+    /// New sign-ins Anthropic refused, in a row, by account.
+    refused: BTreeMap<String, u32>,
+    look_minute: i64,
+    keep_error: Option<String>,
+    started_ms: i64,
+    /// Nothing is asked of the user this long after the start: the browser may be connecting.
+    quiet_start_ms: i64,
+    hands: Hands,
+}
+
+type HereFn = dyn Fn() -> bool + Send + Sync;
+type OpenFn = dyn Fn(&Paths) -> Result<(), crate::opener::Not> + Send + Sync;
+type ProveFn = dyn Fn(&crate::store::Slot, bool) -> crate::login::Proof + Send + Sync;
+type TellFn = dyn Fn(&str, &str) + Send + Sync;
+type RunFn = dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync;
+
+/// What the renewals ask of the system and of Anthropic, replaced in tests.
+#[derive(Clone)]
+struct Hands {
+    here: Arc<HereFn>,
+    open: Arc<OpenFn>,
+    prove: Arc<ProveFn>,
+    /// The program that signs in.
+    program: crate::login::Program,
+    /// How what takes its time is run: beside the service's loop; in it, in tests.
+    run: Arc<RunFn>,
+    /// Where notifications go in tests, instead of the desktop.
+    tell: Option<Arc<TellFn>>,
+}
+
+impl Default for Hands {
+    fn default() -> Self {
+        Hands {
+            here: Arc::new(crate::presence::here),
+            open: Arc::new(crate::opener::open),
+            prove: Arc::new(crate::login::prove),
+            program: Default::default(),
+            run: Arc::new(|work| {
+                let _ = alive::spawn("new sign-in", work);
+            }),
+            tell: None,
+        }
+    }
 }
 
 impl Daemon {
@@ -323,7 +402,36 @@ impl Daemon {
         shared: Arc<Mutex<Value>>,
         rx: Receiver<Cmd>,
     ) -> Self {
+        // What an earlier run left: where claude.ai goes back, what the user was asked.
+        let kept = crate::renew::Kept::load(&paths);
+        let web: Arc<Mutex<crate::web::WebHub>> = Default::default();
+        {
+            let mut hub = web.lock().unwrap();
+            hub.renew_back = kept.back.clone();
+            hub.restore_first = kept.back.is_some();
+        }
         Daemon {
+            kept_written: kept.clone(),
+            kept,
+            signins: BTreeMap::new(),
+            proving: BTreeMap::new(),
+            proofs: Default::default(),
+            sitting: None,
+            opening: None,
+            opened: Default::default(),
+            stood: BTreeMap::new(),
+            here: Default::default(),
+            here_busy: Default::default(),
+            ask_since: None,
+            renew_linked: false,
+            hold_said: BTreeMap::new(),
+            name_org: Default::default(),
+            refused: BTreeMap::new(),
+            look_minute: 0,
+            keep_error: None,
+            started_ms: now_ms(),
+            quiet_start_ms: 3 * 60_000,
+            hands: Hands::default(),
             settings_seen: Some(kept::stamp(&paths.settings_file())),
             paths,
             list,
@@ -373,7 +481,7 @@ impl Daemon {
             rx,
             upd: Default::default(),
             remembered: Default::default(),
-            web: Default::default(),
+            web,
             mods: Default::default(),
             login: Default::default(),
             a11y_checked_ms: 0,
@@ -405,9 +513,21 @@ impl Daemon {
         }
     }
 
+    /// Tell the user what happened: the setting turns these off.
     fn notify(&self, title: &str, body: &str, open_app: bool) {
-        if !self.settings.notify {
-            return;
+        if self.settings.notify {
+            self.show(title, body, open_app);
+        }
+    }
+
+    /// Tell the user what only they can do (a sign-in): always. It would otherwise wait unseen.
+    fn notify_you(&self, title: &str, body: &str, open_app: bool) {
+        self.show(title, body, open_app);
+    }
+
+    fn show(&self, title: &str, body: &str, open_app: bool) {
+        if let Some(tell) = &self.hands.tell {
+            return tell(title, body);
         }
         let (title, body) = (title.to_string(), body.to_string());
         let open_label = tr(&self.lang(), "open");
@@ -415,6 +535,19 @@ impl Daemon {
         let _ = alive::spawn("notification", move || {
             if crate::platform::notify(&title, &body, open_app.then_some(open_label.as_str())) {
                 launch_app(&paths);
+            }
+        });
+    }
+
+    /// Put the question with its button (`question.rs`); where notifications take no click, without.
+    fn put_question(&self, q: crate::question::Question) {
+        if let Some(tell) = &self.hands.tell {
+            return tell(&q.title, &q.body);
+        }
+        let paths = self.paths.clone();
+        let _ = alive::spawn("question", move || {
+            if crate::question::put(&paths, &q).is_err() {
+                crate::platform::notify(&q.title, &q.body, None);
             }
         });
     }
@@ -565,12 +698,18 @@ impl Daemon {
                 let _ = reply.send(Ok(json!({"ok": true})));
             }
             Cmd::AdoptLogin { account, reply } => {
-                let r = self.adopt_login(&account);
-                let _ = reply.send(r.map_err(|e| format!("{e:#}")));
+                self.take_in(&account, signin::Then::Nothing, Some(reply));
             }
-            Cmd::Renew { account, reply } => {
-                let r = self.renew_now(&account);
-                let _ = reply.send(r.map_err(|e| format!("{e:#}")));
+            Cmd::Renew {
+                account,
+                only,
+                by,
+                reply,
+            } => self.sit(account.as_deref(), only, &by, Some(reply), now_ms()),
+            Cmd::SkipSignIn { reply } => {
+                let skip = json!({"type": "renew_skip"});
+                self.web.lock().unwrap().queue.push_front(skip);
+                let _ = reply.send(Ok(json!({"ok": self.sitting.is_some()})));
             }
             Cmd::Update { version, reply } => {
                 let r = self.update_asked(version);

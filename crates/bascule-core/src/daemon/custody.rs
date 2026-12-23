@@ -159,12 +159,14 @@ impl Daemon {
     /// that could not be made then) goes in Claude Code's place.
     fn adopt_waiting(&mut self) {
         // Not while it is being made.
-        if crate::login::busy().is_some() || self.login.lock().unwrap().is_some() {
+        if self.web.lock().unwrap().signing.busy().is_some() || self.login.lock().unwrap().is_some()
+        {
             return;
         }
         if let Some(name) = vault::waiting(&self.paths, &self.list) {
-            if self.adopt_login(&name).is_ok() {
-                self.handle(Cmd::Restate);
+            // One that could not be checked is tried again in its own time.
+            if !self.on_its_way(&name) {
+                self.take_in(&name, super::signin::Then::Nothing, None);
             }
         }
     }

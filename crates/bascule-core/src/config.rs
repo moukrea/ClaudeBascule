@@ -40,8 +40,12 @@ pub struct Settings {
     /// Re-read the quotas of resting accounts this often.
     pub reread_resting_minutes: u64,
     /// Ask for a new sign-in this many days before an account's Claude Code sign-in ends (its
-    /// refresh expiry: a sign-in lasts 30 days and a refresh does not extend it).
+    /// refresh expiry: a sign-in lasts about 30 days and a refresh does not extend it).
     pub refresh_days_before: u64,
+    /// Renew an account's Claude Code sign-in by itself, in an open browser: each time the user signs
+    /// it in to claude.ai, for whatever reason, and once more near its end (`renew.rs`). On by
+    /// default; off, only « Sign in again » does.
+    pub auto_renew: bool,
     /// `headroom` (most room on the window concerned) or `order` (the `rotation` order).
     pub next_account_rule: String,
     /// Accounts the automatic switch may use, in order. Empty = every account.
@@ -116,6 +120,7 @@ impl Default for Settings {
             min_switch_gap_seconds: 300,
             reread_resting_minutes: 15,
             refresh_days_before: 3,
+            auto_renew: true,
             next_account_rule: "headroom".into(),
             rotation: vec![],
             auto_send: false,
