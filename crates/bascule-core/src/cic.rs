@@ -315,6 +315,8 @@ pub struct Kept {
     /// The browser this is about (`WebHub::client`), and the profile it is (`place::Place::name`).
     pub client: Option<String>,
     pub place: Option<String>,
+    /// The profiles where a page of a move was seen by the Connector of another one: not its own.
+    pub elsewhere: BTreeSet<String>,
     /// Claude in Chrome goes by itself to the account claude.ai is on (seen; its version 1.0.121 does where
     /// Anthropic turned that on). The two cannot be apart then.
     pub follows_site: bool,
@@ -434,6 +436,7 @@ impl Kept {
         // Nobody had noted it: it is this one.
         if self.client.is_some() {
             (self.account, self.place) = (None, None);
+            self.elsewhere.clear();
             (self.out, self.other, self.follows_site) = (false, false, false);
             self.guessed = false;
         }

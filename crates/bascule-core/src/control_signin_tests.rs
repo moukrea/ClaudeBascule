@@ -425,6 +425,31 @@ fn where_they_put_claude_ai_is_theirs_until_the_next_switch() {
     assert_eq!(kept().web_for, None);
 }
 
+/// Two profiles of a browser have a Connector: a page opened for the one in charge may open in the other one.
+#[test]
+fn a_page_of_a_move_in_another_profile_is_known_to_be_there() {
+    let l = lab("page");
+    l.hello("x");
+    l.hello("y");
+    let web = &l.ctx.web;
+    web.lock().unwrap().cic_flow = Some(crate::web::CicFlow {
+        id: 7,
+        stage: "working".into(),
+        ..Default::default()
+    });
+    let sees = |client: &str, id: i64| {
+        let page = crate::a11y::cic_options(id, 0);
+        let r = l.call("web.page", json!({"client": client, "page": page}));
+        (
+            r.unwrap()["ours"].clone(),
+            web.lock().unwrap().strayed.len(),
+        )
+    };
+    assert_eq!(sees("x", 7), (json!(true), 0));
+    assert_eq!(sees("y", 6), (json!(false), 0), "another move's");
+    assert_eq!(sees("y", 7), (json!(false), 1));
+}
+
 /// Its sandbox may hold anything: what it says of itself is not believed.
 #[cfg(target_os = "linux")]
 #[test]

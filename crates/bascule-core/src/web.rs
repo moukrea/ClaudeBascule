@@ -400,6 +400,8 @@ pub struct WebHub {
     calls: Option<(i64, i64)>,
     /// Whether it is in this browser, when the browser's files say so (looked at in the background).
     pub cic_here: Option<bool>,
+    /// The pages of the move under way that another Connector saw, in its own profile (`strays`).
+    pub strayed: Vec<String>,
     /// The same for claude.ai (`cic::site`), and whether it goes there now.
     pub web_pending: Option<crate::cic::Pending>,
     pub web_hold: Option<crate::cic::Wait>,
@@ -809,6 +811,14 @@ impl WebHub {
                 let e = json!({"where": "claude-in-chrome", "error": format!("{e:#}")});
                 self.notes.push_back(("error".into(), e));
             }
+        }
+    }
+
+    /// The Connector of another profile has a page of a move in front of it: it opened there for the one in charge.
+    pub fn strays(&mut self, page: &str) {
+        let its = |f: &CicFlow| moving(f) && page.contains(&format!("={}-", f.id));
+        if self.cic_flow.as_ref().is_some_and(its) && self.strayed.len() < 20 {
+            self.strayed.push(page.chars().take(200).collect());
         }
     }
 

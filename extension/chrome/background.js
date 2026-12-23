@@ -643,6 +643,16 @@ const OPTIONS = `chrome-extension://${CIC_ID}/options.html?claude-bascule=`;
 const at = (address) => (t) => [t.url, t.pendingUrl].some((u) => u && u.startsWith(address));
 const optionsPages = async () => (await chrome.tabs.query({})).filter(at(OPTIONS));
 
+// Such a page opens in each profile that may be the one of the Connector at work. In another one, this Connector tells
+// the service, which looks elsewhere, and closes it: nobody else can. One that nobody asks for goes too.
+chrome.tabs.onUpdated.addListener(async (id, info) => {
+  if (!(info.url || "").startsWith(OPTIONS)) return;
+  const r = await rpc("web.page", { client: await CLIENT, page: info.url }).catch(() => null);
+  if (!r || r.ours) await sleep(12000);
+  const { renewTabs = [] } = await chrome.storage.session.get("renewTabs");
+  if (!renewTabs.includes(id)) chrome.tabs.remove(id).catch(() => {});
+});
+
 // Whether the page the service opened is in this profile: the browser may have opened it in another one.
 async function movePage(cmd) {
   for (const end = Date.now() + 10000; Date.now() < end; await sleep(200)) {

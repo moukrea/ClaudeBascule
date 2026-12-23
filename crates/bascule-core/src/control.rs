@@ -44,6 +44,7 @@ pub const BROWSER_METHODS: &[&str] = &[
     "web.next",
     "web.capture",
     "web.result",
+    "web.page",
     "web.cic_done",
 ];
 
@@ -1371,6 +1372,17 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             };
             hub.notes.push_back((kind.into(), note));
             Ok(json!({"ok": true}))
+        }
+        // A page of a move opened in the profile of this Connector. Another one is in charge: the move goes on
+        // elsewhere, and this Connector, the only one that can, closes the page.
+        "web.page" => {
+            let mut hub = ctx.web.lock().unwrap();
+            let ours = hub.heard(client_of(p), now_ms());
+            let page = p.get("page").and_then(Value::as_str);
+            if let Some(page) = page.filter(|_| !ours) {
+                hub.strays(page);
+            }
+            Ok(json!({"ours": ours}))
         }
         "web.switch" => {
             let to = p

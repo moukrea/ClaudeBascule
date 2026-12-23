@@ -128,6 +128,19 @@ pub(crate) fn profiles_with(root: &Path, id: &str) -> Vec<(String, bool)> {
     all.map(|i| (i.profile, i.on)).collect()
 }
 
+/// The profiles that have a window, as the browser's own `Local State` says.
+fn open_in(state: &Value) -> Vec<&str> {
+    let open = state.pointer("/profile/last_active_profiles");
+    let open = open.and_then(Value::as_array).into_iter().flatten();
+    open.filter_map(Value::as_str).collect()
+}
+
+pub(crate) fn profiles_open(root: &Path) -> Vec<String> {
+    let text = std::fs::read(root.join("Local State")).unwrap_or_default();
+    let state: Value = serde_json::from_slice(&text).unwrap_or_default();
+    open_in(&state).into_iter().map(String::from).collect()
+}
+
 /// The Connector in the profiles of the user data folder `root`: on in the profile used last when several
 /// have it, else in the first one.
 fn connector_in(root: &Path) -> Connector {
@@ -221,13 +234,7 @@ fn windows_back(root: &Path) -> Vec<String> {
     let file = root.join("Local State");
     let text = std::fs::read_to_string(&file).unwrap_or_default();
     let state: Value = serde_json::from_str(&text).unwrap_or_default();
-    let open: Vec<&str> = state
-        .pointer("/profile/last_active_profiles")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
+    let open = open_in(&state);
     let (no, yes) = (
         r#""was":{"restarted":false}"#,
         r#""was":{"restarted":true}"#,

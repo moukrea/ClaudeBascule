@@ -21,9 +21,9 @@ use crate::a11y::{
 };
 use crate::cic::{cause, Cause, Wait};
 use crate::config::Account;
-use crate::pages::{APPROVE, CIC_ID};
+use crate::pages::APPROVE;
 use crate::paths::Paths;
-use crate::place::{places, Place};
+use crate::place::{places, with_cic, Place};
 use crate::presence::Presence;
 use crate::sync::Mutex;
 use anyhow::{bail, Context, Result};
@@ -193,6 +193,7 @@ pub(crate) fn start(
             by_user: plan.by_user,
             ..CicFlow::default()
         });
+        hub.strayed.clear();
         // Where claude.ai goes back, written before anything changes.
         hub.goes_back();
     }
@@ -314,13 +315,14 @@ impl Job {
     }
 
     /// Claude in Chrome's options page, opened where the Connector in charge is. It sees its own profile only: the
-    /// page opens in each place until it says that it has it.
+    /// page opens in each place until it says that it has it. Where another one had it, none opens again.
     fn opened(&self) -> Result<Box<dyn Options>> {
         let all = (self.plan.hands.open)(&Ask {
             web: self.web.clone(),
             paths: self.paths.clone(),
             id: self.id,
         })?;
+        let mut left = all.len();
         for mut o in all {
             self.still()?;
             {
@@ -337,6 +339,15 @@ impl Job {
                 }
                 return Ok(o);
             }
+            let page = o.page();
+            let strayed = |p: &String| p.starts_with(&page);
+            if self.web.lock().unwrap().strayed.iter().any(strayed) {
+                left -= 1;
+                self.note(|k| k.elsewhere.extend(o.place()));
+            }
+        }
+        if left == 0 {
+            return waits(Wait::NotInstalled);
         }
         bail!("Claude in Chrome's options did not open where the Connector is (timed out)")
     }
@@ -520,14 +531,12 @@ fn refused(a: &Value, to: &Account) -> anyhow::Error {
 // ---- its page ------------------------------------------------------------------------------------
 
 fn options(a: &Ask) -> Result<Vec<Box<dyn Options>>> {
-    let last = a.web.lock().unwrap().cic.place.clone();
-    let there = places(&a.paths, last.as_deref());
+    let kept = a.web.lock().unwrap().cic.clone();
+    let there = places(&a.paths, kept.place.as_deref());
     if there.is_empty() {
         return waits(Wait::Browser);
     }
-    let with: Vec<Box<dyn Options>> = there
-        .into_iter()
-        .filter(|p| p.has(CIC_ID))
+    let with: Vec<Box<dyn Options>> = with_cic(there, &kept)
         .enumerate()
         .map(|(n, place)| -> Box<dyn Options> {
             Box::new(ByAccess {

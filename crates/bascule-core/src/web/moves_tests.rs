@@ -14,8 +14,10 @@ struct Room {
     cic: Option<String>,
     /// Claude in Chrome follows claude.ai by itself.
     follows: bool,
-    /// The Connector's place among those the options page is opened in, the first one being 0.
+    /// The Connector's place among those the options page is opened in, the first one being 0. The others have a
+    /// Connector of their own, which says what it sees.
     place: usize,
+    others: bool,
     /// That page: out of view, or a bug in what reads it.
     hidden: bool,
     panics: bool,
@@ -96,6 +98,10 @@ fn test(tag: &str) -> Test {
             let next = w.lock().unwrap().queue.pop_front();
             if let Some(c) = next {
                 let answer = connector(&mut r.lock().unwrap(), &c);
+                let gone = c["type"] == "move_page" && answer.as_ref().unwrap()["ok"] == false;
+                if gone && r.lock().unwrap().others {
+                    w.lock().unwrap().strays(c["page"].as_str().unwrap());
+                }
                 if let Some(a) = answer {
                     w.lock().unwrap().answered(c["id"].as_i64().unwrap(), a);
                 }
@@ -298,6 +304,10 @@ impl Test {
         panic!("the move never ends");
     }
 
+    fn set(&self, change: impl FnOnce(&mut Room)) {
+        change(&mut self.room.lock().unwrap());
+    }
+
     fn did(&self) -> Vec<String> {
         std::mem::take(&mut self.room.lock().unwrap().did)
     }
@@ -477,10 +487,7 @@ fn the_page_is_looked_for_in_each_place() {
     assert_eq!(t.cic().place.as_deref(), Some("chrome/1"));
     // The same when they press its buttons themselves.
     let t = test("places-guided");
-    {
-        let mut room = t.room.lock().unwrap();
-        (room.place, room.by_hand) = (1, true);
-    }
+    t.set(|r| (r.place, r.by_hand) = (1, true));
     t.moves(Plan {
         guided: true,
         by_user: true,
@@ -489,6 +496,33 @@ fn the_page_is_looked_for_in_each_place() {
     let done = ["claude.ai on b", "page", "page 1", "signed in by hand on b"];
     assert_eq!(t.did(), done);
     assert_eq!(t.cic().account.as_deref(), Some("b"));
+}
+
+/// The profiles that have Claude in Chrome are other Connectors': there is nothing to move in the one at work, and no
+/// window opens again to know it.
+#[test]
+fn where_another_connector_was_seen_nothing_opens_again() {
+    let t = test("others");
+    t.set(|r| (r.place, r.others) = (9, true));
+    t.moves(t.among("b", 2));
+    assert_eq!(t.did(), ["page", "page 1"]);
+    assert_eq!(t.owes().wait, Some(Wait::NotInstalled));
+    assert_eq!(t.web.lock().unwrap().cic_here, Some(false));
+    let elsewhere = Vec::from_iter(t.cic().elsewhere);
+    assert_eq!(elsewhere, ["chrome/0", "chrome/1"]);
+    // Another Connector is in charge: they may be its own.
+    let mut k = t.cic();
+    k.client = Some("x".into());
+    k.in_browser(Some("y"));
+    assert!(k.elsewhere.is_empty());
+    // One of them did not say so: it is tried again later.
+    let t = test("some");
+    t.room.lock().unwrap().place = 9;
+    t.moves(t.among("b", 2));
+    assert_eq!(
+        (t.owes().cause, t.cic().elsewhere.len()),
+        (Some(Cause::Slow), 0)
+    );
 }
 
 #[test]

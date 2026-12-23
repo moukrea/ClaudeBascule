@@ -170,14 +170,14 @@ impl Daemon {
             .map(|(id, _)| id.trim_end_matches("-flatpak").to_string());
         let _ = alive::spawn("look at chrome", move || {
             let _busy = busy;
-            let (there, pid, known, cic, absent, place) = {
+            let (there, pid, known, cic, absent, kept) = {
                 let hub = web.lock().unwrap();
                 let there = hub.connected(now);
                 let pid = hub.browser_pid.filter(|_| there);
                 let known = there || hub.browser.is_some();
                 let (_, cic) = hub.cic.follow(settings, active.as_deref(), now);
                 let absent = hub.cic_here == Some(false);
-                (there, pid, known, cic, absent, hub.cic.place.clone())
+                (there, pid, known, cic, absent, hub.cic.clone())
             };
             let browser =
                 crate::opener::of_process(pid).or_else(|| crate::platform::chosen_browser(&paths));
@@ -211,8 +211,8 @@ impl Daemon {
             let open = family.and_then(|f| crate::a11y::browser_open(&f)) == Some(true);
             // It was not in the browser when a move looked for it: it may be by now.
             let here = absent.then(|| {
-                let all = crate::place::places(&paths, place.as_deref());
-                all.iter().any(|p| p.has(crate::pages::CIC_ID))
+                let all = crate::place::places(&paths, None);
+                crate::place::with_cic(all, &kept).next().is_some()
             });
             let mut hub = web.lock().unwrap();
             hub.cic_here = here.or(hub.cic_here);

@@ -2,7 +2,9 @@
 //! session only works in the browser that signed in. What is opened there gets a window of its own, in the
 //! browser that runs: none is ever started for a move.
 
+use crate::cic::Kept;
 use crate::opener::{profiles_with, root, show};
+use crate::pages::CIC_ID;
 use crate::paths::Paths;
 use crate::platform::Browser;
 use anyhow::{bail, Result};
@@ -14,11 +16,13 @@ pub struct Place {
     /// Its folder of profiles, and the profile's own in it.
     root: PathBuf,
     pub profile: String,
+    /// It has a window, as the browser writes it a moment later.
+    open: bool,
 }
 
 /// The places the Connector may run in, the likeliest first: the one that served last (`last`, a
-/// `Place::name`), the browser chosen in the settings, the profile used last. The Connector itself says which
-/// one it is: it sees what is opened there. A closed browser is none.
+/// `Place::name`), a profile that is open, the browser chosen in the settings, the profile used last. The
+/// Connector itself says which one it is: it sees what is opened there. A closed browser is none.
 pub fn places(paths: &Paths, last: Option<&str>) -> Vec<Place> {
     let chosen = crate::platform::chosen_browser(paths).map(|b| b.id);
     let mut all = crate::platform::browsers();
@@ -26,18 +30,30 @@ pub fn places(paths: &Paths, last: Option<&str>) -> Vec<Place> {
     let roots = (all.into_iter()).filter_map(|b| Some((root(&b, &paths.home)?, b)));
     let mut out = in_browsers(roots.collect());
     out.retain(Place::runs);
-    out.sort_by_key(|p| last != Some(p.name().as_str()));
+    likeliest_first(&mut out, last);
     out
+}
+
+fn likeliest_first(all: &mut [Place], last: Option<&str>) {
+    all.sort_by_key(|p| (last != Some(p.name().as_str()), !p.open));
+}
+
+/// Those that have Claude in Chrome, but where another Connector than the one in charge was seen.
+pub fn with_cic(all: Vec<Place>, kept: &Kept) -> impl Iterator<Item = Place> + '_ {
+    let its = |p: &Place| !kept.elsewhere.contains(&p.name()) && p.has(CIC_ID);
+    all.into_iter().filter(its)
 }
 
 fn in_browsers(all: Vec<(PathBuf, Browser)>) -> Vec<Place> {
     let of = |(root, browser): (PathBuf, Browser)| {
+        let open = crate::opener::profiles_open(&root);
         profiles_with(&root, crate::flatpak::EXTENSION_ID)
             .into_iter()
             .filter(|(_, on)| *on)
             .map(move |(profile, _)| Place {
                 browser: browser.clone(),
                 root: root.clone(),
+                open: open.contains(&profile),
                 profile,
             })
             .collect::<Vec<_>>()
@@ -141,12 +157,13 @@ mod tests {
             let v = json!({"extensions": {"ui": {"developer_mode": true}, "settings": all}});
             std::fs::write(dir.join("Preferences"), v.to_string()).unwrap();
         };
-        let (ours, cic) = (crate::flatpak::EXTENSION_ID, crate::pages::CIC_ID);
+        let (ours, cic) = (crate::flatpak::EXTENSION_ID, CIC_ID);
         // Home has both extensions; Work, used last, has Claude in Chrome only.
         profile("chrome", "Default", &[ours, cic]);
         profile("chrome", "Profile 1", &[cic]);
         profile("edge", "Default", &[ours]);
-        let last = json!({"profile": {"last_used": "Profile 1"}});
+        let last =
+            json!({"profile": {"last_used": "Profile 1", "last_active_profiles": ["Default"]}});
         std::fs::write(t.0.join("chrome/Local State"), last.to_string()).unwrap();
         let all = in_browsers(vec![
             (t.0.join("chrome"), browser("chrome")),
@@ -156,6 +173,24 @@ mod tests {
         let names: Vec<String> = all.iter().map(Place::name).collect();
         assert_eq!(names, ["chrome/Default", "edge/Default"]);
         assert!(all[0].has(cic) && !all[1].has(cic));
+        // Where a window is open first, but after the one that served last.
+        let sorted = |last: Option<&str>| -> Vec<String> {
+            let mut all: Vec<Place> = all.iter().rev().cloned().collect();
+            likeliest_first(&mut all, last);
+            all.iter().map(Place::name).collect()
+        };
+        assert_eq!(sorted(None), names);
+        assert_eq!(sorted(Some("edge/Default"))[0], "edge/Default");
+        // Not where another Connector was seen.
+        let mut kept = Kept::default();
+        let with = |kept: &Kept| {
+            with_cic(all.clone(), kept)
+                .map(|p| p.name())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(with(&kept), ["chrome/Default"]);
+        kept.elsewhere.insert("chrome/Default".into());
+        assert!(with(&kept).is_empty());
         // Nothing is started where no browser runs.
         let closed = |p: &Place| {
             let e = p.show("about:blank").unwrap_err().to_string();
