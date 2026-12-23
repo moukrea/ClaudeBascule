@@ -31,7 +31,7 @@ mod win;
 #[cfg(test)]
 pub(crate) use flow::UNNAMED;
 pub use flow::{cic_options, How, Pages, Plan, Who, SIGNED_OUT, SIGNING_OUT};
-pub(crate) use flow::{Flow, LEFT};
+pub(crate) use flow::{Flow, LEFT, UNSEEN};
 
 #[cfg(target_os = "linux")]
 use anyhow::Context;

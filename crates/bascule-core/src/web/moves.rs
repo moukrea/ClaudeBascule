@@ -21,6 +21,7 @@
 use super::{ask, push, take_answer, WebHub};
 use crate::a11y::{
     cic_options, Browser, Hand, How, Pages, Plan as Pace, Who, LEFT, SIGNED_OUT, SIGNING_OUT,
+    UNSEEN,
 };
 use crate::cic::{cause, Cause, Wait};
 use crate::config::Account;
@@ -311,13 +312,10 @@ impl Job {
             }
         }
         let mut page = self.opened()?;
-        if let Err(e) = page.show() {
-            let why = cause(&format!("{e:#}"));
-            return if why == Cause::Permission {
-                Err(e)
-            } else {
-                waits(Wait::Hidden)
-            };
+        match page.show() {
+            // Anything else is a try that failed: a Chrome too busy to answer, say.
+            Err(e) if e.to_string() == UNSEEN => return waits(Wait::Hidden),
+            r => r?,
         }
         if self.steps(&mut *page, calm)? {
             self.web.lock().unwrap().stays(&self.plan.to.name);

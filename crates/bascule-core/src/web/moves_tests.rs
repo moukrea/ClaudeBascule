@@ -18,8 +18,9 @@ struct Room {
     /// Connector of their own, which says what it sees.
     place: usize,
     others: bool,
-    /// That page: out of view, one nobody knows, or a bug in what reads it.
+    /// That page: out of view, in a browser that does not answer, one nobody knows, or a bug in what reads it.
     hidden: bool,
+    busy: bool,
     unknown: bool,
     panics: bool,
     /// How claude.ai answers.
@@ -188,8 +189,11 @@ impl Options for Page {
         if std::mem::take(&mut room.closing) {
             room.behind = false;
         }
+        if room.busy {
+            bail!("no Chrome window is on the accessibility tree");
+        }
         if room.hidden || room.behind {
-            bail!("Claude in Chrome's options are not visible");
+            bail!(UNSEEN);
         }
         Ok(())
     }
@@ -496,19 +500,28 @@ fn a_window_does_not_open_under_their_fingers_nor_behind_a_locked_screen() {
     assert_eq!(with("locked", locked, false), (false, Some(Wait::Locked)));
 }
 
-/// Anthropic changed it, say: a window would open every ten minutes for as long as a session uses it.
+/// Anthropic changed the page, say: a window would open every ten minutes for as long as a session uses it. Or Chrome
+/// was too busy to answer, and is not a minute later.
 #[test]
-fn a_page_nobody_knows_is_tried_later_and_later() {
-    let t = test("unknown");
-    t.set(|r| r.unknown = true);
-    for n in 1..=3 {
-        t.moves(t.plan("b"));
-        t.untouched();
-        let p = t.owes();
-        assert_eq!((p.wait, p.failures, p.cause), (None, n, Some(Cause::Other)));
+fn a_page_that_cannot_be_read_is_tried_soon_then_later_and_later() {
+    type Change = fn(&mut Room);
+    let cases: [(&str, Change, Cause); 2] = [
+        ("unknown", |r| r.unknown = true, Cause::Other),
+        ("busy", |r| r.busy = true, Cause::Chrome),
+    ];
+    for (tag, change, cause) in cases {
+        let t = test(tag);
+        t.set(change);
+        let mut waits = vec![];
+        for n in 1..=3 {
+            t.moves(t.plan("b"));
+            t.untouched();
+            let p = t.owes();
+            assert_eq!((p.wait, p.failures, p.cause), (None, n, Some(cause)));
+            waits.push((p.next_ms.unwrap() - now_ms() + 30_000) / 60_000);
+        }
+        assert_eq!(waits, [1, 5, 15], "{tag}");
     }
-    let next = t.owes().next_ms.unwrap() - now_ms();
-    assert!(next > 14 * 60_000, "{next}");
 }
 
 /// claude.ai is in front, and nobody has been there for an hour.

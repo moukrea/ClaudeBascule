@@ -237,6 +237,8 @@ pub(crate) struct Flow<'a, D: Desktop> {
     pub on_stage: &'a mut dyn FnMut(&str),
 }
 
+/// Its page is open, and in no window that shows.
+pub(crate) const UNSEEN: &str = "Claude in Chrome's options are not visible";
 /// Said when it did not follow claude.ai, and may not be signed out for it.
 pub(crate) const LEFT: &str = "Claude in Chrome did not follow claude.ai by itself";
 /// Its page names nobody where it should: it may be on the right account.
@@ -396,10 +398,8 @@ impl<D: Desktop> Flow<'_, D> {
             return Err(self.d.broken().unwrap_or_else(|| NO_WINDOW.into()));
         }
         let shown = |f: &mut Self| (!f.docs(Pages::is_options).is_empty()).then_some(());
-        self.wait(20.0, shown).ok_or_else(|| {
-            let e = "Claude in Chrome's options are not visible";
-            self.d.broken().unwrap_or_else(|| e.into())
-        })
+        self.wait(20.0, shown)
+            .ok_or_else(|| self.d.broken().unwrap_or_else(|| UNSEEN.into()))
     }
 
     /// Whom Claude in Chrome is signed in with, before anything is touched.
