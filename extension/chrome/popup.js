@@ -277,7 +277,7 @@ function card(a) {
   // A Claude Code sign-in ended (a.ended), or ends by a.renew_by; it is being made again (a.renewing), or
   // the user has to (a.asks), from the banner.
   if (a.credential_manager) sub.push(el("span", { class: "warn", text: tr("credman_short"), "data-tip": tr("credman_note") }));
-  else if (a.place === "signed_out") sub.push(el("span", { class: "warn", text: tr(a.ended ? "signin_ended" : "signed_out") }));
+  else if (a.place === "signed_out") sub.push(el("span", { class: "warn", text: tr(a.ended && a.ended !== "replaced" ? "signin_ended" : "signed_out") }));
   if (a.renewing) sub.push(el("span", { text: tr("renew_running") }));
   else if (a.renew_by && a.place !== "signed_out") sub.push(el("span", { class: "warn", text: tr("renew_short", { d: fmtWhen(a.renew_by) }) }));
   // Out of some models only, it goes on with the others: which ones.

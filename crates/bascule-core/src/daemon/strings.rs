@@ -815,6 +815,14 @@ pub(crate) fn tr(lang: &str, key: &str) -> String {
             "Salta questo account",
             "Saltar esta conta",
         ],
+        "ask_replaced" => [
+            "{a}: a /login with another account in Claude Code took its place. Sign in to claude.ai; Claude Bascule does the rest.",
+            "{a} : un /login avec un autre compte dans Claude Code a pris sa place. Connectez-vous à claude.ai, Claude Bascule fait le reste.",
+            "{a}: Ein /login mit einem anderen Konto in Claude Code hat seinen Platz eingenommen. Melden Sie sich bei claude.ai an; den Rest macht Claude Bascule.",
+            "{a}: un /login con otra cuenta en Claude Code ocupó su lugar. Inicia sesión en claude.ai; Claude Bascule hace el resto.",
+            "{a}: un /login con un altro account in Claude Code ha preso il suo posto. Accedi a claude.ai; al resto pensa Claude Bascule.",
+            "{a}: um /login com outra conta no Claude Code ocupou o seu lugar. Inicie sessão no claude.ai; o Claude Bascule faz o resto.",
+        ],
         "ask_body" => [
             "{a}. Anthropic asks for a new sign-in to claude.ai about once a month on each computer; Claude Bascule does the rest.",
             "{a}. Anthropic demande une nouvelle connexion à claude.ai environ une fois par mois sur chaque ordinateur ; Claude Bascule fait le reste.",

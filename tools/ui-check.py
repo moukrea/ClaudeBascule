@@ -67,8 +67,8 @@ def grants(left, now=False, clears=("seven_day",)):
 
 
 # Eight made-up accounts, the first n are used. Together they show every state a card can be in:
-# active, resting, exhausted (at its limit), signed out, a Claude Code sign-in that ended after its
-# 30 days or must be renewed soon, quota read refused, out of rotation, model windows (Fable, Opus,
+# active, resting, exhausted (at its limit), signed out, a Claude Code sign-in that another account's
+# replaced or that must be renewed soon, quota read refused, out of rotation, model windows (Fable, Opus,
 # the Opus and Sonnet weeks), resets usable now or none, one offered at the limit, one being used and one
 # nobody knows the end of, long names.
 ACCOUNTS = [
@@ -80,7 +80,7 @@ ACCOUNTS = [
          windows=[win("five_hour", 100, 0.1), win("seven_day", 97, 2)], resets=grants(1, now=True, clears=("five_hour", "seven_day")),
          exhausted={"windows": ["five_hour"], "until_ms": NOW + 2 * DAY + 5 * HOUR}, usage_error="HTTP 429 Too Many Requests"),
     dict(name="research", email="maximilian.vandenberghe-oconnor@research-department.example.org", place="signed_out", tier="default_claude_max_5x",
-         windows=None, ended="time_limit", renew={"running": False, "asks": True}),
+         windows=None, ended="replaced", renew={"running": False, "asks": True}),
     dict(name="ops", email="firstname.lastname.consultant@subsidiary.company.example.com", place="resting", tier="default_claude_pro", subscription="pro", renew_by=NOW + 2 * DAY + 5 * HOUR,
          renew={"running": False, "asks": True},
          windows=[win("five_hour", 45, 0.2), win("seven_day", 62, 4), win("seven_day_opus", 80, 4), win("seven_day_sonnet", 12, 4)], resets=None),

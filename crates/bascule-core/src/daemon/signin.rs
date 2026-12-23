@@ -319,6 +319,7 @@ impl Daemon {
         self.signins.retain(|n, _| listed(n));
         self.kept.done.retain(|n, _| listed(n));
         self.kept.told.retain(|n, _| listed(n));
+        self.kept.replaced.retain(listed);
     }
 
     /// The sign-in folders of accounts no longer listed: their tokens go with them.

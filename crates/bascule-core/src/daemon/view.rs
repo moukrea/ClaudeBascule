@@ -49,7 +49,7 @@ impl Daemon {
                     "token": v.and_then(|v| v.state.token.as_ref()).map(|t| json!({"expires_at": t.expires_at, "refresh_expires_at": t.refresh_expires_at})),
                     // Its sign-in ended (why), or must be renewed by this time (ms): the card offers
                     // a new sign-in.
-                    "ended": v.and_then(|v| v.state.ended.clone()),
+                    "ended": self.ended(&a.name),
                     // Windows' Credential Manager keeps it, out of our reach: who turned that on.
                     "credential_manager": v.and_then(|v| v.state.credential_manager),
                     "renew_by": v.and_then(|v| vault::renew_by(&v.state, now_ms(), self.settings.refresh_days_before)),

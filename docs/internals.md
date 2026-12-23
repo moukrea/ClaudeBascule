@@ -45,7 +45,8 @@ from an older copy: seen a few hundred milliseconds after a switch, the old acco
 over the new account's tokens. So the account in use is the one whose tokens are in place
 (`vault::active_account`): their own ids first, then what Claude Bascule itself put there last
 (`switch.json`, below), then `.claude.json`. Its name is put right 3 and 10 seconds after a switch, and
-whenever it stays wrong for five seconds (a `/login` writes the name first, the tokens a moment later).
+whenever it stays wrong for five seconds (a `/login` writes the tokens and the name one after the other:
+2.1.357 reads the account's profile first, then removes what was there and writes both within 50 ms).
 
 An account whose address changed at Anthropic is the same one, since its ids are: it goes by the new
 address from then on, in `accounts.toml` too (`accounts.email_changed` in the journal, one
@@ -683,7 +684,11 @@ a limit, a sign-in, a setting) and once a minute, and applies the answer.
 
 **Who is in use.** An account signed in from Claude Code itself (`/login`) joins the list
 (`accounts.adopted`; in a rotation the person made, it stays out of it and they are told), and one of
-the list takes the waiting sessions as a switch would. When nobody is signed in to Claude Code, the
+the list takes the waiting sessions as a switch would. Claude Code writes that sign-in over the one of the
+account that was in use, which was nowhere else: once a look at every place has not found it
+(`vault::heal`), the journal says so (`claude.replaced`), `renewals.json` keeps it, and the account is
+renewed or asked for like one that ended, with that reason on its card. The same is looked at when the
+service starts (`in_use` in `state.json`). When nobody is signed in to Claude Code, the
 first account signed in or imported in Claude Bascule takes the place. After a `/logout`, nobody
 takes it by itself: the person may have meant it, and is asked. Claude Code can also hold a sign-in
 that is of no listed account under the name of one (the same address in another organization, a name an
