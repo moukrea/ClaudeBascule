@@ -34,9 +34,12 @@ impl Service {
         let root = std::env::temp_dir().join(format!("bascule-idle-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let far = 4_102_444_800_000_i64;
+        // They say whose they are, as Claude Code's do: two that do not, and end together, pass for one
+        // sign-in that was refreshed.
         let oauth = |i: u32| {
             json!({"claudeAiOauth": {"accessToken": format!("A{i}"), "refreshToken": format!("R{i}"),
-                "expiresAt": far, "refreshTokenExpiresAt": far}})
+                "expiresAt": far, "refreshTokenExpiresAt": far,
+                "accountUuid": format!("u{i}"), "organizationUuid": format!("o{i}")}})
             .to_string()
         };
         let projects: serde_json::Map<String, Value> = (0..4000)
