@@ -3,6 +3,7 @@
 
 use super::strings::{hhmm, limit_taken, tr};
 use super::{app_running, launch_app, Daemon, Entry, EntryState};
+use crate::alive;
 use crate::claude_mod::Session;
 use crate::observe::{log, now_ms};
 use crate::resume::{self, Look, Step};
@@ -762,15 +763,18 @@ impl Daemon {
                 1 => tr(&lang, "resume_one"),
                 n => tr(&lang, "resume_other").replace("{n}", &n.to_string()),
             };
-            self.notify("Claude Bascule", &body, true);
+            self.notify_you("Claude Bascule", &body, true);
             if !app_running(&self.paths) {
-                launch_app(&self.paths);
+                let paths = self.paths.clone();
+                let _ = alive::spawn("window", move || {
+                    launch_app(&paths);
+                });
             }
         }
         if !stuck.is_empty() {
             let title = tr(&lang, "resume_stuck").replace("{n}", &stuck.len().to_string());
             stuck.truncate(3);
-            self.notify(&title, &stuck.join("\n"), true);
+            self.notify_you(&title, &stuck.join("\n"), true);
         }
     }
 

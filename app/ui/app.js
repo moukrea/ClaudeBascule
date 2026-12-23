@@ -1,5 +1,5 @@
 // Bascule mini-app. Every value comes from the daemon (`state`), every action is a daemon call.
-// Strings: i18n.js (en, fr, de, es, it, pt). DOM is built with textContent only.
+// Strings: i18n.js (en, fr, de, es, it, pt). Drawing: dom.js.
 "use strict";
 
 const T = window.__TAURI__;
@@ -11,9 +11,10 @@ const win = () => T.window.getCurrentWindow();
 let S = null, lang = "en";
 function tr(key, vars = {}) {
   const s = (I18N[lang] && I18N[lang][key]) ?? I18N.en[key] ?? key;
-  return s.replace(/\{(\w+)\}/g, (_, k) => (vars[k] ?? ""));
+  return spaced(s.replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? (k === "b" ? theBrowser() : "")), lang);
 }
-const trn = (base, n, vars = {}) => tr(n === 1 ? base + "_one" : base + "_other", { n, ...vars });
+// The plural each language wants (French has the singular for none); « pt » here is Portugal's.
+const trn = (base, n, vars = {}) => tr(base + (new Intl.PluralRules(lang === "pt" ? "pt-PT" : lang).select(n) === "one" ? "_one" : "_other"), { n, ...vars });
 
 // ---------- icons ----------
 const ICON = {
@@ -84,19 +85,6 @@ const store = {
   set: (k, v) => { try { localStorage.setItem("bascule." + k, v); } catch { /* per-viewer convenience only */ } },
 };
 let page = store.get("page", "accounts");
-function el(tag, attrs = {}, ...kids) {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs || {})) {
-    if (v === undefined || v === null || v === false) continue;
-    if (k === "class") e.className = v;
-    else if (k === "text") e.textContent = v;
-    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
-    else e.setAttribute(k, v === true ? "" : v);
-  }
-  for (const c of kids.flat(Infinity)) if (c !== null && c !== undefined && c !== false) e.append(c.nodeType ? c : document.createTextNode(String(c)));
-  return e;
-}
-const fill = (node, ...kids) => node.replaceChildren(...kids.flat(Infinity).filter((k) => k !== null && k !== undefined && k !== false));
 const fmtTime = (ms) => new Date(ms).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" });
 // A coming time: the hour today, the weekday and hour within a week, else the date and hour.
 const fmtWhen = (when) => {
@@ -110,7 +98,10 @@ const fmtDate = (iso) => new Date(iso).toLocaleDateString(lang, { day: "numeric"
 const fmtDeadline = (ms) => new Date(ms).toLocaleString(lang, { weekday: "long", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" });
 const acct = (id) => ((S && S.accounts) || []).find((a) => a.name === id);
 const lab = (id) => (id ? (acct(id) || {}).label || id : "");
-const sess = (id) => (((S && S.sessions) || []).find((s) => s.session === id) || {}).title || id;
+// A session, by its id: the journal's file has no title (it is what the person typed), so one that is
+// closed is only named by the events the service still holds.
+const sessOf = (id) => [...(S.sessions || []), ...(S.resume || []), ...(S.events || []).map((e) => e.data || {})].find((s) => s.session === id && s.title) || {};
+const sess = (id) => sessOf(id).title || tr("a_session");
 // The terminal sessions the Claude Code mod connected (a `claude -p` run is not resumed).
 const termSessions = () => ((S && S.sessions) || []).filter((s) => s.interactive);
 function plan(a) {
@@ -122,14 +113,20 @@ function prettyModel(id) {
   const m = String(id || "").match(/^claude-([a-z]+)-(\d+)(?:-(\d+))?/);
   return m ? `${m[1][0].toUpperCase()}${m[1].slice(1)} ${m[2]}${m[3] ? "." + m[3] : ""}` : id || "—";
 }
-const winName = (w) => (w.startsWith("model:") ? w.slice(6) : tr("w_" + w));
-const prettyWindows = (s) => String(s || "").replace(/(model:[^\s,]+|seven_day_opus|seven_day_sonnet|seven_day|five_hour)/g, (m) => winName(m));
+// A text named after a value the service sends (a window, a state…); one this version has no words
+// for shows as it is, never as the name of a missing text.
+const known = (prefix, value, vars) => (I18N.en[prefix + value] ? tr(prefix + value, vars) : String(value || "").replace(/[_.]/g, " "));
+const winName = (w) => (w.startsWith("model:") ? w.slice(6) : w === "seven_day_overage_included" ? tr("clear_model_week") : known("w_", w.replace(/^limit:/, "")));
+// The limit something is about, in brackets after it; nothing when the service does not know which.
+const whichLimit = (w) => (w && w !== "unknown" ? ` (${prettyWindows(w)})` : "");
+const prettyWindows = (s) => String(s || "").replace(/(model:[^,%]+?(?= \d|,|$)|limit:\w+|seven_day\w*|five_hour)/g, (m) => winName(m)).replace(/(\d)%/g, "$1 %");
 function why(reason, manual) {
   if (manual || reason === "manual") return tr("why_manual");
   const r = String(reason || "");
-  if (r.startsWith("anticipate:")) return tr("why_anticipate", { w: prettyWindows(r.slice(11).trim()) });
-  if (r.startsWith("limit")) return tr("why_limit", { w: prettyWindows(r.replace(/^limit( \([^)]*\))?:/, "").trim()) });
-  if (r.startsWith("wall:")) return tr("why_wall", { w: prettyWindows(r.slice(5).trim()) });
+  const w = prettyWindows(r.replace(/^[a-z_]+( \([^)]*\))?:?/, "").trim());
+  if (r.startsWith("anticipate:")) return tr("why_anticipate", { w });
+  if (r.startsWith("limit")) return !w || w === "unknown" ? tr("lt_limit") : tr("why_limit", { w });
+  if (r.startsWith("wall:")) return tr("why_wall", { w });
   if (r.startsWith("return")) return tr("why_return");
   if (r.startsWith("signed_out")) return tr("why_signed_out");
   return r;
@@ -199,17 +196,32 @@ function fitBar() {
     if (fits()) return;
   }
 }
-function renderWindowButtons() {
-  frame.classList.toggle("wc-right", wcSide === "right");
-  frame.classList.toggle("wc-left", wcSide !== "right");
-  frame.classList.toggle("wc-classic", wcOrder !== "macos");
-  frame.classList.toggle("wc-mac", wcOrder === "macos");
+function windowButtons() {
   const btn = (cls, glyph, label, fn) => el("button", { class: cls, type: "button", "aria-label": label, "data-tip": label, onclick: fn }, wglyph(glyph));
   const close = btn("c", "close", tr("win_close"), () => win().close());
   const min = btn("n", "min", tr("win_min"), () => win().minimize());
   const max = btn("x", "max", tr("win_max"), () => win().toggleMaximize());
-  fill(document.getElementById("wc"), wcOrder === "macos" ? [close, min, max] : [min, max, close]);
+  return wcOrder === "macos" ? [close, min, max] : [min, max, close];
+}
+function renderWindowButtons() {
+  const on = document.body.classList;
+  on.toggle("wc-right", wcSide === "right");
+  on.toggle("wc-left", wcSide !== "right");
+  on.toggle("wc-classic", wcOrder !== "macos");
+  on.toggle("wc-mac", wcOrder === "macos");
+  fill(document.getElementById("wc"), windowButtons());
   fitBar();
+  placeStrips(true);
+}
+// Over a dialog, the window can still be moved, minimised and closed: the same buttons, at the same
+// place, and the top of the window to drag it by.
+const titleStrip = () => el("div", { class: "scrim-bar", "data-tauri-drag-region": "" }, el("div", { class: "wc" }, windowButtons()));
+function placeStrips(renew) {
+  const at = document.querySelector("#wc button").getBoundingClientRect();
+  for (const w of document.querySelectorAll(".scrim-bar .wc")) {
+    if (renew) fill(w, windowButtons());
+    Object.assign(w.style, { left: at.left + "px", top: at.top + "px" });
+  }
 }
 async function syncMaximized() {
   try {
@@ -219,26 +231,43 @@ async function syncMaximized() {
   } catch { /* outside Tauri */ }
 }
 let resizeTimer = null;
-try { win().onResized(() => { syncMaximized(); moveTabIndicator(false); clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (S && page === "accounts") render(true); }, 150); }); } catch { /* outside Tauri */ }
-window.addEventListener("resize", () => { fitBar(); moveTabIndicator(false); clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (S && page === "accounts") render(true); }, 150); });
+function resized() {
+  fitBar();
+  moveTabIndicator(false);
+  placeStrips();
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { if (S && page === "accounts") render(true); }, 150);
+}
+try { win().onResized(() => { syncMaximized(); resized(); }); } catch { /* outside Tauri */ }
+window.addEventListener("resize", resized);
 syncMaximized();
-window.addEventListener("focus", () => frame.classList.remove("unfocused"));
-window.addEventListener("blur", () => frame.classList.add("unfocused"));
+window.addEventListener("focus", () => document.body.classList.remove("unfocused"));
+window.addEventListener("blur", () => document.body.classList.add("unfocused"));
 document.querySelectorAll("[data-rz]").forEach((h) => h.addEventListener("mousedown", (e) => { e.preventDefault(); win().startResizeDragging(h.dataset.rz).catch(() => {}); }));
 renderWindowButtons();
 
 // ---------- components ----------
 function toggle({ checked, onChange, label, disabled }) {
-  const input = el("input", { type: "checkbox", role: "switch", checked: !!checked, disabled: !!disabled });
-  input.addEventListener("change", () => onChange && onChange(input.checked));
-  return el("label", { class: "toggle" }, input, el("span", { class: "tg" }), label ? el("span", { text: label }) : null);
+  return el("label", { class: "toggle" },
+    el("input", { type: "checkbox", role: "switch", checked: !!checked, disabled: !!disabled, onchange: (ev) => onChange && onChange(ev.currentTarget.checked) }),
+    el("span", { class: "tg" }), label ? el("span", { text: label }) : null);
 }
-let openPop = null;
-function closePop() { if (openPop) { openPop.remove(); openPop = null; } }
-function popover(anchor, content, { align = "end", width } = {}) {
+let openPop = null; // { pop, anchor }: the menu or list that is open, and its button
+let justClosed = null; // the button whose menu this very press closed: its click must not open it again
+// Closing gives the focus back to the button, unless it is somewhere else already.
+function closePop() {
+  if (!openPop) return;
+  const { pop, anchor } = openPop;
+  openPop = null;
+  const back = pop.contains(document.activeElement) && anchor.isConnected;
+  pop.remove();
+  if (back) anchor.focus({ preventScroll: true });
+}
+function popover(anchor, content, { align = "end", width, role = "menu" } = {}) {
   closePop();
   hideTip();
-  const pop = el("div", { class: "popover", role: "menu" }, content);
+  if (justClosed === anchor) { justClosed = null; return; }
+  const pop = el("div", { class: "popover", role, onkeydown: moveInPop }, content);
   if (width) pop.style.minWidth = width + "px";
   document.body.append(pop);
   const r = anchor.getBoundingClientRect();
@@ -248,85 +277,192 @@ function popover(anchor, content, { align = "end", width } = {}) {
   let top = r.bottom + 4;
   if (top + ph > innerHeight - 8) top = Math.max(8, r.top - ph - 4);
   Object.assign(pop.style, { left: left + "px", top: top + "px" });
-  openPop = pop;
-  const first = pop.querySelector("button");
+  openPop = { pop, anchor };
+  const first = pop.querySelector(".sel") || pop.querySelector("button");
   if (first) first.focus();
 }
-function menu(anchor, items) {
-  popover(anchor, el("div", {}, items.filter(Boolean).map((it) => (it === "sep" ? el("div", { class: "menu-sep" })
-    : el("button", { class: "menu-item" + (it.danger ? " danger" : ""), type: "button", role: "menuitem", onclick: () => { closePop(); it.onClick(); } }, it.icon ? icon(it.icon) : null, el("span", { text: it.label }))))));
+// The arrows, Tab, Home and End go from line to line.
+function moveInPop(ev) {
+  const lines = [...ev.currentTarget.querySelectorAll("button")];
+  const at = lines.indexOf(document.activeElement);
+  const to = { ArrowDown: at + 1, ArrowUp: at < 0 ? -1 : at - 1, Tab: ev.shiftKey ? at - 1 : at + 1, Home: 0, End: -1 }[ev.key];
+  if (to === undefined || !lines.length) return;
+  ev.preventDefault();
+  lines[(to + lines.length) % lines.length].focus();
 }
+function menu(anchor, items) {
+  popover(anchor, items.filter(Boolean).map((it) => (it === "sep" ? el("div", { class: "menu-sep" })
+    : el("button", { class: "menu-item" + (it.danger ? " danger" : ""), type: "button", role: "menuitem", disabled: !!it.disabled, onclick: () => { closePop(); it.onClick(); } }, it.icon ? icon(it.icon) : null, el("span", { text: it.label })))));
+}
+// The « ⋮ » of a card or a row; what its menu holds is worked out when it opens.
+const menuButton = (glyph, items, cls = "") => el("button", { class: "icon-btn " + cls, type: "button", "aria-label": tr("menu"), "aria-haspopup": "menu",
+  onclick: (ev) => { ev.stopPropagation(); menu(ev.currentTarget, items()); } }, icon(glyph));
 function select({ value, options, onChange }) {
-  const cur = () => options.find((o) => o.value === value) || options[0];
-  const btn = el("button", { class: "select-btn", type: "button", "aria-haspopup": "listbox" });
-  const paint = () => fill(btn, el("span", { class: "sv" }, el("b", { text: cur().label }), cur().help ? el("small", { text: cur().help }) : null), icon("down"));
-  paint();
-  btn.addEventListener("click", (ev) => {
-    ev.stopPropagation();
-    popover(btn, el("div", { role: "listbox" }, options.map((o) => el("button", { class: "opt" + (o.value === value ? " sel" : ""), type: "button", role: "option",
-      onclick: () => { value = o.value; paint(); closePop(); onChange(o.value); } }, el("b", { text: o.label }), o.help ? el("small", { text: o.help }) : null))),
-    { align: "start", width: btn.offsetWidth });
-  });
-  return btn;
+  const face = () => {
+    const cur = options.find((o) => o.value === value) || options[0];
+    return [el("span", { class: "sv" }, el("b", { text: cur.label }), cur.help ? el("small", { text: cur.help }) : null), icon("down")];
+  };
+  return el("button", { class: "select-btn", type: "button", "aria-haspopup": "listbox", onclick: (ev) => {
+    const btn = ev.currentTarget;
+    popover(btn, options.map((o) => el("button", { class: "opt" + (o.value === value ? " sel" : ""), type: "button", role: "option", "aria-selected": String(o.value === value),
+      onclick: () => { value = o.value; draw(btn, face()); closePop(); onChange(value); } }, el("b", { text: o.label }), o.help ? el("small", { text: o.help }) : null)),
+    { align: "start", width: btn.offsetWidth, role: "listbox" });
+  } }, face());
 }
 // A segmented control whose selected pill slides, like the top tabs.
 function segmented({ value, options, onChange }) {
-  const box = el("div", { class: "seg2", role: "radiogroup" });
-  const ind = el("span", { class: "seg-ind", "aria-hidden": "true" });
-  box.append(ind);
-  const btns = options.map((o) => {
-    const b = el("button", { type: "button", role: "radio" }, o.label);
-    b.addEventListener("click", () => { if (o.value === value) return; value = o.value; place(true); onChange(o.value); });
-    box.append(b);
-    return [o.value, b];
-  });
-  let tries = 0;
-  function place(animate) {
-    for (const [v, b] of btns) { b.classList.toggle("sel", v === value); b.setAttribute("aria-checked", String(v === value)); }
-    const cur = (btns.find(([v]) => v === value) || btns[0])[1];
-    if (!cur.offsetWidth) { if (tries++ < 20) requestAnimationFrame(() => place(false)); return; }
-    box.classList.toggle("still", !animate);
+  slidePills();
+  return el("div", { class: "seg2", role: "radiogroup" }, el("span", { class: "seg-ind", "aria-hidden": "true" }),
+    options.map((o) => el("button", { class: o.value === value ? "sel" : null, "data-k": o.value, type: "button", role: "radio", "aria-checked": String(o.value === value),
+      onclick: () => { if (o.value !== value) onChange(o.value); } }, o.label)));
+}
+// The pills go under what is selected once it is on screen (a first time without sliding there).
+let pillsDue = 0;
+function slidePills() {
+  cancelAnimationFrame(pillsDue);
+  pillsDue = requestAnimationFrame(() => document.querySelectorAll(".seg2").forEach((box) => {
+    const ind = box.querySelector(".seg-ind"), cur = box.querySelector(".sel");
+    if (!cur || !cur.offsetWidth) return;
+    const first = !ind.style.width;
+    if (first) box.classList.add("still");
     ind.style.width = cur.offsetWidth + "px";
     ind.style.transform = `translateX(${cur.offsetLeft}px)`;
-    if (!animate) requestAnimationFrame(() => requestAnimationFrame(() => box.classList.remove("still")));
-  }
-  requestAnimationFrame(() => place(false));
-  return box;
+    if (first) requestAnimationFrame(() => requestAnimationFrame(() => box.classList.remove("still")));
+  }));
 }
 let modals = [];
-function modal({ title, body, actions = [], wide, onClose }) {
+// A dialog. Its own buttons close it; so do its cross, Escape and a click beside it, unless `stays`
+// (asked with "cross", "escape" or "beside") says that something would be lost or cut short: the
+// dialog then stays, with a nod. The focus goes to a field, else to the button that is safe to press:
+// never one that deletes (`danger`) or ends what is under way (`ends`). `follow`: draws it again from
+// the state, at each change. `about`: the account it is about; it closes once that one is gone.
+function modal({ title, body, actions = [], wide, onClose, stays, follow, about }) {
   closePop();
+  const from = document.activeElement;
   const api = { closable: true };
-  const close = () => { scrim.remove(); modals = modals.filter((m) => m !== api); if (onClose) onClose(); };
+  const close = () => {
+    if (!modals.includes(api)) return;
+    scrim.remove();
+    modals = modals.filter((m) => m !== api);
+    holdPage();
+    if (from && from.isConnected) from.focus({ preventScroll: true });
+    if (onClose) onClose();
+  };
+  const leave = (how) => {
+    if (!api.closable) return;
+    if (!stays || !stays(how)) { api.close(); return; }
+    box.classList.remove("nod");
+    void box.offsetWidth; // the animation starts again
+    box.classList.add("nod");
+  };
   const bodyBox = el("div", { class: "m-body" }, body);
   const foot = el("div", { class: "m-foot" });
   const setActions = (acts, left) => {
-    fill(foot, left ? el("span", { class: "left", text: left }) : null,
-      acts.map((a) => el("button", { class: "btn" + (a.primary ? " ink" : "") + (a.danger ? " danger" : ""), type: "button", disabled: !!a.disabled, onclick: () => a.onClick(api) }, a.icon ? icon(a.icon) : null, a.label)));
+    draw(foot, left ? el("span", { class: "left", text: left }) : null,
+      acts.map((a) => el("button", { class: "btn" + (a.primary ? " ink" : "") + (a.danger ? " danger" : ""), "data-ends": !!a.ends, type: "button", disabled: !!a.disabled, onclick: () => a.onClick(api) },
+        a.busy ? el("span", { class: "spinner" }) : a.icon ? icon(a.icon) : null, a.label)));
     foot.hidden = !acts.length && !left;
     if (box) box.classList.toggle("no-foot", foot.hidden);
   };
   let box = null;
   setActions(actions);
-  const xBtn = el("button", { class: "icon-btn", type: "button", "aria-label": tr("close"), onclick: () => api.close() }, icon("x"));
-  box = el("div", { class: "modal" + (wide ? " wide" : "") + (foot.hidden ? " no-foot" : ""), role: "dialog", "aria-modal": "true" },
+  const xBtn = el("button", { class: "icon-btn", type: "button", "aria-label": tr("close"), onclick: () => leave("cross") }, icon("x"));
+  box = el("div", { class: "modal" + (wide ? " wide" : "") + (foot.hidden ? " no-foot" : ""), role: "dialog", "aria-modal": "true", "aria-label": title, tabindex: -1 },
     el("div", { class: "m-head" }, el("h3", { text: title }), xBtn),
     bodyBox, foot);
-  const scrim = el("div", { class: "scrim", onmousedown: (e) => { if (e.target === scrim && api.closable) api.close(); } }, box);
+  const scrim = el("div", { class: "scrim", onmousedown: (e) => { if (e.target === scrim) leave("beside"); } }, titleStrip(), box);
   document.getElementById("layer").append(scrim);
-  Object.assign(api, { close, setBody: (b) => fill(bodyBox, b), setActions, box, setTitle: (t) => { box.querySelector(".m-head h3").textContent = t; },
+  Object.assign(api, { close, leave, scrim, follow, about, setBody: (...b) => draw(bodyBox, ...b), setActions, box, setTitle: (t) => { box.querySelector(".m-head h3").textContent = t; box.setAttribute("aria-label", t); },
     setClosable: (v) => { api.closable = v; xBtn.hidden = !v; } });
   modals.push(api);
-  setTimeout(() => { const f = box.querySelector("input:not([type=checkbox]), textarea, .m-foot .btn.ink"); if (f) f.focus(); }, 30);
+  holdPage();
+  placeStrips();
+  const focus = () => {
+    if (!box.isConnected || (box.contains(document.activeElement) && box !== document.activeElement)) return;
+    const safe = [...foot.querySelectorAll(".btn:not(:disabled):not(.danger):not([data-ends])")];
+    const f = box.querySelector("input:not([type=checkbox]):not([type=range]), textarea") || safe.find((b) => b.matches(".ink")) || safe[0]
+      || bodyBox.querySelector("[aria-checked=true]") || box;
+    f.focus();
+  };
+  // At once: what is typed from now on is for the dialog. Again once its body is there, for one given later.
+  focus();
+  setTimeout(focus, 30);
   return api;
 }
-function toast(text, kind) {
-  const t = el("div", { class: "toast" + (kind === "bad" ? " bad" : "") }, icon(kind === "bad" ? "alert" : "check"), el("span", { text }));
-  document.getElementById("toasts").append(t);
-  setTimeout(() => t.remove(), 3200);
+// While a dialog is open the page behind it can be neither pressed nor reached with Tab.
+function holdPage() {
+  const top = modals[modals.length - 1];
+  frame.inert = !!top;
+  document.body.classList.toggle("asks", !!top); // the lines below go above the dialog's buttons
+  for (const m of modals) m.scrim.inert = m !== top;
 }
-async function act(fn, ok) {
-  try { const r = await fn(); if (ok) toast(ok); return r; } catch (e) { toast(String(e), "bad"); } finally { refresh(); }
+// A line at the bottom of the window. One about something under way (`run`) stays until it is told
+// how that ended; an error (`bad`) stays until it is closed, its raw text in the tooltip.
+function toast(text, kind, detail) {
+  let timer = null, line = el("div");
+  const close = () => { clearTimeout(timer); line.remove(); };
+  const set = (t, k, raw) => {
+    clearTimeout(timer);
+    const next = el("div", { class: "toast" + (k ? " " + k : ""), role: k === "bad" ? "alert" : null, "data-tip": raw && raw !== t ? raw : null },
+      k === "run" ? el("span", { class: "spinner" }) : icon(k === "bad" ? "alert" : "check"), el("span", { text: t }),
+      k === "bad" ? el("button", { class: "icon-btn", type: "button", "aria-label": tr("close"), onclick: close }, icon("x")) : null);
+    line.replaceWith(next);
+    line = next;
+    if (!k) timer = setTimeout(close, 3200);
+  };
+  const box = document.getElementById("toasts");
+  // The same error again takes the place of the first.
+  for (const t of box.querySelectorAll(".toast.bad")) if (t.querySelector("span").textContent === text) t.remove();
+  box.append(line);
+  set(text, kind, detail);
+  return { set, close };
+}
+const complain = (e, account) => toast(sayError(e, account), "bad", String(e));
+// Actions under way, by name (« switch:pro »): their buttons wait.
+const running = new Set();
+const runs = (name) => [...running].some((k) => k === name || k.startsWith(name + ":"));
+// Do something the person asked for: a line says that it runs when it takes longer than a moment,
+// then how it ended (`ok`: a text, or a function of the answer that gives one or nothing).
+// `key`: its name while it runs; `doing`: the line meanwhile; `account`: whom an error is about.
+// Gives the answer, or undefined after an error.
+async function act(fn, ok, { key, doing, account } = {}) {
+  if (key && running.has(key)) return undefined;
+  if (key) { running.add(key); if (S) render(true); }
+  let line = null;
+  const late = setTimeout(() => { line = toast(doing || tr("working"), "run"); }, 400);
+  const end = (text, kind, detail) => {
+    clearTimeout(late);
+    if (!line) { if (text) toast(text, kind, detail); } else if (text) line.set(text, kind, detail); else line.close();
+  };
+  try {
+    const r = await fn();
+    const said = typeof ok === "function" ? ok(r) : ok;
+    if (said && said.bad) end(said.bad, "bad", said.detail); else end(said);
+    return r;
+  } catch (e) {
+    end(sayError(e, account), "bad", String(e));
+    return undefined;
+  } finally {
+    if (key) running.delete(key);
+    await refresh();
+  }
+}
+// An error in the person's words (ERRORS, i18n.js), about `account` when it names one. `bare`: after
+// a text that says what failed, so an error with no words of its own is only quoted.
+function sayError(e, account, bare, table = ERRORS) {
+  const raw = String(e && e.message ? e.message : e);
+  const found = table.find(([re]) => re.test(raw));
+  if (!found) return bare ? raw : tr("e_other", { m: raw });
+  const [, x, y] = raw.match(found[0]);
+  if (account) return tr(found[1], { a: lab(account), x, y });
+  const text = tr(found[1], { a: tr("this_account"), x, y });
+  return text.startsWith(tr("this_account")) ? text[0].toUpperCase() + text.slice(1) : text;
+}
+const sayUpdate = (e) => sayError(e, null, false, UPDATE_ERRORS);
+// The window in front of the others, for what waits on the person.
+function raise() {
+  const w = win();
+  for (const f of ["unminimize", "show", "setFocus"]) w[f]().catch(() => {});
 }
 
 // Tooltips: any element with data-tip (and optional data-tip-sub). Measured at the origin.
@@ -351,12 +487,20 @@ document.addEventListener("mouseover", (e) => {
 });
 document.addEventListener("mouseout", (e) => { if (e.target.closest && e.target.closest("[data-tip]")) hideTip(); });
 document.addEventListener("scroll", hideTip, true);
-document.addEventListener("mousedown", (e) => { hideTip(); if (openPop && !openPop.contains(e.target)) closePop(); });
+document.addEventListener("mousedown", (e) => {
+  hideTip();
+  justClosed = openPop && openPop.anchor.contains(e.target) ? openPop.anchor : null;
+  if (openPop && !openPop.pop.contains(e.target)) closePop();
+});
 document.addEventListener("keydown", (e) => {
+  justClosed = null;
+  // A key held down counts once: its repeats would press what the first press just opened.
+  const press = e.key === "Enter" ? e.target.nodeName !== "TEXTAREA" : e.key === " " && !/^(INPUT|TEXTAREA)$/.test(e.target.nodeName);
+  if (e.repeat && press) { e.preventDefault(); e.stopPropagation(); return; }
   if (e.key !== "Escape") return;
   if (openPop) closePop();
-  else if (modals.length && modals[modals.length - 1].closable) modals[modals.length - 1].close();
-});
+  else if (modals.length) modals[modals.length - 1].leave("escape");
+}, true);
 
 // ---------- top bar: tabs with a sliding pill ----------
 const PAGES = ["accounts", "sessions", "journal"];
@@ -382,7 +526,7 @@ function renderBar() {
   const counts = { accounts: [S.accounts.filter((x) => rotNow.includes(x.name) || x.place === "active").length, false], sessions: ready ? [ready, true] : [termSessions().length, false], journal: null };
   for (const p of PAGES) {
     const c = counts[p];
-    fill(tabBtns[p], tr("tab_" + p), c ? el("span", { class: "n" + (c[1] ? " hot" : ""), text: c[0] }) : null);
+    draw(tabBtns[p], tr("tab_" + p), c ? el("span", { class: "n" + (c[1] ? " hot" : ""), text: c[0] }) : null);
     tabBtns[p].classList.toggle("sel", p === page);
     tabBtns[p].setAttribute("aria-selected", String(p === page));
   }
@@ -391,36 +535,40 @@ function renderBar() {
   const k = modState();
   const link = document.getElementById("link");
   const lampClass = { ok: "", checking: " idle", no_claude: " idle", old_claude: " warn", absent: " warn", off: " warn", outdated: " warn", broken: " warn" }[k];
-  fill(link, el("span", { class: "lamp" + lampClass }), el("span", { class: "lt", text: tr("mod_link_" + k, { n: cm.sessions || 0 }) }));
+  draw(link, el("span", { class: "lamp" + lampClass }), el("span", { class: "lt", text: tr("mod_link_" + k, { n: cm.sessions || 0 }) }));
   link.dataset.tip = tr("mod_tip_" + k, { n: cm.sessions || 0, v: (cm.status || {}).claude || "", m: cm.min_claude || "", e: (cm.status || {}).error || "" });
   link.classList.add("clickable");
   link.onclick = () => openSettings("claude_code");
-  // The browser (Claude Bascule Connector), like the mod.
+  // The browser (Claude Bascule Connector), like the mod. Closed, it is not missing: only a browser
+  // that never had the Connector is something to connect.
   const w = S.web || {};
   const webEl = document.getElementById("web");
-  const cicLabel = w.cic_account ? lab(w.cic_account) : tr("unknown");
-  const webUp = w.connected || w.cdp === "connected";
-  fill(webEl, el("span", { class: "lamp" + (webUp ? "" : " warn") }), el("span", { class: "lt", text: webUp ? tr("web_link") : tr("web_link_off") }));
-  webEl.dataset.tip = webUp ? tr("web_link_tip", { w: w.account ? lab(w.account) : tr("web_signed_out_short"), c: cicLabel }) : tr("web_link_off_tip");
+  const b = browserState();
+  draw(webEl, el("span", { class: "lamp" + { on: "", closed: " idle", none: " idle", silent: " warn", new: " warn" }[b] }), el("span", { class: "lt", text: tr(b === "new" ? "web_link_off" : "web_link") }));
+  webEl.dataset.tip = b === "on" ? tr("web_link_tip", { w: w.account ? lab(w.account) : tr("web_signed_out_short"), c: w.cic_account ? lab(w.cic_account) : tr("unknown") })
+    : tr({ closed: "web_closed_tip", silent: "web_silent_tip", none: "web_none_tip", new: "web_link_off_tip" }[b]);
   webEl.classList.add("clickable");
-  webEl.onclick = () => (webUp ? openSettings("browser") : openBrowserGuide());
+  webEl.onclick = () => (b === "on" || b === "closed" ? openSettings("browser") : openBrowserGuide());
   const up = S.update || {};
   const updEl = document.getElementById("upd");
-  updEl.hidden = !up.available;
-  if (up.available) {
-    fill(updEl, el("button", { class: "upd-pill", type: "button", "data-tip": tr("update_tip", { v: up.latest }), onclick: openUpdate }, icon("download"), el("span", { text: tr("update_pill") })));
+  updEl.hidden = !up.available || !!up.source;
+  if (!updEl.hidden) {
+    draw(updEl, el("button", { class: "upd-pill", type: "button", "data-tip": tr("update_tip", { v: up.latest }), onclick: openUpdate }, icon("download"), el("span", { text: tr("update_pill") })));
   }
   const on = !!S.settings.auto_switch;
-  const input = el("input", { type: "checkbox", role: "switch", checked: on, "aria-label": on ? tr("auto_on") : tr("auto_off") });
-  input.addEventListener("change", () => act(() => call("settings.set", { settings: { auto_switch: input.checked } })));
-  fill(document.getElementById("auto"), el("label", { class: "toggle auto", "data-tip": on ? tr("auto_on") : tr("auto_off") }, input, el("span", { class: "tg" }, el("span", { class: "knob" }, icon("bolt")))));
+  draw(document.getElementById("auto"), el("label", { class: "toggle auto", "data-tip": on ? tr("auto_on") : tr("auto_off") },
+    el("input", { type: "checkbox", role: "switch", checked: on, "aria-label": on ? tr("auto_on") : tr("auto_off"), onchange: (ev) => setting({ auto_switch: ev.currentTarget.checked }) }),
+    el("span", { class: "tg" }, el("span", { class: "knob" }, icon("bolt")))));
   const sb = document.getElementById("settings-btn");
   sb.dataset.tip = tr("settings");
   sb.setAttribute("aria-label", tr("settings"));
-  fitBar();
+  // Measured again only when what the bar shows changed.
+  const shows = [lang, ...frame.querySelectorAll(".bar .tab, .bar .lt, #upd span, #upd")].map((x) => x.textContent ?? x).join("|") + updEl.hidden;
+  if (shows !== barShown) { barShown = shows; fitBar(); }
   moveTabIndicator(!firstBar);
   firstBar = false;
 }
+let barShown = "";
 document.getElementById("settings-btn").addEventListener("click", () => openSettings());
 if (document.fonts) document.fonts.ready.then(() => { fitBar(); moveTabIndicator(false); });
 function go(p) {
@@ -431,12 +579,33 @@ function go(p) {
 }
 
 // ---------- accounts ----------
-let showDisabled = store.get("showdisabled", false) === true;
+let showDisabled = store.get("showdisabled", "false") === "true";
+// What was set here and the service does not say yet: shown at once, until the service says it too
+// or refuses it (the service reads its settings again at its next turn).
+const asked = {};
+async function setting(values, ok, key) {
+  for (const [k, v] of Object.entries(values)) asked[k] = { v, until: Date.now() + 180000 };
+  adopt(S);
+  render(true);
+  return act(async () => {
+    try { return await call("settings.set", { settings: values }); } catch (e) {
+      for (const [k, v] of Object.entries(values)) if (asked[k] && asked[k].v === v) delete asked[k];
+      throw e;
+    }
+  }, ok, { key });
+}
+function adopt(st, fresh) {
+  for (const [k, a] of Object.entries(asked)) {
+    if (fresh && (JSON.stringify(st.settings[k]) === JSON.stringify(a.v) || Date.now() > a.until)) delete asked[k];
+    else st.settings[k] = a.v;
+  }
+  if (asked.display_names) for (const a of st.accounts) { const n = (asked.display_names.v[a.name] || "").trim(); a.label = n || a.email; a.has_alias = !!n; }
+}
 // A setting toggle showing a mark in its knob, explained by its tooltip (no label).
 function followToggle(key, mark, tip) {
-  const input = el("input", { type: "checkbox", role: "switch", checked: !!S.settings[key], "aria-label": tip });
-  input.addEventListener("change", () => { S.settings[key] = input.checked; act(() => call("settings.set", { settings: { [key]: input.checked } })); });
-  return el("label", { class: "toggle auto mark-toggle", "data-tip": tip }, input, el("span", { class: "tg" }, el("span", { class: "knob" }, mark)));
+  return el("label", { class: "toggle auto mark-toggle", "data-k": key, "data-tip": tip },
+    el("input", { type: "checkbox", role: "switch", checked: !!S.settings[key], "aria-label": tip, onchange: (ev) => setting({ [key]: ev.currentTarget.checked }) }),
+    el("span", { class: "tg" }, el("span", { class: "knob" }, mark)));
 }
 const HUES = ["#7c5cff", "#0ea5c6", "#e0559b", "#5b7cfa", "#c2410c"];
 const hueOf = (name) => HUES[Math.max(0, S.accounts.findIndex((a) => a.name === name)) % HUES.length];
@@ -452,29 +621,52 @@ function levelHue(p) {
 }
 function meter(name, w, th, offText) {
   if (!w) {
-    return el("div", { class: "meter off" }, el("div", { class: "m-top" }, el("span", { class: "m-name", text: name }), el("span", { class: "na", text: offText })), el("div", { class: "track" }));
+    return el("div", { class: "meter off", "data-k": name }, el("div", { class: "m-top" }, el("span", { class: "m-name", text: name }), el("span", { class: "na", text: offText })), el("div", { class: "track" }));
   }
   const h = levelHue(w.percent);
-  return el("div", { class: "meter" },
+  return el("div", { class: "meter", "data-k": name },
     el("div", { class: "m-top" }, el("span", { class: "m-name", text: name }),
       el("span", { class: "m-val", style: w.percent >= 70 ? `color:oklch(var(--lvl-tl) var(--lvl-c) ${h})` : null }, String(Math.round(w.percent)), el("small", { text: " %" }))),
     el("div", { class: "track" }, el("div", { class: "fill", style: `width:${Math.min(100, Math.max(w.percent, 1.5))}%;--h:${h}` }),
       el("span", { class: "cut", style: `left:${Math.min(99.5, th)}%`, "data-tip": tr("threshold_tip", { p: th }) })),
-    el("div", { class: "mt-foot" }, el("span", { text: w.resets_at ? tr("resets_on", { t: fmtWhen(w.resets_at) }) : "" })));
+    el("div", { class: "mt-foot" }, el("span", { text: w.resets_at && new Date(w.resets_at) > Date.now() ? tr("resets_on", { t: fmtWhen(w.resets_at) }) : "" })));
 }
 let cardZ = 2;
+const reread = () => act(() => call("reread"), rereadSaid, { key: "reread", doing: tr("doing_reread") });
+// How a re-read went, account by account when some could not be read.
+function rereadSaid(r) {
+  // An account with its error, or its name alone: its card then has the error.
+  const bad = ((r && r.failed) || []).map((x) => (x.account ? x : { account: x, error: (acct(x) || {}).usage_error || "" })), held = (r && r.held) || [];
+  if (bad.length) {
+    const why = new Map();
+    for (const x of bad) { const t = usageError(x.error, ((acct(x.account) || {}).usage || {}).fetched_at); why.set(t, [...(why.get(t) || []), lab(x.account)]); }
+    return { bad: [...why].map(([t, who]) => tr("reread_failed", { a: who.join(", ") }) + " " + t).join(" "), detail: bad.map((x) => x.error).join("\n") };
+  }
+  if (held.length) return { bad: tr("reread_held", { a: held.map((x) => lab(x.account)).join(", "), t: fmtWhen(held[0].until_ms) }) };
+  return tr("reread_ok");
+}
+const switchTo = (a, follow) => act(() => call("switch", { to: a.name, ...follow }), tr("switched", { a: a.label }), { key: "switch:" + a.name, doing: tr("doing_switch", { a: a.label }), account: a.name });
+// The browser does it: how it ended comes with the state.
+function switchWeb(a) {
+  const since = Date.now() - 1000;
+  act(async () => {
+    await call("web.switch", { to: a.name });
+    const end = await until((st) => (st.web || {}).account === a.name || (st.events || []).find((e) => e.kind === "web.switch_failed" && e.at >= since), 45000);
+    if (end !== true) throw new Error((end && end.data && end.data.error) || "timeout");
+  }, tr("ev_web_switched", { a: a.label }), { key: "web:" + a.name, doing: tr("web_switch_sent"), account: a.name });
+}
 function renderAccounts(root) {
   const st = S.settings;
   const live = S.accounts.filter((x) => rotationOf(st).includes(x.name) || x.place === "active").length;
   root.append(el("div", { class: "head" },
     el("div", {}, el("h1", { text: tr("tab_accounts") }),
-      el("div", { class: "sub", text: st.auto_switch && st.anticipate ? trn("accounts_sub_on", live, { p: st.threshold_percent }) : trn("accounts_sub_off", live) })),
+      el("div", { class: "sub", text: trn(!st.auto_switch ? "accounts_sub_manual" : st.anticipate ? "accounts_sub_on" : st.switch_on_limit ? "accounts_sub_off" : "accounts_sub_manual", live, { p: st.threshold_percent }) })),
     el("div", { class: "head-actions" },
-      webOn() && S.accounts.length ? followToggle("web_follow", brandIcon("claude"), tr("follow_web_tip")) : null,
-      webOn() && S.accounts.length ? followToggle("cic_follow", icon("puzzle"), tr("follow_cic_tip")) : null,
+      webKnown() && S.accounts.length ? followToggle("web_follow", brandIcon("claude"), tr("follow_web_tip")) : null,
+      webKnown() && S.accounts.length ? followToggle("cic_follow", icon("puzzle"), tr("follow_cic_tip")) : null,
       S.accounts.length > 1 ? followToggle("republish_artifacts", icon("file"), tr("follow_art_tip")) : null,
       el("button", { class: "icon-btn", type: "button", "aria-label": tr("add_account"), "data-tip": tr("add_account"), onclick: openAddAccount }, icon("plus")),
-      S.accounts.length ? el("button", { class: "icon-btn", type: "button", "aria-label": tr("reread"), "data-tip": tr("reread"), onclick: () => act(() => call("reread"), tr("reread_ok")) }, icon("refresh")) : null)));
+      S.accounts.length ? el("button", { class: "icon-btn" + (runs("reread") ? " spin" : ""), type: "button", "aria-label": tr("reread"), "data-tip": tr("reread"), disabled: runs("reread"), onclick: reread }, icon("refresh")) : null)));
   if (!S.accounts.length) {
     root.append(el("div", { class: "empty" },
       el("div", { class: "empty-ico" }, icon("user")),
@@ -492,13 +684,13 @@ function renderAccounts(root) {
   const n = Math.max(1, shown.length);
   const pad = matchMedia("(max-width: 680px)").matches ? 28 : 56; // #page-in's side padding
   const most = Math.max(1180 - 56, n * 340 + (n - 1) * 20);
-  root.style.maxWidth = most + pad + "px";
+  attr(root, "style", `max-width:${most + pad}px`);
   const width = Math.min(most, Math.max(260, (document.getElementById("page").clientWidth || 1000) - pad));
   const fit = Math.max(1, Math.floor((width + 20) / (290 + 20)));
   const rows = Math.ceil(n / Math.min(n, fit));
   const cols = Math.ceil(n / rows);
   const cards = el("div", { class: "cards" + (n === 1 ? " one" : ""), style: n > 1 ? `grid-template-columns: repeat(${cols}, minmax(0, 1fr))` : "" });
-  const sessions = (S.sessions || []).length;
+  const sessions = termSessions().length;
   for (const a of shown) {
     const active = a.place === "active";
     const wins = (a.usage && a.usage.windows) || [];
@@ -511,28 +703,24 @@ function renderAccounts(root) {
     if (plan(a)) badges.push(el("span", { text: plan(a) }));
     if (a.exhausted && a.exhausted.until_ms > Date.now()) badges.push(el("span", { class: "badge warn", text: tr("until", { t: fmtWhen(a.exhausted.until_ms) }) }));
     if (!rot.includes(a.name)) badges.push(el("span", { text: tr("out_rot") }));
-    const more = el("button", { class: "icon-btn more", type: "button", "aria-label": "Menu" }, icon("moreV"));
-    more.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      const inRot = rot.includes(a.name);
-      menu(more, [
-        !active && a.place === "resting" ? { icon: "swap", label: tr("switch_here"), onClick: () => confirmSwitch(a) } : null,
-        { icon: "refresh", label: tr("reread"), onClick: () => act(() => call("reread"), tr("reread_ok")) },
-        { icon: "pencil", label: tr("rename"), onClick: () => openRename(a) },
-        { icon: "smile", label: tr("change_icon"), onClick: () => openIconPicker(a) },
-        { icon: "download", label: tr("export_account"), onClick: () => exportAccounts([a.name]) },
-        webCan(a) ? { icon: "globe", label: tr("web_switch"), onClick: () => act(() => call("web.switch", { to: a.name }), tr("web_switch_sent")) } : null,
-        cicCan(a) ? { icon: "puzzle", label: tr("cic_switch"), onClick: () => startCic(a) } : null,
-        { icon: "key", label: a.place === "signed_out" && !a.ended ? tr("sign_in") : tr("sign_in_again"), onClick: () => startLogin(a) },
-        "sep",
-        { icon: "rotate", label: inRot ? tr("from_rot") : tr("to_rot"), onClick: () => {
-          let next = inRot ? rotationOf(S.settings).filter((n) => n !== a.name) : [...rotationOf(S.settings), a.name];
-          if (next.length === S.accounts.length && next.every((n, i) => n === S.accounts[i].name)) next = [];
-          act(() => call("settings.set", { settings: { rotation: next } }), tr("saved"));
-        } },
-        !active ? { icon: "trash", label: tr("remove_account"), danger: true, onClick: () => confirmRemove(a) } : null,
-      ]);
-    });
+    const inRot = rot.includes(a.name);
+    const more = menuButton("moreV", () => [
+      !active && a.place === "resting" ? { icon: "swap", label: tr("switch_here"), disabled: runs("switch"), onClick: () => confirmSwitch(a) } : null,
+      { icon: "refresh", label: tr("reread"), disabled: runs("reread"), onClick: reread },
+      { icon: "pencil", label: tr("rename"), onClick: () => openRename(a) },
+      { icon: "smile", label: tr("change_icon"), onClick: () => openIconPicker(a) },
+      { icon: "download", label: tr("export_account"), onClick: () => exportAccounts([a.name]) },
+      webCan(a) ? { icon: "globe", label: tr("web_switch"), onClick: () => switchWeb(a) } : null,
+      cicCan(a) ? { icon: "puzzle", label: tr("cic_switch"), onClick: () => startCic(a) } : null,
+      { icon: "key", label: a.place === "signed_out" && !a.ended ? tr("sign_in") : tr("sign_in_again"), disabled: runs("signin"), onClick: () => (a.place === "signed_out" && !a.ended ? startLogin(a) : renewNow(a)) },
+      "sep",
+      { icon: "rotate", label: inRot ? tr("from_rot") : tr("to_rot"), onClick: () => {
+        let next = inRot ? rotationOf(S.settings).filter((n) => n !== a.name) : [...rotationOf(S.settings), a.name];
+        if (next.length === S.accounts.length && next.every((n, i) => n === S.accounts[i].name)) next = [];
+        setting({ rotation: next }, tr("saved"));
+      } },
+      !active ? { icon: "trash", label: tr("remove_account"), danger: true, onClick: () => confirmRemove(a) } : null,
+    ], "more");
     const tipSub = a.has_alias || a.label === a.email ? plan(a) : a.email;
     const head = el("div", { class: "c-head" },
       avatar(a),
@@ -541,15 +729,16 @@ function renderAccounts(root) {
     const body = el("div", { class: "c-body" },
       meter(tr("w_five_hour"), find("five_hour"), thresholdFor("five_hour"), is20x ? tr("na") : a.usage ? tr("not_running") : tr("not_read")),
       meter(tr("w_seven_day"), find("seven_day"), thresholdFor("seven_day"), a.usage ? tr("not_running") : tr("not_read")),
-      wins.filter((w) => w.name === "seven_day_opus" || w.name === "seven_day_sonnet").map((w) => meter(tr("w_" + w.name), w, thresholdFor(w.name))),
-      wins.filter((w) => w.name.startsWith("model:")).map((w) => meter(w.name.slice(6), w, thresholdFor(w.name))));
+      wins.filter((w) => !["five_hour", "seven_day"].includes(w.name)).map((w) => meter(winName(w.name), w, thresholdFor(w.name))));
     const rs = a.usage && a.usage.resets;
     const left = (rs ? (rs.grants || []) : []).reduce((n, g) => n + g.resets_left, 0);
     const resetsBtn = rs ? el("button", { class: "resets" + (left ? " has" : ""), type: "button", onclick: () => openResets(a) }, icon("gift"), left ? trn("resets", left) : tr("resets_none")) : el("span", {});
     const action = active ? el("span", { class: "muted", text: trn("active", sessions) })
-      : a.place === "resting" ? el("button", { class: "btn ink", type: "button", onclick: () => confirmSwitch(a) }, icon("swap"), tr("switch_here"))
-      : el("button", { class: "btn ink", type: "button", onclick: () => (a.ended ? renewNow(a) : startLogin(a)) }, icon("key"), tr(a.ended ? "sign_in_again" : "sign_in"));
-    const err = a.usage_error && a.place !== "signed_out" ? el("div", { class: "err", text: usageError(a.usage_error, a.usage && a.usage.fetched_at), "data-tip": a.usage_error }) : null;
+      : a.place === "resting" ? el("button", { class: "btn ink", type: "button", disabled: runs("switch"), onclick: () => confirmSwitch(a) }, runs("switch:" + a.name) ? el("span", { class: "spinner" }) : icon("swap"), tr("switch_here"))
+      : a.place !== "signed_out" ? null // not known yet: the service has just started
+      : el("button", { class: "btn ink", type: "button", disabled: runs("signin"), onclick: () => (a.ended ? renewNow(a) : startLogin(a)) }, runs("signin:" + a.name) ? el("span", { class: "spinner" }) : icon("key"), tr(a.ended ? "sign_in_again" : "sign_in"));
+    const err = a.usage_error && a.place !== "signed_out" ? el("div", { class: "err", text: usageError(a.usage_error, a.usage && a.usage.fetched_at), "data-tip": a.usage_error })
+      : a.usage && isOld(a) ? el("div", { class: "err old", text: tr("numbers_read", { t: fmtSeen(a.usage.fetched_at) }) }) : null;
     // Claude Bascule renews a sign-in by itself (a.renew): running, or what it waits for.
     const rn = a.renew, renewing = rn && rn.running;
     const renewLine = renewing ? el("span", { class: "renew-state" }, el("span", { class: "spinner" }), tr("renew_running"))
@@ -557,12 +746,11 @@ function renderAccounts(root) {
       : null;
     const notice = a.ended ? el("div", { class: "notice" }, el("span", { text: tr(a.ended === "time_limit" ? "ended_time_limit" : "ended_other") }), renewLine)
       : a.renew_by && a.place !== "signed_out" ? el("div", { class: "notice" }, el("span", { text: tr("renew_before", { d: fmtDeadline(a.renew_by) }) }), renewLine,
-        renewing ? null : el("button", { class: "btn", type: "button", onclick: () => renewNow(a) }, icon("key"), tr("sign_in_again")))
+        renewing ? null : el("button", { class: "btn", type: "button", disabled: runs("signin"), onclick: () => renewNow(a) }, runs("signin:" + a.name) ? el("span", { class: "spinner" }) : icon("key"), tr("sign_in_again")))
       : null;
-    const card = el("article", { class: "card" + (active ? " active" : ""), style: `--hue:${hueOf(a.name)}` }, head, body, notice, err, el("div", { class: "c-foot" }, resetsBtn, action));
     // The card hovered last is on top; the one left behind finishes shrinking underneath it.
-    card.addEventListener("mouseenter", () => { card.style.zIndex = String(++cardZ); });
-    cards.append(card);
+    cards.append(el("article", { class: "card" + (active ? " active" : ""), "data-k": a.name, style: `--hue:${hueOf(a.name)}`, onmouseenter: (ev) => { ev.currentTarget.style.zIndex = String(++cardZ); } },
+      head, body, notice, err, el("div", { class: "c-foot" }, resetsBtn, action)));
   }
   root.append(cards);
   if (disabled.length) {
@@ -577,14 +765,18 @@ const fmtSeen = (ms) => {
   if (Date.now() - d < 6 * 86400000) return d.toLocaleString(lang, { weekday: "short", hour: "2-digit", minute: "2-digit" });
   return d.toLocaleString(lang, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 };
-// A quota read failure in plain words, with when the numbers shown were read (only the usage
-// API's numbers are shown); the raw error stays in the tooltip.
+// Numbers nobody read again for two of their account's periods: the computer slept, or the service
+// did not get to it.
+function isOld(a) {
+  const st = S.settings;
+  const period = a.place === "active" ? st.active_poll_seconds * 1000 : st.reread_resting_minutes * 60000;
+  return Date.now() - a.usage.fetched_at > 2 * period + 60000;
+}
+// A quota read failure in plain words (USAGE_ERRORS, i18n.js), with when the numbers shown were read
+// (only the usage API's numbers are shown); the raw error stays in the tooltip.
 function usageError(e, readAt) {
   const t = readAt ? fmtSeen(readAt) : tr("read_never");
-  if (/^refresh:/.test(e)) return tr("err_refresh", { t });
-  if (/429/.test(e)) return tr("err429", { t });
-  if (/HTTP 40[13]|no token/.test(e)) return tr("err_auth");
-  return tr("err_network");
+  return tr((USAGE_ERRORS.find(([re]) => re.test(e)) || [])[1] || "err_other", { t });
 }
 // The three places an account can be in use, as icons in the card's top right corner: lit where
 // it is, grey elsewhere (a click moves that one there at once), absent where it cannot go.
@@ -593,10 +785,10 @@ function whereIcons(a) {
   const items = [
     { mark: icon("terminal"), on: a.place === "active", can: a.place === "resting",
       onTip: tr("where_cli_on"), offTip: a.place === "signed_out" ? tr(a.ended ? "signin_ended" : "where_cli_signed_out") : tr("where_cli_off"),
-      go: () => act(() => call("switch", { to: a.name, web: false, cic: false }), tr("switched", { a: a.label })) },
+      go: () => switchTo(a, { web: false, cic: false }) },
     webOn() && (webHas(a.name) || w.account === a.name) ? { mark: brandIcon("claude"), on: w.account === a.name, can: webCan(a),
       onTip: tr("where_web_on"), offTip: tr("where_web_off"),
-      go: () => act(() => call("web.switch", { to: a.name }), tr("web_switch_sent")) } : null,
+      go: () => switchWeb(a) } : null,
     webOn() && (webHas(a.name) || w.cic_account === a.name) ? { mark: icon("puzzle"), on: w.cic_account === a.name, can: cicCan(a),
       onTip: tr("where_cic_on"), offTip: tr("where_cic_off"),
       go: () => startCic(a) } : null,
@@ -608,28 +800,37 @@ function whereIcons(a) {
 }
 // Switching to an account by hand: Claude Code, claude.ai and Claude in Chrome, each on or off.
 function confirmSwitch(a) {
-  const w = S.web || {};
-  const rows = [{ key: "cli", mark: icon("terminal"), label: tr("sw_cli"), here: a.place === "active", can: a.place === "resting" }];
-  if (webOn() && webHas(a.name)) {
-    rows.push({ key: "web", mark: brandIcon("claude"), label: "claude.ai", here: w.account === a.name, can: webCan(a) });
-    rows.push({ key: "cic", mark: icon("puzzle"), label: "Claude in Chrome", here: w.cic_account === a.name, can: cicCan(a) });
-  }
-  const on = Object.fromEntries(rows.map((r) => [r.key, r.can]));
-  const list = el("div", { class: "sw-list" }, rows.map((r) => el("div", { class: "sw-row" + (r.can || r.here ? "" : " off") },
-    el("span", { class: "sw-mark" }, r.mark), el("span", { class: "sw-label", text: r.label }),
-    r.here ? el("span", { class: "chip live", text: tr("sw_here") })
-      : toggle({ checked: r.can, disabled: !r.can, onChange: (v) => { on[r.key] = v; } }))));
-  modal({ title: tr("switch_title", { a: a.label }), body: el("div", { class: "form" }, el("p", { text: tr("switch_body") }), list), actions: [
-    { label: tr("cancel"), onClick: (m) => m.close() },
-    { label: tr("switch_go"), primary: true, icon: "swap", onClick: (m) => {
+  // Where each of them is may change while the question is open: another switch, the browser.
+  const rows = () => {
+    const w = S.web || {}, now = acct(a.name) || a;
+    return [{ key: "cli", mark: icon("terminal"), label: tr("sw_cli"), here: now.place === "active", can: now.place === "resting" },
+      ...(webOn() && webHas(a.name) ? [{ key: "web", mark: brandIcon("claude"), label: "claude.ai", here: w.account === a.name, can: webCan(a) },
+        { key: "cic", mark: icon("puzzle"), label: "Claude in Chrome", here: w.cic_account === a.name, can: cicCan(a) }] : [])];
+  };
+  const no = new Set(); // turned off here
+  const on = () => rows().filter((r) => r.can && !no.has(r.key)).map((r) => r.key);
+  // What becomes of the sessions a limit stopped: only the mod's are known, and resumed.
+  const stopped = () => (["ok", "outdated"].includes(modState()) ? " " + tr(S.settings.auto_send ? "switch_body_auto" : "switch_body_ask") : "");
+  // What the switch does to the sessions, only while Claude Code is part of it.
+  const body = () => el("div", { class: "form" }, on().includes("cli") ? el("p", { text: tr("switch_body") + stopped() }) : null,
+    el("div", { class: "sw-list" }, rows().map((r) => el("div", { class: "sw-row" + (r.can || r.here ? "" : " off"), "data-k": r.key },
+      el("span", { class: "sw-mark" }, r.mark), el("span", { class: "sw-label", text: r.label }),
+      r.here ? el("span", { class: "chip live", text: tr("sw_here") })
+        : toggle({ checked: r.can && !no.has(r.key), disabled: !r.can, onChange: (v) => { if (v) no.delete(r.key); else no.add(r.key); paint(); } })))));
+  const actions = () => [
+    { label: tr("cancel"), onClick: () => m.close() },
+    { label: tr("switch_go"), primary: true, icon: "swap", disabled: !on().length, onClick: () => {
+      const go = on();
       m.close();
-      if (on.cli) act(() => call("switch", { to: a.name, web: !!on.web, cic: !!on.cic }), tr("switched", { a: a.label }));
+      if (go.includes("cli")) switchTo(a, { web: go.includes("web"), cic: go.includes("cic") });
       else {
-        if (on.web) act(() => call("web.switch", { to: a.name }), tr("web_switch_sent"));
-        if (on.cic) startCic(a);
+        if (go.includes("web")) switchWeb(a);
+        if (go.includes("cic")) startCic(a);
       }
     } },
-  ] });
+  ];
+  const paint = () => { m.setBody(body()); m.setActions(actions()); };
+  const m = modal({ title: tr("switch_title", { a: a.label }), body: body(), actions: actions(), about: a.name, follow: paint });
 }
 // A display name for an account (shown instead of its address); empty = the address.
 function openRename(a) {
@@ -640,36 +841,27 @@ function openRename(a) {
     const v = input.value.trim();
     if (v) next[a.name] = v; else delete next[a.name];
     m.close();
-    // Shown at once; the service saves it meanwhile.
-    S.settings.display_names = next;
-    for (const x of S.accounts) if (x.name === a.name) { x.label = v || (S.settings.hide_emails ? x.label : x.email); x.has_alias = !!v; }
-    lastJson = "";
-    render(true);
-    act(() => call("settings.set", { settings: { display_names: next } }));
+    setting({ display_names: next });
   };
-  const m = modal({ title: tr("rename_title"), body: el("div", { class: "form" }, el("p", { class: "muted", text: tr("rename_help", { e: a.email }) }), input), actions: [
-    { label: tr("cancel"), onClick: (mm) => mm.close() },
-    { label: tr("save"), primary: true, onClick: save },
-  ] });
+  const m = modal({ title: tr("rename_title"), about: a.name, stays: (how) => how !== "cross" && input.value.trim() !== (names[a.name] || ""),
+    body: el("div", { class: "form" }, el("p", { class: "muted", text: tr("rename_help", { e: a.email }) }), input), actions: [
+      { label: tr("cancel"), onClick: (mm) => mm.close() },
+      { label: tr("save"), primary: true, onClick: save },
+    ] });
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") save(m); });
-  setTimeout(() => input.select(), 40);
+  input.select();
 }
 // Pick an icon for an account (or its initial); saved at once.
-function openIconPicker(a, after) {
+function openIconPicker(a) {
   const cur = iconOf(a.name) || "";
   const pick = (key, m) => {
     const icons = { ...((S.settings && S.settings.avatar_icons) || {}) };
     if (key) icons[a.name] = key; else delete icons[a.name];
     m.close();
-    // Shown at once everywhere (cards, settings); the service saves it meanwhile.
-    S.settings.avatar_icons = icons;
-    lastJson = "";
-    render(true);
-    if (after) after();
-    act(() => call("settings.set", { settings: { avatar_icons: icons } }));
+    setting({ avatar_icons: icons });
   };
   const grid = el("div", { class: "icon-grid", role: "radiogroup" });
-  const m = modal({ title: tr("icon_title", { a: a.label }), body: grid, actions: [] });
+  const m = modal({ title: tr("icon_title", { a: a.label }), about: a.name, body: grid, actions: [] });
   const initial = (a.label || "?").replace(/[^\p{L}\p{N}]/gu, "").slice(0, 1).toUpperCase() || "?";
   grid.append(el("button", { class: "icon-tile letter" + (!cur ? " sel" : ""), type: "button", role: "radio", "aria-checked": String(!cur), "data-tip": tr("icon_initial"), onclick: () => pick("", m) }, initial));
   for (const key of Object.keys(AVATAR_ICONS)) {
@@ -683,6 +875,19 @@ const webOn = () => !!(S.web && (S.web.connected || S.web.cdp === "connected" ||
 const webCan = (a) => !!(webOn() && webHas(a.name) && S.web.account !== a.name);
 const cicMoving = (f) => !!f && ["waiting", "working", "sign_in"].includes(f.stage);
 const cicCan = (a) => !!(webOn() && webHas(a.name) && S.web.cic_account !== a.name && !cicMoving(S.web.cic_flow));
+// Where the browser stands: "on" (reachable now), "silent" (open, and its extension does not answer),
+// "closed" (the Connector was there before: the browser is closed, or its extension is off), "new" (one
+// that never had it), "none" (no browser that could have it).
+function browserState() {
+  const w = S.web || {};
+  if (w.connected || w.cdp === "connected") return "on";
+  if (w.silent) return "silent";
+  if (w.known ?? !!(w.version || (w.sessions || []).length)) return "closed";
+  return BROWSERS && !BROWSERS.some((b) => b.works !== false) ? "none" : "new";
+}
+const webKnown = () => webOn() || ["closed", "silent"].includes(browserState());
+// The browser Claude Bascule works with, by its name.
+const theBrowser = () => ((S && S.web && S.web.browser_name) || (BROWSERS && BROWSERS.length ? BROWSERS[0].name : "Chrome")).replace(/^(Google|Microsoft) /, "");
 const OS_TIP = { linux: "guide_tip_linux", macos: "guide_tip_macos", windows: "guide_tip_windows" };
 
 // Install guide for the browser extension: opens the browser's extensions page, says what to do on
@@ -693,40 +898,38 @@ async function openBrowserGuide() {
   let list = [];
   try { list = await invoke("browsers"); } catch (e) { list = []; }
   BROWSERS = list;
-  const copy = (text, said) => {
-    const done = () => { toast(tr(said || "guide_copied")); };
-    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, () => fallback());
-    else fallback();
-    function fallback() { const t = el("textarea", { style: "position:fixed;opacity:0" }); t.value = text; document.body.append(t); t.select(); try { document.execCommand("copy"); done(); } catch (e) {} t.remove(); }
-  };
+  // A browser whose sandbox starts nothing outside it (Ubuntu's Snap Chromium) cannot reach Claude Bascule.
+  const shut = list.filter((b) => b.works === false);
+  list = list.filter((b) => b.works !== false);
   // The browser chosen in the settings, else the first found (Chrome first); picking another one
   // here saves it, and shows the folder that browser loads (a Flatpak browser has its own copy).
   const want = (S.settings && S.settings.browser) || "";
   let pick = list.find((b) => b.id === want) || list.find((b) => want && b.id.split("-")[0] === want.split("-")[0]) || list[0] || null;
   const steps = el("div", { class: "steps web-steps" });
-  const choose = (b) => { pick = b; paint(); call("settings.set", { settings: { browser: b.id } }).catch((e) => toast(String(e), "bad")); };
+  const choose = (b) => { pick = b; paint(); setting({ browser: b.id }); };
   const paint = () => {
     const path = pick ? pick.extension_dir : w.extension_dir;
-    fill(steps,
-      el("div", { class: "step" }, el("span", { class: "sn", text: "1" }), el("div", {}, el("div", { class: "st", text: list.length ? tr("guide_s1") : tr("guide_s1_none") }),
+    draw(steps, el("div", { class: "step" }, el("span", { class: "sn", text: "1" }), el("div", {}, el("div", { class: "st", text: tr("guide_s1") }),
         list.length > 1 ? el("div", { class: "path-row" }, list.map((b) => el("button", { class: "btn" + (b === pick ? " ink" : " flat"), type: "button", "aria-pressed": b === pick ? "true" : "false", onclick: () => choose(b) }, b.name))) : null,
         // Chrome opens a blank tab for chrome://extensions given on its command line: the address
         // is copied, to paste into the tab the button opens.
         pick ? el("div", { class: "path-row" }, el("code", { class: "path", text: pick.page }),
-          el("button", { class: "btn" + (list.length > 1 ? "" : " ink"), type: "button", onclick: () => { copy(pick.page, "guide_addr_copied"); invoke("open_extensions_page", { id: pick.id }).catch((e) => toast(String(e), "bad")); } }, icon("globe"), tr("guide_open", { b: pick.name }))) : null)),
+          el("button", { class: "btn" + (list.length > 1 ? "" : " ink"), type: "button", onclick: () => { copyText(pick.page, "guide_addr_copied"); invoke("open_extensions_page", { id: pick.id }).catch(complain); } }, icon("globe"), tr("guide_open", { b: pick.name }))) : null)),
       el("div", { class: "step" }, el("span", { class: "sn", text: "2" }), el("div", { class: "st", text: tr("guide_s2") })),
       el("div", { class: "step" }, el("span", { class: "sn", text: "3" }), el("div", {}, el("div", { class: "st", text: tr("guide_s3") }),
         path ? el("div", { class: "path-row" }, el("code", { class: "path", text: path }),
-          el("button", { class: "btn", type: "button", onclick: () => copy(path) }, icon("check"), tr("guide_copy")),
-          el("button", { class: "btn flat", type: "button", onclick: () => invoke("open_folder", { path }).catch((e) => toast(String(e), "bad")) }, icon("folder"), tr("web_open_folder"))) : el("div", { class: "muted", text: tr("web_no_folder") }),
+          el("button", { class: "btn", type: "button", onclick: () => copyText(path) }, icon("check"), tr("guide_copy")),
+          el("button", { class: "btn flat", type: "button", onclick: () => invoke("open_folder", { path }).catch(complain) }, icon("folder"), tr("web_open_folder"))) : el("div", { class: "muted", text: tr("web_no_folder") }),
         el("div", { class: "muted small", text: tr(OS_TIP[S.platform] || "guide_tip_linux") }))));
   };
-  paint();
+  if (list.length) paint();
   guideStatus = el("div", { class: "guide-status" });
   const body = el("div", { class: "guide" },
     el("p", { class: "muted", text: tr("guide_intro") }),
-    steps,
-    el("p", { class: "muted small" }, tr("guide_alt"), " ", el("a", { href: "#", onclick: (e) => { e.preventDefault(); if (guideModal) guideModal.close(); openSettings("browser", ["cic_follow"]); } }, tr("cdp_title"))),
+    list.length ? null : el("p", { text: tr("guide_none") }),
+    shut.map((b) => el("p", { class: "muted small", text: tr("guide_shut", { b: b.name }) })),
+    list.length ? steps : null,
+    list.length ? el("p", { class: "muted small" }, tr("guide_alt"), " ", el("a", { href: "#", onclick: (e) => { e.preventDefault(); if (guideModal) guideModal.close(); openSettings("browser", ["cic_follow"]); } }, tr("cdp_title"))) : null,
     guideStatus);
   guideModal = modal({ title: tr("guide_title"), body, wide: true, actions: [{ label: tr("close"), onClick: (m) => m.close() }], onClose: () => { guideModal = null; guideStatus = null; } });
   paintGuideStatus();
@@ -734,9 +937,20 @@ async function openBrowserGuide() {
 function paintGuideStatus() {
   if (!guideStatus) return;
   const w = S.web || {};
-  fill(guideStatus, w.connected
-    ? el("div", { class: "ok-line" }, icon("check"), tr("guide_ok", { b: browserName(w.browser) }))
-    : el("div", { class: "wait" }, el("span", { class: "spinner" }), tr("guide_wait")));
+  draw(guideStatus, w.connected ? el("div", { class: "ok-line" }, icon("check"), tr("guide_ok", { b: browserName(w) }))
+    : browserState() === "none" ? null : el("div", { class: "wait" }, el("span", { class: "spinner" }), tr("guide_wait")));
+}
+async function copyText(text, said) {
+  try { await navigator.clipboard.writeText(text); } catch (e) {
+    const from = document.activeElement, t = el("textarea", { style: "position:fixed;opacity:0", value: text });
+    document.body.append(t);
+    t.select();
+    const ok = document.execCommand("copy");
+    t.remove();
+    if (from) from.focus({ preventScroll: true });
+    if (!ok) { complain(e); return; }
+  }
+  toast(tr(said || "guide_copied"));
 }
 
 // Moving Claude in Chrome: Claude Bascule signs the extension out and in again by itself. The window
@@ -744,25 +958,31 @@ function paintGuideStatus() {
 // (the user signs it out and in) only when they asked and nothing could do it unattended.
 let cicModal = null, cicShown = 0, cicSignShown = 0;
 function startCic(a) {
-  act(() => call("web.cic_begin", { to: a.name }));
+  act(() => call("web.cic_begin", { to: a.name }), null, { key: "cic", doing: tr("cic_auto", { a: a.label }), account: a.name });
 }
+// Claude in Chrome's own buttons, in the person's language, and in English in case it is not the browser's.
+const cicButton = (k) => (tr(k) === I18N.en[k] ? tr(k) : `${tr(k)} (${I18N.en[k]})`);
 function cicView(f) {
   if (f.stage === "done") return el("div", { class: "ok-line" }, icon("check"), tr("cic_ok", { a: lab(f.to) }));
-  if (f.stage === "failed") return el("p", { text: tr("cic_fail", { e: f.error || "?" }) });
+  if (f.stage === "failed") return el("div", { class: "form" }, el("p", { text: tr("cic_fail") }), el("p", { class: "muted", text: sayError(f.error || "?", f.to), "data-tip": f.error || null }));
   if (f.stage === "sign_in") return el("div", { class: "upd" }, el("p", { text: tr("cic_sign_in", { a: lab(f.to) }) }),
     el("div", { class: "wait" }, el("span", { class: "spinner" }), tr("cic_wait")));
   if (f.mode === "auto") return el("div", { class: "upd" }, el("div", { class: "wait" }, el("span", { class: "spinner" }), tr("cic_auto", { a: lab(f.to) })),
     el("div", { class: "progress indeterminate" }, el("span")), el("p", { class: "muted small", text: tr("cic_auto_note") }));
+  // The first step is Claude Bascule's: done once claude.ai says so itself.
+  const there = S.web.account === f.to;
   return el("div", { class: "steps web-steps" },
-    el("div", { class: "step" }, el("span", { class: "sn done" }, icon("check")), el("div", { class: "st", text: tr("cic_s1", { a: lab(f.to) }) })),
-    el("div", { class: "step" }, el("span", { class: "sn", text: "1" }), el("div", { class: "st", text: tr("cic_s2") })),
-    el("div", { class: "step" }, el("span", { class: "sn", text: "2" }), el("div", { class: "st", text: tr("cic_s3") })),
+    el("div", { class: "step", "data-k": "web" }, there ? el("span", { class: "sn done" }, icon("check")) : el("span", { class: "sn wait-sn" }, el("span", { class: "spinner" })),
+      el("div", { class: "st", text: tr(there ? "cic_s1" : "cic_s1_wait", { a: lab(f.to) }) })),
+    el("div", { class: "step", "data-k": "out" }, el("span", { class: "sn", text: "1" }), el("div", { class: "st", text: tr("cic_s2", { out: cicButton("cic_out") }) })),
+    el("div", { class: "step", "data-k": "in" }, el("span", { class: "sn", text: "2" }), el("div", { class: "st", text: tr("cic_s3", { in: cicButton("cic_in"), ok: cicButton("cic_allow") }) })),
     f.restore ? el("div", { class: "step" }, el("span", { class: "sn", text: "3" }), el("div", { class: "st", text: tr("cic_s4", { b: lab(f.restore) }) })) : null,
     el("div", { class: "wait" }, el("span", { class: "spinner" }), tr("cic_wait")));
 }
 function syncCic() {
   const f = S.web && S.web.cic_flow;
-  if (!f) { if (cicModal) { cicModal.close(); cicModal = null; } return; }
+  // The service forgets a move 30 s after its end; one that failed stays here until it was read.
+  if (!f) { if (cicModal && cicModal.stage !== "failed") cicModal.close(); return; }
   // Shown when a move the user asked for starts, and when a move needs them to sign in to
   // claude.ai; a move Claude Bascule makes on its own stays out of the way.
   const shows = f.by_user || f.mode !== "auto" || f.stage === "sign_in";
@@ -770,41 +990,52 @@ function syncCic() {
     cicShown = f.id;
     if (f.stage === "sign_in") cicSignShown = f.id;
     cicModal = modal({ title: tr("cic_title", { a: lab(f.to) }), body: cicView(f), actions: [], onClose: () => { cicModal = null; } });
-    const wd = win(); wd.unminimize().catch(() => {}); wd.show().catch(() => {}); wd.setFocus().catch(() => {});
+    raise();
   }
   if (!cicModal) return;
+  cicModal.stage = f.stage;
   cicModal.setBody(cicView(f));
   cicModal.setActions(f.stage === "waiting"
     ? [{ label: tr("cancel"), onClick: () => act(() => call("web.cic_cancel")) }, { label: tr("cic_done_btn"), primary: true, onClick: () => act(() => call("web.cic_done", { id: f.id, ok: true })) }]
     : f.stage === "working" || f.stage === "sign_in" ? [{ label: tr("close"), onClick: (m) => m.close() }]
-    : f.stage === "failed" ? [{ label: tr("close"), onClick: (m) => m.close() }, { label: tr("cic_retry"), primary: true, onClick: (m) => { m.close(); act(() => call("web.cic_begin", { to: f.to })); } }]
+    : f.stage === "failed" ? [{ label: tr("close"), onClick: (m) => m.close() }, { label: tr("cic_retry"), primary: true, onClick: (m) => { m.close(); startCic(acct(f.to) || { name: f.to, label: f.to }); } }]
     : [{ label: tr("close"), primary: true, onClick: (m) => m.close() }]);
   // A move Claude Bascule did on its own closes by itself once done.
   if (f.stage === "done" && f.mode === "auto" && !cicModal._closing) { cicModal._closing = true; const m = cicModal; setTimeout(() => m.close(), 2500); }
 }
-function browserName(ua) {
-  ua = ua || "";
+// By the service's own knowledge (Brave says it is Chrome), else by what the browser says it is.
+function browserName(w) {
+  if (w.browser_name) return theBrowser();
+  const ua = w.browser || "";
   return /Edg\//.test(ua) ? "Edge" : /OPR\//.test(ua) ? "Opera" : /Vivaldi/.test(ua) ? "Vivaldi" : /Chrome\//.test(ua) ? "Chrome" : tr("web_browser");
 }
 function confirmRemove(a) {
-  modal({ title: tr("remove_title", { a: a.label }), body: el("p", { text: tr("remove_body") }), actions: [
-    { label: tr("cancel"), onClick: (m) => m.close() },
-    { label: tr("remove_go"), primary: true, danger: true, icon: "trash", onClick: (m) => { m.close(); act(() => call("accounts.remove", { name: a.name }), tr("removed")); } },
-  ] });
+  // Claude Code may come to use it while the question is open.
+  const used = () => (acct(a.name) || a).place === "active";
+  const body = () => el("p", { text: tr(used() ? "e_in_use" : "remove_body") });
+  const actions = () => [
+    { label: tr("cancel"), onClick: () => m.close() },
+    { label: tr("remove_go"), primary: true, danger: true, icon: "trash", disabled: used(), onClick: () => { m.close(); act(() => call("accounts.remove", { name: a.name }), tr("removed"), { key: "remove:" + a.name, account: a.name }); } },
+  ];
+  const m = modal({ title: tr("remove_title", { a: a.label }), about: a.name, body: body(), actions: actions(), follow: () => { m.setBody(body()); m.setActions(actions()); } });
 }
 // ---------- backups ----------
 // A JSON file with accounts, their name, icon, rotation and claude.ai session (never Claude
 // Code's tokens: each computer keeps its own sign-in). Written by the service in Downloads.
 async function exportAccounts(names) {
-  let r;
-  try { r = await call("accounts.export", names.length ? { names } : {}); } catch (e) { toast(String(e), "bad"); return; }
-  const notes = [el("p", { class: "muted small", text: tr(r.accounts === 1 ? "export_warn_one" : "export_warn_other") }), el("p", { class: "muted small", text: tr("export_cli") })];
-  if (r.with_web < r.accounts) notes.unshift(el("p", { class: "muted small", text: tr(r.accounts === 1 ? "export_no_web_one" : "export_no_web_other") }));
+  const r = await act(() => call("accounts.export", names.length ? { names } : {}), null, { key: "export", doing: tr("doing_export") });
+  if (!r) return;
+  const one = r.accounts === 1, small = (text) => el("p", { class: "muted small", text });
+  const none = (r.without_cli || []).map(lab);
   modal({ title: tr("export_title"), body: el("div", { class: "form" },
-    el("p", { text: trn("export_done", r.accounts) }), el("div", { class: "path", text: r.path }), ...notes),
+    el("p", { text: trn("export_done", r.accounts) }), el("div", { class: "path", text: r.path }),
+    r.with_web < r.accounts ? small(tr(one ? "export_no_web_one" : "export_no_web_other")) : null,
+    none.length ? small(tr("export_no_cli", { a: none.join(", ") })) : null,
+    small(tr(one ? "export_warn_one" : "export_warn_other")),
+    none.length < r.accounts ? small(tr("export_cli")) : null),
   actions: [
     { label: tr("close"), onClick: (m) => m.close() },
-    { label: tr("show_folder"), primary: true, icon: "folder", onClick: (m) => { invoke("open_folder", { path: r.dir }).catch((e) => toast(String(e), "bad")); m.close(); } },
+    { label: tr("show_folder"), primary: true, icon: "folder", onClick: (m) => { invoke("open_folder", { path: r.dir }).catch(complain); m.close(); } },
   ] });
 }
 function importBackup() {
@@ -813,14 +1044,8 @@ function importBackup() {
     const f = input.files && input.files[0];
     input.remove();
     if (!f) return;
-    let r;
-    try {
-      r = await call("accounts.import", { data: await f.text() });
-    } catch (e) {
-      const msg = String(e);
-      toast(/not a Claude Bascule backup/.test(msg) ? tr("import_bad") : /newer Claude Bascule/.test(msg) ? tr("import_newer") : msg, "bad");
-      return;
-    }
+    const r = await act(async () => call("accounts.import", { data: await f.text() }), null, { key: "import", doing: tr("doing_import") });
+    if (!r) return;
     // The service lists new accounts (and their restored sign-ins) at its next turn.
     const ready = () => r.accounts.every((x) => acct(x.name) && (!x.cli.startsWith("restored") || acct(x.name).place !== "signed_out"));
     for (let i = 0; i < 20 && !ready(); i++) { await refresh(); await new Promise((ok) => setTimeout(ok, 250)); }
@@ -837,7 +1062,7 @@ function showImport(r) {
     const toSign = a.place === "signed_out" && !x.cli.startsWith("restored");
     return el("div", { class: "acct-item imp-item" }, avatar(a, "sm"),
       el("div", { class: "imp-text" }, el("span", { class: "em ellipsis", text: a.label, "data-tip": a.email || "" }),
-        el("span", { class: "muted small", text: tr("imp_cli_" + x.cli) }), el("span", { class: "muted small", text: tr("imp_web_" + x.web) })),
+        el("span", { class: "muted small", text: known("imp_cli_", x.cli) }), el("span", { class: "muted small", text: known("imp_web_", x.web) })),
       el("span", { class: "chip" + (x.status === "added" ? " live" : ""), text: tr("import_" + x.status) }),
       toSign ? el("button", { class: "btn ink", type: "button", onclick: () => { m.close(); startLogin(a); } }, icon("key"), tr("sign_in")) : el("span"));
   });
@@ -849,18 +1074,19 @@ function showImport(r) {
 }
 function openAddAccount() {
   const input = el("input", { type: "email", placeholder: tr("add_ph"), autocomplete: "off", spellcheck: "false" });
+  const wrong = el("p", { class: "bad-text", text: tr("e_email") });
+  wrong.hidden = true;
+  const bad = (on) => { wrong.hidden = !on; input.classList.toggle("bad", on); if (on) input.focus(); };
   const go = async (m) => {
     const email = input.value.trim();
-    if (!/^[^\s@]+@[^\s@]+$/.test(email)) { input.focus(); input.classList.add("bad"); return; }
-    try {
-      const r = await call("accounts.add", { email });
-      m.close();
-      await refresh();
-      startLogin({ name: r.name, label: email });
-    } catch (e) { toast(String(e), "bad"); }
+    if (!/^[^\s@]+@[^\s@]+$/.test(email)) { bad(true); return; }
+    const r = await act(() => call("accounts.add", { email }), null, { key: "add" });
+    if (!r) return;
+    m.close();
+    startLogin({ name: r.name, label: email });
   };
-  input.addEventListener("input", () => input.classList.remove("bad"));
-  const m = modal({ title: tr("add_title"), body: el("div", { class: "form" }, el("p", { class: "muted", text: tr("add_body") }), input,
+  input.addEventListener("input", () => bad(false));
+  const m = modal({ title: tr("add_title"), stays: (how) => how !== "cross" && !!input.value.trim(), body: el("div", { class: "form" }, el("p", { class: "muted", text: tr("add_body") }), input, wrong,
     el("button", { class: "btn flat add-import", type: "button", onclick: () => { m.close(); importBackup(); } }, icon("upload"), tr("import_backup"))), actions: [
     { label: tr("cancel"), onClick: (mm) => mm.close() },
     { label: tr("add_go"), primary: true, onClick: go },
@@ -879,23 +1105,17 @@ function modState() {
   if (st.error) return "broken";
   return st.current ? "ok" : "outdated";
 }
-async function modAction(method, m, done) {
-  if (m) {
-    m.setClosable(false);
-    m.setBody(el("div", { class: "wait" }, el("span", { class: "spinner" }), tr(method === "mod.remove" ? "mod_removing" : "mod_installing")));
-    m.setActions([]);
-  }
-  try {
-    await call(method);
-    if (m) m.close();
-    toast(tr(method === "mod.remove" ? "mod_removed" : "mod_installed"));
-  } catch (e) {
-    if (m) { m.setClosable(true); m.setBody(el("p", { text: tr("mod_failed", { e: String(e) }) })); m.setActions([{ label: tr("close"), onClick: (mm) => mm.close() }]); }
-    else toast(tr("mod_failed", { e: String(e) }), "bad");
-  } finally {
-    if (done) done();
-    refresh();
-  }
+async function modAction(method, done) {
+  if (running.has("mod")) return;
+  // What Claude Code answered stays as it said it; anything else is Claude Bascule's.
+  const why = (e) => { const said = sayError(e); return said.includes(String(e)) ? tr("mod_failed", { e: String(e) }) : said; };
+  running.add("mod");
+  done();
+  const line = toast(tr(method === "mod.remove" ? "mod_removing" : "mod_installing"), "run");
+  try { await call(method); line.set(tr(method === "mod.remove" ? "mod_removed" : "mod_installed")); } catch (e) { line.set(why(e), "bad", String(e)); }
+  running.delete("mod");
+  await refresh();
+  done();
 }
 function notesView(md) {
   const box = el("div", { class: "notes" });
@@ -919,73 +1139,76 @@ function notesView(md) {
   return box;
 }
 // The update: what is new, then an installing state the window cannot leave (the installer
-// closes and reopens the app); if the app is still here after two minutes, it did not work.
+// closes and reopens the app), whether the user asked for it or the service installs it on its own.
+// It ends with « updated to X », once, in a window of that version, or with why it did not install.
 function updHero(title, sub) {
   return el("div", { class: "upd-hero" }, el("div", { class: "mark big", "aria-hidden": "true" }, el("span", { class: "glyph" })),
     el("div", { class: "upd-hero-t" }, el("div", { class: "upd-v", text: title }), el("div", { class: "muted", text: sub })));
 }
+let updating = null; // { m, to, at }: the dialog of the update being installed
 function openUpdate() {
   // What the service knew may be an hour old: look again before offering.
-  const m0 = modal({ title: tr("update_avail_title"), body: el("div", { class: "wait" }, el("span", { class: "spinner" }), tr("update_checking")), actions: [] });
-  call("update.check").then((fresh) => {
-    if (!modals.includes(m0)) return;
-    m0.close();
+  const m = modal({ title: tr("update_avail_title"), body: el("div", { class: "wait" }, el("span", { class: "spinner" }), tr("update_checking")), actions: [] });
+  call("update.check").catch((e) => ({ error: String(e) })).then((fresh) => {
+    if (!modals.includes(m)) return;
+    m.close();
+    // A check that failed takes nothing back of what was known.
+    if (fresh && fresh.error && !fresh.latest) fresh = { ...S.update, error: fresh.error };
     if (fresh) S.update = fresh;
-    if (fresh && !fresh.available && !fresh.error) {
-      modal({ title: tr("update_none_title"), body: el("p", { text: tr("update_none", { v: fresh.current }) }), actions: [{ label: tr("close"), primary: true, onClick: (m) => m.close() }] });
-      return;
-    }
-    showUpdate();
-  }).catch(() => { if (modals.includes(m0)) { m0.close(); showUpdate(); } });
+    if (S.update && S.update.available && S.update.latest) showUpdate();
+    else if (fresh && fresh.error) modal({ title: tr("update_avail_title"), body: el("p", { text: sayUpdate(fresh.error), "data-tip": fresh.error }), actions: [{ label: tr("close"), onClick: (mm) => mm.close() }, { label: tr("retry"), primary: true, onClick: (mm) => { mm.close(); openUpdate(); } }] });
+    else modal({ title: tr("update_none_title"), body: el("p", { text: tr("update_none", { v: (fresh || {}).current || "" }) }), actions: [{ label: tr("close"), primary: true, onClick: (mm) => mm.close() }] });
+  });
 }
-function showUpdate() {
+function showUpdate(why) {
   const up = S.update || {};
-  const ask = () => [
-    { label: tr("update_later"), onClick: (m) => m.close() },
-    { label: tr("update_go"), primary: true, icon: "download", onClick: install },
-  ];
-  const offer = () => el("div", { class: "upd" },
-    updHero(`Claude Bascule ${up.latest}`, tr("update_body", { c: up.current })),
-    up.notes ? el("div", { class: "upd-notes" }, el("div", { class: "upd-h", text: tr("update_notes") }), notesView(up.notes)) : null);
-  async function install(m) {
-    m.setTitle(tr("update_installing_title"));
-    m.setClosable(false);
-    m.setActions([]);
-    m.setBody(el("div", { class: "upd" },
-      updHero(tr("update_installing", { v: up.latest }), tr("update_restart_note")),
-      el("div", { class: "progress indeterminate", role: "progressbar", "aria-label": tr("update_installing_title") }, el("span"))));
-    const failed = (why) => {
-      m.setTitle(tr("update_avail_title"));
-      m.setClosable(true);
-      m.setBody(el("div", { class: "upd" }, updHero(`Claude Bascule ${up.latest}`, tr("update_failed")), why ? el("p", { class: "muted small", text: why }) : null));
-      m.setActions(ask());
-    };
-    try { await invoke("apply_update", { version: up.latest }); } catch (e) { failed(String(e)); return; }
-    setTimeout(() => { if (modals.includes(m)) failed(""); }, 120000);
-  }
-  modal({ title: tr("update_avail_title"), body: offer(), actions: ask() });
+  // The last try of that very version, when it did not end well.
+  why = why || (up.failed && up.failed.to === up.latest && up.failed.failed);
+  // Closed once there is nothing left to ask: the service installs it, or it is installed.
+  const follow = () => { const { installing: now, installed } = S.update || {}; if (now || (installed && installed.to === up.latest)) m.close(); };
+  const m = modal({ title: tr("update_avail_title"), follow, body: el("div", { class: "upd" },
+    updHero(`Claude Bascule ${up.latest}`, why ? tr("update_failed") : tr("update_body", { c: up.current })),
+    why ? el("p", { class: "muted small", text: sayUpdate(why), "data-tip": why }) : up.error ? el("p", { class: "muted small", text: sayUpdate(up.error), "data-tip": up.error }) : null,
+    up.notes && !why ? el("div", { class: "upd-notes" }, el("div", { class: "upd-h", text: tr("update_notes") }), notesView(up.notes)) : null), actions: [
+    { label: tr("update_later"), onClick: () => m.close() },
+    { label: why ? tr("retry") : tr("update_go"), primary: true, icon: "download", onClick: async () => {
+      m.close();
+      installing(up.latest);
+      // The service does it; without one that answers, the window's program does.
+      try { await invoke("apply_update", { version: up.latest }); } catch (e) { if (updating) notInstalled(String(e)); }
+      refresh();
+    } },
+  ] });
 }
-// Automatic updates (the service installs a new version on its own): the window shows the one
-// being installed until the installer closes it, says « updated to X » once in the window that
-// opens next, and says when an update did not install (the journal says why).
-let autoUpd = null;
+function installing(to, auto) {
+  if (updating) return;
+  const m = modal({ title: tr("update_installing_title"), actions: [], body: el("div", { class: "upd" },
+    updHero(tr("update_installing", { v: to }), tr("update_restart_note")),
+    el("div", { class: "progress indeterminate", role: "progressbar", "aria-label": tr("update_installing_title") }, el("span"))) });
+  m.setClosable(false);
+  updating = { m, to, auto, at: Date.now(), seen: false };
+}
+function notInstalled(why) {
+  const { m, to, auto } = updating;
+  m.close();
+  updating = null;
+  // One the service started on its own is tried again on its own: said, not asked.
+  if (auto) toast(tr("update_failed_auto", { v: to }), "bad", why); else { raise(); showUpdate(why); }
+}
+const INSTALL_LIMIT = 21 * 60000; // the service gives an installer 20 minutes
 function updateNotices(st) {
   const up = st.update || {};
   const done = up.installed;
-  if (done && done.at_ms && String(done.at_ms) !== store.get("updated_seen", "")) {
+  // Said by a window of that version: this one may be the old one, about to be closed.
+  if (done && done.at_ms && String(done.at_ms) !== store.get("updated_seen", "") && (!version || version === done.to)) {
     store.set("updated_seen", String(done.at_ms));
     toast(tr("updated_to", { v: done.to }));
   }
-  if (up.installing && !autoUpd) {
-    autoUpd = modal({ title: tr("update_installing_title"), actions: [], body: el("div", { class: "upd" },
-      updHero(tr("update_installing", { v: up.installing }), tr("update_restart_note")),
-      el("div", { class: "progress indeterminate", role: "progressbar", "aria-label": tr("update_installing_title") }, el("span"))) });
-    autoUpd.setClosable(false);
-  } else if (!up.installing && autoUpd) {
-    if (modals.includes(autoUpd)) autoUpd.close();
-    autoUpd = null;
-    toast(tr("update_failed"), "bad");
-  }
+  if (up.installing) { installing(up.installing, true); updating.seen = true; return; }
+  if (!updating) return;
+  if (done && done.to === updating.to) { updating.m.close(); updating = null; return; }
+  const bad = up.failed && up.failed.to === updating.to && up.failed.at_ms >= updating.at - 1000 && (up.failed.failed || up.failed.why);
+  if (bad || updating.seen || Date.now() - updating.at > INSTALL_LIMIT) notInstalled(bad || "the installer stopped");
 }
 function openResets(a) {
   const rs = a.usage.resets;
@@ -996,287 +1219,404 @@ function openResets(a) {
     const when = used ? tr("r_used") : g.paused ? tr("r_paused") : g.usable_now ? tr("r_now") : g.use_requires_limit ? tr("r_at_limit") : tr("r_later");
     list.append(el("div", { class: "grant" + (g.usable_now && !used ? " now" : "") + (used ? " used" : "") },
       el("span", { class: "gn", text: `${g.resets_left}/${g.resets_total}` }),
-      el("div", {}, el("div", { class: "gl", text: g.label }),
-        el("div", { class: "gd", text: [when, g.ends_at ? tr("r_until", { d: fmtDate(g.ends_at) }) : null, g.clears && g.clears.length ? tr("r_clears", { c: g.clears.map(clearName).join(", ") }) : null].filter(Boolean).join(" · ") }))));
+      el("div", {}, el("div", { class: "gl", text: g.clears && g.clears.length ? tr("r_clears", { c: g.clears.map(clearName).join(", ") }) : g.label, "data-tip": g.label || null }),
+        el("div", { class: "gd", text: [when, g.ends_at ? tr("r_until", { d: fmtDate(g.ends_at) }) : null].filter(Boolean).join(" · ") }))));
   }
-  modal({ title: tr("resets_title", { a: a.label }), body: el("div", { style: "display:grid;gap:16px" }, list, el("p", { class: "muted", text: tr("r_note") })), actions: [{ label: tr("close"), onClick: (m) => m.close() }] });
+  modal({ title: tr("resets_title", { a: a.label }), about: a.name, body: el("div", { style: "display:grid;gap:16px" }, list, el("p", { class: "muted", text: tr("r_note") })), actions: [{ label: tr("close"), onClick: (m) => m.close() }] });
 }
 
 // ---------- sign-in ----------
 // Sign an account in again: Claude Bascule renews it by itself in the browser when it can (its
 // card shows the progress), else the user signs in by hand.
 async function renewNow(a) {
-  let r = null;
-  try { r = await call("renew.start", { account: a.name }); } catch (e) { r = null; }
-  if (r && r.mode === "auto") { toast(tr("renew_running")); refresh(); return; }
-  startLogin(a);
+  const key = "signin:" + a.name;
+  if (runs(key) || signingIn(a)) return;
+  const r = await act(() => call("renew.start", { account: a.name }).catch(() => ({})), (r) => (r && r.mode === "auto" ? tr("renew_running") : null), { key, doing: tr("login_opening") });
+  if (!r || r.mode !== "auto") startLogin(a);
 }
-let loginModal = null, loginFor = null, loginKey = "";
+// The dialog of a sign-in of this account is open, and the sign-in under way.
+const signingIn = (a) => !!login && login.account === a.name && ["starting", "running"].includes(login.stage);
+// The dialog of a sign-in by hand. Claude Code opens its page in the browser and finishes by itself
+// once the person signed in there: the dialog says so and waits. The page's address and the field
+// for a code are for when that page did not open.
+let login = null; // { m, account, label, stage: starting, running, done or failed, code, more, why, said }
 function startLogin(a) {
-  loginFor = a.name;
-  loginKey = "";
-  act(() => call("login.start", { account: a.name }));
-  loginModal = modal({ title: tr("login_title", { a: a.label }), body: el("div", { class: "wait" }, el("span", { class: "spinner" }), tr("waiting")),
-    onClose: () => { if (S && S.login && S.login.status === "running") call("login.cancel").catch(() => {}); loginModal = null; } });
+  if (signingIn(a)) return; // a second press would cut it
+  if (login) login.m.close();
+  const me = login = { account: a.name, label: a.label, stage: "starting", code: "", more: false };
+  const under = () => me.stage === "starting" || me.stage === "running";
+  me.m = modal({ title: tr("login_title", { a: a.label }), body: null, stays: (how) => how !== "cross" && under(),
+    onClose: () => {
+      if (under()) { me.stopped = true; call("login.cancel").catch(() => {}); }
+      if (login === me) login = null;
+    } });
+  beginLogin(me);
+}
+async function beginLogin(me) {
+  Object.assign(me, { stage: "starting", code: "", more: false, why: null, said: null, lost: 0 });
+  paintLogin(me);
+  try {
+    await call("login.start", { account: me.account });
+    if (me.stopped) call("login.cancel").catch(() => {}); // closed before it had started
+    me.stage = "running";
+    setTimeout(() => { if (me.stage === "running" && !me.more) { me.more = true; paintLogin(me); } }, 60000);
+  } catch (e) { me.stage = "failed"; me.why = String(e); }
+  paintLogin(me);
+  refresh();
 }
 function renderLogin() {
-  if (!loginModal || !S.login || S.login.account !== loginFor) return;
-  const lg = S.login;
-  const key = `${lg.status}|${lg.url}|${lg.message}|${lang}`;
-  if (key === loginKey) return;
-  loginKey = key;
-  if (lg.status === "running") {
-    const code = el("input", { type: "text", autocomplete: "off", spellcheck: "false" });
-    loginModal.setBody(el("div", { class: "steps" },
-      el("div", { class: "step" }, el("span", { class: "sn", text: "1" }), el("div", {}, el("div", { class: "st", text: tr("step1") }),
-        el("button", { class: "btn ink", type: "button", disabled: !lg.url, onclick: () => invoke("open_url", { url: lg.url }) }, tr("open_page")))),
-      el("div", { class: "step" }, el("span", { class: "sn", text: "2" }), el("div", {}, el("div", { class: "st", text: tr("step2") }),
-        el("div", { class: "composer" }, code, el("button", { class: "btn", type: "button", onclick: () => act(() => call("login.code", { code: code.value })) }, tr("validate"))))),
-      el("div", { class: "wait" }, el("span", { class: "spinner" }), tr("waiting"))));
-    loginModal.setActions([{ label: tr("cancel"), onClick: (m) => m.close() }]);
-  } else if (lg.status === "done") {
-    loginModal.setBody(el("p", { text: tr("login_done", { a: lab(lg.account) }) }));
-    loginModal.setActions([{ label: tr("close"), primary: true, onClick: (m) => m.close() }]);
-  } else if (lg.status === "error") {
-    const a = acct(lg.account);
-    loginModal.setBody(el("p", { text: `${tr("login_fail")} ${lg.message || ""}` }));
-    loginModal.setActions([{ label: tr("close"), onClick: (m) => m.close() }, { label: tr("retry"), primary: true, onClick: (m) => { m.close(); if (a) startLogin(a); } }]);
+  const me = login, lg = S.login || {};
+  if (!me) return;
+  if (me.stage === "running") {
+    if (lg.account === me.account && lg.status) {
+      Object.assign(me, { lost: 0, url: lg.url, opened: lg.opened !== false, said: lg.said || null });
+      if (lg.status === "done") me.stage = "done";
+      else if (lg.status !== "running") { me.stage = "failed"; me.why = lg.message || lg.status; }
+    } else if (me.lost++) {
+      // The service knows of no such sign-in any more: it was started again meanwhile.
+      me.stage = "failed";
+      me.why = "the sign-in was cut";
+    } else setTimeout(refresh, 1500);
   }
+  paintLogin(me);
+}
+function paintLogin(me) {
+  if (login !== me) return;
+  const wait = (key) => el("div", { class: "wait" }, el("span", { class: "spinner" }), tr(key));
+  const said = me.said ? el("p", { class: "muted small", text: tr("login_said", { m: me.said }) }) : null;
+  if (me.stage === "starting") { me.m.setBody(wait("login_opening")); me.m.setActions([{ label: tr("cancel"), ends: true, onClick: (m) => m.close() }]); return; }
+  if (me.stage === "done") {
+    me.m.setBody(el("p", { text: tr("login_done", { a: lab(me.account) || me.label }) }));
+    me.m.setActions([{ label: tr("close"), primary: true, onClick: (m) => m.close() }]);
+    return;
+  }
+  if (me.stage === "failed") {
+    me.m.setBody(el("div", { class: "form" }, el("p", { text: tr("login_fail") }), el("p", { class: "muted", text: sayError(me.why, me.account), "data-tip": me.why }), said));
+    me.m.setActions([{ label: tr("close"), onClick: (m) => m.close() }, { label: tr("retry"), primary: true, onClick: () => beginLogin(me) }]);
+    return;
+  }
+  const more = me.more || !me.opened;
+  const send = () => { if (me.code.trim()) act(() => call("login.code", { code: me.code.trim() }), null, { key: "code" }); };
+  me.m.setBody(el("div", { class: "form" },
+    el("p", { text: tr(me.opened ? "login_opened" : "login_open_it", { a: me.label }) }),
+    me.opened ? wait("waiting") : null,
+    me.opened ? el("button", { class: "btn flat more-btn", type: "button", "aria-expanded": String(more), onclick: () => { me.more = !me.more; paintLogin(me); } }, icon(more ? "up" : "down"), tr("login_not_opened")) : null,
+    more ? el("div", { class: "more-box" },
+      el("button", { class: "btn" + (me.opened ? "" : " ink"), type: "button", disabled: !me.url, onclick: () => invoke("open_url", { url: me.url }).catch(complain) }, icon("globe"), tr("open_page")),
+      el("p", { class: "muted", text: tr("login_code") }),
+      el("div", { class: "composer" }, el("input", { type: "text", value: me.code, autocomplete: "off", spellcheck: "false", "aria-label": tr("login_code"),
+        oninput: (ev) => { me.code = ev.currentTarget.value; }, onkeydown: (ev) => { if (ev.key === "Enter") send(); } }),
+        el("button", { class: "btn", type: "button", disabled: runs("code"), onclick: send }, tr("validate"))), said) : null,
+    me.opened ? null : wait("waiting")));
+  me.m.setActions([{ label: tr("cancel"), ends: true, onClick: (m) => m.close() }]);
 }
 
 // ---------- sessions ----------
-// What is typed in place of the usual message, for one stop of a session: the next one starts anew.
-const drafts = {};
+// What is typed for one stop of a session goes once: the next stop starts from the usual message. It
+// is kept for the next window: an update closes this one.
+const drafts = (() => { try { return JSON.parse(store.get("drafts", "{}")); } catch { return {}; } })();
+for (const k of Object.keys(drafts)) if (Date.now() - k.split("@").pop() > 14 * 86400000) delete drafts[k];
 const stopOf = (e) => e.session + "@" + e.blocked_at_ms;
-const textFor = (e) => drafts[stopOf(e)] ?? e.text ?? S.default_message;
-const sendAll = (entries) => act(async () => {
-  await call("resume.send", { sessions: entries.map((e) => e.session), texts: Object.fromEntries(entries.map((e) => [e.session, textFor(e)])) });
-  for (const e of entries) delete drafts[stopOf(e)];
-});
+const draft = (e, text) => { if (text === undefined) delete drafts[stopOf(e)]; else drafts[stopOf(e)] = text; store.set("drafts", JSON.stringify(drafts)); };
+const canSend = (e) => ["ready", "needs_you", "failed"].includes(e.state);
+async function sendResume(entries, key) {
+  // A field left blank is the usual message, as in the settings.
+  const texts = Object.fromEntries(entries.filter((e) => (drafts[stopOf(e)] || "").trim()).map((e) => [e.session, drafts[stopOf(e)]]));
+  const r = await act(() => call("resume.send", { sessions: entries.map((e) => e.session), texts }), goneSaid(entries), { key, doing: tr("st_sending") });
+  if (r !== undefined) for (const e of entries) draft(e);
+}
+// The sessions that had left the list when the service was asked.
+const goneSaid = (entries) => (r) => {
+  const gone = ((r && r.unknown) || []).map((id) => (entries.find((e) => e.session === id) || {}).title || id);
+  return gone.length ? { bad: tr("resume_gone", { s: gone.join(", ") }) } : null;
+};
 function renderSessions(root) {
   const entries = S.resume || [];
-  const sendable = entries.filter((e) => ["ready", "needs_you", "failed"].includes(e.state));
-  const n = termSessions().length;
+  const sendable = entries.filter(canSend);
+  const n = termSessions().length, left = entries.filter((e) => e.state !== "resumed").length;
   root.append(el("div", { class: "head" },
-    el("div", {}, el("h1", { text: tr("tab_sessions") }), el("div", { class: "sub", text: entries.length ? trn("sessions_sub_r", n, { r: entries.length }) : trn("sessions_sub", n) })),
-    sendable.length >= 2 ? el("button", { class: "btn ink", type: "button", onclick: () => sendAll(sendable) }, icon("send"), trn("send_all", sendable.length)) : null));
+    el("div", {}, el("h1", { text: tr("tab_sessions") }), el("div", { class: "sub", text: left ? trn("sessions_sub_r", n, { r: left }) : trn("sessions_sub", n) })),
+    sendable.length >= 2 ? el("button", { class: "btn ink", type: "button", disabled: runs("send"), onclick: () => sendResume(sendable, "send") }, icon("send"), trn("send_all", sendable.length)) : null));
   root.append(el("h2", { class: "sec", text: tr("to_resume") }));
   if (!entries.length) root.append(el("div", { class: "calm" }, el("span", { class: "ic" }, icon("check")), tr("no_resume")));
   else {
     const list = el("div", { class: "stack" });
     for (const e of entries) {
-      const canSend = ["ready", "needs_you", "failed"].includes(e.state);
       const cls = { resumed: "go", ready: "caution", failed: "stop", needs_you: "stop" }[e.state] || "";
-      const more = el("button", { class: "icon-btn", type: "button", "aria-label": "Menu" }, icon("more"));
-      more.addEventListener("click", (ev) => { ev.stopPropagation(); menu(more, [{ icon: "x", label: tr("dismiss"), onClick: () => act(() => call("resume.dismiss", { sessions: [e.session] })) }]); });
-      const input = el("input", { type: "text", value: textFor(e), "aria-label": tr("send") });
-      input.addEventListener("input", () => { drafts[stopOf(e)] = input.value; });
-      input.addEventListener("keydown", (k) => { if (k.key === "Enter" && canSend) sendAll([e]); });
-      list.append(el("div", { class: "tile" },
+      const more = menuButton("more", () => [{ icon: "x", label: tr("dismiss"), onClick: () => act(() => call("resume.dismiss", { sessions: [e.session] }), null, { key: "dismiss:" + e.session }) }]);
+      const key = "send:" + e.session, going = runs(key) || running.has("send");
+      list.append(el("div", { class: "tile", "data-k": e.session },
         el("div", { style: "min-width:0;display:grid;gap:4px" },
-          el("div", { class: "t" }, el("span", { class: "ellipsis", text: e.title || e.session, "data-tip": e.title || e.session, "data-tip-sub": e.cwd || null }), el("span", { class: "state " + cls, text: tr("st_" + e.state) })),
-          el("div", { class: "s ellipsis", text: [tr("blocked", { t: fmtTime(e.blocked_at_ms) }), e.note].filter(Boolean).join(" · "), "data-tip": e.note || null })),
+          el("div", { class: "t" }, el("span", { class: "ellipsis", text: e.title || e.session, "data-tip": e.title || e.session, "data-tip-sub": e.cwd || null }), el("span", { class: "state " + cls, text: known("st_", e.state) })),
+          el("div", { class: "s ellipsis", text: [tr("blocked", { t: fmtSeen(e.blocked_at_ms) }), e.note].filter(Boolean).join(" · "), "data-tip": e.note || null })),
         more,
-        canSend ? el("div", { class: "composer" }, input, el("button", { class: "btn ink", type: "button", onclick: () => sendAll([e]) }, icon("send"), tr("send"))) : null));
+        canSend(e) ? el("div", { class: "composer" },
+          el("input", { type: "text", value: drafts[stopOf(e)] ?? e.text ?? S.default_message, "aria-label": tr("s_resume_message"),
+            oninput: (ev) => draft(e, ev.currentTarget.value), onkeydown: (ev) => { if (ev.key === "Enter" && !going) sendResume([e], key); } }),
+          el("button", { class: "btn ink", type: "button", disabled: going, onclick: () => sendResume([e], key) }, going ? el("span", { class: "spinner" }) : icon("send"), tr("send"))) : null));
     }
     root.append(list);
   }
   root.append(el("h2", { class: "sec", text: tr("all_sessions") }));
   const ss = termSessions();
   if (!ss.length) {
-    const absent = ["absent", "off", "outdated"].includes(modState());
-    root.append(el("div", { class: "calm" }, el("span", { text: tr(absent ? "no_sessions_mod" : "no_sessions") }),
-      absent ? el("button", { class: "btn ink", type: "button", onclick: () => openSettings("claude_code") }, icon("puzzle"), tr("stab_claude_code")) : null));
+    const needs = { absent: "no_sessions_mod", off: "no_sessions_off", outdated: "mod_tip_outdated" }[modState()];
+    root.append(el("div", { class: "calm" }, el("span", { text: tr(needs || "no_sessions") }),
+      needs ? el("button", { class: "btn ink", type: "button", onclick: () => openSettings("claude_code") }, icon("puzzle"), tr("stab_claude_code")) : null));
     return;
   }
   const panel = el("div", { class: "panel" }, el("div", { class: "prow h" }, el("span", { text: tr("col_session") }), el("span", { class: "md", text: tr("col_model") }),
     el("span", { text: tr("col_state") }), el("span", { class: "lt", text: tr("col_turn") }), el("span", {})));
   for (const s of ss) {
     const lt = s.lastTurn || {};
-    const more = el("button", { class: "icon-btn", type: "button", "aria-label": "Menu" }, icon("more"));
-    more.addEventListener("click", (ev) => { ev.stopPropagation(); menu(more, [{ icon: "plus", label: tr("add_resume"), onClick: () => act(() => call("resume.add", { sessions: [s.session] })) }]); });
-    const turn = lt.reason ? tr("lt_" + lt.reason) + (lt.limit_kind ? ` (${lt.limit_kind})` : "") + (lt.ended_at_ms ? ` · ${fmtTime(lt.ended_at_ms)}` : "") : "—";
-    panel.append(el("div", { class: "prow" },
+    const more = menuButton("more", () => [{ icon: "plus", label: tr("add_resume"), onClick: () => act(() => call("resume.add", { sessions: [s.session] }), null, { key: "add:" + s.session }) }]);
+    const turn = lt.reason ? known("lt_", lt.reason) + whichLimit(lt.limit_kind) + (lt.ended_at_ms ? ` · ${fmtSeen(lt.ended_at_ms)}` : "") : "—";
+    panel.append(el("div", { class: "prow", "data-k": s.session },
       el("span", { class: "ellipsis", "data-tip": s.title || s.session, "data-tip-sub": s.cwd || null }, s.title || s.session,
         s.old_mod ? el("span", { class: "muted small", text: " · " + tr("old_mod"), "data-tip": tr("old_mod_tip") }) : null),
       el("span", { class: "md muted", text: s.model ? prettyModel(s.model) : "—", "data-tip": s.model || null }),
-      el("span", {}, el("span", { class: "state " + (s.status === "busy" ? "go" : ""), text: tr("status_" + (s.status || "unknown")) })),
-      el("span", { class: "lt ellipsis" + (lt.reason === "limit" ? " stop" : ""), text: turn }), more));
+      el("span", {}, el("span", { class: "state " + (s.status === "busy" ? "go" : ""), text: known("status_", s.status || "unknown") })),
+      el("span", { class: "lt ellipsis" + (lt.reason === "limit" ? " stop" : ""), text: turn, "data-tip": lt.reason ? turn : null }), more));
   }
   root.append(panel);
 }
 
 // ---------- journal ----------
 let filter = "all";
-const KIND = { switch: "sw", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.retry": "warn", "claude_mod.broken": "lim", "resume.needs_you": "lim", all_exhausted: "lim",
+const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.retry": "warn", "claude_mod.broken": "lim", "resume.needs_you": "lim", all_exhausted: "lim",
   "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "cic.switched": "sw", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn",
-  "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim" };
+  "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim", "update.error": "lim", "update.waits": "warn", "update.repaired": "ok", "update.went_back": "lim", "update.check_failed": "warn", "claude.missing": "lim", "renew.done": "ok", "renew.failed": "lim",
+  "notify.failed": "warn", "file.unreadable": "warn", "accounts.rebuilt": "warn", "service.revived": "warn", keychain: "warn", "step.failing": "lim", error: "lim" };
 const group = (k) => (k.startsWith("switch") ? "switch" : k.includes("limit") || k === "all_exhausted" || k.startsWith("anticipate.") ? "limit" : k.startsWith("resume") ? "resume" : "system");
 // The pages an event names (artifacts published again), as links opened in the browser.
 function evLinks(e) {
   const items = e.kind === "artifacts.republished" ? (e.data && e.data.items) || [] : [];
   if (!items.length) return null;
   return el("span", { class: "ev-links" }, items.map((i) => el("a", { href: "#", "data-tip": i.url,
-    onclick: (ev) => { ev.preventDefault(); invoke("open_url", { url: i.url }).catch((x) => toast(String(x), "bad")); } }, i.title || i.url)));
+    onclick: (ev) => { ev.preventDefault(); invoke("open_url", { url: i.url }).catch(complain); } }, i.title || i.url)));
 }
+// What an event says; null when it is not for the person (the journal's file has them all).
 function evText(e) {
   const d = e.data || {};
+  const s = d.title || sess(d.session);
   switch (e.kind) {
-    case "switch": return tr("ev_switch", { from: lab(d.from) || "?", to: lab(d.to), why: why(d.reason, d.manual) });
-    case "limit.reported": return tr("ev_limit_reported", { src: d.source || "?", a: lab(d.account), w: prettyWindows(d.claim || "") });
-    case "session.limit": return tr("ev_limit", { s: (d.title || d.session) + (d.lastTurn && d.lastTurn.limit_kind ? ` (${d.lastTurn.limit_kind})` : "") });
-    case "resume.sent": return tr("ev_resume_sent", { s: d.title || sess(d.session) });
-    case "resume.resumed": return tr("ev_resume_resumed", { s: d.title || sess(d.session) });
-    case "resume.failed": return tr("ev_resume_failed", { s: d.title || sess(d.session) });
-    case "resume.retry": return tr("ev_resume_retry", { s: d.title || sess(d.session), t: fmtTime(d.next_ms) });
+    case "switch": return tr("ev_switch", { from: lab(d.from) || "?", to: lab(d.to), why: why(d.reason, d.manual) }) + (d.approvals_error ? ` · ${tr("ev_error_approve_moves")}` : "");
+    case "limit.reported": return tr("ev_limit_reported", { src: d.source || "?", a: lab(d.account) }) + whichLimit(d.claim);
+    case "session.limit": return tr("ev_limit", { s: s + whichLimit((d.lastTurn || {}).limit_kind) });
+    case "resume.sent": return tr("ev_resume_sent", { s });
+    case "resume.resumed": return tr("ev_resume_resumed", { s });
+    case "resume.failed": return tr("ev_resume_failed", { s });
+    case "resume.retry": return tr("ev_resume_retry", { s, t: fmtWhen(d.next_ms) });
+    case "settings.auto_send": return tr("ev_auto_send");
     case "claude_mod.broken": return tr("mod_tip_broken", { e: d.error || "" });
-    case "resume.needs_you": return tr("ev_resume_needs_you", { s: d.title || sess(d.session), d: d.dialog || "" });
+    case "resume.needs_you": return tr("ev_resume_needs_you", { s }) + (d.dialog ? ` · ${d.dialog}` : "");
     case "all_exhausted": return tr("ev_all_exhausted");
     case "anticipate.no_room": return tr("ev_no_room", { w: prettyWindows(d.over) });
     case "anticipate.model_idle": return tr("ev_model_idle", { w: prettyWindows(d.over) });
     case "login": return tr("ev_login", { a: lab(d.account || d.name) });
-    case "login.adopted": return tr("ev_adopted", { a: lab(d.account) });
+    case "login.adopted": return tr(d.ok === false ? "ev_adopt_failed" : "ev_adopted", { a: lab(d.account) });
     case "settings.reloaded": return tr("ev_settings");
     case "daemon.start": return tr("ev_start");
+    case "switch.waits": return tr("ev_switch_waits", { a: lab(d.to) });
     case "switch.failed": return tr("ev_switch_failed", { a: lab(d.to) });
     case "web.account": return tr("ev_web_account", { a: lab(d.account) });
     case "web.switched": return tr("ev_web_switched", { a: lab(d.account) });
-    case "web.switch_failed": return tr("ev_web_switch_failed", { a: lab(d.account) }) + (d.error ? ` · ${d.error}` : "");
+    case "web.switch_failed": return tr("ev_web_switch_failed", { a: lab(d.account) });
     case "cic.switched": return tr("ev_cic_switched", { a: lab(d.account) });
-    case "cic.failed": return tr("ev_cic_failed", { a: lab(d.account) }) + (d.error ? ` · ${d.error}` : "");
+    case "cic.failed": return tr("ev_cic_failed", { a: lab(d.account) });
     case "web.no_session": return tr("ev_web_no_session", { a: lab(d.account) });
     case "artifacts.republished": return trn("ev_art_republished", (d.items || []).length, { a: lab(d.to) });
-    case "artifacts.failed": return tr("ev_art_failed", { a: lab(d.to), e: d.error || "" });
+    case "artifacts.failed": return tr("ev_art_failed", { a: lab(d.to) });
     case "web.session_expired": return tr("ev_web_session_expired", { a: lab(d.account) });
     case "cic.sign_in": return tr("ev_cic_sign_in", { a: lab(d.account) });
-    case "cic.prepared": return d.error ? null : tr("ev_cic_prepared");
+    case "cic.prepared": return tr(d.error ? "ev_cic_not_prepared" : "ev_cic_prepared");
     case "usage.rate_limited": return tr("ev_rate_limited", { a: lab(d.account), m: Math.max(1, Math.round((d.retry_after_s || 600) / 60)) });
     case "update.installing": return tr("ev_update_installing", { v: d.to });
     case "update.installed": return tr("ev_update_installed", { v: d.to });
-    case "update.failed": return tr("ev_update_failed", { v: d.to }) + (d.why ? ` · ${d.why}` : "");
+    case "update.failed": case "update.error": return tr("ev_update_failed", { v: d.to });
+    case "update.repaired": return tr("ev_update_repaired", { v: d.to });
+    case "update.went_back": return tr("ev_update_back", { v: d.to, p: d.back_to });
+    case "update.check_failed": return tr("ev_check_failed");
+    case "claude.missing": return tr("mod_tip_no_claude");
+    case "update.waits": return tr("ev_update_waits", { v: d.to, w: known("waits_", d.for) });
+    case "renew.done": return tr("ev_renew_done", { a: lab(d.account) });
+    case "renew.failed": return tr("ev_renew_failed", { a: lab(d.account) });
+    case "accounts.imported": return tr("ev_account_found", { a: d.email || "" });
+    case "accounts.add": return tr("ev_account_added", { a: lab(d.name) });
+    case "accounts.remove": return tr("ev_account_removed", { a: d.name });
+    case "accounts.export": return trn("ev_exported", d.accounts || 0);
+    case "accounts.import": return trn("ev_imported", (d.accounts || []).length);
+    case "mod.install": return tr(d.ok === false ? "ev_mod_not_installed" : "ev_mod_installed");
+    case "mod.remove": return tr(d.ok === false ? "ev_mod_not_removed" : "mod_removed");
+    case "accounts.rebuilt": return tr("ev_accounts_rebuilt", { n: d.accounts });
+    case "settings.rebuilt": return tr("ev_settings_rebuilt");
+    case "file.unreadable": return tr("ev_file_unreadable", { f: d.file });
+    case "keychain": return tr(d.locked ? "ev_keychain_locked" : "ev_keychain_open");
+    case "service.revived": return tr(d.up ? "ev_service_revived" : "ev_service_not_revived");
+    case "step.failing": return tr("ev_step_failing");
+    case "notify.failed": return tr("ev_notify_failed");
+    case "window.reloaded": return tr("ev_window_reloaded");
+    case "error": return tr(I18N.en["ev_error_" + d.where] ? "ev_error_" + d.where : "ev_error");
     default: return null;
   }
 }
-function renderJournal(root) {
-  const listBox = el("div", {});
-  const paintList = (animate) => {
-    const evs = (S.events || []).filter((e) => evText(e) && (filter === "all" || group(e.kind) === filter)).sort((x, y) => y.at - x.at);
-    listBox.className = animate ? "fade-in" : "";
-    if (!evs.length) { fill(listBox, el("div", { class: "calm", text: tr("no_events") })); return; }
-    const panel = el("div", { class: "panel" });
-    let day = "";
-    for (const e of evs) {
-      const d = new Date(e.at);
-      const dl = d.toDateString() === new Date().toDateString() ? tr("today") : d.toLocaleDateString(lang, { weekday: "long", day: "numeric", month: "long" });
-      if (dl !== day) { day = dl; panel.append(el("div", { class: "day", text: dl })); }
-      panel.append(el("div", { class: "ev" }, el("time", { text: fmtTime(e.at) }), el("span", { class: "k " + (KIND[e.kind] || "") }), el("span", { text: evText(e) }), evLinks(e)));
-    }
-    fill(listBox, panel);
-  };
-  // Changing the filter repaints the list only, so the control keeps its sliding pill.
-  root.append(el("div", { class: "head" }, el("h1", { text: tr("tab_journal") }),
-    segmented({ value: filter, options: ["all", "switch", "limit", "resume", "system"].map((k) => ({ value: k, label: tr("f_" + k) })), onChange: (v) => { filter = v; paintList(true); } })));
-  paintList(false);
-  // Refused quota reads that keep coming back: suggest reading less often.
-  const since = Date.now() - 6 * 3600000;
-  const refused = (S.events || []).filter((e) => e.kind === "usage.rate_limited" && e.at >= since).length;
-  if (refused >= 3) {
-    root.append(el("div", { class: "hint" }, icon("alert"), el("span", { text: trn("hint_rate_limited", refused) }),
-      el("button", { class: "btn flat", type: "button", onclick: () => openSettings("delays", ["active_poll_seconds", "rate_limit_backoff_minutes"]) }, tr("hint_open_delays"))));
+// Why, for an event that is a failure: the service's own error (`why` is one for the updates only: it
+// is a code elsewhere).
+const evWhy = (e) => { const d = e.data || {}; return String(d.error || (e.kind.startsWith("update.") && d.why) || ""); };
+// Its reason is in the tooltip only: the line says it, or the reason is the system's own words.
+const LINE_SAYS_IT = ["update.went_back", "update.check_failed", "notify.failed", "file.unreadable", "service.revived"];
+function evReason(e, why) {
+  if (!why || LINE_SAYS_IT.includes(e.kind)) return "";
+  const d = e.data || {};
+  return " · " + (e.kind.startsWith("update.") ? sayUpdate(why) : sayError(why, d.account || d.to, true));
+}
+// The Log comes from the journal's file: the service holds the last events only, since its start.
+let journal = null; // { events, more, seen, filter }: its part `filter`, read when the journal was `seen`
+let reading = false;
+async function readJournal(older) {
+  if (reading) return;
+  reading = true;
+  const seen = journalNow(), part = filter, have = (journal && journal.filter === part && journal.events) || [];
+  const last = have[have.length - 1];
+  try {
+    const r = await call("journal", { limit: older ? 200 : Math.max(200, have.length), before: older && last ? last.first ?? last.at : undefined, group: part === "all" ? undefined : part });
+    journal = { events: older ? [...have, ...r.events] : r.events, more: r.more, seen: older ? journal.seen : seen, filter: part };
+  } catch (e) {
+    // A service without it shows what it holds; one that is away keeps what is on the page. Either way
+    // it was asked for this part: not again before the journal changes, or before it is back (`take`).
+    const without = /unknown method/.test(String(e));
+    if (older && !without) complain(e);
+    journal = { events: null, more: false, ...(without || !journal || journal.filter !== part ? null : journal), seen, filter: part, missed: !without };
   }
-  root.append(listBox);
+  reading = false;
+  if (S && page === "journal") render(true);
+}
+// What changes with each line of the journal; a service without it: its last event.
+const journalNow = () => S.journal ?? JSON.stringify((S.events || []).slice(-1)[0] || null);
+function renderJournal(root) {
+  if (!journal || journal.seen !== journalNow() || journal.filter !== filter) readJournal();
+  root.append(el("div", { class: "head" }, el("h1", { text: tr("tab_journal") }),
+    segmented({ value: filter, options: ["all", "switch", "limit", "resume", "system"].map((k) => ({ value: k, label: tr("f_" + k) })), onChange: (v) => { filter = v; render(true); } })));
+  const all = (journal && journal.events) || S.events || [];
+  const evs = all.filter((e) => evText(e) && (filter === "all" || group(e.kind) === filter)).sort((x, y) => y.at - x.at);
+  const more = journal && journal.more;
+  if (!evs.length && !more && !reading) root.append(el("div", { class: "calm", text: tr("no_events") }));
+  // Another filter is another list: it comes in, rather than changing line by line.
+  const panel = el("div", { class: "panel fade-in", "data-k": filter });
+  let day = "";
+  for (const e of evs) {
+    const d = new Date(e.at), why = evWhy(e);
+    const dl = d.toDateString() === new Date().toDateString() ? tr("today") : d.toLocaleDateString(lang, { weekday: "long", day: "numeric", month: "long" });
+    if (dl !== day) { day = dl; panel.append(el("div", { class: "day", text: dl })); }
+    const text = evText(e) + evReason(e, why);
+    panel.append(el("div", { class: "ev", "data-k": e.at + e.kind }, el("time", { text: fmtTime(e.at) }), el("span", { class: "k " + (KIND[e.kind] || "") }),
+      el("span", { text, "data-tip": why || (e.data || {}).cwd || sessOf((e.data || {}).session).cwd || null }, e.count > 1 ? el("span", { class: "times", text: "× " + e.count }) : null), evLinks(e)));
+  }
+  if (evs.length) root.append(panel);
+  if (more) root.append(el("div", { class: "hidden-note" }, el("button", { class: "btn flat", type: "button", disabled: reading, onclick: () => readJournal(true) }, icon("down"), tr("older"))));
 }
 
 // ---------- settings ----------
-let settingsRepaint = null, settingsTabNow = null, lastWeb = "", lastMod = "";
+let settingsRepaint = null; // draws the settings again, while they are open
 function openSettings(startTab = "switch", focusKeys = []) {
+  // What the dialog shows: the service's settings, but for what was changed here and not saved yet.
   const d = JSON.parse(JSON.stringify(S.settings));
-  d.thresholds = d.thresholds || {};
-  d.display_names = d.display_names || {};
+  const touched = new Set();
+  const catchUp = () => { for (const [k, v] of Object.entries(S.settings)) if (!touched.has(k)) d[k] = JSON.parse(JSON.stringify(v)); d.thresholds = d.thresholds || {}; d.display_names = d.display_names || {}; };
+  const changed = () => Object.fromEntries([...touched].filter((k) => JSON.stringify(d[k]) !== JSON.stringify(S.settings[k] ?? null)).map((k) => [k, d[k]]));
+  const dirty = () => Object.keys(changed()).length > 0;
+  catchUp();
   const order = rotationOf(d).concat(S.accounts.map((a) => a.name).filter((n) => !rotationOf(d).includes(n)));
   const included = new Set(rotationOf(d));
   let perWindow = Object.keys(d.thresholds).length > 0;
-  let offered = d.offer_claude_mod;
   let tab = startTab;
   let flashKeys = focusKeys; // highlighted at the first paint only
   let modChecked = false;
-  let dirty = false;
   let m = null;
-  const actions = () => [{ label: tr("cancel"), onClick: (mm) => mm.close() }, { label: tr("save"), primary: true, disabled: !dirty, onClick: save }];
-  const touch = () => { dirty = true; if (m) m.setActions(actions(), tr("unsaved")); };
+  const actions = () => [{ label: tr(dirty() ? "discard" : "cancel"), onClick: (mm) => mm.close() },
+    { label: tr("save"), primary: true, disabled: !dirty() || runs("settings"), busy: runs("settings"), onClick: save }];
+  const touch = (key) => { touched.add(key); if (m) m.setActions(actions(), dirty() ? tr("unsaved") : null); };
+  const put = (key, v) => { d[key] = v; touch(key); paint(); };
   const row = (key, control, { stack, disabled } = {}) => {
     const help = I18N.en["h_" + key] ? tr("h_" + key) : "";
-    return el("div", { class: "row" + (stack ? " stack" : "") + (disabled ? " disabled" : "") + (flashKeys.includes(key) ? " flash" : ""), "data-key": key }, el("div", { class: "rl", text: tr("s_" + key) }), help ? el("div", { class: "rh", text: help }) : null, el("div", { class: "rc" }, control));
+    return el("div", { class: "row" + (stack ? " stack" : "") + (disabled ? " disabled" : "") + (flashKeys.includes(key) ? " flash" : ""), "data-key": key, "data-k": key }, el("div", { class: "rl", text: tr("s_" + key) }), help ? el("div", { class: "rh", text: help }) : null, el("div", { class: "rc" }, control));
   };
-  const tg = (key, opts = {}) => row(key, toggle({ checked: d[key], onChange: (v) => { d[key] = v; touch(); paint(); } }), opts);
+  const tg = (key, opts = {}) => row(key, toggle({ checked: d[key], disabled: opts.disabled, onChange: (v) => put(key, v) }), opts);
   const STEP = { collect_seconds: 5, spontaneous_restart_seconds: 5, confirm_seconds: 5, reset_margin_seconds: 30, min_switch_gap_seconds: 1, active_poll_seconds: 30, rate_limit_backoff_minutes: 5, reread_resting_minutes: 1 };
+  const typed = {}; // a number being typed, as it stands in its field
   const num = (key, unit, { scale = 1, min = 0 } = {}) => {
-    const step = STEP[key] || 1;
-    const input = el("input", { type: "text", inputmode: "numeric", value: Math.round(d[key] / scale), "aria-label": tr("s_" + key) });
-    const set = (v) => { v = Math.max(min, Math.round(v)); input.value = v; d[key] = v * scale; minus.disabled = v <= min; touch(); };
-    const minus = el("button", { class: "step-btn", type: "button", "aria-label": "−", disabled: Math.round(d[key] / scale) <= min, onclick: () => set(Number(input.value || 0) - step) }, icon("minus"));
-    const plus = el("button", { class: "step-btn", type: "button", "aria-label": "+", onclick: () => set(Number(input.value || 0) + step) }, icon("plus"));
-    input.addEventListener("input", () => { input.value = input.value.replace(/[^0-9]/g, ""); if (input.value !== "") { d[key] = Math.max(min, Number(input.value)) * scale; minus.disabled = Number(input.value) <= min; touch(); } });
-    input.addEventListener("blur", () => set(Number(input.value || min)));
-    input.addEventListener("keydown", (e) => { if (e.key === "ArrowUp") { e.preventDefault(); set(Number(input.value || 0) + step); } if (e.key === "ArrowDown") { e.preventDefault(); set(Number(input.value || 0) - step); } });
-    return row(key, el("div", { class: "stepper" }, minus, el("label", { class: "step-val" }, input, el("span", { text: unit })), plus));
+    const step = STEP[key] || 1, now = () => Math.round(d[key] / scale);
+    const set = (v) => { delete typed[key]; put(key, Math.max(min, Math.round(v)) * scale); };
+    return row(key, el("div", { class: "stepper" },
+      el("button", { class: "step-btn", type: "button", "aria-label": "−", disabled: now() <= min, onclick: () => set(now() - step) }, icon("minus")),
+      el("label", { class: "step-val" }, el("input", { type: "text", inputmode: "numeric", value: typed[key] ?? now(), "aria-label": tr("s_" + key),
+        oninput: (ev) => {
+          const text = ev.currentTarget.value = ev.currentTarget.value.replace(/[^0-9]/g, "");
+          typed[key] = text;
+          if (text !== "") { d[key] = Math.max(min, Number(text)) * scale; touch(key); }
+        },
+        onblur: () => { if (key in typed) { delete typed[key]; paint(); } },
+        onkeydown: (ev) => { const by = { ArrowUp: step, ArrowDown: -step }[ev.key]; if (by) { ev.preventDefault(); set(now() + by); } } }), el("span", { text: unit })),
+      el("button", { class: "step-btn", type: "button", "aria-label": "+", onclick: () => set(now() + step) }, icon("plus"))));
   };
-  const slider = (get, set) => {
-    const out = el("output", { text: `${get()} %` });
-    const r = el("input", { type: "range", min: 50, max: 100, step: 1, value: get() });
-    r.addEventListener("input", () => { set(Number(r.value)); out.textContent = `${r.value} %`; touch(); });
-    return el("div", { class: "slider" }, r, out);
-  };
+  const slider = (get, set) => el("div", { class: "slider" },
+    el("input", { type: "range", min: 50, max: 100, step: 1, value: get(), oninput: (ev) => set(Number(ev.currentTarget.value)) }), el("output", { text: `${get()} %` }));
   const panes = {
     switch: () => [tg("auto_switch"), tg("anticipate", { disabled: !d.auto_switch }), tg("switch_on_limit", { disabled: !d.auto_switch }), tg("anticipate_model_windows", { disabled: !d.auto_switch || !d.anticipate }), tg("republish_artifacts"), tg("continue_sessions")],
-    thresholds: () => [row("threshold_percent", slider(() => d.threshold_percent, (v) => { d.threshold_percent = v; })),
+    thresholds: () => [row("threshold_percent", slider(() => d.threshold_percent, (v) => put("threshold_percent", v))),
       row("per_window", toggle({ checked: perWindow, onChange: (v) => {
         perWindow = v;
-        if (!v) d.thresholds = {};
-        else for (const k of ["five_hour", "seven_day", "model"]) d.thresholds[k] = d.thresholds[k] ?? d.threshold_percent;
-        touch(); paint();
+        put("thresholds", v ? Object.fromEntries(["five_hour", "seven_day", "model"].map((k) => [k, d.thresholds[k] ?? d.threshold_percent])) : {});
       } })),
-      perWindow ? ["five_hour", "seven_day", "model"].map((k) => row("t_" + k, slider(() => d.thresholds[k] ?? d.threshold_percent, (v) => { d.thresholds[k] = v; }))) : null],
+      perWindow ? ["five_hour", "seven_day", "model"].map((k) => row("t_" + k, slider(() => d.thresholds[k] ?? d.threshold_percent, (v) => put("thresholds", { ...d.thresholds, [k]: v })))) : null],
     delays: () => [num("collect_seconds", tr("unit_s")), num("spontaneous_restart_seconds", tr("unit_s")), num("confirm_seconds", tr("unit_s"), { min: 1 }), num("reset_margin_seconds", tr("unit_s")),
       num("min_switch_gap_seconds", tr("unit_min"), { scale: 60 }), num("active_poll_seconds", tr("unit_s"), { min: 60 }), num("rate_limit_backoff_minutes", tr("unit_min"), { min: 1 }), num("reread_resting_minutes", tr("unit_min"), { min: 1 })],
     accounts: () => {
       const list = el("div", { class: "acct-list" });
+      const rotate = () => {
+        const inc = order.filter((n) => included.has(n));
+        put("rotation", inc.length === S.accounts.length && inc.every((n, i) => n === S.accounts[i].name) ? [] : inc);
+      };
+      const swap = (i, j) => { [order[i], order[j]] = [order[j], order[i]]; rotate(); };
       order.forEach((n, i) => {
-        const a = acct(n) || { email: n };
-        const alias = el("input", { type: "text", value: d.display_names[n] || "", placeholder: tr("alias_ph") });
-        alias.addEventListener("input", () => { if (alias.value.trim()) d.display_names[n] = alias.value; else delete d.display_names[n]; touch(); });
-        list.append(el("div", { class: "acct-item" },
-          toggle({ checked: included.has(n), onChange: (v) => { if (v) included.add(n); else included.delete(n); touch(); } }),
-          el("button", { class: "av-btn", type: "button", "data-tip": tr("change_icon"), onclick: () => openIconPicker(acct(n) || { name: n, label: n }, paint) }, avatar(acct(n) || { name: n, label: n }, "sm")),
-          el("span", { class: "em ellipsis", text: a.email, "data-tip": a.email }), alias,
-          el("button", { class: "icon-btn", type: "button", "aria-label": tr("up"), disabled: i === 0, onclick: () => { [order[i - 1], order[i]] = [order[i], order[i - 1]]; touch(); paint(); } }, icon("up")),
-          el("button", { class: "icon-btn", type: "button", "aria-label": tr("down"), disabled: i === order.length - 1, onclick: () => { [order[i + 1], order[i]] = [order[i], order[i + 1]]; touch(); paint(); } }, icon("down")),
-          el("button", { class: "icon-btn danger", type: "button", "aria-label": tr("remove_account"), "data-tip": tr("remove_account"), disabled: (acct(n) || {}).place === "active", onclick: () => { m.close(); confirmRemove(acct(n) || { name: n, label: n }); } }, icon("trash"))));
+        const a = acct(n) || { name: n, label: n, email: n };
+        list.append(el("div", { class: "acct-item", "data-k": n },
+          toggle({ checked: included.has(n), onChange: (v) => { if (v) included.add(n); else included.delete(n); rotate(); } }),
+          el("button", { class: "av-btn", type: "button", "data-tip": tr("change_icon"), "aria-label": tr("change_icon"), onclick: () => openIconPicker(a) }, avatar(a, "sm")),
+          el("span", { class: "em ellipsis", text: a.email, "data-tip": a.email }),
+          el("input", { type: "text", value: d.display_names[n] || "", placeholder: tr("alias_ph"), "aria-label": tr("alias_ph"), oninput: (ev) => {
+            const names = { ...d.display_names };
+            if (ev.currentTarget.value.trim()) names[n] = ev.currentTarget.value; else delete names[n];
+            d.display_names = names;
+            touch("display_names");
+          } }),
+          el("button", { class: "icon-btn", type: "button", "aria-label": tr("up"), "aria-disabled": i === 0 ? "true" : null, onclick: () => i > 0 && swap(i - 1, i) }, icon("up")),
+          el("button", { class: "icon-btn", type: "button", "aria-label": tr("down"), "aria-disabled": i === order.length - 1 ? "true" : null, onclick: () => i < order.length - 1 && swap(i, i + 1) }, icon("down")),
+          el("button", { class: "icon-btn danger", type: "button", "aria-label": tr("remove_account"), "data-tip": tr("remove_account"), disabled: a.place === "active", onclick: () => elsewhere(() => confirmRemove(a)) }, icon("trash"))));
       });
-      list.append(el("button", { class: "btn flat add-row", type: "button", onclick: () => { m.close(); openAddAccount(); } }, icon("plus"), tr("add_account")));
+      list.append(el("button", { class: "btn flat add-row", type: "button", onclick: () => elsewhere(openAddAccount) }, icon("plus"), tr("add_account")));
       const backup = el("div", { class: "btn-row" },
-        el("button", { class: "btn", type: "button", onclick: () => { m.close(); exportAccounts([]); } }, icon("download"), tr("export_all")),
-        el("button", { class: "btn", type: "button", onclick: () => { m.close(); importBackup(); } }, icon("upload"), tr("import_backup")));
-      return [row("next_account_rule", select({ value: d.next_account_rule, options: ["headroom", "order"].map((v) => ({ value: v, label: tr("rule_" + v), help: tr("rule_" + v + "_h") })), onChange: (v) => { d.next_account_rule = v; touch(); } })),
+        el("button", { class: "btn", type: "button", onclick: () => elsewhere(() => exportAccounts([])) }, icon("download"), tr("export_all")),
+        el("button", { class: "btn", type: "button", onclick: () => elsewhere(importBackup) }, icon("upload"), tr("import_backup")));
+      return [row("next_account_rule", select({ value: d.next_account_rule, options: ["headroom", "order"].map((v) => ({ value: v, label: tr("rule_" + v), help: tr("rule_" + v + "_h") })), onChange: (v) => put("next_account_rule", v) })),
         row("accounts_list", list, { stack: true }), row("backup", backup, { stack: true })];
     },
     browser: () => {
       const w = S.web || {};
+      const seen = webKnown();
+      const guide = (label, cls) => el("button", { class: "btn " + cls, type: "button", onclick: () => elsewhere(openBrowserGuide) }, icon("globe"), label);
       const status = w.connected
-        ? [tr("web_connected", { b: browserName(w.browser) }), w.account ? tr("web_on", { a: lab(w.account) }) : w.unknown_email ? tr("web_unknown", { e: w.unknown_email }) : tr("web_signed_out")].join(" · ")
-        : tr("web_not_connected");
+        ? [tr("web_connected", { b: browserName(w) }), w.account ? tr("web_on", { a: lab(w.account) }) : w.unknown_email ? tr("web_unknown", { e: w.unknown_email }) : tr("web_signed_out")].join(" · ")
+        : seen ? tr(w.silent ? "web_silent" : "web_closed") + (w.seen_ms ? " · " + tr("web_seen", { t: fmtSeen(w.seen_ms) }) : "") : tr("web_not_connected");
       const out = [el("div", { class: "about" },
         el("div", { class: "web-ico" + (w.connected ? " on" : "") }, icon("globe")),
         el("div", {}, el("div", { class: "about-name", text: "Claude Bascule Connector" }), el("div", { class: "about-st" + (w.connected ? " hot" : ""), text: status })),
-        el("span", {}))];
-      if (!w.connected) {
-        out.push(el("div", {}, el("button", { class: "btn ink", type: "button", onclick: () => { m.close(); openBrowserGuide(); } }, icon("globe"), tr("guide_title"))));
-      }
+        el("div", { class: "about-act" }, w.connected || !seen ? null : guide(tr("web_reinstall"), w.silent ? "ink" : "")))];
+      if (!w.connected && !seen) out.push(el("div", {}, guide(tr("guide_title"), "ink")));
       // Which browser Claude Bascule works with, when there is a choice.
-      if (BROWSERS.length > 1) {
-        const cur = BROWSERS.find((b) => b.id === d.browser) || BROWSERS.find((b) => d.browser && b.id.split("-")[0] === d.browser.split("-")[0]) || BROWSERS[0];
-        out.push(row("browser", select({ value: cur.id, options: BROWSERS.map((b) => ({ value: b.id, label: b.name })), onChange: (v) => { d.browser = v; touch(); } })));
-      }
+      const all = (BROWSERS || []).filter((b) => b.works !== false);
+      const mine = all.find((b) => b.id === d.browser) || all.find((b) => d.browser && b.id.split("-")[0] === d.browser.split("-")[0]) || all[0];
+      if (all.length > 1) out.push(row("browser", select({ value: mine.id, options: all.map((b) => ({ value: b.id, label: b.name })), onChange: (v) => put("browser", v) })));
       out.push(tg("web_follow"), tg("cic_follow"));
       // Unattended moves through the system's accessibility: the recommended way.
       const ax = w.a11y || "unsupported";
@@ -1286,56 +1626,49 @@ function openSettings(startTab = "switch", focusKeys = []) {
           el("div", { class: "web-ico" + (ax === "ready" ? " on" : "") }, icon("puzzle")),
           el("div", {}, el("div", { class: "about-name", text: tr("ax_title") }), el("div", { class: "about-st" + (ax === "ready" ? " hot" : ""), text: axText }),
             el("div", { class: "muted small", text: tr("ax_help") })),
-          el("div", { class: "about-act" }, ax === "off" ? el("button", { class: "btn ink", type: "button", onclick: () => act(() => call("a11y.prepare"), tr("ax_prepared")) }, icon("check"), tr("ax_prepare"))
-            : ax === "permission" ? el("button", { class: "btn ink", type: "button", onclick: () => act(() => call("a11y.prepare"), tr("ax_asked")) }, icon("check"), tr("ax_allow")) : null)));
+          el("div", { class: "about-act" }, ax === "off" ? el("button", { class: "btn ink", type: "button", disabled: runs("ax"), onclick: () => act(() => call("a11y.prepare"), tr("ax_prepared"), { key: "ax" }) }, icon("check"), tr("ax_prepare"))
+            : ax === "permission" ? el("button", { class: "btn ink", type: "button", disabled: runs("ax"), onclick: () => act(() => call("a11y.prepare"), tr("ax_asked"), { key: "ax" }) }, icon("check"), tr("ax_allow")) : null)));
       }
       const cs = w.cdp || "off";
-      const csText = cs === "off" ? tr("cdp_off") : cs === "available" ? tr("cdp_available") : cs === "connecting" ? tr("cdp_connecting") : cs === "connected" ? tr("cdp_connected") : tr("cdp_error", { e: cs });
+      const csText = cs === "off" ? tr("cdp_off") : cs === "available" ? tr("cdp_available") : cs === "connecting" ? tr("cdp_connecting") : cs === "connected" ? tr("cdp_connected") : sayError(cs);
       out.push(el("div", { class: "about cdp" },
         el("div", { class: "web-ico" + (cs === "connected" ? " on" : "") }, icon("puzzle")),
-        el("div", {}, el("div", { class: "about-name", text: tr("cdp_title") }), el("div", { class: "about-st" + (cs === "connected" ? " hot" : ""), text: csText }),
+        el("div", {}, el("div", { class: "about-name", text: tr("cdp_title") }), el("div", { class: "about-st" + (cs === "connected" ? " hot" : ""), text: csText, "data-tip": ["off", "available", "connecting", "connected"].includes(cs) ? null : cs }),
           el("div", { class: "muted small", text: tr("cdp_help") })),
         el("div", { class: "about-act" },
-          cs === "off" ? el("button", { class: "btn ink", type: "button", onclick: async () => { const b = (await invoke("browsers").catch(() => []))[0]; invoke("open_remote_debugging", { id: b ? b.id : "chrome" }).catch((e) => toast(String(e), "bad")); } }, icon("globe"), tr("cdp_enable"))
-            : cs !== "connected" ? el("button", { class: "btn ink", type: "button", disabled: cs === "connecting", onclick: () => act(() => call("cdp.connect")) }, icon("link"), tr("cdp_connect")) : null)));
+          // Chrome opens an empty tab for a chrome:// address given on its command line: it is copied, to paste there.
+          cs === "off" ? el("button", { class: "btn ink", type: "button", onclick: () => { copyText("chrome://inspect/#remote-debugging", "guide_addr_copied"); invoke("open_remote_debugging", { id: mine ? mine.id : "chrome" }).catch(complain); } }, icon("globe"), tr("cdp_enable"))
+            : cs !== "connected" ? el("button", { class: "btn ink", type: "button", disabled: cs === "connecting", onclick: () => act(() => call("cdp.connect"), null, { key: "cdp" }) }, icon("link"), tr("cdp_connect")) : null)));
       // A move Claude in Chrome still owes, and what it waits for (it runs by itself).
       const pend = w.cic_pending, hold = w.cic_hold;
       if (pend && hold) {
         const a = lab(pend.to);
         const text = hold === "chrome" ? tr("cic_hold_chrome", { a }) : hold === "permission" ? tr("cic_hold_permission", { a })
           : hold === "sign_in" ? tr("cic_hold_sign_in", { a }) : hold === "browser" ? tr("cic_hold_browser", { a })
-          : tr("cic_hold_later", { a, t: pend.next_ms ? fmtTime(pend.next_ms) : "…" });
-        out.push(el("p", { class: "muted small", text: text + (pend.error && hold === "later" ? ` (${pend.error})` : "") }));
+          : tr("cic_hold_later", { a, t: pend.next_ms ? fmtWhen(pend.next_ms) : "…" });
+        out.push(el("p", { class: "muted small", text: text + (pend.error && hold === "later" ? ` ${sayError(pend.error, pend.to)}` : ""), "data-tip": pend.error || null }));
       }
       out.push(row("cic_account", select({ value: w.cic_account || "", options: [{ value: "", label: tr("unknown") }, ...S.accounts.map((a) => ({ value: a.name, label: a.label }))],
-        onChange: (v) => { if (v) act(() => call("web.cic_set", { account: v })); } })));
+        onChange: (v) => { if (v) { w.cic_account = v; act(() => call("web.cic_set", { account: v })); } } })));
       const list = el("div", { class: "acct-list" });
       for (const a of orderedAccounts()) {
         const here = w.account === a.name, has = webHas(a.name);
-        list.append(el("div", { class: "acct-item web-item" },
+        list.append(el("div", { class: "acct-item web-item", "data-k": a.name },
           avatar(a, "sm"),
           el("span", { class: "em ellipsis", text: a.label, "data-tip": a.email }),
           el("span", { class: "chip" + (here ? " live" : has ? "" : " off"), text: here ? tr("web_here") : has ? tr("web_saved") : tr("web_none") }),
-          webCan(a) ? el("button", { class: "btn", type: "button", onclick: () => act(() => call("web.switch", { to: a.name }), tr("web_switch_sent")) }, icon("swap"), tr("web_switch"))
-            : el("button", { class: "btn" + (has ? "" : " ink"), type: "button", disabled: !webOn() || here, onclick: () => act(() => call("web.login", { account: a.name }), tr("web_login_sent")) }, icon("key"), tr("web_login"))));
+          webCan(a) ? el("button", { class: "btn", type: "button", disabled: runs("web"), onclick: () => switchWeb(a) }, runs("web:" + a.name) ? el("span", { class: "spinner" }) : icon("swap"), tr("web_switch"))
+            : el("button", { class: "btn" + (has ? "" : " ink"), type: "button", disabled: !webOn() || here || runs("weblogin"), onclick: () => act(() => call("web.login", { account: a.name }), tr("web_login_sent"), { key: "weblogin", account: a.name }) }, icon("key"), tr("web_login"))));
       }
       out.push(row("web_accounts", list, { stack: true }));
       out.push(el("p", { class: "muted small", text: tr("web_cic_note") }));
       return out;
     },
-    resume: () => {
-      const ta = el("textarea", { rows: 2, placeholder: S.default_message });
-      ta.value = d.resume_message || "";
-      const eff = el("div", { class: "muted" });
-      const upd = () => { eff.textContent = tr("effective", { m: ta.value.trim() || S.default_message }); };
-      ta.addEventListener("input", () => { d.resume_message = ta.value; upd(); touch(); });
-      upd();
-      return [tg("auto_send"), row("resume_message", el("div", { style: "display:grid;gap:6px;width:100%" }, ta, eff), { stack: true })];
-    },
+    resume: () => [tg("auto_send"), row("resume_message", el("div", { style: "display:grid;gap:6px;width:100%" },
+      el("textarea", { rows: 2, value: d.resume_message || "", placeholder: S.default_message, "aria-label": tr("s_resume_message"), oninput: (ev) => put("resume_message", ev.currentTarget.value) }),
+      el("div", { class: "muted", text: tr("effective", { m: (d.resume_message || "").trim() || S.default_message }) })), { stack: true })],
     // The Claude Code mod: installed through Claude Code's own CLI, updated with the app.
     claude_code: () => {
-      // « Remove » and « Install » change this setting by themselves: a later « Save » keeps it so.
-      if (S.settings.offer_claude_mod !== offered) offered = d.offer_claude_mod = S.settings.offer_claude_mod;
       if (!modChecked) { modChecked = true; call("mod.status", { refresh: true }).then(() => refresh()).catch(() => {}); }
       const cm = S.claude_mod || {};
       const ms = cm.status || {};
@@ -1344,9 +1677,9 @@ function openSettings(startTab = "switch", focusKeys = []) {
         checking: tr("mod_tip_checking"), no_claude: tr("mod_tip_no_claude"), old_claude: tr("mod_tip_old_claude", { v: ms.claude, m: cm.min_claude }),
         absent: tr("mod_st_absent"), off: tr("mod_st_off", { v: ms.installed }), outdated: tr("mod_st_outdated", { v: ms.installed, c: cm.version }),
         broken: tr("mod_tip_broken", { e: ms.error }), ok: tr("mod_st_ok", { v: ms.installed, n: cm.sessions || 0 }) }[k];
-      const busy = !!cm.working;
+      const busy = !!cm.working || runs("mod");
       const btn = (method, label, iconName, ink) => el("button", { class: "btn" + (ink ? " ink" : ""), type: "button", disabled: busy,
-        onclick: () => modAction(method, null, paint) }, icon(iconName), label);
+        onclick: () => modAction(method, paint) }, icon(iconName), label);
       const acts = [];
       if (k === "absent") acts.push(btn("mod.install", tr("mod_install"), "download", true));
       if (k === "off" || k === "outdated") acts.push(btn("mod.install", tr(k === "off" ? "mod_enable" : "mod_update"), "download", true));
@@ -1355,7 +1688,7 @@ function openSettings(startTab = "switch", focusKeys = []) {
         el("div", { class: "about" },
           el("div", { class: "web-ico" + (k === "ok" ? " on" : "") }, icon("puzzle")),
           el("div", {}, el("div", { class: "about-name", text: tr("mod_name") }),
-            el("div", { class: "about-st" + (k === "ok" ? " hot" : ""), text: busy ? tr("mod_working") : status }),
+            el("div", { class: "about-st" + (k === "ok" ? " hot" : ""), text: busy ? tr("working") : status }),
             ms.claude ? el("div", { class: "muted small", text: tr("mod_claude_v", { v: ms.claude }) }) : null),
           el("div", { class: "about-act" }, acts)),
         el("p", { class: "muted small", text: tr("mod_help") }),
@@ -1365,151 +1698,248 @@ function openSettings(startTab = "switch", focusKeys = []) {
     // Applied at once: theme, colour and window buttons stay with this viewer; the language goes to the service (notifications follow).
     appearance: () => {
       const sw = el("div", { class: "swatches", role: "radiogroup" });
-      const paintSw = () => fill(sw, Object.entries(ACCENTS).map(([k, [l, dk]]) => el("button", {
-        class: "swatch" + (k === accent ? " sel" : "") + (k === "graphite" && isDark() ? " light-ink" : ""),
+      sw.append(...Object.entries(ACCENTS).map(([k, [l, dk]]) => el("button", {
+        class: "swatch" + (k === accent ? " sel" : "") + (k === "graphite" && isDark() ? " light-ink" : ""), "data-k": k,
         type: "button", role: "radio", "aria-checked": String(k === accent), "aria-label": tr("accent_" + k), "data-tip": tr("accent_" + k),
-        style: `--sw:${isDark() ? dk : l}`, onclick: () => { accent = k; store.set("accent", k); applyAccent(); paintSw(); } }, icon("check"))));
-      paintSw();
+        style: `--sw:${isDark() ? dk : l}`, onclick: () => { accent = k; store.set("accent", k); applyAccent(); paint(); } }, icon("check"))));
       const sys = S.system_language && LANG_NAMES[S.system_language] ? LANG_NAMES[S.system_language] : "English";
       return [
-        row("theme", segmented({ value: theme, options: THEMES.map((t) => ({ value: t, label: tr("theme_" + t) })), onChange: (v) => { theme = v; store.set("theme", v); applyTheme(); paintSw(); } })),
+        row("theme", segmented({ value: theme, options: THEMES.map((t) => ({ value: t, label: tr("theme_" + t) })), onChange: (v) => { theme = v; store.set("theme", v); applyTheme(); paint(); } })),
         row("accent", sw, { stack: true }),
-        row("buttons_order", segmented({ value: wcOrder, options: ["classic", "macos"].map((v) => ({ value: v, label: tr("buttons_" + v) })), onChange: (v) => { wcOrder = v; store.set("wcorder", v); renderWindowButtons(); } })),
-        row("buttons_side", segmented({ value: wcSide, options: ["left", "right"].map((v) => ({ value: v, label: tr("side_" + v) })), onChange: (v) => { wcSide = v; store.set("wcside", v); renderWindowButtons(); } })),
+        row("buttons_order", segmented({ value: wcOrder, options: ["classic", "macos"].map((v) => ({ value: v, label: tr("buttons_" + v) })), onChange: (v) => { wcOrder = v; store.set("wcorder", v); renderWindowButtons(); paint(); } })),
+        row("buttons_side", segmented({ value: wcSide, options: ["left", "right"].map((v) => ({ value: v, label: tr("side_" + v) })), onChange: (v) => { wcSide = v; store.set("wcside", v); renderWindowButtons(); paint(); } })),
         row("language", select({ value: S.settings.language || "", options: [{ value: "", label: tr("lang_system", { l: sys }) }, ...Object.entries(LANG_NAMES).map(([v, label]) => ({ value: v, label }))],
-          onChange: (v) => act(() => call("settings.set", { settings: { language: v } })) })),
+          onChange: (v) => setting({ language: v }) })),
       ];
     },
     advanced: () => [tg("notify"), tg("read_resets"), tg("hide_emails")],
     about: () => {
       const up = S.update || {};
-      const status = up.available ? tr("update_avail", { v: up.latest }) : up.error ? tr("update_err", { e: up.error }) : up.checked_at ? tr("up_to_date") : "";
-      const when = up.checked_at ? tr("checked_at", { t: fmtTime(up.checked_at) }) : "";
-      const checkBtn = el("button", { class: "btn", type: "button", onclick: async () => {
-        checkBtn.disabled = true;
-        try { const r = await call("update.check"); S.update = r; } catch (e) { toast(String(e), "bad"); }
-        paint();
-      } }, icon("refresh"), tr("check_now"));
+      const status = up.source ? tr("update_source") : up.available ? tr("update_avail", { v: up.latest }) : up.error ? sayUpdate(up.error) : up.checked_at ? tr("up_to_date") : "";
+      const when = up.checked_at && !up.source ? tr("checked_at", { t: fmtSeen(up.checked_at) }) : "";
+      // The last update that did not install, and what the next one waits for.
+      const bad = up.failed && up.failed.failed && !up.installing ? up.failed : null;
+      const more = bad && bad.back ? [tr("update_back", { v: bad.to, p: bad.from })]
+        : bad ? [tr("update_failed_v", { v: bad.to }), sayUpdate(bad.failed), bad.again_ms > Date.now() && d.auto_update ? tr("update_again", { t: fmtWhen(bad.again_ms) }) : null]
+        : up.waits && d.auto_update ? [tr("ev_update_waits", { v: up.waits.to, w: known("waits_", up.waits.for) }) + "."] : [];
+      const checking = runs("check");
+      const checkBtn = el("button", { class: "btn", type: "button", disabled: checking, onclick: () => act(async () => { S.update = await call("update.check") || S.update; }, null, { key: "check", doing: tr("update_checking") }) },
+        checking ? el("span", { class: "spinner" }) : icon("refresh"), tr("check_now"));
       return [
         el("div", { class: "about" },
           el("div", { class: "mark big", "aria-hidden": "true" }, el("span", { class: "glyph" })),
           el("div", {}, el("div", { class: "about-name", text: "Claude Bascule" }), el("div", { class: "muted", text: tr("about_version", { v: up.current || "?" }) }),
-            el("div", { class: "about-st" + (up.available ? " hot" : up.error ? " bad" : ""), text: [status, when].filter(Boolean).join(" · ") })),
-          el("div", { class: "about-act" }, up.available ? el("button", { class: "btn ink", type: "button", onclick: () => { m.close(); openUpdate(); } }, icon("download"), tr("update_go")) : checkBtn)),
+            el("div", { class: "about-st" + (up.source ? "" : up.available ? " hot" : up.error ? " bad" : ""), text: [status, when].filter(Boolean).join(" · "), "data-tip": up.error || null }),
+            more.length ? el("div", { class: "muted small", text: more.filter(Boolean).join(" "), "data-tip": bad ? bad.failed : null }) : null),
+          el("div", { class: "about-act" }, up.source ? null : up.available ? el("button", { class: "btn ink", type: "button", onclick: () => elsewhere(openUpdate) }, icon("download"), tr("update_go")) : checkBtn)),
         tg("check_updates"),
         tg("auto_update", { disabled: !d.check_updates }),
-        el("p", { class: "muted small" }, el("a", { href: "#", onclick: (e) => { e.preventDefault(); invoke("open_url", { url: "https://github.com/moukrea/ClaudeBascule" }); } }, tr("source")), " · ", tr("disclaimer")),
+        el("p", { class: "muted small" }, el("a", { href: "#", onclick: (e) => { e.preventDefault(); invoke("open_url", { url: "https://github.com/moukrea/ClaudeBascule" }).catch(complain); } }, tr("source")), " · ", tr("disclaimer")),
       ];
     },
   };
   const shell = el("div", { class: "settings-shell" });
   function paint() {
-    fill(shell,
-      el("div", { class: "stabs", role: "tablist" }, Object.keys(panes).map((k) => el("button", { class: "stab" + (k === tab ? " sel" : ""), type: "button", role: "tab", onclick: () => { tab = k; paint(); } }, tr("stab_" + k)))),
-      el("div", { class: "pane" }, el("h4", { text: tr("stab_" + tab) }), panes[tab]()));
-    if (m) { m.setTitle(tr("settings")); m.setActions(actions(), dirty ? tr("unsaved") : null); }
+    catchUp();
+    draw(shell,
+      el("div", { class: "stabs", role: "tablist" }, Object.keys(panes).map((k) => el("button", { class: "stab" + (k === tab ? " sel" : ""), type: "button", role: "tab", "aria-selected": String(k === tab), "data-k": k, onclick: () => { tab = k; paint(); } }, tr("stab_" + k)))),
+      el("div", { class: "pane", "data-k": tab }, el("h4", { text: tr("stab_" + tab) }), panes[tab]()));
+    if (m) { m.setTitle(tr("settings")); m.setActions(actions(), dirty() ? tr("unsaved") : null); }
   }
-  async function save(mm) {
-    const inc = order.filter((n) => included.has(n));
-    d.rotation = inc.length === S.accounts.length && inc.every((n, i) => n === S.accounts[i].name) ? [] : inc;
-    if (!perWindow) d.thresholds = {};
-    delete d.language; // set on its own, at once
-    delete d.avatar_icons; // idem
-    try { await call("settings.set", { settings: d }); toast(tr("saved")); mm.close(); } catch (e) { toast(String(e), "bad"); }
-    refresh();
+  // Another dialog in the place of this one, once nothing here waits to be saved.
+  const elsewhere = (open) => { if (dirty()) m.leave("elsewhere"); else { m.close(); open(); } };
+  async function save() {
+    if (await setting(changed(), tr("saved"), "settings") !== undefined) m.close();
   }
   paint();
-  m = modal({ title: tr("settings"), wide: true, body: shell, actions: actions(), onClose: () => { settingsRepaint = null; } });
+  m = modal({ title: tr("settings"), wide: true, body: shell, actions: actions(), stays: dirty, onClose: () => { settingsRepaint = null; } });
   flashKeys = [];
   if (focusKeys.length) setTimeout(() => { const r = shell.querySelector(`[data-key="${focusKeys[0]}"]`); if (r) r.scrollIntoView({ block: "center", behavior: "smooth" }); }, 80);
   settingsRepaint = paint;
-  settingsTabNow = () => tab;
 }
 
 // ---------- render loop ----------
-function banner(text, bad) {
-  const b = document.getElementById("banner");
-  b.hidden = !text;
-  b.className = "banner" + (bad ? " bad" : "");
-  fill(b, icon("alert"), el("span", { text: text || "" }));
+// The service answers, but has been at the same thing for more than a minute: what it shows is from before.
+const busy = (st) => st.busy_ms > 60000;
+// What the window has to say about all of it: the service first, then Claude Code, then the accounts.
+function showBanner() {
+  const say = (kind, text, button) => {
+    const b = document.getElementById("banner");
+    b.hidden = !text;
+    b.className = "banner" + (kind ? " " + kind : "");
+    draw(b, kind === "calm" ? el("span", { class: "spinner" }) : icon("alert"), el("span", { class: "grow", text: text || "" }), button || null);
+  };
+  const down = !!away && away.phase !== "back";
+  frame.classList.toggle("away", down);
+  for (const id of ["page-in", "auto", "upd"]) { const e = document.getElementById(id); if (e) e.inert = down; }
+  if (away && away.phase === "down") say("bad", [tr(away.mute ? "b_mute" : "b_down"), away.why ? sayError(away.why) : null, S && S.at ? tr("b_last", { t: fmtSeen(S.at) }) : null].filter(Boolean).join(" "), away.mute ? null : el("button", { class: "btn", type: "button", onclick: startService }, icon("refresh"), tr("b_start")));
+  else if (away) say("calm", tr(updating ? "b_updating" : away.phase === "back" ? "b_restarting" : "b_starting"));
+  else if (!S) say("", "");
+  else if (busy(S)) say("", tr("b_busy", { t: fmtTime(S.at) }));
+  else if (S.observe_only) say("", tr("b_observe"));
+  else if (modState() === "no_claude") say("", tr("b_no_claude"));
+  else if (S.waiting_return) say("bad", tr("b_all_out", { a: lab(S.waiting_return[0]), t: fmtWhen(S.waiting_return[1]) }));
+  else say("", "");
 }
+// What is under a button held down stays as it is until the button is released: the click then means
+// what the person saw.
+let pressedAt = 0, drawOwed = false;
+document.addEventListener("pointerdown", () => { pressedAt = Date.now(); }, true);
+for (const t of ["pointerup", "pointercancel"]) document.addEventListener(t, () => { pressedAt = 0; if (drawOwed) setTimeout(render, 0); }, true);
 let lastReady = 0, lastLang = null;
+// Draw the window from what the service said last. `force`: also under a button held down.
 function render(force, pageChanged) {
-  lang = I18N[S.language] ? S.language : "en";
+  if (force !== true && Date.now() - pressedAt < 1500) {
+    if (!drawOwed) setTimeout(() => { if (drawOwed) render(true); }, 1500);
+    drawOwed = true;
+    return;
+  }
+  drawOwed = false;
+  if (!S) { showBanner(); return; }
+  const chosen = S.settings.language;
+  lang = I18N[chosen] ? chosen : I18N[S.language] ? S.language : "en";
   document.documentElement.lang = lang;
   const langChanged = lang !== lastLang;
-  if (langChanged) { lastLang = lang; renderWindowButtons(); if (settingsRepaint) settingsRepaint(); }
+  if (langChanged) { lastLang = lang; renderWindowButtons(); }
   renderBar();
   if (langChanged) { moveTabIndicator(false); document.getElementById("legal").textContent = tr("disclaimer"); }
-  if (S.observe_only) banner(tr("b_observe"));
-  else if (S.waiting_return) banner(tr("b_all_out", { a: lab(S.waiting_return[0]), t: fmtWhen(S.waiting_return[1]) }), true);
-  else banner("");
+  showBanner();
   const main = document.getElementById("page");
-  const typing = main.contains(document.activeElement) && document.activeElement.tagName === "INPUT";
-  if (!openPop && (force || !typing)) {
-    const scroll = main.scrollTop;
-    const root = el("div", { id: "page-in", class: pageChanged ? "enter" : "" });
-    ({ accounts: renderAccounts, sessions: renderSessions, journal: renderJournal })[page](root);
-    fill(main, root);
-    main.scrollTop = pageChanged ? 0 : scroll;
-  }
+  const root = el("div", { id: "page-in", class: pageChanged === true ? "enter" : null, "data-k": page, inert: !!away && away.phase !== "back" });
+  ({ accounts: renderAccounts, sessions: renderSessions, journal: renderJournal })[page](root);
+  draw(main, root);
+  if (pageChanged === true) main.scrollTop = 0;
+  if (openPop && !openPop.anchor.isConnected) closePop();
   renderLogin();
   paintGuideStatus();
   syncCic();
-  // The browser pane follows the extension's state live.
-  const wj = JSON.stringify(S.web || {});
-  if (wj !== lastWeb) { lastWeb = wj; if (settingsRepaint && settingsTabNow && settingsTabNow() === "browser") settingsRepaint(); }
-  const mj = JSON.stringify(S.claude_mod || {});
-  if (mj !== lastMod) { lastMod = mj; if (settingsRepaint && settingsTabNow && settingsTabNow() === "claude_code") settingsRepaint(); }
-  const ready = (S.resume || []).filter((e) => e.state === "ready").length;
-  if (ready > lastReady) {
-    if (page !== "sessions") go("sessions");
-    const w = win();
-    w.unminimize().catch(() => {}); w.show().catch(() => {}); w.setFocus().catch(() => {}); w.requestUserAttention(2).catch(() => {});
-  }
+  if (settingsRepaint) settingsRepaint();
+  for (const m of [...modals]) { if (m.about && !acct(m.about)) m.close(); else if (m.follow) m.follow(); }
+  const ready = (S.resume || []).filter((e) => e.state === "ready").length, more = ready > lastReady;
   lastReady = ready;
-}
-let lastJson = "";
-// Until the service has answered once, the window shows that it is connecting (it may be
-// starting at the same time); only later does a silence mean the service is down.
-const bootAt = Date.now();
-let everOk = false;
-lang = (() => { const l = (navigator.language || "en").slice(0, 2); return I18N[l] ? l : "en"; })();
-function booting() {
-  frame.classList.add("booting");
-  fill(document.getElementById("page"), el("div", { class: "boot" }, el("span", { class: "spinner" }), tr("b_connecting")));
-}
-async function refresh() {
-  let st = null;
-  try { st = await call("state"); } catch (e) { st = null; }
-  if (!st || !st.accounts || !st.settings) {
-    if (!everOk && Date.now() - bootAt < 20000) booting();
-    else banner(tr("b_daemon"), true);
-    return;
+  if (more) {
+    if (page !== "sessions") go("sessions");
+    raise();
+    win().requestUserAttention(2).catch(() => {});
   }
+}
+
+// ---------- the service ----------
+// It answers `state` once something changed since `rev`, or with nothing after a while: the window
+// hears of each change at once, and asks three times a minute at rest. An older service answers at
+// once each time: it is asked every 1.5 s.
+const WAIT_MS = 20000, POLL_MS = 1500, SILENT_MS = 10000;
+let lastJson = "", everOk = false;
+let poke = () => {}, waiting = [];
+// Ask now; done once the window shows the answer.
+const refresh = () => new Promise((done) => { waiting.push(done); poke(); });
+async function follow() {
+  let rev = null;
+  for (;;) {
+    const due = waiting.splice(0), wait = !due.length && rev !== null;
+    const poked = new Promise((r) => { poke = () => r(null); });
+    // One that takes the question and says nothing is no better than one that is away.
+    let mute;
+    const silence = new Promise((ok) => { mute = setTimeout(() => ok({ e: "the service did not answer" }), (wait ? WAIT_MS : 0) + SILENT_MS); });
+    const answer = call("state", wait ? { rev, wait_ms: WAIT_MS } : {}).then((st) => ({ st }), (e) => ({ e }));
+    const r = await Promise.race([answer, silence, ...(wait ? [poked] : [])]);
+    clearTimeout(mute);
+    if (!r) continue;
+    if (!(wait && r.st === null)) take(r.st, !!due.length, r.e);
+    rev = r.st && r.st.rev !== undefined ? r.st.rev : r.st === null && wait ? rev : null;
+    for (const done of due) done();
+    if (rev === null && !waiting.length) await Promise.race([new Promise((ok) => setTimeout(ok, POLL_MS)), poked]);
+  }
+}
+function take(st, always, e) {
+  if (!st || !st.accounts || !st.settings) { lost(/did not answer/.test(String(e))); return; }
+  const back = !!away;
+  away = null;
+  if (back && journal && journal.missed) journal = { ...journal, seen: null };
   if (!everOk) {
-    everOk = true; frame.classList.remove("booting"); lastJson = "";
+    everOk = true;
+    frame.classList.remove("booting");
     // A window opened after a while: look for a new version now rather than at the next hourly check.
-    const up = st.update || {};
-    if (st.settings.check_updates !== false && (!up.checked_at || Date.now() - up.checked_at > 600000)) call("update.check").catch(() => {});
+    lookForUpdate(st, 600000);
   }
   S = st;
-  const j = JSON.stringify({ ...st, at: 0 });
-  if (j !== lastJson) {
+  adopt(st, true);
+  for (const w of [...watching]) w(st);
+  const j = JSON.stringify({ ...st, at: 0, rev: 0, step: 0, busy_ms: busy(st) });
+  if (always || back || j !== lastJson) {
     lastJson = j;
     try { render(); } catch (e) { console.error(e); }
   }
   // After render, which sets the language the offer is written in.
   updateNotices(st);
+  if (outdated(st)) { store.set("restarted_for", st.version); invoke("restart").catch(() => {}); return; }
 }
-// Browsers installed here (Flatpak ones too on Linux), for the browser choice and the guide.
-let BROWSERS = [];
-invoke("browsers").then((l) => { BROWSERS = l || []; }).catch(() => {});
+// Wait until the service's state says how something ended (`seen` gives it, or nothing yet), `ms` at most.
+const watching = new Set();
+function until(seen, ms) {
+  return new Promise((resolve) => {
+    const look = (st) => { const r = seen(st); if (r) end(r); };
+    const timer = setTimeout(() => end(undefined), ms);
+    const end = (r) => { clearTimeout(timer); watching.delete(look); resolve(r); };
+    watching.add(look);
+  });
+}
+// The service does not answer. It starts again by itself, or the window's program starts it (`call`),
+// within some twenty seconds; past that, the person is told, and has a button.
+let away = null; // { since, phase: "back", "starting" (asked here) or "down", why, mute: it runs, and says nothing }
+function lost(mute) {
+  const now = Date.now();
+  if (!away) away = { since: now, phase: "back", why: null };
+  away.mute = !!mute;
+  if (away.phase === "back" && now - away.since > (updating ? 120000 : 25000)) away.phase = "down";
+  if (!everOk) booting();
+  showBanner();
+}
+// The button: a service the person had stopped, too.
+async function startService() {
+  const mine = away;
+  if (!mine || mine.phase === "starting") return;
+  Object.assign(mine, { phase: "starting", why: null });
+  showBanner();
+  try { await invoke("start_service"); } catch (e) { mine.why = String(e); }
+  setTimeout(() => { if (away === mine) { mine.phase = "down"; if (!everOk) booting(); showBanner(); } }, mine.why ? 0 : 15000);
+}
+// Until the service has answered once, the page says that it is connecting (both may be starting).
+function booting() {
+  frame.classList.add("booting");
+  draw(document.getElementById("page"), away && away.phase === "down" ? null : el("div", { class: "boot" }, el("span", { class: "spinner" }), tr("b_connecting")));
+}
+function lookForUpdate(st, age) {
+  const up = st.update || {};
+  if (st.settings.check_updates !== false && (!up.checked_at || Date.now() - up.checked_at > age)) call("update.check").then(refresh, () => {});
+}
+// This window's own version, to tell it from the service's.
+let version = null;
+try { T.app.getVersion().then((v) => { version = v; }, () => {}); } catch { /* outside Tauri */ }
+// Whether this window is older than its service (an update that could not close it) and starts again
+// on the program that is there now: once for each version, and only while nobody uses it.
+function outdated(st) {
+  const newer = version && st.version && version !== "0.0.0" && st.version.localeCompare(version, "en", { numeric: true }) > 0;
+  return newer && !updating && !modals.length && !openPop && !running.size && Date.now() - usedAt > 60000 && store.get("restarted_for", "") !== st.version;
+}
+// The person uses the window (a dialog is open, a key, a click): an automatic update, which closes it,
+// waits for a pause.
+let usedAt = 0;
+function used() {
+  if (Date.now() - usedAt < 30000) return;
+  usedAt = Date.now();
+  call("window.used").catch(() => {}); // a service without it has nothing to wait for
+}
+for (const t of ["pointerdown", "keydown", "wheel"]) document.addEventListener(t, used, { capture: true, passive: true });
+const inDialog = () => { if (modals.length && !updating) used(); };
+setInterval(inDialog, 30000);
+// Browsers installed here (Flatpak ones too on Linux), for the browser choice and the guide; null until known.
+let BROWSERS = null;
+invoke("browsers").then((l) => { BROWSERS = l || []; if (S) render(); }).catch(() => {});
+lang = (() => { const l = (navigator.language || "en").slice(0, 2); return I18N[l] ? l : "en"; })();
 booting();
 // A window left open for long: look again when it comes back to the front.
-window.addEventListener("focus", () => {
-  const up = (S && S.update) || {};
-  if (S && S.settings && S.settings.check_updates !== false && (!up.checked_at || Date.now() - up.checked_at > 3600000)) call("update.check").catch(() => {});
-});
-refresh();
-setInterval(refresh, 1500);
+window.addEventListener("focus", () => { if (S && S.settings) lookForUpdate(S, 3600000); });
+follow();
+// What only time changes: a limit that is over, « today » that is yesterday.
+setInterval(() => { if (S && !away) render(); }, 60000);

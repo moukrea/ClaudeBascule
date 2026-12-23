@@ -29,34 +29,29 @@ jobs:
 
   ui:
     name: UI scripts
-    runs-on: ubuntu-latest
+    # One that Playwright has a browser for: ubuntu-latest moves on before it does.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Syntax and translations
         run: |
-          node --check app/ui/app.js
-          node --check app/ui/i18n.js
-          node --check extension/chrome/background.js
-          node --check extension/chrome/popup.js
-          node -e '
-            const vm = require("vm"); const c = {}; vm.createContext(c);
-            vm.runInContext(require("fs").readFileSync("app/ui/i18n.js", "utf8") + ";this.I = I18N;", c);
-            const en = Object.keys(c.I.en); let bad = 0;
-            for (const [l, t] of Object.entries(c.I)) { const miss = en.filter((k) => !(k in t)); if (miss.length) { bad = 1; console.log(l, "misses", miss.join(", ")); } }
-            process.exit(bad);'
-      - name: The extension shares the app's files, its strings exist, its version is the release's
+          for f in app/ui/{app,dom,i18n,avatars}.js extension/chrome/{background,popup}.js tools/strings-check.js; do node --check "$f"; done
+          node tools/strings-check.js
+      - name: The extension shares the app's files, its version is the release's
         run: |
           tools/sync-extension.sh --check
           node -e '
-            const fs = require("fs"), vm = require("vm"); const c = {}; vm.createContext(c);
-            vm.runInContext(fs.readFileSync("extension/chrome/shared/i18n.js", "utf8") + ";this.I = I18N;", c);
-            const src = fs.readFileSync("extension/chrome/popup.js", "utf8"); let bad = 0;
-            for (const [, fn, k] of src.matchAll(/\b(trn?)\("([a-z0-9_]+)"\s*[,)]/g)) {
-              for (const key of fn === "trn" ? [k + "_one", k + "_other"] : [k]) if (!(key in c.I.en)) { bad = 1; console.log("popup.js uses a missing string:", key); }
-            }
-            const m = JSON.parse(fs.readFileSync("extension/chrome/manifest.json", "utf8"));
-            if (m.version !== "0.0.0") { bad = 1; console.log("extension/chrome/manifest.json: the version stays 0.0.0, the release sets it"); }
-            process.exit(bad);'
+            const m = JSON.parse(require("fs").readFileSync("extension/chrome/manifest.json", "utf8"));
+            if (m.version !== "0.0.0") { console.log("extension/chrome/manifest.json: the version stays 0.0.0, the release sets it"); process.exit(1); }'
+      # The page itself, in a browser, with a stand-in for the service (made-up accounts).
+      - name: A browser for the page
+        run: |
+          python3 -m venv /tmp/page && /tmp/page/bin/pip install -q playwright==1.56.0
+          /tmp/page/bin/playwright install --with-deps chromium
+      - name: What the window and the popup do while the state moves
+        run: /tmp/page/bin/python tools/ui-behaviour.py
+      - name: The window's layout
+        run: /tmp/page/bin/python tools/ui-check.py --quick
 
   release-scripts:
     name: Installers and release rules
@@ -183,6 +178,9 @@ jobs:
           set -e
           # Still running when the timeout stops it (124): it started.
           if [ "$code" -ne 124 ]; then echo "::error::bascule-app exited with $code instead of running"; exit 1; fi
+      - name: One window, and its page comes back (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python3 tools/window-e2e.py target/debug/bascule-app
 
   claude-code:
     # The real Claude Code (npm's `stable`) with this checkout's service and mod, in throwaway sandboxes with

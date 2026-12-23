@@ -593,14 +593,14 @@ switch does not hold the Connector's reports) to the service. The service allows
 | --- | --- | --- |
 | `popup.state` | the view the popup shows (`popup::view`) | no token, fingerprint, email behind a display name, path, raw error or resume text |
 | `popup.switch` `{to}` | `switch`, following the settings for claude.ai and Claude in Chrome | moves tokens inside the machine; the report (fingerprints) is not returned |
-| `popup.reread` | `reread` | reads quotas as the service would |
+| `popup.reread` | `reread`; answers which accounts could not be read, by name | reads quotas as the service would; no error text |
 | `popup.resume` `{sessions}` | `resume.send` without texts | only sessions already offered, with the user's own message: the popup cannot write to a session |
 | `popup.dismiss` `{sessions}` | `resume.dismiss` | forgets an offer |
 | `popup.settings` `{settings}` | `settings.set` for `popup::SETTINGS` (`auto_switch`), booleans only | the automatic switch, as the window's toggle |
-| `popup.open` | starts the app's window when it is closed | nothing leaves the service |
+| `popup.open` | opens the app's window, or brings it forward; answers whether it could (`opened`) | nothing leaves the service |
 
-Its strings, account icons, logo and fonts are the app's: `tools/sync-extension.sh` copies them
-into `extension/chrome/shared` (the extension has no build step) and CI fails when the copies
+Its strings, drawing (`dom.js`), account icons, logo and fonts are the app's: `tools/sync-extension.sh`
+copies them into `extension/chrome/shared` (the extension has no build step) and CI fails when the copies
 differ (`--check`).
 
 ### Updating the Connector
@@ -867,7 +867,8 @@ runs no script file, whatever `-ExecutionPolicy` says.
 
 **The « Update » button** (`update.install` on the local endpoint) takes the same way, without the
 waits: no turn, no day after a failure, and a version that did not work here is given another
-chance. Without a service that answers, the window does it itself.
+chance. Without a service that answers, the window does it itself. A
+failure stays on screen with its reason, and Settings → About keeps it.
 
 ### The installers
 
@@ -986,7 +987,8 @@ of them.
 `place` is `active` or `rest`; window names are `five_hour`, `seven_day`, `seven_day_opus`,
 `seven_day_sonnet` and `model:<name>`; a window whose reset time has passed shows 0. No name,
 address, token or fingerprint, and no network request (it asks the local service). When the
-service does not run, it exits with a non-zero code and prints nothing on stdout.
+service does not run, or has just started and has not looked at its accounts yet, it exits with a
+non-zero code and prints nothing on stdout.
 
 ### Reporting a usage limit
 
@@ -1024,6 +1026,80 @@ come back, and when), `switching` (`to`: Claude Code holds the switch up, which 
 session uses the new account from its next request: the proxy replays nothing and reads no
 credentials. A session that stopped on the limit is offered for resume as usual (the Claude Code mod).
 
+## The window
+
+`app/src/main.rs` is a frame around the page in `app/ui`; the page asks the service for everything
+(`call`, one request per connection).
+
+**It follows the service.** `state` with `{rev, wait_ms}` is answered once the state is another one than
+`rev`, or with `null` after `wait_ms` (`live.rs`: `rev` changes when something else than the time does):
+each change shows at once, and at rest the window asks three times a minute. A service without `rev`
+answers at once, and is asked every 1.5 s. A sign-in under way and a line of the journal move `rev` too
+(`live::wake` after each change of what it is made of). After a command (`switch`, `resume.send`, `reread`…) the
+service publishes its state before it answers. The page reads the fields listed in
+`tools/state-fields.txt`: a test of the service publishes every one, a check of the page reads no other.
+
+**It is drawn by change** (`dom.js`). The page is described anew from each state, then only what
+differs from that description is changed in what is on screen: the focus, the caret, a text being
+typed, an open menu and a button held down survive. `data-k` names an element among its siblings; a
+handler takes its element from `ev.currentTarget`.
+
+**Every action says how it ends** (`act`): its button waits, a line says that it runs when it takes
+longer than a moment, an error stays until it is closed, in words (`ERRORS` in `i18n.js`: the first
+pattern that matches the service's text; that text is in the tooltip).
+
+**Without the service**, the page keeps the last numbers, greyed (they can be scrolled, not used), and
+says since when. A service that takes a question and does not answer it within 10 s counts as one that is
+away. One that is gone comes back by itself, or the window's program starts it (`revive`, below). After
+25 s (2 minutes during an update) the banner says that it is not running and has a button: that one also
+starts a service the person had stopped or turned off (`revive::asked`).
+
+**The browser**: `web-seen.json` keeps when the Connector was last there, and in which browser. Without it,
+the window says that the browser is closed or its extension is off: it cannot tell. On Linux, where the
+browser's processes can be seen, one that has been open for three minutes without a word from the
+Connector (`web.silent`) is something to repair: an orange lamp, and the guide. One that a test or a tool
+runs (without a window, or with a profile of its own) is not the person's, and does not count.
+
+**One window per state folder** (`window.rs`). It holds a lock on `app.lock` for as long as it lives;
+whoever wants it in front (a notification, the popup, a second start of the app) touches `app.show`,
+which it looks at every second. Its size and place are kept in `window.json` and used again unless no
+screen shows them. `app.pid` is written for the services from before the lock. The page it shows and
+the messages being typed are in its `localStorage`: the next window has them. While someone uses it (a
+key, a click, an open dialog) it says so every half minute at most (`window.used`), for a service whose
+updates wait for a pause.
+
+**A page that died comes back.** WebKit and WebView2 run the page in a process of its own: when it
+ends (no memory left, a crash) the window keeps its last picture, with dead buttons. The page is
+loaded again when the system says that its process ended (Linux, macOS), not twice within 10 s (one that
+ends as soon as it starts would end the whole program), or when it has asked for nothing for 90 s (on
+Linux its process is killed first: one that hangs hears of nothing). The program starts itself again at
+150 s, once. The journal has `window.reloaded`. A window older than its service (an update that could
+not close it) starts again on the program that is there, once per version, when nobody has used it for a
+minute. On Linux it does so in the same process (`exec`): the service and the installers open the window
+in a systemd unit of its own, which ends with its process and everything that process started. That unit
+has `KillMode=process`: a browser opened by a link of the window stays when the window goes.
+
+**The Log** reads the journal's files (`journal`, newest first, `{limit, before, group}`): the state only
+has the last events since the service started. The same event over and over is one line, with its count
+and its first time (`first`), before which the next page starts. A filter is asked of the service, which
+looks through the whole journal for it. The state has the size of the file (`journal`): another size,
+another line. Kinds the Log has no words for are left out there (`journal.rs`, `LEFT_OUT`). A session is in
+the file by its id: the page names it from the sessions and the events it holds, or says that it is closed.
+
+**Notices.** News (a switch, nobody left, artifacts) can be turned off (**Settings → Advanced**).
+What only the person can do (a sign-in, a permission, a session to resume) is always said, and stays
+until it is closed (`Daemon::notify_you`). A notice the desktop could not show is tried again every
+minute, for an hour when it waits for the person; the first failure is journaled (`notify.failed`).
+
+**Hidden addresses** (`hide_emails`) are masked in the published state and in every answer, errors
+included (`control::answered`); only the settings, which the window sends back, and what the Connector and
+the mod need go as they are.
+
+What runs without a desktop: `tools/ui-check.py` (nothing overflows, in every language and size),
+`tools/ui-behaviour.py` (what the page does while the service moves, waits, fails or restarts),
+`tools/strings-check.js` (the texts), `tools/window-e2e.py` (the program itself, on Linux: one window,
+a page that comes back).
+
 ## The service: one at a time, always there
 
 Everything here depends on one process that runs day and night (`daemon::run_service`). It is
@@ -1048,7 +1124,7 @@ the service on the other one), `bascule switch` does the switch itself and says 
 
 **Started again by whoever finds it gone** (`revive.rs`). The mod's link of each session, the
 browser's host, the window and the command line start the service when nobody holds its lock and
-nobody answers for 20 s (at once for a command a person typed): through launchd, Windows' parent, or
+nobody answers for 20 s (5 s for the window, at once for a command a person typed): through launchd, Windows' parent, or
 the command of the desktop's autostart entry the installer wrote where there is no systemd session.
 Where systemd runs and has the unit it is left to it, which starts it again for ever: one that is
 stopped was stopped by somebody. One start at a time (`revive.lock`), then not again for 1, 5, 15

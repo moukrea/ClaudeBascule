@@ -6,6 +6,7 @@ use crate::alive;
 use crate::observe::now_ms;
 use crate::sync::Raised;
 use serde_json::{json, Value};
+use std::time::{Duration, Instant};
 
 impl Daemon {
     /// After Claude Code switched: claude.ai in the browser follows, when the Connector is there,
@@ -73,6 +74,9 @@ impl Daemon {
         };
         self.access_prepared |= prepare;
         let (web, paths) = (self.web.clone(), self.paths.clone());
+        let family = self
+            .browser()
+            .map(|(id, _)| id.trim_end_matches("-flatpak").to_string());
         let _ = alive::spawn("look at chrome", move || {
             let _busy = busy;
             if prepare {
@@ -85,7 +89,9 @@ impl Daemon {
             }
             let st = crate::a11y::state();
             let devtools = crate::web::devtools_ready(&web, &paths);
+            let open = family.and_then(|f| crate::a11y::browser_open(&f)) == Some(true);
             let mut hub = web.lock().unwrap();
+            hub.open_since_ms = open.then(|| hub.open_since_ms.unwrap_or_else(now_ms));
             // Chrome reachable again (started again with its accessibility, the bus back, the
             // permission granted) or DevTools allowed: the move it owes runs now.
             let newly = (st == "ready" && hub.a11y_state != "ready") || (devtools && !hub.devtools);
@@ -258,7 +264,7 @@ impl Daemon {
                         return;
                     }
                     let lang = self.lang();
-                    self.notify(
+                    self.notify_you(
                         &tr(&lang, "cic_permission_title"),
                         &tr(&lang, "cic_permission_body"),
                         true,
@@ -292,9 +298,9 @@ impl Daemon {
             return;
         }
         let lang = self.lang();
-        self.notify(
+        self.notify_you(
             &tr(&lang, "renew_sign_in_title"),
-            &tr(&lang, "renew_sign_in_body").replace("{a}", &self.label(name)),
+            &self.about_browser(&tr(&lang, "renew_sign_in_body"), name),
             false,
         );
     }
@@ -310,16 +316,45 @@ impl Daemon {
             serde_json::from_value(data["cause"].clone()).unwrap_or(crate::cic::Cause::Other);
         if cause == crate::cic::Cause::SignIn && self.sign_in_asked.insert(to.clone()) {
             let lang = self.lang();
-            self.notify(
+            self.notify_you(
                 &tr(&lang, "cic_sign_in_title"),
-                &tr(&lang, "cic_sign_in_once_body").replace("{a}", &self.label(&to)),
+                &self.about_browser(&tr(&lang, "cic_sign_in_once_body"), &to),
                 false,
             );
         }
     }
 
+    /// The browser Claude Bascule works with: its id and its name, for what is asked of the user.
+    /// Looked up again now and then: installing one is rare.
+    fn browser(&self) -> Option<(String, String)> {
+        type Found = (Instant, String, Option<(String, String)>);
+        static LAST: std::sync::Mutex<Option<Found>> = std::sync::Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let chosen = &self.settings.browser;
+        let fresh = last
+            .as_ref()
+            .filter(|(at, id, _)| id == chosen && at.elapsed() < Duration::from_secs(60));
+        if let Some((_, _, b)) = fresh {
+            return b.clone();
+        }
+        let b = crate::platform::chosen_browser(&self.paths).map(|b| (b.id, b.name));
+        *last = Some((Instant::now(), chosen.clone(), b.clone()));
+        b
+    }
+
+    /// A text about an account (`{a}`) in the browser Claude Bascule works with (`{b}`).
+    pub(super) fn about_browser(&self, text: &str, account: &str) -> String {
+        let name = self.browser().map_or("Chrome".into(), |(_, name)| name);
+        let short = ["Google ", "Microsoft "]
+            .iter()
+            .find_map(|maker| name.strip_prefix(maker))
+            .unwrap_or(&name);
+        text.replace("{b}", short)
+            .replace("{a}", &self.label(account))
+    }
+
     pub(super) fn web_view(&self) -> Value {
-        let hub = self.web.lock().unwrap();
+        let mut hub = self.web.lock().unwrap();
         let sessions: Vec<&str> = self
             .list
             .accounts
@@ -327,7 +362,17 @@ impl Daemon {
             .filter(|a| crate::web::has(&self.paths, &a.name))
             .map(|a| a.name.as_str())
             .collect();
-        json!({"connected": hub.connected(now_ms()), "browser": hub.browser, "version": hub.version,
+        // A browser that is closed is not one that never had the Connector.
+        let connected = hub.connected(now_ms());
+        let (id, name) = self.browser().unzip();
+        let away = if connected {
+            Default::default()
+        } else {
+            hub.absent(&self.paths, id.as_deref(), !sessions.is_empty(), now_ms())
+        };
+        json!({"connected": connected, "browser": hub.browser, "version": hub.version,
+            "known": connected || away.known, "silent": away.silent, "seen_ms": away.seen_ms,
+            "browser_name": name,
             "cic_account": hub.cic_account, "cic_flow": hub.cic_flow, "cdp": cdp_state(&hub), "a11y": hub.a11y_state,
             "cic_pending": hub.cic_pending, "cic_hold": hub.cic_hold,
             "account": hub.account, "unknown_email": hub.unknown_email, "last_error": hub.last_error,
@@ -393,9 +438,14 @@ impl Daemon {
                     )
                 } else {
                     let n = data["items"].as_array().map(Vec::len).unwrap_or(0);
+                    let pages = if n == 1 {
+                        "art_body_one"
+                    } else {
+                        "art_body_other"
+                    };
                     (
                         tr(&lang, "art_title"),
-                        tr(&lang, "art_body")
+                        tr(&lang, pages)
                             .replace("{n}", &n.to_string())
                             .replace("{a}", &self.label(&to)),
                     )
@@ -406,9 +456,9 @@ impl Daemon {
                 let to = data["account"].as_str().unwrap_or_default().to_string();
                 self.sign_in_asked.insert(to.clone());
                 let lang = self.lang();
-                self.notify(
+                self.notify_you(
                     &tr(&lang, "cic_sign_in_title"),
-                    &tr(&lang, "cic_sign_in_body").replace("{a}", &self.label(&to)),
+                    &self.about_browser(&tr(&lang, "cic_sign_in_body"), &to),
                     false,
                 );
             }

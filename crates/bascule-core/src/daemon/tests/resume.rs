@@ -977,6 +977,7 @@ fn a_request_is_given_again_until_the_mod_answers() {
 #[test]
 fn a_message_that_comes_to_nothing_is_tried_again_then_told() {
     let (mut d, _t) = daemon("retries", true);
+    d.settings.notify = false;
     stands(&d, "s1", json!({"stop": week(now_ms() - 10_000)}));
     turn(&mut d);
     let (mut waits, mut ids) = (vec![], vec![]);
@@ -1146,6 +1147,8 @@ fn turning_resume_without_asking_on_sends_what_was_ready() {
 #[test]
 fn a_dialog_that_stays_open_is_told_once() {
     let (mut d, _t) = daemon("menu", true);
+    // Notices are off: what waits for the person is said all the same.
+    d.settings.notify = false;
     stands(&d, "s1", json!({"stop": week(now_ms() - 10_000)}));
     turn(&mut d);
     told(&d);

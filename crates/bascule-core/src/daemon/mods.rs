@@ -85,7 +85,11 @@ impl Daemon {
         let lang = self.lang();
         let why = data["error"].as_str().unwrap_or_default();
         let body = tr(&lang, body).replace("{e}", why);
-        self.notify(&tr(&lang, title), &body, true);
+        if title == "mod_installed_title" {
+            self.notify(&tr(&lang, title), &body, true);
+        } else {
+            self.notify_you(&tr(&lang, title), &body, true);
+        }
         self.event(kind, data);
     }
 

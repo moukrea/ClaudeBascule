@@ -1537,6 +1537,8 @@ fn the_system_takes_the_service_back() {
 #[cfg(target_os = "linux")]
 fn the_window_opens_without_a_systemd_session() {
     let mut w = World::new("window", &["perso"]);
+    // The system opens the person's window: never for a service of other folders (a test's).
+    w.usual_folders();
     let dir = w.root.join("programs");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(&w.program, dir.join("bascule")).unwrap();
@@ -1546,7 +1548,7 @@ fn the_window_opens_without_a_systemd_session() {
     std::fs::remove_file(w.paths.state.join("app.pid")).unwrap();
     let began = Instant::now();
     for _ in 0..5 {
-        w.call("popup.open", json!({})).unwrap();
+        assert_eq!(w.call("popup.open", json!({})).unwrap()["opened"], true);
     }
     // Once every five seconds, whoever asks (`turns::may_open_window`).
     let most = 1 + began.elapsed().as_secs() as usize / 5;
@@ -1627,7 +1629,7 @@ fn a_stopped_session_goes_on_by_itself() {
         (c["type"].clone(), c["text"].clone()),
         (
             json!("resume"),
-            json!("Continue, the limits have been reset.")
+            json!(bascule_core::config::default_resume_message("en"))
         )
     );
     w.report(stands(

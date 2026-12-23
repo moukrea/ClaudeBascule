@@ -187,7 +187,12 @@ pub fn went_back(paths: &Paths, bad: &str, from: &str, why: &str, notify: bool) 
     let settings = crate::config::Settings::load(&paths.settings_file()).unwrap_or_default();
     if notify && settings.notify {
         let (title, body) = crate::daemon::update_words(&settings.lang(), "update_back", &a);
-        crate::platform::notify(&title, &body, None);
+        let _ = crate::platform::notify(&crate::platform::Notice {
+            title,
+            body,
+            action: None,
+            for_you: false,
+        });
     }
 }
 

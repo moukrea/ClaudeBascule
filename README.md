@@ -22,7 +22,8 @@ If you use several Claude accounts with Claude Code, Claude Bascule moves Claude
 account **before** you hit a usage limit, and gets the work a limit interrupted going again.
 
 - **Automatic switch**: when the account in use nears a limit (95 % by default), Claude Code moves
-  to the account with the most room left. Your running sessions follow at their next message.
+  to the account with the most room left, or to the next one in your order. Your running sessions
+  follow at their next message.
 - **All your quotas at a glance**: 5-hour, weekly and per-model limits of every account, and the
   resets Anthropic offers you.
 - **Switch by hand** whenever you like, in one click.
@@ -156,7 +157,7 @@ is saved for it or claude.ai no longer accepts the saved one. It then finishes o
 An artifact belongs to the account that published it. Turn on **Republish the artifacts with each
 switch** (the page icon next to the accounts' title, or Settings → Switching): after each switch,
 the pages the open sessions published under the previous account are published again under the new
-one, from their files on your computer, by Claude Code itself. The journal lists the new links.
+one, from their files on your computer, by Claude Code itself. The Log lists the new links.
 
 ## Back up your accounts
 
