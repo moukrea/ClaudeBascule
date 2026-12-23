@@ -366,12 +366,8 @@ impl Job {
     /// Whether claude.ai stays on the account.
     fn steps(&self, page: &mut dyn Options, calm: bool) -> Result<bool> {
         let to = &self.plan.to;
-        let who = match page.look(&to.email) {
-            Ok(who) => who,
-            Err(e) if cause(&format!("{e:#}")) == Cause::Slow => return Err(e),
-            // A page that cannot be read says nothing, and is not pressed.
-            Err(_) => return waits(Wait::Hidden),
-        };
+        // A page that is not understood is not pressed: it may have changed for good.
+        let who = page.look(&to.email)?;
         let before = self.web.lock().unwrap().cic.account.clone();
         self.note(|k| k.looked(who, &to.name));
         if who == Who::Target {

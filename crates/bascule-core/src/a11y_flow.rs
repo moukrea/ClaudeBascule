@@ -21,7 +21,9 @@
 //!
 //! A renewal of Claude Code's sign-in (`renew.rs`) takes one step (`authorize`), on Claude Code's consent page.
 
-use crate::pages::{APPROVE, CC_CLIENT, CIC_CLIENT, CONTINUE, LOGOUT, SIGNIN, SITE_SIGNIN};
+use crate::pages::{
+    APPROVE, CC_CLIENT, CIC_CLIENT, CONTINUE, LOGOUT, SIGNIN, SITE_OPEN, SITE_SIGNIN,
+};
 
 /// The controls a move presses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,7 +215,8 @@ enum Options<N> {
     Menus(Vec<N>),
     /// Signed out: the button that signs in, and the account it asks about (« Continue as …? »).
     Out(N, Option<Named>),
-    /// Signed out with claude.ai: it goes on once claude.ai is signed in.
+    /// Signed out with claude.ai, or kept out by the plan of claude.ai's account: it goes on once claude.ai is signed
+    /// in with another one.
     Site,
 }
 
@@ -306,7 +309,10 @@ impl<D: Desktop> Flow<'_, D> {
             if !menus.is_empty() {
                 return Some(Options::Menus(menus));
             }
-            if named(&p, &[Kind::Button], SITE_SIGNIN).is_some() {
+            if [SITE_SIGNIN, SITE_OPEN]
+                .iter()
+                .any(|l| named(&p, &[Kind::Button], l).is_some())
+            {
                 return Some(Options::Site);
             }
             if let Some(b) = named(&p, &[Kind::Button], CONTINUE) {
@@ -399,10 +405,17 @@ impl<D: Desktop> Flow<'_, D> {
     /// Whom Claude in Chrome is signed in with, before anything is touched.
     pub(crate) fn look(&mut self, email: &str) -> Result<Who, String> {
         let email = email.to_lowercase();
-        self.wait(15.0, |f| f.who(&email)).ok_or_else(|| {
-            let e = "Claude in Chrome's options did not load";
-            self.d.broken().unwrap_or_else(|| e.into())
-        })
+        if let Some(who) = self.wait(15.0, |f| f.who(&email)) {
+            return Ok(who);
+        }
+        let docs = self.docs(Pages::is_options);
+        let shows = docs.iter().any(|d| !self.d.page(d).controls.is_empty());
+        let e = if shows {
+            "Claude in Chrome's options do not show a page that is known"
+        } else {
+            "Claude in Chrome's options did not load"
+        };
+        Err(self.d.broken().unwrap_or_else(|| e.into()))
     }
 
     /// claude.ai has just gone to the account: Claude in Chrome goes there too, by itself or signed out and
@@ -784,6 +797,8 @@ mod tests {
         blank: bool,
         shut: bool,
         stiff: bool,
+        /// Signed out, it shows this button in place of its Log in.
+        instead: Option<&'static str>,
         /// It does not open. The page that follows the consent stays in front of it, until it is opened again.
         stuck: bool,
         stays: bool,
@@ -895,7 +910,7 @@ mod tests {
                     (Some(a), _) => {
                         show(button("continue", "Continue"), &format!("Continue as {a}?"))
                     }
-                    (_, None) => show(button("login", "Log in"), "Log in"),
+                    (_, None) => show(button("login", self.instead.unwrap_or("Log in")), ""),
                     (_, Some(e)) if !self.menu => {
                         let text = if self.nameless { "" } else { e };
                         show(button("logout", "Log out"), text)
@@ -1123,7 +1138,7 @@ mod tests {
             ..alice()
         };
         let e = look(&mut f).unwrap_err();
-        assert_eq!(e, "Claude in Chrome's options did not load");
+        assert!(e.ends_with("a page that is known"), "{e}");
     }
 
     #[test]
@@ -1251,6 +1266,24 @@ mod tests {
             assert_eq!(look(&mut f), Err(e.into()));
             assert!(f.presses.is_empty() && f.cic.is_some());
         }
+        // It shows something nobody has seen before: that is no window out of view.
+        let shows = |button| Fake {
+            cic: None,
+            instead: Some(button),
+            ..alice()
+        };
+        let mut f = shows("Use same as claude.ai");
+        let e = look(&mut f).unwrap_err();
+        assert_eq!(
+            e,
+            "Claude in Chrome's options do not show a page that is known"
+        );
+        assert_eq!(cause(&e), Cause::Other);
+        assert!(f.presses.is_empty());
+        // Kept out by the plan of claude.ai's account: it is out, and waits for claude.ai.
+        let mut f = shows("Open claude.ai");
+        assert_eq!(look(&mut f), Ok(Who::Out));
+        assert!(f.presses.is_empty());
     }
 
     #[test]

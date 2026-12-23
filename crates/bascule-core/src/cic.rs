@@ -1183,6 +1183,11 @@ mod tests {
                 "Claude in Chrome's options did not load",
                 Cause::Other,
             ),
+            (
+                flow,
+                "Claude in Chrome's options do not show a page that is known",
+                Cause::Other,
+            ),
             (flow, "Claude in Chrome did not sign out", Cause::Other),
             (flow, crate::a11y::LEFT, Cause::Other),
             (flow, crate::a11y::UNNAMED, Cause::Other),

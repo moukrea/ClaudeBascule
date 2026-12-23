@@ -61,6 +61,19 @@ pub(crate) const SITE_SIGNIN: &[&str] = &[
     "claude.ai에서 로그인",
     "Entrar em claude.ai",
 ];
+/// What it shows while the plan or the organization claude.ai's account is on does not have it (1.0.121): it goes on
+/// by itself once claude.ai is on another account.
+pub(crate) const SITE_OPEN: &[&str] = &[
+    "claude.ai öffnen",
+    "Open claude.ai",
+    "Abrir claude.ai",
+    "Ouvrir claude.ai",
+    "claude.ai खोलें",
+    "Buka claude.ai",
+    "Apri claude.ai",
+    "claude.aiを開く",
+    "claude.ai 열기",
+];
 /// claude.ai's consent page.
 pub(crate) const APPROVE: &[&str] = &[
     "Autoriser",
