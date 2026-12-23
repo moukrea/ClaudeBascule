@@ -2,10 +2,13 @@ name: Claude Code
 
 # Claude Code changes several times a week, and updates itself on its users' machines. Every six hours the lab
 # (tools/claude-lab) tries the versions npm gives as `latest` and `next`, unless they got through already with the same
-# lab, mod and service. While one does not, an issue says what fails (tools/claude-lab/report.py).
+# lab, mod and service. While one does not, an issue says what fails (tools/claude-lab/report.py). GitHub starts a
+# scheduled run hours late (five and six the first times): each merge on main tries them too.
 on:
   schedule:
     - cron: "23 */6 * * *"
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       versions:

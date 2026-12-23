@@ -34,7 +34,7 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 import api  # noqa: E402
 import sandbox  # noqa: E402
-from scenarios import SCENARIOS  # noqa: E402
+from scenarios import LONG, SCENARIOS  # noqa: E402
 
 PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 DEADLINE = 600  # seconds for one scenario, whatever it waits for
@@ -143,7 +143,7 @@ def main():
         version = subprocess.run([claude, "--version"], env={"HOME": home, "PATH": PATH}, text=True, check=True,
                                  stdout=subprocess.PIPE).stdout.split()[0]
     print(f"Claude Code {version}")
-    names = (a.scenarios or list(SCENARIOS)) * a.times
+    names = sorted((a.scenarios or list(SCENARIOS)) * a.times, key=lambda n: n not in LONG)
     results = []
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
         for f in concurrent.futures.as_completed(
