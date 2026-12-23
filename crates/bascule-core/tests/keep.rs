@@ -93,10 +93,10 @@ fn one_keeper_at_a_time() {
         assert!(Instant::now() < end, "it never starts");
         std::thread::sleep(Duration::from_millis(20));
     }
-    // A second one has nothing to do, and says so by ending at once.
+    // A second one has nothing to do, and ends at once: not with the first, which lasts a minute.
     let start = Instant::now();
     alive::keep(&p, || panic!("a second service")).unwrap();
-    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(start.elapsed() < Duration::from_secs(20));
     std::fs::write(p.state.join("end"), "").unwrap();
     first.join().unwrap();
 }

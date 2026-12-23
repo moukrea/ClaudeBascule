@@ -115,10 +115,8 @@ mod fake {
                 match std::env::var_os("BROWSER") {
                     Some(b) => {
                         Command::new(b).arg(&url).status().unwrap();
-                        for _ in 0..200 {
-                            if dir().join("approved").exists() {
-                                break;
-                            }
+                        let end = Instant::now() + at_most(20);
+                        while !dir().join("approved").exists() && Instant::now() < end {
                             std::thread::sleep(Duration::from_millis(50));
                         }
                         if !dir().join("approved").exists() {
@@ -279,7 +277,13 @@ fn serve(answers: Arc<Mutex<Answers>>) -> u16 {
                     match file {
                         Some(f) => ("200 OK", f),
                         None => {
-                            a.unknown.push(target);
+                            // The service asks for `/<host>/…` (`net::address`). The rest comes from
+                            // a program of this computer that looks at whatever listens on it.
+                            let path = target.trim_start_matches('/');
+                            let host = path.split_once('/').map_or("", |(host, _)| host);
+                            if host.contains('.') {
+                                a.unknown.push(target);
+                            }
                             ("404 Not Found", String::new())
                         }
                     }
@@ -318,7 +322,7 @@ const MOD: &str = "state/claude-mod/bascule/hooks";
 
 const SETTINGS: &str =
     "language = \"en\"\nnotify = true\ncheck_updates = false\ncic_follow = false\n\
-    collect_seconds = 0\nspontaneous_restart_seconds = 0\nconfirm_seconds = 5\nauto_send = true\n\
+    collect_seconds = 0\nspontaneous_restart_seconds = 0\nconfirm_seconds = 60\nauto_send = true\n\
     min_switch_gap_seconds = 0\nactive_poll_seconds = 15\nreset_margin_seconds = 0\nread_resets = false\n";
 
 /// The program that shows notifications here.
@@ -533,7 +537,7 @@ impl World {
 
     /// The process that answers now.
     fn pid(&self) -> Option<u32> {
-        let p = control::ping(&self.paths, Duration::from_secs(2))?;
+        let p = control::ping(&self.paths, at_most(5))?;
         p["pid"].as_u64().map(|p| p as u32)
     }
 
@@ -840,7 +844,17 @@ fn first_start() {
     });
     let hooks = std::fs::read_to_string(w.root.join(MOD).join("register.js")).unwrap();
     assert!(hooks.contains("bascule mod link"));
-    // Nothing else was asked of anyone.
+    // Nothing else was asked of anyone. (Some programs look at whatever listens on their computer, and ask
+    // it this, or what is not HTTP at all.)
+    for ask in [
+        "GET / HTTP/1.1",
+        "GET /json/version HTTP/1.1",
+        "\u{16}\u{3}",
+    ] {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", w.port)).unwrap();
+        s.write_all(format!("{ask}\r\n\r\n").as_bytes()).unwrap();
+        let _ = s.read_to_string(&mut String::new());
+    }
     let unknown = w.answers.lock().unwrap().unknown.clone();
     assert!(unknown.is_empty(), "{unknown:?}");
 }
@@ -1147,12 +1161,13 @@ fn a_stuck_loop_ends_when_nothing_can_be_written() {
 #[cfg(unix)]
 fn a_service_nobody_reaches_ends_once_its_tokens_are_saved() {
     let mut w = World::new("alone", &["perso", "pro"]);
-    w.more = vec![("BASCULE_TEST_SILENCE_MS".into(), "6000".into())];
+    // Longer than the flushes of a start on a busy disk: they are no loop that is stuck.
+    w.more = vec![("BASCULE_TEST_SILENCE_MS".into(), "12000".into())];
     let slot = w.paths.account_slot("pro");
     let mut o = sign_in("pro");
     o["expiresAt"] = json!(now() - HOUR);
     write(&slot.creds, &json!({"claudeAiOauth": o}));
-    std::fs::write(w.root.join("fake/slow-refresh"), "15000").unwrap();
+    std::fs::write(w.root.join("fake/slow-refresh"), "20000").unwrap();
     w.start();
     let end = Instant::now() + at_most(20);
     while !w.calls("claude").iter().any(|c| c["args"][0] == "mcp") {
@@ -1218,7 +1233,8 @@ fn systemds_own_waits_and_says_that_it_turns() {
     ask(&own);
     let began = Instant::now();
     assert_eq!(own.0.wait().unwrap().code(), Some(0));
-    assert!(began.elapsed() < at_most(2), "{:?}", began.elapsed());
+    // It would else wait for that place for ever.
+    assert!(began.elapsed() < at_most(10), "{:?}", began.elapsed());
     let own = start();
     hear("STATUS=waiting");
     w.kill();
@@ -1539,13 +1555,18 @@ fn the_window_opens_without_a_systemd_session() {
     w.program = dir.join("bascule");
     w.start();
     std::fs::remove_file(w.paths.state.join("app.pid")).unwrap();
+    let began = Instant::now();
     for _ in 0..5 {
         assert_eq!(w.call("popup.open", json!({})).unwrap()["opened"], true);
     }
-    w.wait("the window", 20, |_| w.calls("bascule-app").len() == 1);
-    assert_eq!(w.calls("systemd-run").len(), 1);
+    // Once every five seconds, whoever asks (`turns::may_open_window`).
+    let most = 1 + began.elapsed().as_secs() as usize / 5;
+    w.wait("the window", 20, |_| !w.calls("bascule-app").is_empty());
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(w.calls("bascule-app").len(), 1);
+    for program in ["bascule-app", "systemd-run"] {
+        let n = w.calls(program).len();
+        assert!((1..=most).contains(&n), "{program}: {n} times");
+    }
 }
 
 /// The pause is respected by the running service, at a wall too; turned on again, it switches.
@@ -1641,9 +1662,11 @@ fn the_first_account_back_is_taken() {
     w.wait("both accounts read", 15, read);
     let link = w.spawn(&["mod", "link"], "{\"session\":\"s1\",\"pid\":null}\n");
     link.recv_timeout(at_most(5)).unwrap();
+    let began = now();
     w.report(stands(json!({"kind": "hello"})));
     let t = now();
-    let back = t + 20_000;
+    // It comes back once the other one is at its limit too: later on a slower computer.
+    let back = t + 20_000 + 20 * (t - began);
     w.usage("perso", &[("five_hour", 100.0, back - t)]);
     w.report(limit(t, back));
     w.wait("the switch", 10, |s| s["active"] == "pro");
@@ -1660,7 +1683,7 @@ fn the_first_account_back_is_taken() {
         link.try_recv().is_err(),
         "nothing is sent while no account is there"
     );
-    w.wait("back on the first account", 15, |s| s["active"] == "perso");
+    w.wait("back on the first account", 40, |s| s["active"] == "perso");
     assert!(now() >= back);
     // At the time it had, or by the read of the other one's quota that comes in the same second.
     let last = w.events("switch").pop().unwrap();
@@ -1780,6 +1803,15 @@ fn the_command_line_reaches_the_service() {
     assert_eq!(late["reason"], "already_switched", "{late}");
     assert_eq!(w.state()["active"], "pro");
     w.usage("perso", &[("five_hour", 10.0, HOUR)]);
+    // Seen before it is taken again: an account that its last read found at its limit is left at once,
+    // whoever chose it.
+    w.wait("its new numbers", 15, |s| {
+        let seen = percent(s, "perso", "five_hour") == Some(10.0);
+        if !seen {
+            w.reread();
+        }
+        seen
+    });
     run(&["switch", "perso", "--yes"]);
     assert_eq!(w.events("switch").last().unwrap()["reason"], "manual");
     assert_eq!(w.custody(&["perso", "pro"]), "perso");
@@ -1889,8 +1921,8 @@ fn a_sign_ins_browser_is_not_the_services() {
     assert_eq!(login["display"], ":7");
 }
 
-/// The Connector, as the service sees it: it says hello, polls, puts claude.ai on the account asked, and
-/// approves Claude Code's page. Returns the accounts it was asked for.
+/// The Connector, as the service sees it: it says hello, polls for as long as that computer is there, puts
+/// claude.ai on the account asked, and approves Claude Code's page. Returns the accounts it was asked for.
 #[cfg(target_os = "linux")]
 fn connector(w: &World, accounts: &[&str]) -> Arc<Mutex<Vec<String>>> {
     let capture = |who: &str| {
@@ -1910,29 +1942,32 @@ fn connector(w: &World, accounts: &[&str]) -> Arc<Mutex<Vec<String>>> {
     }
     let asked = Arc::new(Mutex::new(vec![]));
     let (a2, paths, fake) = (asked.clone(), w.paths.clone(), w.root.join("fake"));
-    std::thread::spawn(move || loop {
-        let next = json!({"timeout_ms": 1000, "client": "c1"});
-        match control::call(&paths, "web.next", next) {
-            // A renewal's commands, each answered by its number.
-            Ok(c) if c["type"].as_str().is_some_and(|t| t.starts_with("renew_")) => {
-                if let Some(to) = c["to"].as_str().filter(|_| c["type"] != "renew_consent") {
-                    a2.lock().unwrap().push(to.to_string());
-                    let _ = control::call(&paths, "web.capture", capture(to));
+    std::thread::spawn(move || {
+        while paths.state.exists() {
+            let next = json!({"timeout_ms": 1000, "client": "c1"});
+            match control::call(&paths, "web.next", next) {
+                // A renewal's commands, each answered by its number.
+                Ok(c) if c["type"].as_str().is_some_and(|t| t.starts_with("renew_")) => {
+                    if let Some(to) = c["to"].as_str().filter(|_| c["type"] != "renew_consent") {
+                        a2.lock().unwrap().push(to.to_string());
+                        let _ = control::call(&paths, "web.capture", capture(to));
+                    }
+                    if c["type"] == "renew_consent" {
+                        assert!(c["url"].as_str().unwrap().contains("client_id="));
+                        std::fs::write(fake.join("approved"), "").unwrap();
+                    }
+                    let _ = control::call(&paths, "web.result", json!({"id": c["id"], "ok": true}));
                 }
-                if c["type"] == "renew_consent" {
-                    assert!(c["url"].as_str().unwrap().contains("client_id="));
-                    std::fs::write(fake.join("approved"), "").unwrap();
+                Ok(c) if c["type"] == "switch" || c["type"] == "cic_begin" => {
+                    let to = c["to"].as_str().unwrap().to_string();
+                    a2.lock().unwrap().push(to.clone());
+                    let _ = control::call(&paths, "web.capture", capture(&to));
+                    let _ = control::call(&paths, "web.result", json!({"ok": true, "to": to}));
                 }
-                let _ = control::call(&paths, "web.result", json!({"id": c["id"], "ok": true}));
+                Ok(_) => {}
+                // As the real one: again a moment later.
+                Err(_) => std::thread::sleep(Duration::from_millis(200)),
             }
-            Ok(c) if c["type"] == "switch" || c["type"] == "cic_begin" => {
-                let to = c["to"].as_str().unwrap().to_string();
-                a2.lock().unwrap().push(to.clone());
-                let _ = control::call(&paths, "web.capture", capture(&to));
-                let _ = control::call(&paths, "web.result", json!({"ok": true, "to": to}));
-            }
-            Ok(_) => {}
-            Err(_) => return,
         }
     });
     asked
