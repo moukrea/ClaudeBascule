@@ -378,7 +378,8 @@ fn what_is_missing_is_seen_before_anything_is_touched() {
         assert_eq!(t.noted(), ["cic.hold"]);
         assert!(t.web.lock().unwrap().cic_flow.is_none());
         // Nor is anything opened, or to be put back, to find out that claude.ai is in use.
-        assert_eq!(t.web.lock().unwrap().untouched, why == Wait::InUse);
+        let back = t.web.lock().unwrap().renew_back.clone().unwrap();
+        assert_eq!(back.untouched, why == Wait::InUse);
     }
     // No session of the account is saved in this browser.
     let t = test("session");

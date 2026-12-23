@@ -103,7 +103,7 @@ impl Lab {
         hub.renew_back = Some(Back {
             account: Some(was.into()),
             client: hub.client.clone(),
-            moved: false,
+            ..Back::default()
         });
         hub.renew_flow = Some(crate::renew::Flow {
             id: 1,

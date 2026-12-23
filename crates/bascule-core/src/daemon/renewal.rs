@@ -450,8 +450,8 @@ impl Daemon {
             hub.restores = 0;
         }
         // What was to begin did not: nothing was opened nor changed.
-        if hub.untouched && !hub.restore_first && !started && !Self::browser_driven(&hub) {
-            hub.renew_back = None;
+        if !started && !Self::browser_driven(&hub) {
+            hub.renew_back.take_if(|b| b.untouched);
         }
         if hub.renew_back.is_none() {
             hub.restore_first = false;

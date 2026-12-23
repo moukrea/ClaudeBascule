@@ -66,6 +66,10 @@ pub struct Back {
     pub client: Option<String>,
     /// Another one than the user's pages were loaded with: a switch changed it. They are loaded again.
     pub moved: bool,
+    /// Nothing was opened nor changed in the browser yet since this was noted: there is nothing to put
+    /// back. Not written: after a service that stopped it is looked at.
+    #[serde(skip)]
+    pub untouched: bool,
 }
 
 /// A renewal that worked: when, and when the sign-in it gave ends.
@@ -605,7 +609,7 @@ pub fn start(
         let turn = hub.signing.take(&account.name)?;
         // Where claude.ai goes back: what the first renewal found in this browser.
         hub.goes_back();
-        hub.untouched = false;
+        hub.touches();
         hub.renew_flow = Some(Flow {
             id: now_ms,
             account: account.name.clone(),

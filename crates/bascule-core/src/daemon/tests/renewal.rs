@@ -769,6 +769,104 @@ fn what_a_closed_browser_is_owed_holds_nothing_in_another_one() {
     assert_eq!(owed, [Some("b")]);
 }
 
+/// A move of Claude in Chrome that did not begin: the screen is locked.
+fn a_move_waits(l: &Lab) {
+    let mut hands = quiet_hands().moves;
+    hands.look = Arc::new(|| crate::presence::Presence {
+        idle_ms: None,
+        locked: true,
+    });
+    let plan = crate::web::moves::Plan {
+        to: l.d.list.by_name("work").cloned().unwrap(),
+        guided: false,
+        by_user: false,
+        pressing: false,
+        stay: false,
+        theirs: false,
+        calm: true,
+        late: true,
+        hands,
+    };
+    crate::web::moves::start(&l.d.web, &l.d.paths, plan, now_ms()).unwrap();
+    let moves = || {
+        let hub = l.d.web.lock().unwrap();
+        hub.cic_flow.as_ref().is_some_and(crate::web::moving)
+    };
+    for _ in 0..500 {
+        if !moves() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!moves());
+}
+
+/// The browser closes right after claude.ai went back, and may not have written it.
+#[test]
+fn a_move_that_waited_does_not_forget_a_quick_close() {
+    for waited in [false, true] {
+        let mut l = lab(&format!("quick-{waited}"));
+        l.set("pro", &ended());
+        for n in ["perso", "pro"] {
+            save_session(&l.d, n, None);
+        }
+        l.out.lock().unwrap().here = false;
+        let now = now_ms();
+        l.there("a", now, "perso");
+        l.turn(now);
+        assert_eq!(l.running().as_deref(), Some("pro"));
+        l.asks_again(now);
+        for _ in 0..2 {
+            l.turn(now_ms());
+        }
+        assert!(l.d.web.lock().unwrap().renew_back.is_none());
+        if waited {
+            a_move_waits(&l);
+            l.turn(now_ms());
+        }
+        l.commands();
+        l.d.web.lock().unwrap().left();
+        // It comes back on pro: the change was lost.
+        l.there("a", now_ms(), "pro");
+        l.turn(now_ms());
+        let c = l.commands();
+        assert_eq!((c.len(), &c[0]["to"]), (1, &json!("perso")), "{waited}");
+    }
+}
+
+#[test]
+fn a_move_that_waited_does_not_forget_what_another_browser_is_owed() {
+    for waited in [false, true] {
+        let mut l = lab(&format!("owed-{waited}"));
+        l.set("pro", &ended());
+        let now = now_ms();
+        l.there("a", now, "perso");
+        sit(&mut l.d, Some("pro"), true);
+        assert_eq!(l.running().as_deref(), Some("pro"));
+        l.d.web.lock().unwrap().left();
+        for _ in 0..500 {
+            if l.running().is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        l.turn(now + 1_000);
+        l.there("b", now_ms(), "work");
+        l.turn(now_ms());
+        if waited {
+            a_move_waits(&l);
+            l.turn(now_ms());
+        }
+        save_session(&l.d, "perso", None);
+        l.d.web.lock().unwrap().left();
+        l.commands();
+        l.there("a", now_ms(), "pro");
+        l.turn(now_ms());
+        let c = l.commands();
+        assert_eq!((c.len(), &c[0]["to"]), (1, &json!("perso")), "{waited}");
+    }
+}
+
 #[test]
 fn with_the_setting_off_nothing_runs_without_a_click() {
     let mut l = lab("off");
@@ -797,8 +895,7 @@ fn a_restart_in_the_middle_puts_claude_ai_back() {
     l.set("pro", &ended());
     l.d.web.lock().unwrap().renew_back = Some(renew::Back {
         account: Some("perso".into()),
-        client: None,
-        moved: false,
+        ..Default::default()
     });
     l.restarts();
     let now = now_ms();
@@ -881,8 +978,7 @@ fn a_switch_while_claude_ai_goes_back_sends_it_on() {
     l.connect(now, "work");
     l.d.web.lock().unwrap().renew_back = Some(renew::Back {
         account: Some("perso".into()),
-        client: None,
-        moved: false,
+        ..Default::default()
     });
     l.d.renew_drive_at(now);
     l.d.do_switch("pro", "manual", true).unwrap();
@@ -905,8 +1001,7 @@ fn claude_ai_follows_a_switch_made_during_a_renewal() {
     l.connect(now, "perso");
     l.d.web.lock().unwrap().renew_back = Some(renew::Back {
         account: Some("perso".into()),
-        client: None,
-        moved: false,
+        ..Default::default()
     });
     l.d.do_switch("pro", "manual", true).unwrap();
     // Nothing is sent to the browser in the middle.

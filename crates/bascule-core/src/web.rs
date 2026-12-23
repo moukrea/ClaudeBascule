@@ -416,9 +416,6 @@ pub struct WebHub {
     pub restoring: Option<crate::renew::Restoring>,
     /// How many times it was asked.
     pub restores: u32,
-    /// Nothing was opened nor changed in the browser yet since `renew_back` was noted: there is nothing to
-    /// put back.
-    pub untouched: bool,
     /// A service that stopped in the middle left it on another account: it goes back before anything
     /// else starts.
     pub restore_first: bool,
@@ -609,14 +606,14 @@ impl WebHub {
         let back = self.renew_back.take().unwrap_or(crate::renew::Back {
             account: self.account.clone(),
             client: self.client.clone(),
-            moved: false,
+            ..Default::default()
         });
         self.renew_back = Some(crate::renew::Back {
             moved: back.moved || back.account.as_deref() != Some(to),
             account: Some(to.to_string()),
             client: back.client,
+            untouched: false,
         });
-        self.untouched = false;
         true
     }
 
@@ -734,8 +731,15 @@ impl WebHub {
                 account: self.account.clone(),
                 client: self.client.clone(),
                 moved: false,
+                untouched: true,
             });
-            self.untouched = true;
+        }
+    }
+
+    /// A page opens, or claude.ai changes, from here on: it does go back.
+    pub fn touches(&mut self) {
+        if let Some(b) = self.renew_back.as_mut() {
+            b.untouched = false;
         }
     }
 
@@ -1315,7 +1319,7 @@ mod tests {
         let owed = crate::renew::Back {
             account: Some("x".into()),
             client: Some("a".into()),
-            moved: false,
+            ..Default::default()
         };
         hub.renew_back = Some(owed.clone());
         hub.queue.push_back(json!({"type": "switch"}));
@@ -1343,7 +1347,7 @@ mod tests {
         let back = crate::renew::Back {
             account: Some("x".into()),
             client: Some("a".into()),
-            moved: false,
+            ..Default::default()
         };
         for (later_ms, again) in [(1_000, true), (WRITTEN_MS + 1_000, false)] {
             let mut hub = WebHub::default();

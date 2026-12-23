@@ -653,6 +653,38 @@ fn what_it_lost_is_said_once() {
     assert!(Kept::load(&l.d.paths).told);
 }
 
+/// Where the accessibility cannot work, they press Claude in Chrome's buttons themselves: claude.ai is on the account
+/// for that, then goes back.
+#[test]
+fn a_move_the_person_makes_in_part_puts_claude_ai_back() {
+    let mut l = lab("guided", false, true);
+    l.opens(Some("perso"));
+    l.d.web.lock().unwrap().a11y_state = "no_gi".into();
+    assert_eq!(l.d.move_cic("pro").unwrap()["mode"], "guided");
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut put = false;
+    loop {
+        let mut hub = l.d.web.lock().unwrap();
+        if let Some(i) = hub.queue.iter().position(|c| c["type"] == "renew_put") {
+            let c = hub.queue.remove(i).unwrap();
+            hub.account = Some("pro".into());
+            let done = json!({"ok": true, "checked": true});
+            hub.answered(c["id"].as_i64().unwrap(), done);
+            put = true;
+        }
+        if put && !hub.cic_flow.as_ref().is_some_and(moving) {
+            break;
+        }
+        drop(hub);
+        assert!(Instant::now() < end, "it never ends");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    l.d.renew_drive();
+    let hub = l.d.web.lock().unwrap();
+    let back = hub.queue.iter().find(|c| c["type"] == "renew_end");
+    assert_eq!(back.expect("claude.ai is left there")["to"], "perso");
+}
+
 /// Up to 0.20.0, a small program of ours kept a connection to Chrome's DevTools, which they had allowed there: they
 /// are told once that it can be turned off.
 #[test]

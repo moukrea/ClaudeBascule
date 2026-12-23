@@ -306,7 +306,8 @@ impl Job {
             {
                 // It begins: it waits for nothing any more.
                 let mut hub = self.web.lock().unwrap();
-                (hub.untouched, hub.cic_hold) = (false, None);
+                hub.touches();
+                hub.cic_hold = None;
             }
             o.ask()?;
             // The page of another profile is not touched.
@@ -401,6 +402,7 @@ impl Job {
         };
         let put = json!({"type": "renew_put", "to": to.name, "email": to.email,
             "cookies": session.cookies, "calm": calm, "page": true});
+        self.web.lock().unwrap().touches();
         let r = self.command(put, 75)?;
         if r["in_use"] == true {
             return waits(Wait::InUse);
