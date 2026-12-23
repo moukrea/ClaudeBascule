@@ -93,7 +93,13 @@ impl Daemon {
                 "version": env!("CARGO_PKG_VERSION"), "min_claude": crate::claude_mod::MIN_CLAUDE})
         };
         let resume = self.resume.values().filter(|e| !e.dismissed());
-        let resume: Vec<Value> = resume.map(|e| e.view()).collect();
+        let resume: Vec<Value> = resume
+            .map(|e| {
+                let mut v = e.view();
+                v["usual"] = json!(self.usual_text(e));
+                v
+            })
+            .collect();
         // Only a model is out: the rest goes on, and an older window would say that nothing does.
         let partly = self.rules.stuck.as_ref().is_some_and(|s| s.partly);
         let mut v = json!({

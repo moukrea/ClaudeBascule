@@ -803,7 +803,7 @@ Code's and the mod's versions, `stop` (the limit that stopped it, until a turn s
 (what became of the last resume request), and `limits` with `limits_at_ms` (what its last answer said
 of the account's usage windows, and since when: "Quotas" above). `kind` says why it reports: `hello`
 (at `session.start`, and when the service asks: it restarted), `state`, `title`, `turn` (a turn the
-service waits for started or ended), `limit`, `resume`, `usage` (while a turn runs, looked at every
+service waits for started or ended, or one ended in an error), `limit`, `resume`, `usage` (while a turn runs, looked at every
 20 s: a point more of a window past `watch` percent, which the answers to its reports give), `browser`
 (it is about to use Claude in Chrome; sent apart from the others, which do not wait for its answer). A
 report the service does not hear is followed by a `hello` until it does. A report up to 0.18.1 says what
@@ -914,6 +914,39 @@ refusal and does not any more. Where the refusal never showed, the message goes.
   has passed on an account with room. A dialog that holds a session for 30 seconds is told too.
 - Dismissing a session sends its mod `{"type": "cancel", "id", "at_ms"}`: it drops the message it
   may hold, and that stop.
+
+**A turn the API failed** (`Cut`). Claude Code tries a failing request 11 times in about three minutes
+(2.1.357: 172 s for a 529, 181 s without a network), then ends the turn on a row of its own and waits for a
+message: « API Error: … », « Login reached its time limit · Please run /login ». No limit is involved, and
+such a session goes on like one a limit stopped, with a message that says what happened
+(`Settings::cut_text`; the person's own message serves for both). The report says that the turn ended in an
+error, with no `stop`; the row says which one (`transcript::Failure`):
+
+| the row's `error` | `apiErrorStatus` | what it is |
+| --- | --- | --- |
+| `server_error` | 5xx, or none (`apiError: "connection_failed"`) | an outage |
+| `unknown` | none (`unexpected_response`: a portal, a proxy), or 5xx | an outage |
+| `authentication_failed` | 401, 403, or none (`apiErrorParams.login_expired`) | the sign-in |
+| `unknown`, `invalid_request`, `billing_error` | 4xx | the request itself: left to the person |
+
+It is taken only when the conversation ends on that row: never after Escape (`turn_end` is `aborted`, and
+there is no such row), a turn that answered, or a prompt that came since; not for a `claude -p` run, nor for a
+row older than an hour, found by a service that was away. The person who takes the conversation back to before
+that prompt (Escape twice) is respected as after a limit: the mod knows the words it ended on.
+
+- **An outage** is tried after the delays above, then each hour for a day; the card, the journal and one
+  notification say the end. When the service's own reads of the accounts work again, the next try is made at
+  once. While they get no answer at all (`Daemon::offline`; the account in use is read as the session is
+  cut, then every minute), nothing is sent: each message would stay in the conversation with its error. Unless the service is no
+  judge of it: its reads did not work before either, or a session was answered since.
+- **The sign-in**: the service looks at it at once. When it ended, Claude Code goes to another account, and the
+  session with it; with none, the session waits, without a try, for a sign-in. One that is refused though
+  nothing says that it ended is tried like any failure.
+- A session that works for a moment and is cut again within ten minutes of its message goes on counting its
+  tries: the same step that fails each time would otherwise cost a night of quota. A turn that ends well starts
+  over.
+
+`resume.cut` in the journal has Claude Code's name for the error (`why`) and what it was (`cut`).
 
 The list is in `<state>/resume.json` and in the mods: a restart, an update, a crash or a sleep loses
 nothing. A session whose mod is up to 0.18.1 told its stop once, to the service that was there: as it

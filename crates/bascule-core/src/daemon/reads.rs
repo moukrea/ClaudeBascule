@@ -41,6 +41,8 @@ const SLOW: Duration = Duration::from_secs(6 * 3600);
 const STUCK_EVERY: Duration = Duration::from_secs(300);
 /// A network that fails for less than this is not worth a word.
 const HICCUP_MS: i64 = 5 * 60_000;
+/// The service's reads worked when the last good one is no older than this as they stop.
+const WORKED_MS: i64 = 3_600_000;
 
 type Token = dyn Fn(&Slot, bool, i64) -> anyhow::Result<Option<String>> + Send + Sync;
 type Renew = dyn Fn(&Slot, bool) -> anyhow::Result<()> + Send + Sync;
@@ -346,6 +348,11 @@ fn numbers(job: &Job, slot: &Slot, is_main: bool, done: &mut Read) -> Result<Usa
         // The same, none any more, or moved meanwhile (a switch).
         _ => answer,
     }
+}
+
+/// Nobody answered at all, as a read's error says it: no connection, no name found. Not a server's error.
+fn no_answer(error: &str) -> bool {
+    error.contains(usage::NO_ANSWER) || error.starts_with("network:")
 }
 
 impl Daemon {
@@ -666,11 +673,13 @@ impl Daemon {
     fn retry_soon(&mut self, name: &str, error: &str) {
         let n = self.failures.get(name).copied().unwrap_or(0) + 1;
         self.failures.insert(name.to_string(), n);
-        let delay = Duration::from_secs((30u64 << (n - 1).min(4)).min(300));
+        // A session an outage cut goes on when this works again.
+        let most = if self.outage_waits() { 60 } else { 300 };
+        let delay = Duration::from_secs((30u64 << (n - 1).min(4)).min(most));
         self.retry_at
             .insert(name.to_string(), Instant::now() + delay);
         // The network is gone for every account: the others wait as long, one try is enough to know.
-        if error.contains(usage::NO_ANSWER) || error.starts_with("network:") {
+        if no_answer(error) {
             for other in std::mem::take(&mut self.reader.queue) {
                 self.read_at.insert(other.clone(), Instant::now());
                 self.retry_at.insert(other, Instant::now() + delay);
@@ -682,6 +691,31 @@ impl Daemon {
                 json!({"where": "states", "account": name, "error": e}),
             );
         }
+    }
+
+    /// The account in use is read at the next turn, whatever its last read said (but for a pause Anthropic
+    /// asked).
+    pub(super) fn read_in_use_soon(&mut self) {
+        let active = self.active().unwrap_or_default();
+        self.read_at.remove(&active);
+        self.retry_at.remove(&active);
+    }
+
+    /// Whether nothing of this computer's reaches Anthropic: `active`, the account in use, was read well
+    /// lately, and now nobody answers at all. Claude Code can have a way out the service has not (a proxy):
+    /// a session answered since says so.
+    pub(super) fn offline(&self, active: &str) -> bool {
+        let (Some(u), Some(v)) = (self.reader.unread.get(active), self.accounts.get(active)) else {
+            return false;
+        };
+        let gone = v.usage_error.as_deref().is_some_and(no_answer);
+        let read = v.usage.as_ref().map_or(0, |r| r.fetched_at);
+        let answered = |s: &crate::claude_mod::Session| {
+            s.turn_end.as_deref() == Some("answer") && s.turn_at_ms > Some(u.since_ms)
+        };
+        gone && u.since_ms - read < WORKED_MS
+            && now_ms() - u.since_ms < 24 * WORKED_MS
+            && !self.sessions.values().any(answered)
     }
 
     /// How fast each window of the account in use fills, between its last two reads. (One that began
@@ -774,6 +808,9 @@ impl Daemon {
     fn reading_changed(&mut self, name: &str, kind: Option<&'static str>, now: i64) {
         let before = self.reader.unread.remove(name);
         let Some(kind) = kind else {
+            if before.is_some() && self.active().as_deref() == Some(name) {
+                self.outage_over();
+            }
             if let Some(b) = before.filter(|b| b.logged || b.kind == "rate_limited") {
                 self.event(
                     "usage.readable",

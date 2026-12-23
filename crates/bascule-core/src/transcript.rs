@@ -1,9 +1,10 @@
-//! What the end of a conversation's transcript says of a usage limit: the limit's own answer, what
-//! the person did since, whether Claude answered. Claude Code writes each row as it happens, whatever
-//! version of the mod its session runs. Rows as Claude Code 2.1.333 to 2.1.355 writes them; one of
-//! another shape says nothing.
+//! What the end of a conversation's transcript says of a usage limit, or of a turn the API failed: the
+//! limit's own answer, what the person did since, whether Claude answered. Claude Code writes each row
+//! as it happens, whatever version of the mod its session runs. Rows as Claude Code 2.1.333 to 2.1.357
+//! writes them; one of another shape says nothing.
 
 use crate::observe::now_ms;
+use crate::resume::Cut;
 use serde_json::Value;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -23,6 +24,18 @@ pub struct Stop {
     pub message: String,
 }
 
+/// The API failed a turn, after Claude Code's own tries (11 requests in about three minutes, 2.1.357).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failure {
+    /// The row's id, as `Stop::id`.
+    pub id: String,
+    pub at_ms: i64,
+    /// Claude Code's name for it (`server_error`…).
+    pub name: String,
+    /// What cut the turn, when the same request can work later.
+    pub cut: Option<Cut>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct End {
     /// Claude's last answer is a usage limit's.
@@ -36,14 +49,14 @@ pub struct End {
     pub cancelled_ms: Option<i64>,
     /// Claude's last answer is one: a text, or a tool call that came back. When.
     pub answered_ms: Option<i64>,
-    /// The API failed the last turn: when, and Claude Code's name for it (`server_error`…).
-    pub error: Option<(i64, String)>,
+    /// The API failed the last turn.
+    pub error: Option<Failure>,
     /// Claude Code moved the conversation to the background: its id there.
     pub moved_to: Option<String>,
 }
 
 /// The end of a conversation's transcript; None when it cannot be read.
-pub fn end_of(claude_dir: &Path, conversation: &str, ours: &str) -> Option<End> {
+pub fn end_of(claude_dir: &Path, conversation: &str, ours: &[String]) -> Option<End> {
     let id = [conversation.to_string()];
     let files = crate::artifacts::transcripts(claude_dir, &id);
     let mut f = std::fs::File::open(files.first()?).ok()?;
@@ -54,8 +67,8 @@ pub fn end_of(claude_dir: &Path, conversation: &str, ours: &str) -> Option<End> 
     Some(end(&String::from_utf8_lossy(&text), ours))
 }
 
-/// `ours`: the message Claude Bascule sends, never taken for the person's.
-pub fn end(transcript: &str, ours: &str) -> End {
+/// `ours`: the messages Claude Bascule sends, never taken for the person's.
+pub fn end(transcript: &str, ours: &[String]) -> End {
     let mut end = End::default();
     // A tool's result, met before its call.
     let mut came_back = None;
@@ -100,8 +113,7 @@ pub fn end(transcript: &str, ours: &str) -> End {
                     end.stop = Some(stop(&row, at, words));
                     break;
                 } else if row["isApiErrorMessage"] == true && end.error.is_none() {
-                    let name = row["error"].as_str().unwrap_or("api error");
-                    end.error = Some((at, name.to_string()));
+                    end.error = Some(failure(&row, at));
                 }
             }
             _ => {}
@@ -120,11 +132,33 @@ fn words(row: &Value) -> &str {
     content.as_str().or_else(first).unwrap_or_default().trim()
 }
 
+fn id_of(row: &Value) -> String {
+    row["uuid"].as_str().unwrap_or_default().to_string()
+}
+
+fn failure(row: &Value, at_ms: i64) -> Failure {
+    let name = row["error"].as_str().unwrap_or("api error");
+    let status = row["apiErrorStatus"].as_u64();
+    Failure {
+        id: id_of(row),
+        at_ms,
+        name: name.to_string(),
+        cut: match name {
+            "authentication_failed" => Some(Cut::SignIn),
+            // The connection, or a 5xx.
+            "server_error" => Some(Cut::Outage),
+            // No answer of Anthropic's (a portal, a proxy); with a 4xx, it refuses the request itself.
+            "unknown" if status.is_none_or(|s| s >= 500) => Some(Cut::Outage),
+            _ => None,
+        },
+    }
+}
+
 fn stop(row: &Value, at_ms: i64, message: &str) -> Stop {
     let info = &row["apiErrorParams"]["rate_limit_info"];
     let kind = info["rateLimitType"].as_str();
     Stop {
-        id: row["uuid"].as_str().unwrap_or_default().to_string(),
+        id: id_of(row),
         at_ms,
         limit_kind: kind
             .filter(|k| matches!(*k, "five_hour" | "seven_day"))
@@ -146,10 +180,11 @@ fn is_local(row: &Value) -> bool {
 
 /// A prompt the person gave, or their Escape: not what Claude Code, a mod or a background agent
 /// sends.
-fn by_the_person(row: &Value, ours: &str) -> bool {
+fn by_the_person(row: &Value, ours: &[String]) -> bool {
+    let sent = || ours.iter().any(|m| words(row) == m.trim());
     match row["origin"]["kind"].as_str() {
         Some(kind) => kind == "human",
-        None => row["isMeta"] != true && words(row) != ours.trim(),
+        None => row["isMeta"] != true && !sent(),
     }
 }
 
@@ -166,9 +201,12 @@ fn cancels(notice: &str) -> bool {
 mod tests {
     use super::*;
 
-    const OURS: &str = "Continue, the limits have been reset.";
+    fn ours() -> Vec<String> {
+        vec!["Continue, the limits have been reset.".into()]
+    }
 
-    /// Rows Claude Code 2.1.352 wrote in a sandbox, with made-up data, by their name in the file.
+    /// Rows Claude Code 2.1.352 and 2.1.357 wrote in a sandbox, with made-up data, by their name in the
+    /// file.
     fn rows(names: &str) -> String {
         let all = include_str!("../tests/fixtures/transcript.jsonl");
         let row = |n: &str| {
@@ -181,7 +219,7 @@ mod tests {
     }
 
     fn of(names: &str) -> End {
-        end(&rows(names), OURS)
+        end(&rows(names), &ours())
     }
 
     #[test]
@@ -199,8 +237,8 @@ mod tests {
             let stop = of(&format!("prompt {other}")).stop.unwrap();
             assert_eq!(stop.limit_kind, None, "{other}");
         }
-        assert_eq!(end("", OURS), End::default());
-        assert_eq!(end("cut sh\n{\"type\": 3}\n[]\n", OURS), End::default());
+        assert_eq!(end("", &ours()), End::default());
+        assert_eq!(end("cut sh\n{\"type\": 3}\n[]\n", &ours()), End::default());
     }
 
     #[test]
@@ -226,7 +264,7 @@ mod tests {
         // Our message as a version that does not say where a prompt comes from writes it.
         let bare =
             r#"{"type":"user","message":{"content":"Continue, the limits have been reset."}}"#;
-        assert_eq!(end(&(rows("week") + bare), OURS).touched_ms, None);
+        assert_eq!(end(&(rows("week") + bare), &ours()).touched_ms, None);
         for (names, prompted) in [
             ("week shell menu", false),
             ("week ours", true),
@@ -266,8 +304,32 @@ mod tests {
         // Failed since: Claude had answered all the same.
         let e = of("week ours answer overloaded");
         assert!(e.answered_ms.is_some());
-        assert_eq!(e.error.unwrap().1, "server_error");
-        assert_eq!(of("week ours too_long").error.unwrap().1, "invalid_request");
+        assert_eq!(e.error.unwrap().name, "server_error");
+        let e = of("week ours too_long");
+        assert_eq!(e.error.unwrap().name, "invalid_request");
+    }
+
+    /// What another try gets over, and what it does not.
+    #[test]
+    fn a_failure_says_what_cut_the_turn() {
+        for (row, cut) in [
+            ("overloaded", Some(Cut::Outage)),
+            ("no_network", Some(Cut::Outage)),
+            ("portal", Some(Cut::Outage)),
+            ("login_over", Some(Cut::SignIn)),
+            ("login_refused", Some(Cut::SignIn)),
+            ("too_long", None),
+            ("bad_request", None),
+            ("no_credit", None),
+        ] {
+            let e = of(&format!("answer prompt call result {row}"));
+            let failure = e.error.unwrap();
+            assert_eq!(failure.cut, cut, "{row}");
+            assert!(failure.id.starts_with("00000000-"), "{row}");
+        }
+        // A limit is no failure; and one the person or Claude went past is not the end.
+        assert_eq!(of("prompt week").error, None);
+        assert_eq!(of("prompt no_network prompt answer").error, None);
     }
 
     #[test]

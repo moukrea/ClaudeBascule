@@ -198,6 +198,9 @@ class Api:
             pass  # the program hung up
 
     def route(self, h, call, body, account):
+        if self.trouble == "cut" and call["path"] != "/v1/messages":  # no network, for the service's reads either
+            h.close_connection = True
+            return
         if given := self.artifacts.answer(call["method"], call["host"], call["path"], account, body):
             return self.send(h, call, *given)
         path = call["path"] if call["host"] in ("api.anthropic.com", "platform.claude.com") else None
@@ -272,6 +275,10 @@ class Api:
                              {"x-should-retry": "false"})
         if call["kind"] == "prompt":
             time.sleep(self.slow)
+            if self.trouble == "cut":  # it went while this one was answered
+                say("cut in the middle")
+                h.close_connection = True
+                return
         full = account.full()
         if full:
             say(f"429, {account.name} is out ({full})")

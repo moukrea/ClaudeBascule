@@ -1,5 +1,6 @@
-//! The sessions the Claude Code mod registered, and the resume of the conversations a limit
-//! stopped: `crate::resume` decides, this applies it, the session's mod sends the message.
+//! The sessions the Claude Code mod registered, and the resume of the conversations a limit stopped, or
+//! an outage or an ended sign-in cut: `crate::resume` decides, this applies it, the session's mod sends the
+//! message.
 
 use super::strings::{hhmm, limit_taken, tr};
 use super::{app_running, launch_app, Daemon, Entry, EntryState};
@@ -7,8 +8,8 @@ use crate::alive;
 use crate::claude_mod::Session;
 use crate::engine::Room;
 use crate::observe::{log, now_ms};
-use crate::resume::{self, Look, Step};
-use crate::transcript::{self, End, Stop};
+use crate::resume::{self, Cut, Look, Step};
+use crate::transcript::{self, End, Failure, Stop};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,15 @@ const WRITTEN_MS: i64 = 10_000;
 /// for a mod up to 0.18.1, which does not say that it went on.
 const LOOK_MS: i64 = 2_000;
 const OLDER_LOOK_MS: i64 = 30_000;
+/// A turn that failed longer ago than this is not taken: the service was away, or older, and the person has
+/// gone past it.
+const LATE_MS: i64 = 3_600_000;
+/// A session cut again this soon after its message went came no further than the last time.
+const SAME_CUT_MS: i64 = 600_000;
+/// What an outage cut is tried again this long after the accounts can be read again; until then, whether
+/// they can is looked at this often.
+const BACK_MS: i64 = 5_000;
+const OFFLINE_MS: i64 = 300_000;
 
 impl Daemon {
     // ---- sessions ---------------------------------------------------------------------------
@@ -96,7 +106,7 @@ impl Daemon {
 
     /// The end of a conversation's transcript.
     fn end_of(&self, conversation: &str) -> Option<End> {
-        let ours = self.settings.resume_text();
+        let ours = [self.settings.resume_text(), self.settings.cut_text()];
         transcript::end_of(&self.paths.main.dir, conversation, &ours)
     }
 
@@ -136,6 +146,102 @@ impl Daemon {
         let help = self.mods.lock().unwrap().help.clone();
         let menu = goes.then(|| limit_taken(&self.settings, false, &help).1);
         json!({"switched": false, "reason": "before", "menu": menu})
+    }
+
+    /// The sessions whose last turn the API failed, once Claude Code gave up trying by itself: no limit
+    /// stopped them, and their transcript says what did (`Cut`). Never a turn the person stopped, nor a
+    /// session that had finished. Looked for once the list is up to date: the turn of a conversation it
+    /// has is one of its tries.
+    fn new_cuts(&mut self) {
+        let now = now_ms();
+        let ends = |s: &&Session, how: &str| {
+            s.interactive && !s.older_mod() && s.turn_end.as_deref() == Some(how)
+        };
+        for s in self.sessions.values().filter(|s| ends(s, "answer")) {
+            self.cut_tries.remove(s.conversation());
+        }
+        self.cut_tries
+            .retain(|_, (_, sent_ms)| now - *sent_ms < SAME_CUT_MS);
+        let failed = |s: &&Session| ends(s, "error") && !s.hit_limit();
+        let all: Vec<Session> = self.sessions.values().filter(failed).cloned().collect();
+        self.cuts
+            .retain(|id, _| all.iter().any(|s| s.session == *id));
+        for s in all {
+            let (c, turn) = (s.conversation().to_string(), s.turn_at_ms.unwrap_or(0));
+            let has = |e: &Entry| !e.dismissed() && e.state != EntryState::Resumed;
+            if self.resume.get(&c).is_some_and(has) {
+                self.cuts.insert(s.session.clone(), (turn, None));
+                continue;
+            }
+            let known = self.cuts.get(&s.session).filter(|(t, _)| *t == turn);
+            let Some(since) = known.map_or(Some(now), |(_, since)| *since) else {
+                continue;
+            };
+            let end = self.failed_turn(&c, turn);
+            // Claude Code may write it a moment later.
+            let waits = (end.is_none() && now - since < WRITTEN_MS).then_some(since);
+            self.cuts.insert(s.session.clone(), (turn, waits));
+            if let Some(f) = end {
+                self.take_cut(&s, f);
+            }
+        }
+    }
+
+    /// How the API failed the turn that began then, when the conversation ends on it.
+    fn failed_turn(&self, conversation: &str, began_ms: i64) -> Option<Failure> {
+        let end = self.end_of(conversation)?;
+        let f = end.error?;
+        let past = |t: Option<i64>| t.is_some_and(|t| t > f.at_ms);
+        (f.at_ms >= began_ms && !past(end.prompt_ms) && !past(end.touched_ms)).then_some(f)
+    }
+
+    /// Put a session the API cut on the list, unless no try can help, or the person dismissed it.
+    fn take_cut(&mut self, s: &Session, f: Failure) {
+        let now = now_ms();
+        let c = s.conversation().to_string();
+        let over = |e: &Entry| e.dismissed() && f.at_ms <= e.updated_ms;
+        let Some(cut) = f.cut.filter(|_| now - f.at_ms < LATE_MS) else {
+            return;
+        };
+        // With an API key or another provider, no sign-in made here changes anything.
+        let not_ours = cut == Cut::SignIn && self.auth.other.lock().unwrap().is_some();
+        if not_ours || self.resume.get(&c).is_some_and(over) {
+            return;
+        }
+        let before = self.cut_tries.remove(&c);
+        let mut e = Entry {
+            conversation: c.clone(),
+            session: s.session.clone(),
+            title: s.title.clone(),
+            cwd: s.cwd.clone(),
+            blocked_at_ms: f.at_ms,
+            stop_id: Some(f.id).filter(|id| !id.is_empty()),
+            account: self.active(),
+            tries: before.map_or(0, |(tries, _)| tries),
+            ..Default::default()
+        };
+        let data = json!({"why": f.name, "cut": cut, "at_ms": f.at_ms});
+        self.session_event("resume.cut", &s.session, data);
+        self.try_failed(&mut e, &f.name, Some(cut));
+        self.resume.insert(c, e);
+    }
+
+    /// Whether a session an outage cut waits for its next try.
+    pub(super) fn outage_waits(&self) -> bool {
+        let waits = |e: &Entry| e.cut == Some(Cut::Outage) && e.state == EntryState::Pending;
+        self.resume.values().any(waits)
+    }
+
+    /// The account in use can be read again: what an outage cut does not wait for its next hour.
+    pub(super) fn outage_over(&mut self) {
+        let soon = now_ms() + BACK_MS;
+        let waits = |e: &&mut Entry| {
+            e.cut == Some(Cut::Outage) && e.state == EntryState::Pending && e.ready_at_ms > soon
+        };
+        for e in self.resume.values_mut().filter(waits) {
+            e.ready_at_ms = soon;
+            e.note = None;
+        }
     }
 
     /// A session shows a conversation that may have stopped before: opened again (`--resume`,
@@ -265,6 +371,7 @@ impl Daemon {
         let again = open.filter(|b| b.same_limit(&e));
         if let Some(b) = again {
             e.menu |= b.menu;
+            e.cut = b.cut;
             // The API can refuse it before the mod says that it went.
             let went = b.state == EntryState::Sending && b.request.is_some() && !b.held;
             e.tries = b.tries + u32::from(b.taken || went);
@@ -281,7 +388,7 @@ impl Daemon {
             return;
         };
         e.tries = e.tries.saturating_sub(1);
-        self.try_failed(&mut e, "limit");
+        self.try_failed(&mut e, "limit", None);
         self.resume.insert(e.conversation.clone(), e);
     }
 
@@ -447,7 +554,7 @@ impl Daemon {
                 e.held = true;
                 e.state = EntryState::Sending;
             }
-            "refused" => self.try_failed(&mut e, note.as_deref().unwrap_or("refused")),
+            "refused" => self.try_failed(&mut e, note.as_deref().unwrap_or("refused"), None),
             // The conversation went on in another process: another session shows it, or none.
             "gone" => {
                 e.session.clear();
@@ -505,12 +612,15 @@ impl Daemon {
         let now = now_ms();
         let margin = self.settings.reset_margin_seconds as i64 * 1000;
         let out = match active {
+            // Signed out, Claude Code answers nobody.
+            Some(a) if self.signed_out(a) => true,
             Some(a) => {
                 // The window that stopped it, its model's and those of every model.
                 let named: Vec<String> = e.limit_kind.iter().cloned().collect();
                 let model = self.model_of(e);
                 matches!(self.room_for(a, model.as_deref(), &named), Room::Until(_))
             }
+            None if e.cut.is_some() => e.cut == Some(Cut::SignIn),
             // An account that is not in the list: this limit is all that is known of it.
             None => {
                 let hours = e.blocked_at_ms + 5 * 3_600_000;
@@ -522,6 +632,8 @@ impl Daemon {
             connected: s.is_some(),
             out,
             reset: e.resets_at_ms.is_some_and(|t| now >= t + margin),
+            offline: e.cut == Some(Cut::Outage)
+                && active.as_deref().is_some_and(|a| self.offline(a)),
             same_account: active.as_ref().is_some_and(|a| {
                 e.account.as_ref() == Some(a) && !self.refilled_since(a, e.blocked_at_ms)
             }),
@@ -575,8 +687,8 @@ impl Daemon {
         l.touched |= since_it(end.touched_ms) && !e.by_hand;
         l.cancelled = since_it(end.cancelled_ms);
         l.went_on |= older && end.prompt_ms.is_some_and(|t| t > since);
-        if let Some((_, name)) = end.error.filter(|(t, _)| *t > since) {
-            l.error = Some(name);
+        if let Some(f) = end.error.filter(|f| f.at_ms > since) {
+            (l.error, l.cut) = (Some(f.name), f.cut);
         }
         l
     }
@@ -624,6 +736,10 @@ impl Daemon {
                     let by = if e.taken { "message" } else { "itself" };
                     self.session_event("resume.resumed", &e.session, json!({"by": by}));
                     self.withdraw(&e, false);
+                    // Cut again before this turn ends, it is not a new one.
+                    if e.cut.is_some() {
+                        self.cut_tries.insert(k.clone(), (e.tries, e.asked_ms));
+                    }
                     e.state = EntryState::Resumed;
                     e.request = None;
                     e.held = false;
@@ -662,12 +778,18 @@ impl Daemon {
                 }
                 Step::Ask => self.ask(&mut e),
                 Step::AskAgain => self.give(&mut e),
-                Step::Failed(why) => self.try_failed(&mut e, why),
+                Step::Offline => {
+                    e.ready_at_ms = now + OFFLINE_MS;
+                    e.note = Some(self.next_try("api error", e.ready_at_ms));
+                    self.read_in_use_soon();
+                }
+                Step::Failed(why) => self.try_failed(&mut e, why, l.cut),
                 Step::GivesUp(why) => self.give_up(&mut e, why),
                 Step::Forget => {}
             }
             self.resume.insert(k, e);
         }
+        self.new_cuts();
         self.tell_person(now_ms());
         self.save_resume();
     }
@@ -693,12 +815,20 @@ impl Daemon {
     fn give(&self, e: &mut Entry) {
         e.given_ms = now_ms();
         let own = e.text.clone();
-        let text = own.unwrap_or_else(|| self.settings.resume_text());
+        let text = own.unwrap_or_else(|| self.usual_text(e));
         // Said in the place of Claude Code's own continue, when that comes behind this message.
         let late = tr(&self.lang(), "late_continue");
         let c = json!({"type": "resume", "id": e.request, "text": text, "at_ms": e.since_ms(),
             "conversation": e.conversation, "late": late});
         self.mods.lock().unwrap().give(&e.session, c);
+    }
+
+    /// The message for a stop, when the person typed none: it says what happened.
+    pub(super) fn usual_text(&self, e: &Entry) -> String {
+        match e.cut {
+            Some(_) => self.settings.cut_text(),
+            None => self.settings.resume_text(),
+        }
     }
 
     /// A turn started by itself; whether Claude answers in it shows later.
@@ -712,9 +842,22 @@ impl Daemon {
         e.updated_ms = now_ms();
     }
 
-    /// A try came to nothing: another one follows, later each time, then it is told.
-    fn try_failed(&mut self, e: &mut Entry, why: &str) {
-        let Some(delay) = resume::retry_in(e.tries + 1) else {
+    /// A try came to nothing (`cut`: the API failed the turn): another one follows, later each time, then it
+    /// is told.
+    fn try_failed(&mut self, e: &mut Entry, why: &str, cut: Option<Cut>) {
+        e.cut = cut.or(e.cut);
+        // Whether the sign-in ended, or the network is gone, is seen now rather than at the next read:
+        // another account takes over, or the session waits for a sign-in, or for the network. Once for the
+        // sessions that stop together.
+        let just = |t: Instant| t.elapsed() < Duration::from_secs(2);
+        if cut == Some(Cut::SignIn) && !self.switched_at.is_some_and(just) {
+            self.restate();
+        }
+        if cut.is_some() {
+            self.read_in_use_soon();
+        }
+        let outage = e.cut == Some(Cut::Outage);
+        let Some(delay) = resume::retry_in(e.tries + 1, outage) else {
             return self.give_up(e, why);
         };
         let now = now_ms();
@@ -725,8 +868,7 @@ impl Daemon {
         e.request = None;
         e.held = false;
         e.updated_ms = now;
-        let again = tr(&self.lang(), "again_at").replace("{t}", &hhmm(e.ready_at_ms));
-        e.note = Some(format!("{}, {again}", self.in_words(why)));
+        e.note = Some(self.next_try(why, e.ready_at_ms));
         let data = json!({"why": why, "tries": e.tries, "next_ms": e.ready_at_ms});
         self.session_event("resume.retry", &e.session, data);
     }
@@ -734,7 +876,7 @@ impl Daemon {
     fn give_up(&mut self, e: &mut Entry, why: &str) {
         e.state = EntryState::Failed;
         e.note = Some(self.in_words(why));
-        e.refused = why == "limit";
+        e.refused = matches!(why, "limit" | "authentication_failed");
         e.request = None;
         e.held = false;
         e.told = false;
@@ -748,6 +890,12 @@ impl Daemon {
         }
         let data = json!({"why": why, "tries": e.tries + 1});
         self.session_event("resume.failed", &e.session, data);
+    }
+
+    /// Why the last try came to nothing, and when the next one comes.
+    fn next_try(&self, why: &str, at_ms: i64) -> String {
+        let again = tr(&self.lang(), "again_at").replace("{t}", &hhmm(at_ms));
+        format!("{}, {again}", self.in_words(why))
     }
 
     /// A reason as the person reads it; Claude Code's own (a refusal) stays as it is.

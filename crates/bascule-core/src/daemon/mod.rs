@@ -265,6 +265,12 @@ pub struct Daemon {
     /// transcript was read as they came.
     handled_limits: HashMap<String, i64>,
     looked_at: HashSet<String>,
+    /// The turn the API failed last in each session, and since when its transcript is looked at for what
+    /// failed; None once that is settled (`new_cuts`).
+    cuts: HashMap<String, (i64, Option<i64>)>,
+    /// The tries of the conversations that went on after a cut, and when their message went, until a turn
+    /// ends well.
+    cut_tries: HashMap<String, (u32, i64)>,
     /// Last known plan tier per account.
     tiers: HashMap<String, String>,
     /// Model each conversation last answered with (from its transcript): (file mtime, model id).
@@ -505,6 +511,8 @@ impl Daemon {
             seen: HashMap::new(),
             handled_limits: HashMap::new(),
             looked_at: HashSet::new(),
+            cuts: HashMap::new(),
+            cut_tries: HashMap::new(),
             tiers: HashMap::new(),
             models: HashMap::new(),
             transcripts: HashMap::new(),

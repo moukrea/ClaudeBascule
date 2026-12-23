@@ -214,7 +214,7 @@ pub fn view(state: &Value) -> Value {
         .flatten()
         .map(|e| {
             json!({"session": e["session"], "title": e["title"], "state": e["state"],
-                "blocked_at_ms": e["blocked_at_ms"]})
+                "blocked_at_ms": e["blocked_at_ms"], "ready_at_ms": e["ready_at_ms"]})
         })
         .collect();
     let update = &state["update"];

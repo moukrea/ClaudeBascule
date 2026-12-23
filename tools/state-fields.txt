@@ -76,10 +76,12 @@ platform
 resume[].blocked_at_ms
 resume[].cwd
 resume[].note
+resume[].ready_at_ms
 resume[].session
 resume[].state
 resume[].text
 resume[].title
+resume[].usual
 rev
 sessions[].cwd
 sessions[].interactive

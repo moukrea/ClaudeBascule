@@ -1,6 +1,6 @@
-//! The conversations a usage limit stopped, until each one goes on again: what the list keeps of
-//! each, and what it needs next (`next`). Only decisions are here: the service applies them
-//! (`daemon/resume.rs`), and the session's mod sends the message.
+//! The conversations a usage limit stopped, or an outage or an ended sign-in cut (`Cut`), until each one
+//! goes on again: what the list keeps of each, and what it needs next (`next`). Only decisions are here:
+//! the service applies them (`daemon/resume.rs`), and the session's mod sends the message.
 //!
 //! A stop ends with an answer of Claude's, or by the person's hand: a prompt, Escape, « Dismiss ».
 //! Until then the message is asked for again whenever it came to nothing: a lost request, a
@@ -38,6 +38,17 @@ pub enum EntryState {
     Dismissed,
 }
 
+/// What failed a turn when no limit did, once Claude Code gave up trying by itself: another try can get
+/// over it.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Cut {
+    /// The connection, or Anthropic's servers.
+    Outage,
+    /// The sign-in ended, or was refused.
+    SignIn,
+}
+
 /// One stopped conversation.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -55,6 +66,8 @@ pub struct Entry {
     pub resets_at_ms: Option<i64>,
     pub message: Option<String>,
     pub account: Option<String>,
+    /// What last failed it, when that is no limit.
+    pub cut: Option<Cut>,
     /// Claude Code does not continue it by itself (its usage-limit menu ran).
     pub menu: bool,
     pub state: EntryState,
@@ -82,8 +95,8 @@ pub struct Entry {
     /// comes after it counts.
     pub tries: u32,
     pub failed_ms: Option<i64>,
-    /// Given up on a refusal, not on a fault of the session's: another account, or the reset its limit
-    /// named, takes it up again.
+    /// Given up on a refusal (of a limit, of the sign-in), not on a fault of the session's: another
+    /// account, or the reset its limit named, takes it up again.
     pub refused: bool,
     /// The person was told that it is ready, held or given up.
     pub told: bool,
@@ -157,6 +170,8 @@ pub struct Look {
     pub answered: bool,
     pub touched: bool,
     pub error: Option<String>,
+    /// What that error was, when another try can get over it.
+    pub cut: Option<Cut>,
     /// The person cancelled Claude Code's own continue.
     pub cancelled: bool,
     /// Nothing says what became of it: an older mod, and a transcript that cannot be read.
@@ -167,6 +182,8 @@ pub struct Look {
     pub out: bool,
     /// The reset its limit named has passed.
     pub reset: bool,
+    /// An outage cut it, and nothing of this computer's reaches Anthropic now.
+    pub offline: bool,
     /// The account in use is the one the session stopped on.
     pub same_account: bool,
     /// Settings: send without asking, and the delays.
@@ -191,6 +208,8 @@ pub enum Step<'a> {
     /// Ask its mod for the message: a new request, or the last one again.
     Ask,
     AskAgain,
+    /// No try now: nobody would answer, and each one leaves its marks in the conversation.
+    Offline,
     /// This try came to nothing, and why: another one later, or none.
     Failed(&'a str),
     GivesUp(&'a str),
@@ -220,11 +239,13 @@ const SHOWN_MS: i64 = 60_000;
 const CLOSED_MS: i64 = 120_000;
 
 /// The delay before the next try, after `tries` that came to nothing one after the other; None
-/// when it is time to give up (two hours) and tell the person.
-pub fn retry_in(tries: u32) -> Option<i64> {
+/// when it is time to give up (two hours) and tell the person. An `outage` ends by itself, sometimes after a
+/// night: it is tried again each hour, for a day.
+pub fn retry_in(tries: u32, outage: bool) -> Option<i64> {
     let seconds = [15, 60, 300, 900, 1800, 3600];
     let i = tries.saturating_sub(1) as usize;
-    seconds.get(i).map(|s| s * 1000)
+    let all = if outage { 24 } else { seconds.len() };
+    (i < all).then(|| seconds[i.min(seconds.len() - 1)] * 1000)
 }
 
 /// Why a stop found in a conversation that opens is only shown: the person said no to its going on,
@@ -292,11 +313,13 @@ pub fn next<'a>(e: &Entry, l: &'a Look) -> Step<'a> {
             // does not know that there is room.
             let told = |t: i64| t - e.blocked_at_ms < DAY_MS && t <= l.now;
             let soon = e.resets_at_ms.is_none_or(told);
-            let own = l.same_account && soon && !e.menu && !e.by_hand && !l.cancelled;
+            let limit = e.cut.is_none() && !e.by_hand;
+            let own = l.same_account && soon && !e.menu && limit && !l.cancelled;
             let wait = if own { OWN_CONTINUE_WAIT_MS } else { 0 };
             Step::At(l.now + wait.max(l.spontaneous_ms))
         }
         Pending if l.now < e.ready_at_ms || l.busy => Step::Stay,
+        Pending if l.offline => Step::Offline,
         Pending | Ready if e.go => Step::Ask,
         // In doubt, the person decides.
         Pending | Ready if by_itself && l.cancelled => Step::Offer(Some("cancelled")),
@@ -404,7 +427,8 @@ mod tests {
         };
         let own = Step::At(20_000 + OWN_CONTINUE_WAIT_MS);
         assert_eq!(next(&entry(Waiting), &same), own.clone());
-        // …unless its menu ran, the reset was more than a day away, or the person cancelled it.
+        // …unless its menu ran, the reset was more than a day away, the person cancelled it, or an error
+        // of the API stopped the session: it does not try again after its own few minutes.
         let menu = Entry {
             menu: true,
             ..entry(Waiting)
@@ -423,6 +447,11 @@ mod tests {
             };
             assert_eq!(next(&told, &same), step, "{at}");
         }
+        let cut = Entry {
+            cut: Some(Cut::SignIn),
+            ..entry(Waiting)
+        };
+        assert_eq!(next(&cut, &same), Step::At(30_000), "no limit stopped it");
         let cancelled = Look {
             cancelled: true,
             ..same
@@ -607,10 +636,15 @@ mod tests {
 
     #[test]
     fn the_delays_grow_and_end() {
-        let all: Vec<_> = (1..=7).map(retry_in).collect();
+        let all: Vec<_> = (1..=7).map(|n| retry_in(n, false)).collect();
         assert_eq!(all[0], Some(15_000));
         assert!(all[..6].windows(2).all(|w| w[0] < w[1]));
         assert_eq!(all[6], None);
+        // An outage goes on for longer than two hours: each hour, for a day.
+        let outage: Vec<_> = (1..=25).map(|n| retry_in(n, true)).collect();
+        assert_eq!(outage[..6], all[..6]);
+        assert!(outage[6..24].iter().all(|d| *d == Some(3_600_000)));
+        assert_eq!(outage[24], None);
     }
 
     #[test]
