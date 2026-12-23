@@ -2,11 +2,10 @@
 //! One JSON object per line: `{id, method, params}` → `{id, ok, result|error}`.
 //! Methods: state (with `rev` and `wait_ms`: once something changed), journal, switch, reread,
 //! limit.report, resume.add, resume.send, resume.dismiss, settings.get, settings.set, renew.start,
-//! login.start, login.code, login.cancel, accounts.add, accounts.remove, accounts.export,
-//! accounts.import, update.check, update.install, window.used; the browser's (`BROWSER_METHODS`)
-//! and its popup's
-//! (`POPUP_METHODS`); the Claude Code mod's mod.* (its sessions' reports and polls; install,
-//! remove, status); ping (`answers`).
+//! renew.skip, login.start, login.adopt, login.code, login.cancel, accounts.add, accounts.remove,
+//! accounts.export, accounts.import, update.check, update.install, window.used; the browser's
+//! (`BROWSER_METHODS`) and its popup's (`POPUP_METHODS`); the Claude Code mod's mod.* (its sessions'
+//! reports and polls; install, remove, status); ping (`answers`).
 
 use crate::alive;
 use crate::claude_mod;
@@ -125,6 +124,11 @@ struct Ctx {
     login: Arc<Mutex<LoginState>>,
     /// The sign-in under way, shared with the service: no automatic update stops it.
     child: Arc<Mutex<Option<Login>>>,
+    /// When the user last did something about it (started it, gave a code), after how long without
+    /// it is given up, and the program it runs.
+    touched: Mutex<std::time::Instant>,
+    patience: Duration,
+    program: login::Program,
     /// Windows: the key every request must carry.
     key: Option<String>,
     updates: Arc<Mutex<crate::update::UpdateState>>,
@@ -166,6 +170,9 @@ pub fn serve(
         tx: Mutex::new(tx),
         login: Default::default(),
         child: login,
+        touched: Mutex::new(std::time::Instant::now()),
+        patience: LOGIN_PATIENCE,
+        program: Default::default(),
         key,
         updates,
         web,
@@ -347,6 +354,7 @@ pub(crate) fn read_line(
 /// One connection; a browser's (`browser`) may call `browser_may` methods only.
 fn client(ctx: &Arc<Ctx>, stream: Stream, browser: bool) -> Result<()> {
     let mut w = stream.try_clone()?;
+    let peer = stream.try_clone()?;
     w.set_write_timeout(Some(SLOWEST))?;
     let mut r = BufReader::new(stream);
     let longest = if browser { BROWSER_LONGEST } else { LONGEST };
@@ -388,6 +396,8 @@ fn client(ctx: &Arc<Ctx>, stream: Stream, browser: bool) -> Result<()> {
                 let params = m.get("params").cloned().unwrap_or(json!({}));
                 if browser && !browser_may(&method) {
                     (id, Err("not allowed".to_string()))
+                } else if method == "web.next" {
+                    (id, Ok(web_next(ctx, &params, &|| peer.gone())))
                 } else {
                     if method == "mod.next" {
                         polled = params["session"].as_str().map(str::to_string);
@@ -722,15 +732,36 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             let _ = ctx.tx.lock().unwrap().send(Cmd::Restate);
             Ok(serde_json::to_value(s)?)
         }
-        // Sign an account in again on the user's request: unattended when a way is there
-        // ({"mode": "auto"}), else by hand ({"mode": "manual"}: the app runs login.start).
+        // Sign in again on the user's request, in one window of the browser: `account` first (the card
+        // they clicked), then those that end soon unless `only` ({"mode": "auto"}); else by hand
+        // ({"mode": "manual", "account", "why"}: the app runs login.start).
         "renew.start" => {
+            let text = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
+            let account = text("account");
+            let only = p.get("only").and_then(Value::as_bool).unwrap_or(false);
+            let by = text("by").unwrap_or_else(|| "?".into());
+            request(
+                ctx,
+                |reply| Cmd::Renew {
+                    account,
+                    only,
+                    by,
+                    reply,
+                },
+                COME,
+            )
+        }
+        // Go on without the account whose turn it is.
+        "renew.skip" => request(ctx, |reply| Cmd::SkipSignIn { reply }, COME),
+        // A sign-in made outside the service (`bascule login`) finished: it takes the account's
+        // place, as one made from the app.
+        "login.adopt" => {
             let account = p
                 .get("account")
                 .and_then(Value::as_str)
-                .context("renew.start needs 'account'")?
+                .context("login.adopt needs 'account'")?
                 .to_string();
-            request(ctx, |reply| Cmd::Renew { account, reply }, COME)
+            ask(ctx, |reply| Cmd::AdoptLogin { account, reply }, long)
         }
         "login.start" => login_start(
             ctx,
@@ -826,6 +857,9 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             if crate::vault::active_account(&ctx.paths, &list).is_some_and(|a| a.name == name) {
                 bail!("this account is the active one: switch to another account first");
             }
+            if ctx.web.lock().unwrap().signing.busy().as_deref() == Some(name) {
+                bail!("this account is being signed in: end that sign-in first");
+            }
             // Its tokens on this machine go with it (Claude Code itself is not touched).
             let slot = ctx.paths.account_slot(name);
             let _ = slot.set_oauth(None);
@@ -839,6 +873,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                     "the sign-in of '{name}' could not be deleted: the account stays in the list"
                 );
             }
+            login::forget(&ctx.paths.signin_slot(name));
             list.remove(name);
             list.save(&ctx.paths.accounts_file())?;
             log(&ctx.paths, "accounts.remove", json!({"name": name}));
@@ -925,8 +960,17 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
         "web.hello" => {
             let browser = platform::chosen_browser(&ctx.paths).map(|b| b.id);
             let mut hub = ctx.web.lock().unwrap();
+            let last = hub.seen_ms;
+            if !hub.heard(client_of(p), now_ms()) {
+                // Another browser's is in charge: this one only keeps its code up to date.
+                return Ok(json!({"ok": true, "folder_version": crate::web::folder_version()}));
+            }
+            hub.hello_ms = now_ms();
+            // It has just started: what it was asked before may be lost.
+            hub.restoring = None;
+            hub.stopped(last);
+            hub.abilities = strings(p, "can");
             hub.here(&ctx.paths, browser, now_ms());
-            hub.seen_ms = now_ms();
             hub.browser = p.get("browser").and_then(Value::as_str).map(str::to_string);
             hub.version = p.get("version").and_then(Value::as_str).map(str::to_string);
             // An unpacked extension keeps running its old code after an update rewrote its folder:
@@ -942,44 +986,9 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                     hub.queue.push_back(json!({"type": "reload"}));
                 }
             }
-            Ok(json!({"ok": true, "folder_version": folder}))
+            Ok(json!({"ok": true, "folder_version": folder, "sitting": hub.sitting}))
         }
-        // Long poll from the browser: the next command, or null after `timeout_ms`.
-        "web.next" => {
-            let timeout = p
-                .get("timeout_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(20_000)
-                .min(60_000);
-            let until = std::time::Instant::now() + Duration::from_millis(timeout);
-            loop {
-                {
-                    let mut hub = ctx.web.lock().unwrap();
-                    hub.seen_ms = now_ms();
-                    // The extension polls but never said hello to this service (it restarted while
-                    // the browser kept its connection): reloading it makes it introduce itself,
-                    // report claude.ai's account and run its latest installed code.
-                    let now = now_ms();
-                    if hub.first_poll_ms == 0 {
-                        hub.first_poll_ms = now;
-                    }
-                    if hub.version.is_none()
-                        && !hub.reload_asked
-                        && now - hub.first_poll_ms > 10_000
-                    {
-                        hub.reload_asked = true;
-                        return Ok(json!({"type": "reload"}));
-                    }
-                    if let Some(c) = hub.queue.pop_front() {
-                        return Ok(c);
-                    }
-                }
-                if std::time::Instant::now() >= until {
-                    return Ok(Value::Null);
-                }
-                std::thread::sleep(Duration::from_millis(250));
-            }
-        }
+        "web.next" => Ok(web_next(ctx, p, &|| false)),
         // The browser's claude.ai session (sent when it changes): saved for its account.
         "web.capture" => {
             let list = AccountList::load(&ctx.paths.accounts_file())?;
@@ -997,8 +1006,18 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                     Some("sessionKey") | Some("sessionKeyV3")
                 )
             });
+            // The user signed in on one of claude.ai's pages (an older Connector does not say).
+            let theirs = p.get("signed_in").and_then(Value::as_bool);
+            let client = client_of(p);
             let mut hub = ctx.web.lock().unwrap();
-            hub.seen_ms = now_ms();
+            if !hub.heard(client, now_ms()) {
+                // Another browser's Connector is in charge. Signing in to claude.ai here puts this one
+                // in charge, when nothing is under way over there.
+                if !(signed_in && email_given && theirs == Some(true) && hub.free()) {
+                    return Ok(json!({"account": null, "other": true}));
+                }
+                hub.take_charge(client, now_ms());
+            }
             hub.captured_ms = now_ms();
             if !signed_in {
                 hub.account = None;
@@ -1032,15 +1051,27 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                         .by_name(&name)
                         .map(|a| a.email.clone())
                         .unwrap_or_default();
-                    crate::web::save(
-                        &ctx.paths,
-                        &name,
-                        &crate::web::WebSession {
-                            email,
-                            cookies,
-                            saved_at: now_ms(),
-                        },
-                    )?;
+                    // Another session than the one saved, which claude.ai accepts, after one of its
+                    // sign-in pages was open: the user signed the account in, whichever one claude.ai
+                    // was on before.
+                    let fresh = email_given
+                        && theirs != Some(false)
+                        && !crate::web::load(&ctx.paths, &name)
+                            .is_some_and(|s| crate::web::same_session(&s.cookies, &cookies));
+                    let from = Some(client).filter(|c| !c.is_empty());
+                    crate::web::keep(&ctx.paths, &name, email, cookies, from, fresh, now_ms())?;
+                    if fresh {
+                        hub.signed_in(&name, now_ms());
+                        // On a page of their own (`ours`: not in the sitting's window), for another
+                        // account than the one whose turn it is: this is where they want claude.ai.
+                        let ours = p.get("ours").and_then(Value::as_bool) == Some(true);
+                        let turn = hub.renew_flow.as_ref().is_some_and(|f| {
+                            crate::renew::running(f) && f.sitting && f.account == name
+                        });
+                        if let Some(b) = hub.renew_back.as_mut().filter(|_| !ours && !turn) {
+                            b.account = Some(name.clone());
+                        }
+                    }
                     if hub.account.as_deref() != Some(name.as_str()) {
                         // During a Claude in Chrome move or a sign-in renewal, claude.ai changes
                         // account for it.
@@ -1066,6 +1097,11 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
         "web.result" => {
             let ok = p.get("ok").and_then(Value::as_bool).unwrap_or(false);
             let mut hub = ctx.web.lock().unwrap();
+            // The answer to a renewal's command: whoever sent it reads it.
+            if let Some(id) = p.get("id").and_then(Value::as_i64) {
+                hub.answered(id, p.clone());
+                return Ok(json!({"ok": true}));
+            }
             let short = |k: &str| {
                 let text = p.get(k).and_then(Value::as_str)?;
                 Some(text.chars().take(300).collect::<String>())
@@ -1087,7 +1123,12 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 .context("web.switch needs 'to'")?;
             let mut hub = ctx.web.lock().unwrap();
             if hub.connected(now_ms()) {
-                hub.push_switch(&ctx.paths, to)?;
+                // What has the browser now would put it back elsewhere: it goes there afterwards.
+                if !crate::web::has_for(&ctx.paths, to, hub.client.as_deref())
+                    || !hub.goes_back_to(to)
+                {
+                    hub.push_switch(&ctx.paths, to)?;
+                }
             } else if crate::cdp::endpoint().is_some() {
                 drop(hub);
                 crate::web::cdp_switch(&ctx.web, &ctx.paths, to)?;
@@ -1227,6 +1268,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             g.as_mut()
                 .context("no sign-in running")?
                 .submit_code(code)?;
+            *ctx.touched.lock().unwrap() = std::time::Instant::now();
             Ok(json!({"ok": true}))
         }
         "login.cancel" => {
@@ -1239,6 +1281,69 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
         _ => bail!("unknown method '{method}'"),
     }
 }
+
+/// The id a Connector has in its browser ("": one from before it had one).
+fn client_of(p: &Value) -> &str {
+    p.get("client").and_then(Value::as_str).unwrap_or("")
+}
+
+/// Long poll from the browser: the next command, or null after `timeout_ms`. `gone`: whether the
+/// browser's side of the connection closed; it then takes no command, and does not count as there.
+fn web_next(ctx: &Ctx, p: &Value, gone: &dyn Fn() -> bool) -> Value {
+    let timeout = p
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(20_000)
+        .min(60_000);
+    // The browser's program says for which Connector it asks (an older one does not).
+    let client = p.get("client").and_then(Value::as_str);
+    let until = std::time::Instant::now() + Duration::from_millis(timeout);
+    loop {
+        {
+            let mut hub = ctx.web.lock().unwrap();
+            let mine = client.is_none() || hub.client.as_deref() == client;
+            if gone() {
+                match client {
+                    Some(c) if !mine => drop(hub.others.remove(c)),
+                    _ => hub.left(),
+                }
+                return Value::Null;
+            }
+            // Another browser's is in charge: this one waits for its turn.
+            if !client.is_none_or(|c| hub.heard(c, now_ms())) {
+                drop(hub);
+                if std::time::Instant::now() >= until {
+                    return Value::Null;
+                }
+                std::thread::sleep(Duration::from_millis(1_000));
+                continue;
+            }
+            // The extension polls but never said hello to this service (it restarted while the
+            // browser kept its connection): reloading it makes it introduce itself, report
+            // claude.ai's account and run its latest installed code.
+            let now = now_ms();
+            hub.seen(now);
+            if hub.first_poll_ms == 0 {
+                hub.first_poll_ms = now;
+            }
+            if hub.version.is_none() && !hub.reload_asked && now - hub.first_poll_ms > 10_000 {
+                hub.reload_asked = true;
+                return json!({"type": "reload"});
+            }
+            if let Some(c) = hub.queue.pop_front() {
+                return c;
+            }
+        }
+        if std::time::Instant::now() >= until {
+            return Value::Null;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// A sign-in by hand nobody finishes is given up after this long without a code: `claude auth login`
+/// goes on waiting (docs/internals.md), and holds every renewal meanwhile.
+const LOGIN_PATIENCE: Duration = Duration::from_secs(15 * 60);
 
 /// A sign-in's thread: however it ends, no sign-in is left « running » (nothing else would ever
 /// start another one).
@@ -1265,8 +1370,9 @@ fn login_start(ctx: &Arc<Ctx>, name: &str) -> Result<Value> {
         .by_name(name)
         .with_context(|| format!("unknown account '{name}'"))?
         .clone();
-    let l = Login::start(&ctx.paths, &account)?;
-    let before = l.before.clone();
+    let turn = ctx.web.lock().unwrap().signing.take(name)?;
+    let l = Login::start(&ctx.paths, &account, None, Some(turn), &ctx.program)?;
+    *ctx.touched.lock().unwrap() = std::time::Instant::now();
     login_now(ctx, |s| {
         *s = LoginState {
             account: Some(name.into()),
@@ -1279,10 +1385,15 @@ fn login_start(ctx: &Arc<Ctx>, name: &str) -> Result<Value> {
     let ends = SignIn(ctx.clone());
     alive::spawn("sign-in", move || {
         let _ends = ends;
+        let mut late = false;
         let finished = loop {
             std::thread::sleep(Duration::from_millis(200));
             let mut g = ctx2.child.lock().unwrap();
             let Some(l) = g.as_mut() else { break None };
+            if !late && ctx2.touched.lock().unwrap().elapsed() > ctx2.patience {
+                late = true;
+                let _ = l.child.kill();
+            }
             while let Ok(line) = l.lines.try_recv() {
                 login_now(&ctx2, |s| {
                     if s.url.is_none() {
@@ -1297,21 +1408,27 @@ fn login_start(ctx: &Arc<Ctx>, name: &str) -> Result<Value> {
         };
         *ctx2.child.lock().unwrap() = None;
         let mut result = match finished {
-            Some(true) => login::verify(&ctx2.paths, &account, &before).map(|_| "done".to_string()),
+            Some(true) => login::verify(&ctx2.paths, &account).map(|_| "done".to_string()),
+            _ if late => Err(anyhow::anyhow!("nobody finished the sign-in: given up")),
             _ => Err(anyhow::anyhow!("the sign-in did not finish")),
         };
-        // Signing the active account in again: its new tokens go to the main slot.
-        let active = crate::vault::active_account(&ctx2.paths, &list);
-        if result.is_ok() && active.is_some_and(|a| a.name == account.name) {
+        // It takes the account's place (Claude Code's for the active one) once it has worked.
+        if result.is_ok() {
             result = ask(
                 &ctx2,
                 |reply| Cmd::AdoptLogin {
                     account: account.name.clone(),
                     reply,
                 },
-                Duration::from_secs(60),
+                Duration::from_secs(120),
             )
             .map(|_| "done".to_string());
+        } else {
+            // Under its turn again: another sign-in may have begun there meanwhile.
+            let turn = ctx2.web.lock().unwrap().signing.take(&account.name);
+            if turn.is_ok() {
+                login::forget(&ctx2.paths.signin_slot(&account.name));
+            }
         }
         // Read the account at once: its card shows the new sign-in instead of waiting for the
         // next regular read of resting accounts.
@@ -1328,6 +1445,11 @@ fn login_start(ctx: &Arc<Ctx>, name: &str) -> Result<Value> {
             Err(e) => {
                 s.status = "error".into();
                 s.message = Some(format!("{e:#}"));
+                log(
+                    &ctx2.paths,
+                    "login.failed",
+                    json!({"account": account.name, "why": if late { "given_up" } else { "failed" }}),
+                );
             }
         });
     })?;
@@ -1444,3 +1566,6 @@ pub fn is_running(paths: &Paths) -> bool {
 #[cfg(test)]
 #[path = "control_tests.rs"]
 mod endpoint_tests;
+#[cfg(test)]
+#[path = "control_signin_tests.rs"]
+mod signin_tests;

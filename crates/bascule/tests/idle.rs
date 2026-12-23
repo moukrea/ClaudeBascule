@@ -29,7 +29,8 @@ fn write(path: &Path, text: &str) {
 }
 
 impl Service {
-    /// Two signed-in accounts, and a Claude Code config as large as a heavy user's (2 MB).
+    /// Two signed-in accounts with their claude.ai sessions, and a Claude Code config as large as a heavy
+    /// user's (2 MB).
     fn start(tag: &str) -> Service {
         let root = std::env::temp_dir().join(format!("bascule-idle-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -60,6 +61,15 @@ impl Service {
         let entry = root.join("state/accounts/a1");
         write(&entry.join(".claude.json"), &conf(1, &Default::default()));
         write(&entry.join(".credentials.json"), &oauth(1));
+        for i in 0..2 {
+            let session = json!({"email": format!("a{i}@example.com"), "saved_at": 1, "sign_in": {"at_ms": 1},
+                "cookies": [{"name": "sessionKey", "value": "k".repeat(200), "domain": ".claude.ai",
+                    "expirationDate": far / 1000}]});
+            write(
+                &root.join(format!("state/accounts/a{i}/web-session.json")),
+                &session.to_string(),
+            );
+        }
         write(
             &root.join("config/accounts.toml"),
             "[[account]]\nname = \"a0\"\nemail = \"a0@example.com\"\n[[account]]\nname = \"a1\"\nemail = \"a1@example.com\"\n",

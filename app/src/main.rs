@@ -296,6 +296,10 @@ fn main() {
     if bascule_core::login::take_url() {
         return;
     }
+    // Started by the service to put a question to the user and wait for the click.
+    if bascule_core::question::answer() {
+        return;
+    }
     let asked = |what: &str| std::env::args().any(|a| a == what);
     // The installer tries the program before it puts it in place (a window has no output: it ended
     // well, which is all there is to say).

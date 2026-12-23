@@ -542,9 +542,12 @@ impl Daemon {
             return Some("claude_mod");
         }
         // A sign-in by hand, or one Claude Bascule renews (`renew.rs`: its `claude auth login`
-        // and claude.ai's account in the browser, put back when it ends).
-        if self.login.lock().unwrap().is_some()
-            || crate::login::busy().is_some()
+        // and claude.ai's account in the browser, put back when it ends), or a sitting, from the
+        // moment its browser opens.
+        if self.sitting.is_some()
+            || self.opening.is_some()
+            || self.login.lock().unwrap().is_some()
+            || self.web.lock().unwrap().signing.busy().is_some()
             || self
                 .web
                 .lock()

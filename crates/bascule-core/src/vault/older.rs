@@ -180,7 +180,7 @@ impl Older {
         let look = || {
             heal(&p, &list).unwrap();
             if let Some(n) = waiting(&p, &list) {
-                place(&p, &list, &n, &p.account_slot(&n), PATIENCE).unwrap();
+                place(&p, &list, &n, &p.account_slot(&n), PATIENCE, true).unwrap();
             }
         };
         look();

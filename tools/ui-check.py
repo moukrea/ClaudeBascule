@@ -78,9 +78,9 @@ ACCOUNTS = [
          windows=[win("five_hour", 100, 0.1), win("seven_day", 97, 2)], resets=grants(1, now=True),
          exhausted={"windows": ["five_hour"], "until_ms": NOW + 2 * DAY + 5 * HOUR}, usage_error="HTTP 429 Too Many Requests"),
     dict(name="research", email="maximilian.vandenberghe-oconnor@research-department.example.org", place="signed_out", tier="default_claude_max_5x",
-         windows=None, ended="time_limit", renew={"running": False, "hold": "browser"}),
+         windows=None, ended="time_limit", renew={"running": False, "asks": True}),
     dict(name="ops", email="firstname.lastname.consultant@subsidiary.company.example.com", place="resting", tier="default_claude_pro", subscription="pro", renew_by=NOW + 2 * DAY + 5 * HOUR,
-         renew={"running": False, "hold": "sign_in"},
+         renew={"running": False, "asks": True},
          windows=[win("five_hour", 45, 0.2), win("seven_day", 62, 4), win("seven_day_opus", 80, 4), win("seven_day_sonnet", 12, 4)], resets=None),
     dict(name="design", email="design.team@example.org", place="resting", tier="default_claude_max_5x",
          windows=[win("five_hour", 3, 0.2), win("seven_day", 5, 6)], resets=grants(0), usage_error="refresh: token not moved"),
@@ -129,12 +129,12 @@ def fake_state(lang, n, variant=""):
     "offline" (a browser that never had the Connector and the Claude Code mod to update: the top bar's
     longest labels), "closed" (the browser had the Connector and is closed), "no_claude" (no Claude Code),
     "mod_absent" (Claude Code without the mod), "mod_broken" (which it cannot load), "a11y_<state>" (the unattended Claude in Chrome move's
-    readiness: ready, restart, permission), "renew" (the active account's sign-in ends in a day and is
-    being renewed), "ended" (the active account's sign-in ended: Claude Code is signed out; its renewal
-    failed and is tried again later)."""
+    readiness: ready, restart, permission), "renew" (the active account's sign-in ends in a day: the user is
+    signing it in, in the browser's window), "ended" (the active account's sign-in ended: Claude Code is
+    signed out; its renewal failed and is tried again later)."""
     accts = [account(t) for t in ACCOUNTS[:n]]
     if variant == "renew":
-        accts[0].update(renew_by=NOW + DAY, token={"expires_at": NOW + HOUR, "refresh_expires_at": NOW + DAY}, renew={"running": True})
+        accts[0].update(renew_by=NOW + DAY, token={"expires_at": NOW + HOUR, "refresh_expires_at": NOW + DAY}, renew={"running": True, "sitting": True})
     if variant == "ended":
         accts[0].update(place="signed_out", ended="time_limit", usage=None, usage_error="signed out",
                         token={"expires_at": 0, "refresh_expires_at": NOW - HOUR},
@@ -162,6 +162,8 @@ def fake_state(lang, n, variant=""):
                "note": service_says("held_busy", lang), "text": None},
               {"session": "s3", "title": SESSION_TITLES[3][0], "cwd": SESSION_TITLES[3][1], "state": "resumed", "blocked_at_ms": NOW - 5 * HOUR, "note": None, "text": None}]
     a0, a1 = names[0], names[min(1, n - 1)]
+    asked = [a["name"] for a in accts if (a["renew"] or {}).get("asks")]
+    ends = [a["renew_by"] for a in accts if a["name"] in asked and a["renew_by"]]
     events = [{"at": NOW - 9 * HOUR, "kind": "daemon.start", "data": {}},
               {"at": NOW - 8 * HOUR, "kind": "switch", "data": {"from": a1, "to": a0, "reason": "anticipate: seven_day 95%, model:Fable 97%", "manual": False}},
               {"at": NOW - 7 * HOUR, "kind": "limit.reported", "data": {"source": "Claude Passerelle", "account": a0, "claim": "five_hour"}},
@@ -184,6 +186,8 @@ def fake_state(lang, n, variant=""):
         web.update(connected=False, cdp="off", known=True, seen_ms=NOW - 3 * DAY)
     if variant.startswith("a11y_"):
         web["a11y"] = variant[len("a11y_"):]
+        # The Connector in another browser too.
+        web["elsewhere"] = 1
         # A move Claude in Chrome still owes, and what it waits for (the longest line: a retry).
         hold = {"ready": "later", "restart": "chrome", "permission": "permission"}[web["a11y"]]
         web["cic_hold"] = hold
@@ -210,6 +214,9 @@ def fake_state(lang, n, variant=""):
             "language": lang, "last_switch": None, "login": {}, "observe_only": False, "resume": resume, "sessions": sessions,
             "settings": settings, "system_language": lang, "version": "1.0.0",
             "waiting_return": [a0, NOW + 3 * HOUR] if variant == "banner" else None,
+            # What one click signs in again, and the window where that goes on.
+            "sign_in": {"accounts": asked, "n": len(asked), "ended": len(asked) - len(ends), "before_ms": min(ends) if ends else None} if asked and variant != "renew" else None,
+            "sitting": {"account": a0, "n": 2, "of": 5} if variant == "renew" else None,
             "update": {"current": "1.0.0", "latest": "1.1.0", "available": True, "notes": notes, "checked_at": NOW - 600_000}, "platform": "linux", "web": web}
 
 

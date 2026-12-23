@@ -17,6 +17,7 @@ pub const METHODS: &[&str] = &[
     "popup.dismiss",
     "popup.settings",
     "popup.open",
+    "popup.sign_in",
 ];
 
 /// The settings the popup may change (booleans only).
@@ -64,6 +65,15 @@ pub fn call(
         "popup.settings" => {
             dispatch("settings.set", &json!({ "settings": settings(p)? }))?;
             Ok(ok)
+        }
+        // The sitting the window's banner starts: it opens claude.ai's sign-in in this browser and
+        // answers with nothing but whether it did.
+        "popup.sign_in" => {
+            let r = dispatch("renew.start", &json!({ "by": "popup" }))?;
+            if r["mode"] == "manual" {
+                crate::daemon::launch_app(paths);
+            }
+            Ok(json!({"ok": r["mode"] != "manual"}))
         }
         "popup.open" => Ok(json!({"ok": true, "opened": crate::daemon::launch_app(paths)})),
         _ => bail!("unknown method '{method}'"),
@@ -177,6 +187,9 @@ pub fn view(state: &Value) -> Value {
                 // Its Claude Code sign-in ended (why), or must be renewed by then (ms).
                 "ended": a["ended"],
                 "renew_by": a["renew_by"],
+                // The user has to sign it in again; or it is being signed in now.
+                "asks": a["renew"]["asks"] == true,
+                "renewing": a["renew"]["running"] == true,
                 "tier": a["tier"],
                 "subscription": a["subscription"],
                 "in_rotation": a["in_rotation"],
@@ -211,6 +224,9 @@ pub fn view(state: &Value) -> Value {
         "thresholds": settings["thresholds"],
         "active": active,
         "accounts": accounts,
+        // The accounts one click signs in again (how many, before when), and the sitting under way.
+        "sign_in": state["sign_in"].as_object().map(|s| json!({"n": s["n"], "ended": s["ended"], "before_ms": s["before_ms"]})),
+        "sitting": state["sitting"].is_object(),
         // The sessions the app shows: the interactive ones the Claude Code mod connected.
         "sessions": state["sessions"].as_array().map_or(0, |all| {
             all.iter().filter(|s| s["interactive"] == true).count()
@@ -242,6 +258,7 @@ mod tests {
                         "resets": {"grants": []}}, "usage_error": null, "exhausted": null},
                 {"name": "c", "email": "c@example.com", "label": "Lab", "place": "signed_out", "in_rotation": true,
                     "token": {"expires_at": 0, "refresh_expires_at": 6}, "ended": "time_limit", "renew_by": null,
+                    "renew": {"running": false, "asks": true, "error": "http://localhost:1/callback"},
                     "usage": null, "usage_error": "signed out", "exhausted": {"windows": ["five_hour"], "until_ms": 77}},
             ],
             "sessions": [{"session": "s1", "cwd": "/home/someone/code", "interactive": true},
@@ -249,6 +266,7 @@ mod tests {
             "resume": [{"session": "s1", "title": "Fix it", "cwd": "/home/someone/code", "state": "ready", "blocked_at_ms": 3,
                 "text": "custom", "note": null}],
             "events": [{"kind": "switch"}],
+            "sign_in": {"accounts": ["c", "b"], "n": 2, "ended": 1, "before_ms": 1234}, "sitting": null,
             "web": {"account": "b", "extension_dir": "/home/someone/.local/share/claude-bascule/chrome-extension", "sessions": ["b"]},
             "update": {"current": "0.14.0", "latest": "0.15.0", "available": true, "notes": "…"},
         })
@@ -266,6 +284,7 @@ mod tests {
             "custom",
             "429",
             "events",
+            "localhost",
         ] {
             assert!(!text.contains(leak), "{leak} reached the popup: {text}");
         }
@@ -284,6 +303,10 @@ mod tests {
         assert_eq!(v["accounts"][1]["exhausted_until"], 77);
         assert_eq!(v["accounts"][1]["error"], Value::Null);
         assert_eq!(v["accounts"][1]["ended"], "time_limit");
+        assert_eq!(v["accounts"][1]["asks"], true);
+        assert_eq!(v["accounts"][0]["asks"], false);
+        assert_eq!(v["sign_in"], json!({"n": 2, "ended": 1, "before_ms": 1234}));
+        assert_eq!(v["sitting"], false);
         assert_eq!(v["accounts"][2]["error"], "rate_limited");
         assert_eq!(v["resume"][0]["title"], "Fix it");
         assert_eq!(v["sessions"], 1);
@@ -346,6 +369,12 @@ mod tests {
         ] {
             assert!(call("popup.settings", &bad, &paths, dispatch).is_err());
         }
+        // A sitting starts with nothing given and nothing said but that it did.
+        let r = call("popup.sign_in", &json!({"account": "c"}), &paths, |m, p| {
+            assert_eq!((m, p), ("renew.start", &json!({"by": "popup"})));
+            Ok(json!({"mode": "auto", "accounts": 2}))
+        });
+        assert_eq!(r.unwrap(), json!({"ok": true}));
         assert!(call("popup.resume", &json!({"sessions": []}), &paths, dispatch).is_err());
         assert!(call("accounts.export", &json!({}), &paths, dispatch).is_err());
         assert_eq!(asked.borrow().len(), 3);
@@ -393,6 +422,7 @@ mod tests {
             "accounts.import",
             "login.start",
             "login.code",
+            "renew.start",
             "web.switch",
             "web.forget",
             "cdp.capture",

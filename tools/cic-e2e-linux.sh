@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
-# Run the Claude in Chrome end-to-end test (crates/bascule-core/tests/cic_e2e.rs) on Linux in a
-# session of its own: a private runtime folder, D-Bus session, accessibility bus and virtual
-# display, so the desktop's own session is never involved.
-#   tools/cic-e2e-linux.sh [cargo test filter]
+# Run the browser's end-to-end tests on Linux in a session of its own: a private runtime folder,
+# D-Bus session, accessibility bus and virtual display, so the desktop's own session is never
+# involved.
+#   tools/cic-e2e-linux.sh [cargo test filter]     Claude in Chrome moves and consents
+#                                                  (crates/bascule-core/tests/cic_e2e.rs)
+#   tools/cic-e2e-linux.sh --renew [scenario...]   the whole service renewing sign-ins in a browser it
+#                                                  opens (tools/renew-e2e.py; needs openssl too).
+#                                                  BASCULE_BIN: a program already built
 #
 # at-spi-bus-launcher binds $XDG_RUNTIME_DIR/at-spi/bus, whatever D-Bus session it runs in: started
 # with the desktop's runtime folder, it would replace the desktop's accessibility bus socket. It is
@@ -23,12 +27,20 @@ before=$(mark)
 
 rt=$(mktemp -d "${TMPDIR:-/tmp}/bascule-e2e-XXXXXX")
 chmod 700 "$rt"
-trap 'rm -rf "$rt"' EXIT
+# A desktop service the private bus started (the document portal) takes its own mount away as it ends.
+clean() { for _ in 1 2 3 4 5; do rm -rf "$rt" 2>/dev/null && return; sleep 1; done; }
+trap clean EXIT
 case "$rt" in
   /run/user/*) echo "refusing: $rt is in the desktop's runtime folder" >&2; exit 1 ;;
 esac
 
-cargo test -p bascule-core --test cic_e2e --no-run
+if [ "${1:-}" = --renew ]; then
+  command -v openssl >/dev/null || { echo "missing: openssl" >&2; exit 1; }
+  [ -n "${BASCULE_BIN:-}" ] || { cargo build -p bascule; BASCULE_BIN="${CARGO_TARGET_DIR:-target}/debug/bascule"; }
+  export BASCULE_BIN
+else
+  cargo test -p bascule-core --test cic_e2e --no-run
+fi
 
 status=0
 env -u DBUS_SESSION_BUS_ADDRESS -u AT_SPI_BUS_ADDRESS -u DISPLAY -u WAYLAND_DISPLAY \
@@ -49,8 +61,13 @@ print(s.call_sync(\"org.a11y.Bus\", \"/org/a11y/bus\", \"org.a11y.Bus\", \"GetAd
     esac
     "$registry" & reg=$!
     sleep 1
-    xvfb-run -a -s "-screen 0 1280x900x24" \
-      cargo test -p bascule-core --test cic_e2e -- --ignored --nocapture --test-threads=1 "$@"
+    if [ "${1:-}" = --renew ]; then
+      shift
+      set -- python3 -I tools/renew-e2e.py "$BASCULE_BIN" "$@"
+    else
+      set -- cargo test -p bascule-core --test cic_e2e -- --ignored --nocapture --test-threads=1 "$@"
+    fi
+    xvfb-run -a -s "-screen 0 1280x900x24" "$@"
     code=$?
     kill "$reg" "$bus" 2>/dev/null
     wait 2>/dev/null

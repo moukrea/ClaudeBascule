@@ -84,8 +84,12 @@ fn write_msg(out: &Mutex<std::io::Stdout>, v: &Value) {
 pub fn run() {
     let service = Service::find();
     let out = Arc::new(Mutex::new(std::io::stdout()));
+    // The id the Connector has in this browser, from what it says: the service gives its commands to
+    // one browser at a time.
+    let client = Arc::new(Mutex::new(Value::Null));
     {
-        let (out, service) = (out.clone(), service.clone());
+        let (out, service, client) = (out.clone(), service.clone(), client.clone());
+        let start = Instant::now();
         std::thread::spawn(move || {
             // The extension's icon says that Claude Bascule is gone once that lasts (`AWAY`), and no
             // more when it is back.
@@ -97,7 +101,14 @@ pub fn run() {
                 }
             };
             loop {
-                match service.call("web.next", json!({"timeout_ms": 20000})) {
+                let who = client.lock().unwrap().clone();
+                // It says so right away; one from before it had an id never does.
+                if who.is_null() && start.elapsed() < Duration::from_secs(3) {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                let who = who.as_str().unwrap_or("");
+                match service.call("web.next", json!({"timeout_ms": 20000, "client": who})) {
                     Ok(cmd) => {
                         silent = None;
                         say(true);
@@ -129,6 +140,9 @@ pub fn run() {
             continue;
         }
         let params = m.get("params").cloned().unwrap_or(json!({}));
+        if let Some(id) = params.get("client").filter(|c| c.is_string()) {
+            *client.lock().unwrap() = id.clone();
+        }
         let popup = method.starts_with("popup.");
         let answer = {
             let (out, service) = (out.clone(), service.clone());

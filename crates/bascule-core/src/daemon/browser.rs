@@ -1,7 +1,7 @@
 //! The browser: claude.ai and Claude in Chrome follow each switch, and its notes are acted on.
 
 use super::strings::tr;
-use super::{Cmd, Daemon};
+use super::Daemon;
 use crate::alive;
 use crate::observe::now_ms;
 use crate::sync::Raised;
@@ -21,13 +21,10 @@ impl Daemon {
         let now = now_ms();
         let mut hub = self.web.lock().unwrap();
         let mut missing = false;
-        // A sign-in renewal has claude.ai on its account: claude.ai follows once it is done.
-        if let Some(f) = hub
-            .renew_flow
-            .as_mut()
-            .filter(|f| web && crate::renew::running(f))
-        {
-            f.follow = Some(to.to_string());
+        // The renewals have claude.ai on another account, or the user signs in by hand on its pages: it
+        // follows once that is done.
+        if web && hub.goes_back_to(to) {
+            missing |= !crate::web::has_for(&self.paths, to, hub.client.as_deref());
         } else if web && hub.connected(now) && hub.account.as_deref() != Some(to) {
             missing |= hub.push_switch(&self.paths, to).is_err();
         }
@@ -164,7 +161,10 @@ impl Daemon {
                 && hub.account.is_none()
                 && !hub.cic_flow.as_ref().is_some_and(crate::web::moving)
                 && !hub.renew_flow.as_ref().is_some_and(crate::renew::running)
-                && crate::web::has(&self.paths, &active)
+                && hub.signing.busy().is_none()
+                && hub.renew_back.is_none()
+                && self.sitting.is_none()
+                && crate::web::has_for(&self.paths, &active, hub.client.as_deref())
             {
                 self.web_tried = Some((active.clone(), now));
                 let _ = hub.push_switch(&self.paths, &active);
@@ -189,20 +189,17 @@ impl Daemon {
             .unwrap_or((self.settings.web_follow, self.settings.cic_follow));
         let target = self.active();
         let now = now_ms();
-        let has_session = target
-            .as_deref()
-            .is_some_and(|t| crate::web::has(&self.paths, t));
         let sign_in_asked = target
             .as_deref()
             .is_some_and(|t| self.sign_in_asked.contains(t));
         let mut hub = self.web.lock().unwrap();
+        let has_session = target
+            .as_deref()
+            .is_some_and(|t| crate::web::has_for(&self.paths, t, hub.client.as_deref()));
         let connected = hub.connected(now);
         if connected && !self.was_connected {
-            // The browser (re)connected: a chance for a move or a renewal that waited.
+            // The browser (re)connected: a chance for a move that waited.
             if let Some(p) = hub.cic_pending.as_mut() {
-                p.nudge(now);
-            }
-            for p in hub.renew_pending.values_mut() {
                 p.nudge(now);
             }
         }
@@ -214,9 +211,14 @@ impl Daemon {
             by_hand: hub.cic_by_hand,
             target: target.as_deref(),
             cic_account: hub.cic_account.as_deref(),
-            // A sign-in renewal also changes claude.ai's account: the move waits for it.
+            // A sign-in renewal also changes claude.ai's account: the move waits for it, and for the
+            // user while they sign in.
             moving: hub.cic_flow.as_ref().is_some_and(crate::web::moving)
-                || hub.renew_flow.as_ref().is_some_and(crate::renew::running),
+                || hub.renew_flow.as_ref().is_some_and(crate::renew::running)
+                || (hub.renew_back.is_some() && connected)
+                || hub.restoring.is_some()
+                || hub.signing.busy().is_some()
+                || self.sitting.is_some(),
             means: crate::cic::Means {
                 extension: connected,
                 access: hub.a11y_state == "ready",
@@ -290,21 +292,6 @@ impl Daemon {
         }
     }
 
-    /// Ask the user, once per account, to sign `name` in to claude.ai in the browser: only they
-    /// can (a password or a code), and both the Claude in Chrome moves and the sign-in renewals
-    /// wait for it.
-    pub(super) fn ask_web_sign_in(&mut self, name: &str) {
-        if !self.sign_in_asked.insert(name.to_string()) {
-            return;
-        }
-        let lang = self.lang();
-        self.notify_you(
-            &tr(&lang, "renew_sign_in_title"),
-            &self.about_browser(&tr(&lang, "renew_sign_in_body"), name),
-            false,
-        );
-    }
-
     /// A Claude in Chrome move failed (what it owes now was updated by `WebHub::end_cic`): what
     /// needs the user (claude.ai's sign-in: no saved session, or one claude.ai no longer accepts)
     /// is asked once per account.
@@ -359,7 +346,7 @@ impl Daemon {
             .list
             .accounts
             .iter()
-            .filter(|a| crate::web::has(&self.paths, &a.name))
+            .filter(|a| crate::web::has_for(&self.paths, &a.name, hub.client.as_deref()))
             .map(|a| a.name.as_str())
             .collect();
         // A browser that is closed is not one that never had the Connector.
@@ -376,7 +363,7 @@ impl Daemon {
             "cic_account": hub.cic_account, "cic_flow": hub.cic_flow, "cdp": cdp_state(&hub), "a11y": hub.a11y_state,
             "cic_pending": hub.cic_pending, "cic_hold": hub.cic_hold,
             "account": hub.account, "unknown_email": hub.unknown_email, "last_error": hub.last_error,
-            "pending": !hub.queue.is_empty(), "sessions": sessions,
+            "pending": !hub.queue.is_empty(), "sessions": sessions, "elsewhere": hub.elsewhere(now_ms()),
             "extension_dir": crate::platform::extension_dir().map(|p| p.display().to_string())})
     }
 
@@ -401,32 +388,33 @@ impl Daemon {
                     {
                         p.solved(now_ms());
                     }
-                    if let Some(p) = hub
-                        .renew_pending
-                        .get_mut(a)
-                        .filter(|p| p.cause == Some(crate::cic::Cause::SignIn))
-                    {
-                        p.solved(now_ms());
-                    }
                 }
             }
             if kind == "cic.failed" {
                 self.cic_failed(&data);
             }
-            // A renewal finished: the active account's new sign-in moves into Claude Code's
-            // place; where each account stands is looked at again (its card no longer asks to
-            // renew) and the account is read at the next turn.
-            if kind == "renew.done" {
-                if let Some(a) = data["account"].as_str().map(str::to_string) {
-                    let _ = self.adopt_login(&a);
-                    self.handle(Cmd::Restate);
-                    self.read_at.remove(&a);
+            // A renewal ended (its new sign-in takes the account's place once it has worked), or the
+            // user clicked « Sign in » in the notification: each writes its own lines.
+            match kind.as_str() {
+                "web.signed_in" => {
+                    // Reported a moment after the renewal that used it: no newer than that one.
+                    let now = now_ms();
+                    let done = data["account"].as_str().map(|a| self.kept.done.get_mut(a));
+                    if let Some(d) = done.flatten() {
+                        if (0..600_000).contains(&(now - d.at_ms)) {
+                            d.at_ms = now;
+                        }
+                    }
                 }
-            }
-            if kind == "renew.failed" && data["cause"].as_str() == Some("sign_in") {
-                if let Some(a) = data["account"].as_str().map(str::to_string) {
-                    self.ask_web_sign_in(&a);
+                "renew.done" => {
+                    self.renewal_done(&data);
+                    continue;
                 }
+                "renew.failed" => {
+                    self.renewal_failed(&data);
+                    continue;
+                }
+                _ => {}
             }
             if kind == "artifacts.republished" || kind == "artifacts.failed" {
                 let lang = self.lang();

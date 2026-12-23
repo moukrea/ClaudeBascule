@@ -20,7 +20,7 @@ pub use moves::{
     SwitchReport, PATIENCE,
 };
 pub use refresh::{due, fresh_access, refresh, refresh_within, renew_refused};
-pub use whose::{account_object, active_account, kept_account, misnamed, not_theirs};
+pub use whose::{account_object, active_account, kept_account, misnamed, not_theirs, OTHER_ORG};
 
 use crate::config::AccountList;
 use crate::paths::Paths;
@@ -655,7 +655,7 @@ mod tests {
         aside
             .set_account(Some(&json!({"emailAddress": "c@x.io"})))
             .unwrap();
-        let e = place(&p, &list, "c", &aside, PATIENCE).unwrap_err();
+        let e = place(&p, &list, "c", &aside, PATIENCE, false).unwrap_err();
         assert!(e.to_string().contains("another account"), "{e:#}");
         assert_eq!([rt(&c), rt(&aside)], ["ZR", "CR2"]);
         // An older sign-in of the account in use, left in its entry, is not a new one that waits.
@@ -976,7 +976,7 @@ mod tests {
         // It is no second copy, and heal leaves it.
         assert!(heal(&p, &list).unwrap().is_empty());
         assert_eq!(waiting(&p, &list).as_deref(), Some("a"));
-        let placed = place(&p, &list, "a", &a, PATIENCE).unwrap();
+        let placed = place(&p, &list, "a", &a, PATIENCE, false).unwrap();
         assert!(placed.active);
         assert_eq!(custody(&p), ["AR2", "a@x.io", "", "BR"]);
         assert_eq!(waiting(&p, &list), None);
@@ -992,7 +992,7 @@ mod tests {
                 "organizationUuid": "o-b"}),
             ))
             .unwrap();
-        let e = place(&p, &list, "a", &aside, PATIENCE).unwrap_err();
+        let e = place(&p, &list, "a", &aside, PATIENCE, false).unwrap_err();
         assert!(e.to_string().contains("signed in as z@x.io"), "{e:#}");
         assert_eq!(custody(&p), ["AR2", "a@x.io", "", "BR"]);
         std::fs::remove_dir_all(root).unwrap();
