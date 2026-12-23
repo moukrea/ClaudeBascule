@@ -785,6 +785,46 @@ fn it_is_shown_where_claude_ai_took_it() {
     assert_eq!(l.moved(), ["pro"]);
 }
 
+/// A move signed it out, failed, and put it back where it was: by itself, that would cost it the same again.
+#[test]
+fn it_is_not_signed_out_twice_for_nothing() {
+    let mut l = lab("tried", false, true);
+    let paths = l.d.paths.clone();
+    let tried = |l: &Lab, account: Option<&str>| {
+        let mut hub = l.d.web.lock().unwrap();
+        hub.keep_cic(&paths, |k| {
+            (k.account, k.out) = (account.map(str::to_string), account.is_none());
+            k.tried = Some("pro".into());
+        });
+        hub.cic_pending = None;
+    };
+    l.opens(Some("perso"));
+    l.switch("pro", None);
+    l.turn();
+    assert_eq!(l.moved(), ["pro"]);
+    tried(&l, Some("perso"));
+    l.turn();
+    assert_eq!((l.moved(), l.holds().1), (NONE, Some(Wait::Tried)));
+    // Nor by the next service.
+    l.restarts();
+    l.opens(Some("perso"));
+    l.turn();
+    assert_eq!((l.moved(), l.holds().1), (NONE, Some(Wait::Tried)));
+    // They ask for it; then it is put back again, and Claude Code goes elsewhere and comes back.
+    l.d.move_cic("pro").unwrap();
+    l.turn();
+    assert_eq!(l.moved(), ["pro"]);
+    tried(&l, Some("perso"));
+    l.switch("perso", None);
+    l.switch("pro", None);
+    l.turn();
+    assert_eq!(l.moved(), ["pro"]);
+    // It could not be put back: it has nothing more to lose.
+    tried(&l, None);
+    l.turn();
+    assert_eq!(l.moved(), ["pro"]);
+}
+
 #[test]
 fn what_it_lost_is_said_once() {
     let mut l = lab("lost", false, true);

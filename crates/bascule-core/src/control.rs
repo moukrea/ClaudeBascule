@@ -1295,9 +1295,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                     }
                     if fresh || (saved.is_none() && email_given) {
                         // They did what was asked of them.
-                        hub.keep_cic(&ctx.paths, |k| {
-                            k.sign_in_told.remove(&name);
-                        });
+                        hub.keep_cic(&ctx.paths, |k| k.signed_in(&name));
                     }
                     if fresh {
                         hub.signed_in(&name, now_ms());

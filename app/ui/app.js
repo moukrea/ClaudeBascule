@@ -1787,7 +1787,7 @@ function openSettings(startTab = "switch", focusKeys = []) {
         if (!p || !hold || (w.developer_off && hold === "browser")) return;
         out.push(el("p", { class: "muted small row-note", "data-k": what + "-waits", text: owed(what, p, hold), "data-tip": p.error || null }));
         // For them to choose, since it can cost what is saved in it.
-        if (hold === "unused") out.push(el("div", { class: "btn-row row-note" },
+        if (["unused", "tried"].includes(hold)) out.push(el("div", { class: "btn-row row-note" },
           el("button", { class: "btn", type: "button", disabled: runs("cic"), onclick: () => elsewhere(() => startCic(acct(p.to) || { name: p.to, label: lab(p.to) })) }, icon("puzzle"), tr("cic_move_now")),
           w.cic_follows_site ? null : el("span", { class: "muted small", text: tr("cic_move_cost") })));
       };

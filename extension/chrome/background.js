@@ -396,6 +396,11 @@ async function renewPut(cmd) {
     else await chrome.storage.local.remove("unlistedBefore");
   }
   if (cmd.page) {
+    // What a sign-in that did not go through left is in front of Claude in Chrome's own page: that one shows again.
+    const { renewTabs = [] } = await chrome.storage.session.get("renewTabs");
+    const left = (t) => renewTabs.includes(t.id) && [t.url, t.pendingUrl].some((u) => u && cicSignIn(u));
+    for (const t of (await chrome.tabs.query({})).filter(left)) await chrome.tabs.remove(t.id).catch(() => {});
+    for (const t of await optionsPages()) await chrome.tabs.update(t.id, { active: true }).catch(() => {});
     tabsBefore = await claudeNow();
     // Claude in Chrome's script on claude.ai's pages tells it of the change: one of them has to be there.
     await claudePage();
@@ -439,6 +444,9 @@ function isConsent(url, client) {
   try { u = new URL(url); } catch { return false; }
   return u.origin === "https://claude.ai" && u.pathname === "/oauth/authorize" && u.searchParams.get("client_id") === client;
 }
+
+// Claude in Chrome's consent page, or claude.ai's sign-in page in its place.
+const cicSignIn = (url) => isConsent(url, CIC_CLIENT) || (SIGN_IN_PAGE.test(url) && url.includes(CIC_CLIENT));
 
 // Claude Code's sign-in page: claude.com's address (it leads to claude.ai's), or claude.ai's.
 function isCodePage(url) {
@@ -644,8 +652,10 @@ const at = (address) => (t) => [t.url, t.pendingUrl].some((u) => u && u.startsWi
 const optionsPages = async () => (await chrome.tabs.query({})).filter(at(OPTIONS));
 
 // Such a page opens in each profile that may be the one of the Connector at work. In another one, this Connector tells
-// the service, which looks elsewhere, and closes it: nobody else can. One that nobody asks for goes too.
+// the service, which looks elsewhere, and closes it: nobody else can. One that nobody asks for goes too. While one is
+// there, the sign-in pages Claude in Chrome opens are the move's, and close with it.
 chrome.tabs.onUpdated.addListener(async (id, info) => {
+  if (info.url && cicSignIn(info.url) && (await optionsPages()).length) ours(id);
   if (!(info.url || "").startsWith(OPTIONS)) return;
   const r = await rpc("web.page", { client: await CLIENT, page: info.url }).catch(() => null);
   if (!r || r.ours) await sleep(12000);
@@ -673,12 +683,10 @@ async function moveConsent(cmd) {
   const me = (following = { over: false });
   const before = tabsBefore || (await claudeNow());
   tabsBefore = null;
-  // claude.ai's sign-in page may be there in its place from the start.
-  const its = (u) => isConsent(u, CIC_CLIENT) || (SIGN_IN_PAGE.test(u) && u.includes(CIC_CLIENT));
   let tab;
   for (const end = Date.now() + cmd.within; !tab; await sleep(200)) {
     if (me.over || Date.now() > end) return { ok: false, error: "Claude in Chrome's sign-in page did not open" };
-    tab = (await chrome.tabs.query({})).find((t) => [t.url, t.pendingUrl].some((u) => u && before.get(t.id) !== u && its(u)));
+    tab = (await chrome.tabs.query({})).find((t) => [t.url, t.pendingUrl].some((u) => u && before.get(t.id) !== u && cicSignIn(u)));
   }
   await ours(tab.id);
   // It opened in front: the page that was there comes back, and this one is pressed behind it.

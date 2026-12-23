@@ -25,8 +25,11 @@ struct Room {
     refuses: Vec<String>,
     offline: bool,
     in_use: bool,
-    /// Its consent page is not accepted for this account.
+    /// Its consent page is not accepted for this account, and stays in front of the options page until the Connector
+    /// closes it, which takes a moment.
     consent_fails: Option<(String, Value)>,
+    behind: bool,
+    closing: bool,
     /// Another switch comes as it is about to be signed out.
     overtaken: bool,
     /// The consent the Connector was asked to press. The person signs in themselves.
@@ -140,6 +143,7 @@ fn connector(room: &mut Room, c: &Value) -> Option<Value> {
             }
             room.did.push(format!("claude.ai on {to}"));
             room.claude = Some(to);
+            room.closing = room.behind;
             Some(json!({"ok": true, "checked": true}))
         }
         "move_consent" if room.by_hand => {
@@ -179,7 +183,11 @@ impl Options for Page {
         Ok(())
     }
     fn show(&mut self) -> Result<()> {
-        if self.room.lock().unwrap().hidden {
+        let mut room = self.room.lock().unwrap();
+        if std::mem::take(&mut room.closing) {
+            room.behind = false;
+        }
+        if room.hidden || room.behind {
             bail!("Claude in Chrome's options are not visible");
         }
         Ok(())
@@ -200,6 +208,9 @@ impl Options for Page {
     ) -> Result<How> {
         if self.room.lock().unwrap().panics {
             panic!("a bug");
+        }
+        if self.room.lock().unwrap().behind {
+            bail!("Claude in Chrome did not offer to sign in");
         }
         if self.room.lock().unwrap().overtaken {
             let next = crate::cic::Pending::new("a", now_ms());
@@ -237,6 +248,7 @@ impl Options for Page {
         let answer = fails.map_or(json!({"ok": true}), |(_, a)| a);
         self.web.lock().unwrap().answered(id, answer.clone());
         if answer["ok"] != true {
+            room.behind = true;
             bail!("claude.ai's sign-in page did not open");
         }
         room.cic = room.claude.clone();
@@ -618,7 +630,19 @@ fn signed_out_for_nothing_it_is_signed_in_again_where_it_was() {
         let k = t.cic();
         assert_eq!((k.account.as_deref(), k.out), (Some("a"), false), "{tag}");
         assert_eq!(t.owes().cause, Some(why), "{tag}");
-        assert_eq!(t.noted(), ["cic.failed"]);
+        // What it lost is said all the same.
+        assert_eq!(t.noted(), ["cic.signed_out", "cic.failed"]);
+        // Once is enough for that account: claude.ai may take it there, nothing else.
+        assert_eq!(k.tried.as_deref(), Some("b"));
+        t.moves(t.plan("b"));
+        assert_eq!(t.did(), ["page", "claude.ai on b"]);
+        assert_eq!(t.owes().wait, Some(Wait::Tried), "{tag}");
+        // They signed in with it, say.
+        t.web.lock().unwrap().cic.signed_in("b");
+        t.set(|r| r.consent_fails = None);
+        t.moves(t.plan("b"));
+        let k = t.cic();
+        assert_eq!((k.account.as_deref(), k.tried), (Some("b"), None), "{tag}");
     }
 }
 

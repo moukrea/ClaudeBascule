@@ -38,7 +38,7 @@ impl Daemon {
                 follow: Some(f),
                 by_hand: false,
             });
-            (k.asked, k.web_asked) = (None, None);
+            (k.asked, k.web_asked, k.tried) = (None, None, None);
         });
         let (web, cic) = hub.cic.follow(settings, Some(to), now);
         // A switch supersedes what was owed for the last one.
@@ -257,12 +257,15 @@ impl Daemon {
             installed: hub.cic_here,
             has_session: false,
             theirs: kept.follows_site && seat == cic::Seat::Other,
+            tried: false,
             pending: pending.as_ref(),
         };
         let Some(to) = s.target().map(str::to_string) else {
             (hub.cic_pending, hub.cic_hold) = (None, None);
             return;
         };
+        // Left signed out, it has nothing more to lose.
+        s.tried = !kept.out && kept.tried.as_ref() == Some(&to);
         // One they were asked about waits for them, whatever is saved for it.
         s.has_session = !kept.sign_in_told.contains(&to)
             && crate::web::has_for(&self.paths, &to, hub.client.as_deref());
@@ -356,6 +359,7 @@ impl Daemon {
             hub.keep_cic(&self.paths, |k| {
                 k.asked = Some(to.to_string());
                 k.sign_in_told.remove(to);
+                k.tried = None;
             });
             hub.cic_pending = Some(Pending::new(to, now));
             let never = crate::a11y::is_missing(&hub.a11y_state) || hub.a11y_state == "unsupported";

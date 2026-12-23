@@ -8,7 +8,8 @@
 //!    that it takes that session. Else claude.ai goes back, and Claude in Chrome was not touched.
 //! 3. Claude in Chrome follows by itself, or is signed out and in (`a11y_flow.rs`), when the user asked or a session
 //!    needs it (`cic::Kept::used`), and no other switch came; the Connector presses claude.ai's consent.
-//! 4. Its page names the account. Else, signed out for nothing, it is signed in again where it was.
+//! 4. Its page names the account. Else, signed out for nothing, it is signed in again where it was, and is not
+//!    signed out again for that account by itself (`cic::Kept::tried`).
 //! 5. The pages opened close and claude.ai goes back to what it was (`Back`, as after a renewal), unless it
 //!    follows Claude Code too.
 //!
@@ -262,14 +263,18 @@ impl Job {
         Ok(())
     }
 
-    /// Claude in Chrome's Log out is pressed for somebody who asked, or for a session that needs it, and while this
-    /// is still the move to make.
-    fn may_sign_out(&self) -> bool {
-        let used = || {
-            let now = crate::observe::now_ms();
-            self.web.lock().unwrap().cic.used(now)
-        };
-        self.still().is_ok() && (self.plan.by_user || used())
+    /// Claude in Chrome's Log out is pressed for somebody who asked, or for a session that needs it, once for an
+    /// account, and while this is still the move to make. Else, what it waits for.
+    fn may_sign_out(&self) -> Result<()> {
+        self.still()?;
+        let kept = self.web.lock().unwrap().cic.clone();
+        if !self.plan.by_user && !kept.used(crate::observe::now_ms()) {
+            return waits(Wait::Unused);
+        }
+        if kept.tried.as_ref() == Some(&self.plan.to.name) {
+            return waits(Wait::Tried);
+        }
+        Ok(())
     }
 
     fn command(&self, what: Value, secs: u64) -> Result<Value> {
@@ -370,7 +375,7 @@ impl Job {
         self.still()?;
         self.puts(to, self.plan.calm)?;
         self.still()?;
-        match self.resign(page, to, &|| self.may_sign_out()) {
+        match self.resign(page, to, &|| self.may_sign_out().is_ok()) {
             Ok(how) => {
                 // Its page had not said where it was: it may not have followed, only been there already.
                 let sure = who != Who::Unnamed;
@@ -380,11 +385,6 @@ impl Job {
                         k.follows_site = how == How::Followed;
                     }
                 });
-                if how == How::SignedIn && who != Who::Out {
-                    let note = json!({"account": to.name, "by_user": self.plan.by_user});
-                    let mut hub = self.web.lock().unwrap();
-                    hub.notes.push_back(("cic.signed_out".into(), note));
-                }
                 if how == How::SignedIn || !sure {
                     return Ok(self.plan.stay);
                 }
@@ -399,6 +399,7 @@ impl Job {
             Err(e) if e.to_string() == LEFT => {
                 self.still()?;
                 self.note(|k| k.follows_site = false);
+                self.may_sign_out()?;
                 waits(Wait::Unused)
             }
             Err(e) => {
@@ -443,13 +444,22 @@ impl Job {
 
     fn resign(&self, page: &mut dyn Options, to: &Account, may: &dyn Fn() -> bool) -> Result<How> {
         let consent = self.consent(to, 150);
+        let mut pressed = false;
         let r = page.resign(&to.email, may, &mut |stage| {
             // Before the press: a service that stops right after it does not show it where it no longer is.
             if stage == SIGNING_OUT {
+                pressed = true;
                 self.note(|k| (k.account, k.out, k.other) = (None, false, true));
             }
             if stage == SIGNED_OUT {
                 self.note(|k| k.looked(Who::Out, &to.name));
+                // What was saved in it is gone, however this ends. By itself, it would have kept it.
+                if std::mem::take(&mut pressed) {
+                    self.note(|k| k.tried = Some(to.name.clone()));
+                    let note = json!({"account": to.name, "by_user": self.plan.by_user});
+                    let mut hub = self.web.lock().unwrap();
+                    hub.notes.push_back(("cic.signed_out".into(), note));
+                }
             }
         });
         let Err(e) = r else { return r };
@@ -467,15 +477,16 @@ impl Job {
         push(&self.web, what)
     }
 
-    /// Signed out for nothing: Claude in Chrome goes back to the account it was on.
+    /// Signed out for nothing: Claude in Chrome goes back to the account it was on. The Connector has closed what its
+    /// sign-in left in front of its page. Signed in meanwhile, it is left there.
     fn sign_in_again(&self, page: &mut dyn Options, name: &str) {
         let list = crate::config::AccountList::load(&self.paths.accounts_file());
         let Some(was) = list.ok().and_then(|l| l.by_name(name).cloned()) else {
             return;
         };
-        let back = self
-            .puts(&was, false)
-            .and_then(|_| self.resign(page, &was, &|| true));
+        let back = (self.puts(&was, false))
+            .and_then(|_| page.show())
+            .and_then(|_| self.resign(page, &was, &|| false));
         if back.is_ok() {
             self.note(|k| k.looked(Who::Target, &was.name));
         }

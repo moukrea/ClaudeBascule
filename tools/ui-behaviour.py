@@ -949,18 +949,20 @@ async def failed_move_stays(p):
     return "took too long" in text, text.replace("\n", " | ") or "no dialog"
 
 
-@check("a move of Claude in Chrome that nobody needs waits, says what it costs, and starts on a click only")
+@check("a move of Claude in Chrome that nobody needs, or that signed it out for nothing, says what it costs and starts on a click only")
 async def unused_move(p):
-    await p.evaluate("Object.assign(STATE.web, { cic_pending: { to: 'lab', next_ms: Date.now() }, cic_hold: 'unused' }); refresh()")
     await p.evaluate("openSettings('browser')")
-    await p.wait_for_timeout(300)
-    text = await p.evaluate("document.body.innerText")
+    for hold, why in (("tried", "It is not tried again by itself"), ("unused", "no session has used it for a day")):
+        await p.evaluate("Object.assign(STATE.web, { cic_pending: { to: 'lab', next_ms: Date.now() }, cic_hold: '%s' }); refresh()" % hold)
+        await p.wait_for_timeout(2 * POLL + 300)
+        text = await p.evaluate("document.body.innerText")
+        if not (why in text and "Move it now" in text and "This removes the shortcuts" in text):
+            return False, hold + ": " + text.replace("\n", " | ")[-600:]
     before = await p.evaluate("LOG.filter((c) => c.m === 'web.cic_begin' || c[0] === 'web.cic_begin').length")
     await p.click("text=Move it now")
     await p.wait_for_timeout(300)
     asked = await p.evaluate("JSON.stringify(LOG).includes('web.cic_begin')")
-    good = "no session has used it for a day" in text and "This removes the shortcuts" in text
-    return good and before == 0 and asked, text.replace("\n", " | ")[-600:] if not good else f"asked {asked}"
+    return before == 0 and asked, f"asked {before} times before, then {asked}"
 
 
 @check("a move asked for that cannot run yet says what it waits for")

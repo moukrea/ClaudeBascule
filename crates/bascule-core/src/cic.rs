@@ -60,6 +60,8 @@ pub enum Wait {
     Offline,
     /// The next try, after one that failed.
     Later,
+    /// The person's word: a try has already signed it out for nothing.
+    Tried,
 }
 
 impl Wait {
@@ -78,6 +80,7 @@ impl Wait {
             Wait::Hidden => "hidden",
             Wait::Offline => "offline",
             Wait::Later => "later",
+            Wait::Tried => "tried",
         }
     }
 
@@ -333,6 +336,9 @@ pub struct Kept {
     pub web_for: Option<String>,
     /// The accounts they were asked to sign in to claude.ai, and have not yet.
     pub sign_in_told: BTreeSet<String>,
+    /// It was signed out to go to this account, and is not there yet. When that fails, it is not signed out again
+    /// for it before they ask, sign in to claude.ai with it, or Claude Code goes to another one.
+    pub tried: Option<String>,
 }
 
 /// Made with a switch, or by hand after it.
@@ -408,13 +414,22 @@ impl Kept {
             self.guessed = false;
         }
         match who {
-            Who::Target => self.account = Some(name.to_string()),
+            Who::Target => {
+                self.account = Some(name.to_string());
+                self.tried.take_if(|t| t == name);
+            }
             Who::Out => self.account = None,
             // Not where it was thought to be.
             Who::Other if self.account.as_deref() == Some(name) => self.account = None,
             Who::Other | Who::Unnamed => {}
         }
         self.other = self.account.is_none() && !self.out;
+    }
+
+    /// They signed `name` in to claude.ai: it was asked for, or may be tried again.
+    pub fn signed_in(&mut self, name: &str) {
+        self.sign_in_told.remove(name);
+        self.tried.take_if(|t| t == name);
     }
 
     /// Claude in Chrome was put on another account than Claude Code's (`active`) by hand: it stays there until
@@ -518,6 +533,8 @@ pub struct Situation<'a> {
     pub has_session: bool,
     /// claude.ai would have to stay on that account, and is on one of the user's outside the list.
     pub theirs: bool,
+    /// It was signed out for that account already, for nothing (`Kept::tried`).
+    pub tried: bool,
     pub pending: Option<&'a Pending>,
 }
 
@@ -584,12 +601,17 @@ pub fn decide(s: &Situation) -> Decision {
                 return Decision::Hold(Wait::Permission);
             }
             None => return Decision::Hold(Wait::SignIn),
+            // Nothing is tried at that time.
+            Some(_) if s.tried => {}
             Some(_) => {
                 if let Some(w) = p.held(s.now_ms) {
                     return Decision::Hold(w);
                 }
             }
         }
+    }
+    if s.tried {
+        return Decision::Hold(Wait::Tried);
     }
     Decision::Start
 }
