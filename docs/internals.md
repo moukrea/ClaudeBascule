@@ -1083,7 +1083,8 @@ has `KillMode=process`: a browser opened by a link of the window stays when the 
 has the last events since the service started. The same event over and over is one line, with its count
 and its first time (`first`), before which the next page starts. A filter is asked of the service, which
 looks through the whole journal for it. The state has the size of the file (`journal`): another size,
-another line. Kinds the Log has no words for are left out there (`journal.rs`, `LEFT_OUT`).
+another line. Kinds the Log has no words for are left out there (`journal.rs`, `LEFT_OUT`). A session is in
+the file by its id: the page names it from the sessions and the events it holds, or says that it is closed.
 
 **Notices.** News (a switch, nobody left, artifacts) can be turned off (**Settings → Advanced**).
 What only the person can do (a sign-in, a permission, a session to resume) is always said, and stays
