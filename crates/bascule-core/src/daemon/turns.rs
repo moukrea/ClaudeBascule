@@ -152,8 +152,7 @@ impl Daemon {
 
     /// macOS's keychain, where the sign-ins are, waits for its password: said once, since nothing can
     /// be read nor switched until somebody types it.
-    pub(super) fn look_at_keychain(&mut self) {
-        let locked = crate::platform::keychain_locked();
+    pub(super) fn look_at_keychain(&mut self, locked: bool) {
         if locked == self.keychain_said {
             return;
         }
@@ -211,70 +210,25 @@ impl Daemon {
         }
     }
 
-    /// The computer's clock was set back (a clock kept in local time by another system, put right
-    /// by the network some seconds after the start): every time noted before is ahead of now, and
-    /// « at least an hour since » would hold for as long. They are brought back by the same step.
+    /// The computer's clock was set back (a clock kept in local time by another system, put right by
+    /// the network some seconds after the start): the times noted before are ahead of now. Those that
+    /// would hold something for as long, « at least an hour since », are brought back by the same step.
     pub(super) fn look_at_clock(&mut self) {
         let now = now_ms();
         let Some(back) = self.clock.set_back(now, Instant::now()) else {
             return;
         };
         self.event("clock.set", json!({"back_s": back / 1000}));
-        let bring = |t: &mut i64| {
-            if *t > now {
-                *t -= back;
-            }
-        };
-        for t in [
-            &mut self.update_tried_ms,
-            &mut self.update_auto_ms,
-            &mut self.a11y_checked_ms,
-        ] {
-            bring(t);
-        }
-        if let Some((_, t)) = self.web_tried.as_mut() {
-            bring(t);
-        }
-        if let Some(s) = self.last_switch.as_mut() {
-            bring(&mut s.at_ms);
-        }
-        let mut updates = self.updates.lock().unwrap();
-        updates.checked_at.iter_mut().for_each(bring);
-        drop(updates);
-        for e in self.resume.values_mut() {
-            for t in [&mut e.blocked_at_ms, &mut e.ready_at_ms, &mut e.updated_ms] {
-                bring(t);
-            }
-        }
-        // What an account's return was reckoned from its reset is the calendar's: it stays.
-        for s in self.mods.lock().unwrap().sessions.values_mut() {
-            bring(&mut s.seen_ms);
-            s.busy_at_ms.iter_mut().for_each(bring);
-            s.last_turn.ended_at_ms.iter_mut().for_each(bring);
-        }
-        let mut hub = self.web.lock().unwrap();
-        let hub = &mut *hub;
-        for t in [
-            &mut hub.seen_ms,
-            &mut hub.captured_ms,
-            &mut hub.first_poll_ms,
-        ] {
-            bring(t);
-        }
-        if let Some(f) = hub.cic_flow.as_mut() {
-            bring(&mut f.started_ms);
-            f.ended_ms.iter_mut().for_each(bring);
-        }
-        if let Some(f) = hub.renew_flow.as_mut() {
-            bring(&mut f.started_ms);
-            f.ended_ms.iter_mut().for_each(bring);
-        }
-        for p in hub
-            .cic_pending
-            .iter_mut()
-            .chain(hub.renew_pending.values_mut())
-        {
-            p.next_ms.iter_mut().for_each(bring);
+        let noted = [
+            Some(&mut self.update_tried_ms),
+            Some(&mut self.update_auto_ms),
+            Some(&mut self.a11y_checked_ms),
+            self.web_tried.as_mut().map(|(_, t)| t),
+            // A limit reached since would be taken for one of before the switch.
+            self.last_switch.as_mut().map(|s| &mut s.at_ms),
+        ];
+        for t in noted.into_iter().flatten().filter(|t| **t > now) {
+            *t -= back;
         }
     }
 }

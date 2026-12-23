@@ -828,7 +828,8 @@ of its process, however it ends. One started by hand waits up to 15 s for it (up
 other one says that it is ending), then says that the service already runs and exits with code 4. The
 system's own (systemd, launchd) waits for as long as it takes: it would otherwise be started again
 every few seconds while somebody runs another one. A service from before this lock (0.18) is known by
-its endpoint, which answers.
+its endpoint, which answers. Where one has its place and nobody answers (a home two computers share,
+the service on the other one), `bascule switch` does the switch itself and says so.
 
 **Started again by the system's own way** when it ends, whatever ended it:
 
@@ -861,16 +862,16 @@ which ends as soon as it has started the parent.
 **Never stuck unseen.** The loop (`daemon/turns.rs`) turns once a second, in named steps, and nothing
 slow runs in it: quota reads have threads of their own (`daemon/reads.rs`; a caller that needs fresh
 numbers waits 8 s at most, and a switch waits for a token being renewed). `alive::pulse` holds the
-step the loop is at and since when: `state` gives it past five seconds (`busy_ms`, `step`), the window
-and the popup say so past a minute. A watchdog thread ends the process (code 75, `loop.stuck` in the
-journal with the step) when the loop stays 3 minutes in one step, or when its endpoint answers nobody
-for as long, or another process answers there (`endpoint.lost`: the state folder was removed, or put
-back from a copy). The time a computer sleeps does not count. It waits for nothing that may hang with
-the rest: four seconds for the journal, and a minute at most for what must not be cut (`stop::hold`:
-a token being renewed, a switch). systemd's own watchdog, fed by the loop only, covers a process that
-does not run at all: the service arms it itself (5 minutes, `WATCHDOG_USEC=` on the socket
-`NotifyAccess=main` gives), since a unit file can outlive a return to an older version that would
-never feed it.
+step the loop is at and since when: `state` gives it past five seconds (`busy_ms`, `step`), and the
+popup's state since when past a minute (`busy_since`). A watchdog thread ends the process (code 75,
+`loop.stuck` in the journal with the step) when the loop stays 3 minutes in one step, or when its
+endpoint answers nobody for as long, or another process answers there (`endpoint.lost`: the state
+folder was removed, or put back from a copy). The time a computer sleeps does not count. It waits for
+nothing that may hang with the rest: fifteen seconds for its own look at the endpoint, four for the
+journal, and a minute at most for what must not be cut (`stop::hold`: a token being renewed, a
+switch). systemd's own watchdog, fed by the loop only, covers a process that does not run at all: the
+service arms it itself (5 minutes, `WATCHDOG_USEC=` on the socket `NotifyAccess=main` gives), since a
+unit file can outlive a return to an older version that would never feed it.
 
 **A panic** in any thread is written in the journal (`service.panic`: thread, place in the code, what
 it said, long runs of letters and digits cut out), once per place every ten minutes. It frees what
@@ -891,15 +892,16 @@ keeps its address in `.claude.json`, else the last state has it; an account remo
 folder), in the order last shown; `config.toml` from the last state, `snapshot.json`, when that state
 says there was a file: without one the defaults of this version count, and stay unwritten. A running
 service leaves a file that is empty alone for ten seconds, since `cat new > config.toml` empties it
-first. A value that cannot be read in `config.toml` keeps the one the service had, the others count,
-and the next change made in the window writes a whole file again. At its start the service also takes
-from `snapshot.json` the quotas read before, and removes the temporary files a killed write left (each
-can hold a sign-in).
+first. A `config.toml` that cannot be read changes nothing: the settings stay as they were, the
+person is told at which line it stops, and the next change made in the window writes a whole file
+again (the one before stays as `config.toml.bad`). At its start the service also takes from
+`snapshot.json` the quotas read before, and removes the temporary files a killed write left (each can
+hold a sign-in).
 
-**A clock set back** (a computer that keeps local time in its hardware clock, put right by the network
-some seconds after the start) would hold every « at least an hour since » for as long: the loop
-compares the clock with the time that goes by, and brings the times it noted back by the same step
-(`clock.set`).
+**A clock set back** (a computer that keeps local time in its hardware clock, put right by the
+network some seconds after the start) would hold every « at least an hour since » for as long, and
+have a limit taken for one of before the last switch: the loop compares the clock with the time that
+goes by, and brings those times back by the same step (`clock.set`).
 
 **At rest** it leaves the computer alone: Claude Code's config and the account list are read when
 their file changed, `snapshot.json` is written when something changed, every 30 s at most (new

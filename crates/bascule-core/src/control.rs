@@ -7,8 +7,10 @@
 //! remove, status); ping (`answers`).
 
 use crate::alive;
+use crate::claude_mod;
 use crate::config::{editing, AccountList, Settings};
 use crate::daemon::{Cmd, Wish};
+use crate::kept;
 use crate::login::{self, Login};
 use crate::observe::log;
 use crate::observe::now_ms;
@@ -70,8 +72,6 @@ struct Ctx {
     updates: Arc<Mutex<crate::update::UpdateState>>,
     web: Arc<Mutex<crate::web::WebHub>>,
     mods: Arc<Mutex<crate::claude_mod::ModHub>>,
-    /// The journal's lines a browser caused in the last minute, by kind (`noted`).
-    noted: Mutex<BTreeMap<&'static str, (Instant, u32)>>,
 }
 
 /// Windows (no Unix sockets): `{port, key, pid}` of a 127.0.0.1 listener; every line carries the key.
@@ -112,7 +112,6 @@ pub fn serve(
         updates,
         web,
         mods,
-        noted: Default::default(),
     });
     #[cfg(unix)]
     {
@@ -407,22 +406,10 @@ fn request(
 
 /// The settings of this moment: the file's, and for what cannot be read in it those the service goes on
 /// with. A change then writes a whole file again.
-fn settings(ctx: &Ctx) -> Settings {
+fn settings(ctx: &Ctx) -> kept::Found<Settings> {
     let known = ctx.shared.lock().unwrap()["settings"].clone();
     let known: Option<Settings> = serde_json::from_value(known).ok();
-    crate::kept::settings(&ctx.paths, known.as_ref()).value
-}
-
-/// Whether one more line of this kind may go in the journal for what a browser says: ten a minute.
-/// A browser's sandbox could otherwise push everything else out of it.
-fn noted(ctx: &Ctx, kind: &'static str) -> bool {
-    let mut all = ctx.noted.lock().unwrap();
-    let (since, times) = all.entry(kind).or_insert((Instant::now(), 0));
-    if since.elapsed() > Duration::from_secs(60) {
-        (*since, *times) = (Instant::now(), 0);
-    }
-    *times += 1;
-    *times <= 10
+    kept::settings(&ctx.paths, known.as_ref())
 }
 
 /// While an update is installed, nothing starts that its restart would cut.
@@ -534,11 +521,12 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             let sessions = strings(p, "sessions");
             request(ctx, |reply| Cmd::Dismiss { sessions, reply }, COME)
         }
-        "settings.get" => Ok(serde_json::to_value(settings(ctx))?),
+        "settings.get" => Ok(serde_json::to_value(settings(ctx).value)?),
         "settings.set" => {
             // Merge the given keys into the current settings, check them, write the TOML file.
             let _one = editing();
-            let mut cur = serde_json::to_value(settings(ctx))?;
+            let now = settings(ctx);
+            let mut cur = serde_json::to_value(now.value)?;
             if let (Some(c), Some(n)) = (
                 cur.as_object_mut(),
                 p.get("settings").and_then(Value::as_object),
@@ -551,7 +539,12 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             if !(1.0..=100.0).contains(&s.threshold_percent) {
                 bail!("threshold_percent must be between 1 and 100");
             }
-            s.save(&ctx.paths.settings_file())?;
+            let file = ctx.paths.settings_file();
+            // What somebody wrote there by hand, with a mistake in it, is not lost.
+            if let Some(why) = now.wrong.filter(|w| w != kept::LOST) {
+                kept::set_aside(&ctx.paths, &file, &why);
+            }
+            s.save(&file)?;
             log(&ctx.paths, "settings.set", serde_json::to_value(&s)?);
             Ok(serde_json::to_value(s)?)
         }
@@ -729,20 +722,17 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             if method == "mod.install" {
                 not_updating(ctx)?;
             }
-            {
-                let mut hub = ctx.mods.lock().unwrap();
-                if hub.working {
-                    bail!("busy");
-                }
-                hub.working = true;
-            }
-            let r = match method {
-                "mod.install" => crate::claude_mod::install(&ctx.paths),
-                "mod.remove" => crate::claude_mod::remove(&ctx.paths),
-                _ => Ok(crate::claude_mod::status(&ctx.paths)),
+            // The look the service takes at its start is waited for.
+            let Some(working) = claude_mod::working(&ctx.mods, Duration::from_secs(30)) else {
+                bail!("busy");
             };
+            let r = match method {
+                "mod.install" => claude_mod::install(&ctx.paths),
+                "mod.remove" => claude_mod::remove(&ctx.paths),
+                _ => Ok(claude_mod::status(&ctx.paths)),
+            };
+            drop(working);
             let mut hub = ctx.mods.lock().unwrap();
-            hub.working = false;
             if method != "mod.status" {
                 log(
                     &ctx.paths,
@@ -849,9 +839,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                     {
                         crate::web::forget(&ctx.paths, name);
                     }
-                    if (hub.account.is_some() || hub.account_checked)
-                        && noted(ctx, "web.session_expired")
-                    {
+                    if hub.account.is_some() || hub.account_checked {
                         hub.notes
                             .push_back(("web.session_expired".into(), json!({"account": name})));
                     }
@@ -876,7 +864,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                             saved_at: now_ms(),
                         },
                     )?;
-                    if hub.account.as_deref() != Some(name.as_str()) && noted(ctx, "web.account") {
+                    if hub.account.as_deref() != Some(name.as_str()) {
                         // During a Claude in Chrome move or a sign-in renewal, claude.ai changes
                         // account for it.
                         let cic_move = hub.cic_flow.as_ref().is_some_and(crate::web::moving)
@@ -912,9 +900,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             } else {
                 "web.switch_failed"
             };
-            if noted(ctx, kind) {
-                hub.notes.push_back((kind.into(), note));
-            }
+            hub.notes.push_back((kind.into(), note));
             Ok(json!({"ok": true}))
         }
         "web.switch" => {

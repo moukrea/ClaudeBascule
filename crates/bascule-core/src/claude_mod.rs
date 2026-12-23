@@ -13,11 +13,14 @@
 
 use crate::observe::now_ms;
 use crate::paths::Paths;
+use crate::sync::Mutex;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// The plugin's id in Claude Code: plugin `bascule` from marketplace `bascule`.
 pub const PLUGIN: &str = "bascule@bascule";
@@ -355,6 +358,33 @@ pub struct ModHub {
     pub status: Option<ModStatus>,
     /// An install or removal is under way.
     pub working: bool,
+}
+
+/// The mod is being installed, removed or looked at: one at a time, and over whatever happens.
+pub struct Working(Arc<Mutex<ModHub>>);
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().working = false;
+    }
+}
+
+/// Start working on the mod; None while something else does, after waiting for it `patience`.
+pub fn working(hub: &Arc<Mutex<ModHub>>, patience: Duration) -> Option<Working> {
+    let until = std::time::Instant::now() + patience;
+    loop {
+        {
+            let mut h = hub.lock().unwrap();
+            if !h.working {
+                h.working = true;
+                return Some(Working(hub.clone()));
+            }
+        }
+        if std::time::Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn text(v: &Value, key: &str, max: usize) -> Option<String> {

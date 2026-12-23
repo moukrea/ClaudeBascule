@@ -70,7 +70,6 @@ fn ctx(paths: &Paths, tx: Sender<Cmd>, key: Option<&str>) -> Arc<Ctx> {
         updates: Default::default(),
         web: Default::default(),
         mods: Default::default(),
-        noted: Default::default(),
     })
 }
 
@@ -336,22 +335,25 @@ fn two_changes_of_settings_are_both_kept() {
 }
 
 /// A typing mistake in `config.toml`: the window still shows the settings and changes them, the pause
-/// first of all, and the file can be read again after that.
+/// first of all. The file can be read again after that, and what was written by hand is kept.
 #[test]
-fn settings_can_be_changed_when_one_of_them_cannot_be_read() {
+fn settings_can_be_changed_when_the_file_cannot_be_read() {
     let s = service("typo");
     let file = s.paths.settings_file();
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(&file, "threshold_percent = 9O\ncollect_seconds = 7\n").unwrap();
+    let by_hand = "threshold_percent = 9O\ncollect_seconds = 7\n";
+    std::fs::write(&file, by_hand).unwrap();
     let seen = call(&s.paths, "settings.get", json!({})).unwrap();
-    assert_eq!(
-        (&seen["collect_seconds"], &seen["auto_switch"]),
-        (&json!(7), &json!(true))
-    );
+    assert_eq!(seen["auto_switch"], true);
+    // A change that is refused leaves everything as it is.
+    let wrong = json!({"settings": {"threshold_percent": 400}});
+    assert!(call(&s.paths, "settings.set", wrong).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), by_hand);
     let pause = json!({"settings": {"auto_switch": false}});
     call(&s.paths, "settings.set", pause).unwrap();
-    let now = Settings::load(&file).unwrap();
-    assert_eq!((now.auto_switch, now.collect_seconds), (false, 7));
+    assert!(!Settings::load(&file).unwrap().auto_switch);
+    let aside = file.with_file_name("config.toml.bad");
+    assert_eq!(std::fs::read_to_string(aside).unwrap(), by_hand);
 }
 
 /// Dotfiles: `config.toml` is a link into a folder of the person's. A change made in the window takes
@@ -374,18 +376,15 @@ fn settings_kept_as_a_link_can_be_changed() {
     );
 }
 
-/// A browser's sandbox talks without end: the journal keeps ten of its lines a minute, short ones.
+/// What a browser says goes in the journal cut short.
 #[test]
-fn a_browser_cannot_fill_the_journal() {
+fn a_browsers_error_is_cut_short() {
     let s = service("noise");
-    for i in 0..50 {
-        let long = format!("{i} {}", "x".repeat(5000));
-        let r = json!({"ok": false, "to": "pro", "error": long});
-        call(&s.paths, "web.result", r).unwrap();
-    }
+    let r = json!({"ok": false, "to": "pro", "error": "x".repeat(5000)});
+    call(&s.paths, "web.result", r).unwrap();
     call(&s.paths, "web.result", json!({"ok": true, "to": "pro"})).unwrap();
     let hub = s.web.lock().unwrap();
-    assert_eq!(hub.notes.len(), 11);
+    assert_eq!(hub.notes.len(), 2);
     assert!(hub.notes.iter().all(|(_, d)| d.to_string().len() < 400));
     assert_eq!(hub.last_error, None);
     drop(hub);
@@ -430,4 +429,21 @@ fn a_sign_in_that_stops_on_an_error_is_over() {
         (s.status.as_str(), s.message.as_deref()),
         ("error", Some(FAILED))
     );
+}
+
+/// An install of the mod stops on an error of its own: the next one, and the updates it held back, go on.
+#[test]
+fn work_on_the_mod_that_stops_on_an_error_is_over() {
+    let hub: Arc<Mutex<ModHub>> = Default::default();
+    let working = claude_mod::working(&hub, Duration::ZERO).unwrap();
+    assert!(
+        claude_mod::working(&hub, Duration::ZERO).is_none(),
+        "one at a time"
+    );
+    let thread = std::thread::spawn(move || {
+        let _working = working;
+        panic!("a bug");
+    });
+    assert!(thread.join().is_err());
+    assert!(claude_mod::working(&hub, Duration::ZERO).is_some());
 }

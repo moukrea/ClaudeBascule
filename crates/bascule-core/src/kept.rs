@@ -51,7 +51,7 @@ fn name_of(file: &Path) -> String {
 
 /// Put a file that cannot be read next to its place, where nothing reads it any more, and say so.
 /// The last one is kept. `why` never quotes the file: it may hold a session.
-fn set_aside(paths: &Paths, file: &Path, why: &str) {
+pub fn set_aside(paths: &Paths, file: &Path, why: &str) {
     let name = name_of(file);
     let to = file.with_file_name(format!("{name}.bad"));
     let _ = std::fs::remove_file(&to);
@@ -137,10 +137,9 @@ fn last_settings(paths: &Paths) -> Option<(Settings, bool)> {
 }
 
 /// The settings in `config.toml`; nothing is written. `known`: those the service has, or None at its
-/// start (the last state it wrote then counts). A key with a value that cannot be read keeps the
-/// known one, and only that key. A file that was there and is not any more, or has nothing in it, is
-/// `LOST`: the known settings hold, so that a pause is not undone (`Settings::save` writes them
-/// again). One that never was means the defaults.
+/// start (the last state it wrote then counts). A file that cannot be read changes nothing. One that
+/// was there and is not any more, or has nothing in it, is `LOST`: the known settings hold, so that a
+/// pause is not undone (`Settings::save` writes them again). One that never was means the defaults.
 pub fn settings(paths: &Paths, known: Option<&Settings>) -> Found<Settings> {
     let file = paths.settings_file();
     let known = known
@@ -164,66 +163,19 @@ pub fn settings(paths: &Paths, known: Option<&Settings>) -> Found<Settings> {
             value: lost.unwrap_or_default().0,
         };
     };
-    let text = String::from_utf8_lossy(&bytes);
-    let (value, wrong) = parse_settings(&text, &known.unwrap_or_default().0);
-    Found {
-        value,
-        wrong: (!wrong.is_empty()).then(|| wrong.join(", ")),
+    match toml::from_str(&String::from_utf8_lossy(&bytes)) {
+        Ok(value) => Found { value, wrong: None },
+        Err(e) => Found {
+            value: known.unwrap_or_default().0,
+            wrong: Some(format!("line {}", line_of(&bytes, &e))),
+        },
     }
 }
 
-/// The settings a text holds, and the keys (or the lines) it gives that cannot be read: those keep
-/// `known`'s value.
-fn parse_settings(text: &str, known: &Settings) -> (Settings, Vec<String>) {
-    if let Ok(s) = toml::from_str::<Settings>(text) {
-        return (s, vec![]);
-    }
-    let mut wrong: Vec<String> = vec![];
-    let mut text = text.to_string();
-    // A line that is no TOML costs the lines around it nothing.
-    let table = loop {
-        match toml::from_str::<toml::Table>(&text) {
-            Ok(t) => break t,
-            Err(e) => {
-                let at = e.span().map_or(0, |s| s.start);
-                let line = text.get(..at).and_then(|before| {
-                    let start = before.rfind('\n').map_or(0, |i| i + 1);
-                    let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
-                    (end > start).then_some(start..end)
-                });
-                let Some(line) = line.filter(|_| wrong.len() < 50) else {
-                    return (known.clone(), vec!["the whole file".into()]);
-                };
-                let key = text[line.clone()].split('=').next().unwrap_or("").trim();
-                wrong.push(key.chars().take(40).collect());
-                text.replace_range(line, "");
-            }
-        }
-    };
-    if table.is_empty() {
-        return (known.clone(), wrong);
-    }
-    let object = |s: &Settings| match serde_json::to_value(s) {
-        Ok(Value::Object(m)) => m,
-        _ => Default::default(),
-    };
-    let known = object(known);
-    let mut all = object(&Settings::default());
-    for (k, v) in table {
-        let before = all.clone();
-        all.insert(k.clone(), serde_json::to_value(v).unwrap_or(Value::Null));
-        if serde_json::from_value::<Settings>(Value::Object(all.clone())).is_err() {
-            all = before;
-            wrong.push(k);
-        }
-    }
-    for k in &wrong {
-        if let Some(v) = known.get(k) {
-            all.insert(k.clone(), v.clone());
-        }
-    }
-    let s = serde_json::from_value(Value::Object(all)).unwrap_or_default();
-    (s, wrong)
+/// The line of a TOML file its reader stopped at.
+fn line_of(text: &[u8], e: &toml::de::Error) -> usize {
+    let at = e.span().map_or(0, |s| s.start);
+    1 + text.iter().take(at).filter(|c| **c == b'\n').count()
 }
 
 // ---- the accounts ----------------------------------------------------------------------------
@@ -238,10 +190,7 @@ pub fn accounts(paths: &Paths, known: &AccountList) -> Found<AccountList> {
         Ok(b) => match toml::from_str::<AccountList>(&String::from_utf8_lossy(&b)) {
             Ok(value) => return Found { value, wrong: None },
             Err(e) => {
-                let line = |s: std::ops::Range<usize>| {
-                    1 + b.iter().take(s.start).filter(|c| **c == b'\n').count()
-                };
-                let at = e.span().map(line).unwrap_or(1);
+                let at = line_of(&b, &e);
                 (format!("not a list of accounts (line {at})"), true)
             }
         },
@@ -516,31 +465,26 @@ mod tests {
         assert_eq!((f.value.accounts.len(), f.wrong), (0, None));
     }
 
+    /// A typing mistake: the settings stay as they were, and the person is told where it is.
     #[test]
-    fn one_wrong_value_costs_its_own_key_only() {
+    fn a_file_that_cannot_be_read_changes_no_setting() {
+        let t = folders("typo");
         let known = Settings {
             auto_switch: false,
-            threshold_percent: 80.0,
-            rotation: vec!["perso".into()],
-            collect_seconds: 7,
             ..Default::default()
         };
-        // A typing mistake that is no TOML, a value of another kind, a key of another version.
-        let text = "threshold_percent = 9O\ncollect_seconds = \"soon\"\nauto_send = true\n\
-                    a_new_one = 3\nlanguage = \"fr\"\n[thresholds]\nseven_day = 97\n";
-        let (s, wrong) = parse_settings(text, &known);
-        assert_eq!(wrong, ["threshold_percent", "collect_seconds"]);
-        assert_eq!((s.threshold_percent, s.collect_seconds), (80.0, 7));
-        assert!(s.auto_send && s.language == "fr");
-        assert_eq!(s.threshold_for("seven_day"), 97.0);
-        // What the file does not name has its default, as ever.
-        assert!(s.auto_switch && s.rotation.is_empty());
-        // Nothing of it can be read: nothing changes.
-        let (s, wrong) = parse_settings("[[[[", &known);
-        assert_eq!((s, wrong.len()), (known.clone(), 1));
-        let (_, wrong) = parse_settings("rotation = [\n", &known);
-        assert!(!wrong.is_empty());
-        assert_eq!(parse_settings("auto_switch = false", &known).1.len(), 0);
+        for (text, line) in [
+            ("collect_seconds = 7\nthreshold_percent = 9O\n", "line 2"),
+            ("collect_seconds = \"soon\"\n", "line 1"),
+            ("[[[[", "line 1"),
+        ] {
+            std::fs::write(t.0.settings_file(), text).unwrap();
+            let f = settings(&t.0, Some(&known));
+            assert_eq!((f.value, f.wrong.as_deref()), (known.clone(), Some(line)));
+        }
+        // A key of another version is no mistake.
+        std::fs::write(t.0.settings_file(), "a_new_one = 3\n").unwrap();
+        assert_eq!(settings(&t.0, Some(&known)).wrong, None);
     }
 
     /// The person paused the automatic switch; the file is lost, at a start or while it runs.

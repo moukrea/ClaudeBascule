@@ -419,6 +419,18 @@ fn a_start_remembers_what_was_read() {
     assert!(new.usage_of("pro").is_none());
 }
 
+/// A Mac's keychain locks itself, and is opened again.
+#[test]
+fn a_locked_keychain_is_said_once() {
+    let (mut d, _t) = daemon("keychain", false);
+    for locked in [false, true, true, true, false, false, true] {
+        d.look_at_keychain(locked);
+    }
+    let said = events_of(&d, "keychain");
+    let said: Vec<bool> = said.iter().map(|e| e["data"]["locked"] == true).collect();
+    assert_eq!(said, [true, false, true]);
+}
+
 /// The computer's clock was an hour ahead at the start, and the network puts it right: every « at
 /// least a minute since » would else hold for an hour.
 #[test]
@@ -436,18 +448,14 @@ fn a_clock_set_back_an_hour_stops_no_timer() {
         reason: "test".into(),
         manual: false,
     });
-    d.web.lock().unwrap().seen_ms = ahead - 1000;
-    let mut e = entry("s1", EntryState::Pending, ahead - 1000);
-    e.ready_at_ms = ahead + 5000;
-    d.resume.insert("s1".into(), e);
+    d.web_tried = Some(("pro".into(), ahead - 1000));
     d.look_at_clock();
     let near = |t: i64, off: i64| (t - (now_ms() + off)).abs() < 5_000;
     assert_eq!(events_of(&d, "clock.set").len(), 1);
     assert!(near(d.update_tried_ms, -1000) && near(d.update_auto_ms, -1000));
     assert!(near(d.a11y_checked_ms, -1000));
     assert!(near(d.last_switch.as_ref().unwrap().at_ms, -1000));
-    assert!(near(d.web.lock().unwrap().seen_ms, -1000));
-    assert!(near(d.resume["s1"].ready_at_ms, 5000));
+    assert!(near(d.web_tried.as_ref().unwrap().1, -1000));
     // Nothing more to put right.
     d.look_at_clock();
     assert_eq!(events_of(&d, "clock.set").len(), 1);

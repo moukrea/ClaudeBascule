@@ -662,8 +662,8 @@ impl Daemon {
         self.load_accounts();
     }
 
-    /// Something in the settings file cannot be read: what is wrong keeps the value it had. A file
-    /// that was lost is written again, with every value: nothing to do about it.
+    /// The settings file cannot be read: the settings stay as they were, and the person is told where
+    /// it stops. One that was lost is written again, with every value: nothing to do about it.
     fn settings_unreadable(&mut self, wrong: &str) {
         if wrong == kept::LOST {
             let file = self.paths.settings_file();
@@ -680,7 +680,11 @@ impl Daemon {
         let error = format!("cannot be read: {wrong}");
         self.event("error", json!({"where": "settings", "error": error}));
         let lang = self.lang();
-        let body = tr(&lang, "settings_unreadable").replace("{k}", wrong);
+        let place = match wrong.strip_prefix("line ") {
+            Some(n) => tr(&lang, "at_line").replace("{n}", n),
+            None => wrong.to_string(),
+        };
+        let body = tr(&lang, "settings_unreadable").replace("{k}", &place);
         self.notify("Claude Bascule", &body, true);
     }
 
@@ -689,7 +693,7 @@ impl Daemon {
         self.begin();
         while !stop() {
             self.look_at_clock();
-            self.look_at_keychain();
+            self.look_at_keychain(crate::platform::keychain_locked());
             self.step("settings", |d| d.reload_settings());
             self.step("updates", |d| {
                 d.update_tick();

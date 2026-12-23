@@ -292,15 +292,29 @@ fn silent_for(
     }
 }
 
+/// What `run` gives, if it does within `most`: the watchdog waits for nothing that may hang.
+fn within<T: Send + 'static>(
+    most: Duration,
+    run: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn("look", move || {
+        let _ = tx.send(run());
+    })
+    .ok()?;
+    rx.recv_timeout(most).ok()
+}
+
 /// Watch over the loop from a thread of its own: silent for `limit` in one step, or its endpoint
 /// closed to everybody for as long, `lost` is told why, and the process ends with `STUCK`: once a
 /// token being renewed is saved and a switch is over, a minute at most.
 pub fn watch(
     limit: Duration,
-    reached: impl Fn() -> bool + Send + 'static,
+    reached: impl Fn() -> bool + Send + Sync + 'static,
     lost: impl FnOnce(&str, &str, Duration) + Send + 'static,
 ) -> std::io::Result<()> {
     let look = (limit / 30).clamp(Duration::from_millis(50), Duration::from_secs(6));
+    let reached = std::sync::Arc::new(reached);
     spawn("watchdog", move || {
         let (mut beats, mut silent) = (pulse().beats.load(Ordering::Relaxed), Duration::ZERO);
         let (mut alone, mut asked) = (Duration::ZERO, Duration::ZERO);
@@ -315,7 +329,8 @@ pub fn watch(
             asked += look;
             if asked >= limit / 3 {
                 asked = Duration::ZERO;
-                alone = if reached() {
+                let reached = reached.clone();
+                alone = if within(Duration::from_secs(15), move || reached()) == Some(true) {
                     Duration::ZERO
                 } else {
                     alone + limit / 3
@@ -329,12 +344,7 @@ pub fn watch(
         };
         // Said if it can be: the disk with the journal may be what hangs.
         let (step, lasted) = (pulse().silence().1, silent.max(alone));
-        let (said, heard) = std::sync::mpsc::channel();
-        let _ = spawn("last words", move || {
-            lost(why, step, lasted);
-            let _ = said.send(());
-        });
-        let _ = heard.recv_timeout(Duration::from_secs(4));
+        within(Duration::from_secs(4), move || lost(why, step, lasted));
         // A loop that turns ends as when the system asks; one that is stuck is left where it is.
         crate::stop::ask(STUCK);
         let until = Instant::now() + crate::stop::GRACE;
@@ -527,6 +537,18 @@ mod tests {
             looks += 1;
         }
         assert_eq!(looks, 30);
+    }
+
+    #[test]
+    fn the_watchdog_waits_for_nothing_that_hangs() {
+        let start = Instant::now();
+        let hangs = || std::thread::sleep(Duration::from_secs(20));
+        assert_eq!(within(Duration::from_millis(100), hangs), None);
+        assert_eq!(within(Duration::from_secs(10), || 7), Some(7));
+        // Nor for one that stops on an error.
+        let fails = || -> u8 { panic!("a bug") };
+        assert_eq!(within(Duration::from_secs(10), fails), None);
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

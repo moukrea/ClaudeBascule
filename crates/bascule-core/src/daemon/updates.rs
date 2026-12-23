@@ -218,13 +218,14 @@ impl Daemon {
     pub(super) fn mod_start(&self) {
         let paths = self.paths.clone();
         let mods = self.mods.clone();
+        let Some(working) = crate::claude_mod::working(&mods, std::time::Duration::ZERO) else {
+            return;
+        };
         let _ = alive::spawn("mod status", move || {
-            mods.lock().unwrap().working = true;
+            let _working = working;
             let st = crate::claude_mod::sync(&paths);
             log(&paths, "claude_mod.status", json!(st));
-            let mut hub = mods.lock().unwrap();
-            hub.status = Some(st);
-            hub.working = false;
+            mods.lock().unwrap().status = Some(st);
         });
     }
 }

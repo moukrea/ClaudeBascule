@@ -249,6 +249,27 @@ fn ended_note(name: &str, why: &str) -> String {
     format!("sign-in ended ({what}): bascule login {name}")
 }
 
+/// The service's answer to what can be done without it too, started first when it is gone. None when
+/// nobody answers here: there is none, or one that has its place and is out of reach (said).
+fn by_the_service(
+    paths: &Paths,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<Option<serde_json::Value>> {
+    match revive::call(paths, "command line", method, params) {
+        Err(e) if e.is::<control::NotThere>() => {
+            if control::is_running(paths) {
+                eprintln!(
+                    "bascule: the service does not answer here (a computer that shares this home may \
+                     run it): done without it"
+                );
+            }
+            Ok(None)
+        }
+        r => r.map(Some),
+    }
+}
+
 fn run_daemon(paths: Paths, observe_only: bool) -> Result<()> {
     let code = bascule_core::daemon::run_service(paths, observe_only)?;
     if code == alive::TAKEN {
@@ -402,10 +423,8 @@ fn run() -> Result<()> {
                     bail!("cancelled");
                 }
             }
-            // Through the service (it then knows, and resumes blocked sessions), started first when it
-            // is gone; without it where it cannot be.
-            if control::is_running(&paths) || revive::now(&paths, "command line") {
-                revive::call(&paths, "command line", "switch", json!({"to": name}))?;
+            // Through the service: it then knows, and resumes blocked sessions.
+            if by_the_service(&paths, "switch", json!({"to": name}))?.is_some() {
                 println!("Switched {from} → {name}.");
                 return Ok(());
             }
@@ -703,11 +722,12 @@ fn session_ids(state: &serde_json::Value) -> Vec<String> {
 fn run_mod(cmd: ModCmd) -> Result<()> {
     let paths = Paths::from_env();
     // Install, remove and status go through the service when it runs, so the app sees the result.
-    let through = |method: &str, direct: fn(&Paths) -> Result<claude_mod::ModStatus>| {
-        if control::is_running(&paths) || revive::now(&paths, "command line") {
-            revive::call(&paths, "command line", method, json!({"refresh": true}))
-        } else {
-            Ok(json!(direct(&paths)?))
+    let through = |method: &str,
+                   direct: fn(&Paths) -> Result<claude_mod::ModStatus>|
+     -> Result<serde_json::Value> {
+        match by_the_service(&paths, method, json!({"refresh": true}))? {
+            Some(st) => Ok(st),
+            None => Ok(json!(direct(&paths)?)),
         }
     };
     match cmd {

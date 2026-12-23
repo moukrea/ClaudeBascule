@@ -144,17 +144,11 @@ EOF
 [Unit]
 Description=Claude Bascule (switches Claude Code between your accounts)
 Documentation=https://github.com/$REPO
-StartLimitIntervalSec=0
 
 [Service]
 ExecStart=$bin/bascule daemon
-Restart=always
-RestartSec=5
-NotifyAccess=main
-WatchdogSignal=SIGKILL
-KillMode=mixed
-TimeoutStopSec=90
-LimitCORE=0
+Restart=on-failure
+RestartSec=10
 Environment=PATH=$svc_path
 Environment=DISABLE_AUTOUPDATER=1
 Nice=10
@@ -164,11 +158,6 @@ WantedBy=default.target
 EOF
     systemctl --user daemon-reload
     systemctl --user enable claude-bascule.service >/dev/null 2>&1
-    # A service up to 0.18 does not wait for the token Claude Code may be renewing for it: ended
-    # between Anthropic's answer and the save, that account would have to sign in again.
-    main=$(systemctl --user show -p MainPID --value claude-bascule.service 2>/dev/null || true)
-    i=0
-    while [ "${main:-0}" != 0 ] && [ $i -lt 90 ] && pgrep -P "$main" claude >/dev/null 2>&1; do sleep 1; i=$((i + 1)); done
     systemctl --user restart claude-bascule.service
   else
     # No systemd user session: start with the desktop session instead.
@@ -183,7 +172,6 @@ X-GNOME-Autostart-enabled=true
 EOF
     pkill -f "$bin/bascule daemon" 2>/dev/null || true
     (PATH="$svc_path" DISABLE_AUTOUPDATER=1 nohup "$bin/bascule" daemon >/dev/null 2>&1 &)
-    say "No systemd session here: the service starts with the desktop, or with the first 'bascule' command, window or Claude Code session (once its mod is installed) that finds it stopped."
   fi
 
   # The window needs WebKitGTK 4.1.
@@ -229,7 +217,7 @@ else
   agents="$HOME/Library/LaunchAgents"
   plist="$agents/$ID.plist"
   mkdir -p "$agents" "$HOME/Library/Logs"
-  svc_path="$HOME/.local/bin${extra_path:+:$extra_path}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  svc_path="$HOME/.local/bin${extra_path:+:$extra_path}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
   cat > "$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -244,8 +232,7 @@ else
     <key>DISABLE_AUTOUPDATER</key><string>1</string>
   </dict>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>ExitTimeOut</key><integer>90</integer>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ProcessType</key><string>Background</string>
   <key>StandardErrorPath</key><string>$HOME/Library/Logs/ClaudeBascule.log</string>
 </dict>
@@ -253,15 +240,7 @@ else
 EOF
   uid=$(id -u)
   launchctl bootout "gui/$uid/$ID" >/dev/null 2>&1 || true
-  # bootout comes back before the service has ended (it may have a token to see saved), and launchd
-  # refuses to load it again until then ("Bootstrap failed: 5: Input/output error").
-  i=0
-  while [ $i -lt 500 ] && launchctl print "gui/$uid/$ID" >/dev/null 2>&1; do sleep 0.2; i=$((i + 1)); done
-  i=0
-  until launchctl bootstrap "gui/$uid" "$plist"; do
-    [ $i -lt 30 ] || exit 1
-    sleep 1; i=$((i + 1))
-  done
+  launchctl bootstrap "gui/$uid" "$plist"
   i=0
   while [ $i -lt 30 ] && ! "$app/Contents/MacOS/bascule" state >/dev/null 2>&1; do sleep 0.5; i=$((i + 1)); done
   [ -n "${CLAUDE_BASCULE_NO_LAUNCH:-}" ] || open "$app"

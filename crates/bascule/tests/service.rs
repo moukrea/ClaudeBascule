@@ -45,7 +45,7 @@ mod fake {
     fn record(name: &str, args: &[String]) {
         // Windows' notifications carry their text in the environment.
         let line = json!({"program": name, "args": args, "title": std::env::var("CB_TITLE").ok(),
-            "config": std::env::var("CLAUDE_CONFIG_DIR").ok()});
+            "config": std::env::var("CLAUDE_CONFIG_DIR").ok(), "display": std::env::var("DISPLAY").ok()});
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -163,6 +163,13 @@ mod fake {
 
     pub fn other(name: &str, args: &[String]) {
         record(name, args);
+        // The desktop systemd's user session knows, when the test has one.
+        if name == "systemctl" {
+            match std::fs::read_to_string(dir().join("desktop")) {
+                Ok(vars) if args.iter().any(|a| a == "show-environment") => print!("{vars}"),
+                _ => std::process::exit(1),
+            }
+        }
         // No systemd here, unless the test says so: what it would have started is started directly.
         if name == "systemd-run" {
             let scope = args.iter().position(|a| a == "--");
@@ -322,6 +329,7 @@ const STAND_INS: &[&str] = &[
     "osascript",
     "powershell",
     "systemd-run",
+    "systemctl",
     "bascule-app",
     "gsettings",
     "google-chrome",
@@ -644,6 +652,19 @@ impl World {
     /// One live copy of each account's sign-in, and Claude Code's place holds the tokens of the
     /// account it names. Returns that account.
     fn custody(&self, accounts: &[&str]) -> String {
+        self.places(accounts).unwrap()
+    }
+
+    /// The same, once a service that starts after a kill has put the places right: a lock the one
+    /// before left is given back a few seconds later.
+    fn custody_comes(&self, accounts: &[&str]) {
+        self.wait("every sign-in in one place", 10, |_| {
+            self.places(accounts).is_ok()
+        });
+        self.custody(accounts);
+    }
+
+    fn places(&self, accounts: &[&str]) -> Result<String, String> {
         let rt = |o: Option<Value>| o.and_then(|o| o["refreshToken"].as_str().map(str::to_string));
         let main = rt(self.paths.main.oauth().unwrap());
         let mut held: Vec<String> = main.iter().cloned().collect();
@@ -653,16 +674,16 @@ impl World {
         let who = |t: &str| t.split('.').nth(1).unwrap().to_string();
         for a in accounts {
             let n = held.iter().filter(|t| who(t) == *a).count();
-            assert_eq!(n, 1, "{a}'s sign-in is held {n} times: {held:?}");
+            if n != 1 {
+                return Err(format!("{a}'s sign-in is held {n} times: {held:?}"));
+            }
         }
         let named = self.paths.main.email().unwrap();
         let name = named.split('@').next().unwrap().to_string();
-        assert_eq!(
-            who(&main.unwrap()),
-            name,
-            "Claude Code's place says {named}: {held:?}"
-        );
-        name
+        if main.as_deref().map(who).as_ref() != Some(&name) {
+            return Err(format!("Claude Code's place says {named}: {held:?}"));
+        }
+        Ok(name)
     }
 
     /// A program started for the test, its output line by line.
@@ -1022,6 +1043,7 @@ fn asked_to_end_it_finishes_first() {
         control::ping(&w.paths, Duration::from_secs(5)).unwrap()["ending"],
         false
     );
+    let asked_at = now();
     let asked = Command::new("kill")
         .args(["-TERM", &child.0.id().to_string()])
         .status();
@@ -1044,6 +1066,10 @@ fn asked_to_end_it_finishes_first() {
     assert!(said, "whoever waits for its place knows that it is ending");
     assert_eq!(child.0.wait().unwrap().code(), Some(0));
     assert_eq!(w.events("daemon.stop").len(), 1);
+    // Whatever it had not written yet: the state is saved every half minute only.
+    let last = std::fs::read(w.paths.snapshot_file()).unwrap();
+    let last: Value = serde_json::from_slice(&last).unwrap();
+    assert!(last["at"].as_i64().unwrap() >= asked_at);
     // More than the quarter of a minute one that does not end is given.
     w.wait("the next one", 10, |_| w.events("daemon.start").len() == 2);
     assert!(next.0.try_wait().unwrap().is_none());
@@ -1725,6 +1751,19 @@ fn the_command_line_reaches_the_service() {
     assert!(!w.paths.account_slot("pro").dir.exists());
 }
 
+/// The service has its place and nobody answers here (a home two computers share, the service on the
+/// other one): the command line does the switch itself, and says so.
+#[cfg(target_os = "linux")]
+fn the_command_line_does_without_a_service_out_of_reach() {
+    let w = World::new("shared", &["perso", "pro"]);
+    let place = std::fs::File::create(bascule_core::alive::place_file(&w.paths)).unwrap();
+    place.try_lock().unwrap();
+    let o = w.command(&["switch", "pro", "--yes"]).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(o.status.success() && said.contains("without it"), "{said}");
+    assert_eq!(w.custody(&["perso", "pro"]), "pro");
+}
+
 /// A model's weekly limit names no window: the service looks the account up and goes where that
 /// model has room, not where the week alone has.
 fn a_model_limit_goes_where_the_model_has_room() {
@@ -1793,12 +1832,17 @@ fn a_sign_ins_browser_is_not_the_services() {
     std::fs::write(w.root.join("fake/scopes"), "").unwrap();
     w.start();
     w.wait("both accounts read", 15, read);
+    // The desktop came after the service, which systemd starts with the user's session.
+    std::fs::write(w.root.join("fake/desktop"), "DISPLAY=:7\n").unwrap();
     w.call("login.start", json!({"account": "pro"})).unwrap();
     w.wait("the sign-in", 15, |s| s["login"]["status"] == "done");
     let apart = w.calls("systemd-run");
     let of = |c: &Value, what: &str| c["args"].as_array().unwrap().iter().any(|a| a == what);
     let ours = |c: &&Value| of(c, "--scope") && of(c, "claude") && of(c, "login");
     assert_eq!(apart.iter().filter(ours).count(), 1, "{apart:?}");
+    let calls = w.calls("claude");
+    let login = calls.iter().find(|c| c["args"][0] == "auth").unwrap();
+    assert_eq!(login["display"], ":7");
 }
 
 /// The Connector, as the service sees it: it says hello, polls, and puts claude.ai on the account
@@ -1991,7 +2035,7 @@ fn a_crash_loses_no_sign_in() {
         w.kill();
         let _ = t.join();
         w.start();
-        w.custody(&all);
+        w.custody_comes(&all);
         w.kill();
     }
 }
@@ -2175,6 +2219,11 @@ fn main() {
         (
             "the_command_line_reaches_the_service",
             the_command_line_reaches_the_service,
+        ),
+        #[cfg(target_os = "linux")]
+        (
+            "the_command_line_does_without_a_service_out_of_reach",
+            the_command_line_does_without_a_service_out_of_reach,
         ),
         (
             "a_model_limit_goes_where_the_model_has_room",
