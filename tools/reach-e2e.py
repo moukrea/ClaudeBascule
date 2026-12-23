@@ -36,12 +36,17 @@ def listening():
     at = s.call_sync("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", None, GLib.VariantType("(s)"), 0, 5000, None).unpack()[0]
     flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
     c = Gio.DBusConnection.new_for_address_sync(at, flags, None, None)
+    ask = lambda what, args=None: c.call_sync("org.a11y.atspi.Registry", "/org/a11y/atspi/registry", "org.a11y.atspi.Registry", what, args, None, 0, 5000, None)
+    # Older ones (2.44) take the name alone, and say nothing wrong of the rest.
     for args in (GLib.Variant("(sass)", ("object:text-changed", [], "")), GLib.Variant("(s)", ("object:text-changed",))):
         try:
-            c.call_sync("org.a11y.atspi.Registry", "/org/a11y/atspi/registry", "org.a11y.atspi.Registry", "RegisterEvent", args, None, 0, 5000, None)
-            break
+            ask("RegisterEvent", args)
         except GLib.Error:
-            pass  # older ones take the name only
+            continue
+        if ask("GetRegisteredEvents").unpack()[0]:
+            break
+    else:
+        raise AssertionError("nobody can listen to the accessibility here")
     time.sleep(1)
     return c
 
