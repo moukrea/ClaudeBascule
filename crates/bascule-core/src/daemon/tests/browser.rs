@@ -665,6 +665,31 @@ fn where_claude_in_chrome_follows_claude_ai_the_two_go_together() {
     assert_eq!(l.holds(), (Some(Wait::Theirs), Some(Wait::Theirs)));
 }
 
+/// Claude Code switched in the night, and nobody was there three minutes ago: what counts is that they type now.
+#[test]
+fn however_late_nothing_opens_while_they_type() {
+    let mut l = lab("types", false, true);
+    let idle = Arc::new(Mutex::new(500));
+    let seen = idle.clone();
+    l.d.hands.moves.look = Arc::new(move || crate::presence::Presence {
+        idle_ms: Some(*seen.lock().unwrap()),
+        locked: false,
+    });
+    l.opens(Some("perso"));
+    let mut owed = crate::cic::Pending::new("pro", now_ms());
+    owed.since_ms -= 8 * 3_600_000;
+    l.d.web.lock().unwrap().cic_pending = Some(owed);
+    *l.d.here.lock().unwrap() = Some((now_ms() - 170_000, false));
+    l.switch("pro", None);
+    l.turn();
+    assert_eq!((l.moved(), l.holds().1), (NONE, Some(Wait::InUse)));
+    // They stop for a moment.
+    *idle.lock().unwrap() = 12_000;
+    l.d.web.lock().unwrap().nudge(now_ms());
+    l.turn();
+    assert_eq!(l.moved(), ["pro"]);
+}
+
 /// The service starts, and claude.ai takes its time to say whose session it has.
 #[test]
 fn a_move_waits_to_know_whose_claude_ai_is() {
