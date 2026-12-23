@@ -200,23 +200,20 @@ impl Daemon {
     /// notice of their own.)
     fn sessions_words(&self, lang: &str, now: bool) -> String {
         let active = self.active().unwrap_or_default();
-        let goes = |e: &&super::Entry| {
+        let goes = |e: &super::Entry| {
             let named: Vec<String> = e.limit_kind.iter().cloned().collect();
             let room = || self.room_for(&active, self.model_of(e).as_deref(), &named);
             e.waits() && (!now || !matches!(room(), Room::Until(_)))
         };
-        let n = self.resume.values().filter(goes).count();
-        let how = if self.settings.auto_send && !self.observe_only {
-            "go"
-        } else {
-            "ask"
-        };
-        let when = if now { "now" } else { "later" };
-        match n {
-            _ if now && how == "ask" => String::new(),
-            0 => String::new(),
-            1 => tr(lang, &format!("sessions_{when}_{how}_one")),
-            n => tr(lang, &format!("sessions_{when}_{how}_other")).replace("{n}", &n.to_string()),
+        if !self.resume.values().any(goes) {
+            return String::new();
+        }
+        // Without their number: a notice goes out with the first one's report, and more stop meanwhile.
+        match (now, self.settings.auto_send && !self.observe_only) {
+            (true, true) => tr(lang, "sessions_now_go"),
+            (true, false) => String::new(),
+            (false, true) => tr(lang, "sessions_later_go"),
+            (false, false) => tr(lang, "sessions_later_ask"),
         }
     }
 
@@ -645,7 +642,9 @@ mod tests {
                 "near_title",
                 "offered_until",
                 "help_sign_in",
-                "sessions_later_go_other",
+                "sessions_now_go",
+                "sessions_later_go",
+                "sessions_later_ask",
                 "unseen_body",
             ] {
                 assert_ne!(tr(lang, key), key, "{lang}: no words for {key}");

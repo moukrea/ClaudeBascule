@@ -733,8 +733,10 @@ fn what_the_session_is_told_says_what_becomes_of_it() {
             "{r}"
         );
         assert!(message.ends_with(words) && menu.contains(words), "{r}");
+        // More may have stopped by the time it is read: the notice goes out with the first one's report.
         let said = told(&d);
-        assert!(said[0].contains("1 session waits"), "{said:?}");
+        let waits = "The stopped sessions wait";
+        assert!(said[0].contains(waits), "{said:?}");
     }
 }
 
