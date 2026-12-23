@@ -32,6 +32,9 @@ enum Out {
 struct Refused {
     model: Option<String>,
     words: Option<String>,
+    /// The window it names (`five_hour`, `seven_day`), and its reset.
+    claim: Option<String>,
+    resets_at_ms: Option<i64>,
     /// The session whose agent it was.
     agent_of: Option<String>,
 }
@@ -142,8 +145,12 @@ impl Daemon {
             "limit.reported",
             json!({"source": source, "account": active, "claim": claim, "resets_at": resets_at_ms}),
         );
-        let what = Refused::default();
-        Ok(self.refused(&active, claim.as_deref(), now, &what, Some(source)))
+        let what = Refused {
+            claim,
+            resets_at_ms,
+            ..Default::default()
+        };
+        Ok(self.refused(&active, now, &what, Some(source)))
     }
 
     /// A usage limit refused a request of the account in use, and its own numbers decide. A
@@ -152,7 +159,6 @@ impl Daemon {
     fn refused(
         &mut self,
         active: &str,
-        claim: Option<&str>,
         at_ms: i64,
         what: &Refused,
         source: Option<String>,
@@ -160,11 +166,13 @@ impl Daemon {
         let (windows, until) = match self.is_out(active, at_ms, what) {
             Out::Until(windows, until) => (windows, until),
             Out::No => return json!({"switched": false, "reason": "room", "active": active}),
-            // The window it names, for a while.
+            // The window it names.
             Out::Unknown => {
                 let model = (what.words.as_ref()).and_then(|w| self.window_in_words(w));
+                let claim = what.claim.as_deref();
                 let window = model.unwrap_or_else(|| engine::window_of_claim(claim).into());
-                (vec![window], now_ms() + UNREAD_MARK_MS)
+                let until = self.out_unread(active, &window, what.resets_at_ms);
+                (vec![window], until)
             }
         };
         if let Some(session) = &what.agent_of {
@@ -173,10 +181,32 @@ impl Daemon {
         }
         let why = Why::Limit {
             source,
-            claim: claim.map(str::to_string),
+            claim: what.claim.clone(),
             windows: windows.clone(),
         };
         self.limit_met(active, windows, until, why)
+    }
+
+    /// Until when an account whose numbers cannot be had is left, on a refusal's word: for a while; until the
+    /// reset it names (of the five hours or the week) when that window refuses again once the account was
+    /// taken back. Several sessions refused at one moment say no more than one.
+    fn out_unread(&mut self, account: &str, window: &str, resets_at_ms: Option<i64>) -> i64 {
+        let now = now_ms();
+        let brief = now + UNREAD_MARK_MS;
+        let named = resets_at_ms.filter(|t| *t > now && engine::GLOBAL_WINDOWS.contains(&window));
+        let Some(reset) = named else {
+            return brief;
+        };
+        let its = (account.to_string(), window.to_string());
+        let before = self.rules.unread.get(&its);
+        match before.filter(|(r, _)| (r - reset).abs() < 60_000) {
+            Some((_, at)) if now - at > LEFT_MS => reset,
+            Some(_) => brief,
+            None => {
+                self.rules.unread.insert(its, (reset, now));
+                brief
+            }
+        }
     }
 
     /// Whether the account is out, as it says itself: by the numbers read since that moment, or a
@@ -332,6 +362,8 @@ impl Daemon {
                 self.session_model(s.conversation())
             },
             words: by.message.clone(),
+            claim: by.limit_kind.clone(),
+            resets_at_ms: by.resets_at_ms,
             agent_of: agent.then(|| s.session.clone()),
         };
         // Met since the switch, on an account whose window resets at the same minute as the last one's:
@@ -358,8 +390,7 @@ impl Daemon {
             }
             json!({"switched": false, "reason": "reset", "active": active})
         } else {
-            let kind = by.limit_kind.as_deref();
-            self.refused(&active, kind, at, &what, None)
+            self.refused(&active, at, &what, None)
         };
         // Refused with room, or once more with the previous sign-in: tried again, later each time.
         let listed = self.resume.get(s.conversation()).filter(|_| s.interactive);

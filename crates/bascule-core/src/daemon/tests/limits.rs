@@ -431,6 +431,39 @@ fn an_account_nobody_can_read_is_left_for_ten_minutes() {
     assert_eq!(d.exhausted["perso"].windows, ["model:Fable"]);
 }
 
+/// Its numbers cannot be had for hours, and it is full: taken back after ten minutes, it refuses again with the
+/// same window and the same reset. It is left until then, not taken again every ten minutes.
+#[test]
+fn an_account_nobody_can_read_is_left_until_the_reset_it_names_twice() {
+    let (mut d, _t) = daemon("unread-twice", true);
+    all_out(&mut d);
+    let not_read = |d: &mut Daemon| {
+        let mut u = usage(&[("five_hour", 40.0), ("seven_day", 20.0)]);
+        u.fetched_at = now_ms() - 120_000;
+        d.accounts.get_mut("perso").unwrap().usage = Some(u);
+    };
+    not_read(&mut d);
+    let resets = now_ms() + 2 * 3_600_000;
+    let until = |d: &mut Daemon, resets: i64| {
+        stopped(d, "s1", later(), Some("five_hour"), Some(resets), json!({}));
+        turn(d);
+        d.exhausted["perso"].until_ms
+    };
+    let ten_minutes = |t: i64| (590_000..=600_000).contains(&(t - now_ms()));
+    assert!(ten_minutes(until(&mut d, resets)));
+    // Another session's, at the same moment.
+    assert!(ten_minutes(until(&mut d, resets + 300)));
+    d.taken_back_unread();
+    assert_eq!(until(&mut d, resets), resets);
+    // The next window; then a read that shows room, and that one again.
+    d.taken_back_unread();
+    assert!(ten_minutes(until(&mut d, resets + 18_000_000)));
+    d.taken_back_unread();
+    d.numbers_came("perso", usage(&[("five_hour", 5.0)]));
+    not_read(&mut d);
+    assert!(ten_minutes(until(&mut d, resets + 18_000_000)));
+}
+
 /// What was read just before a limit says nothing of it: the account is read again at once, but one
 /// time only, however often it is told of; and once more by the time a stopped session was tried again.
 #[test]

@@ -39,6 +39,8 @@ pub(super) struct Rules {
     pub stuck: Option<Stuck>,
     /// The windows a report of another program named, until an account has room on them.
     named: Vec<String>,
+    /// The windows accounts nobody could read refused a session on: the reset they named, and when.
+    pub unread: HashMap<(String, String), (i64, i64)>,
     /// The models agents were refused on, with their session, and when: nothing tells of the agents that
     /// are answered.
     agents: HashMap<(String, String), i64>,
@@ -852,6 +854,15 @@ impl Daemon {
 impl Daemon {
     pub fn left_out_for(&self, name: &str) -> Duration {
         self.rules.unfit[name].until - Instant::now()
+    }
+
+    /// The while an account nobody can read is left for is over.
+    pub fn taken_back_unread(&mut self) {
+        self.exhausted.clear();
+        self.rules
+            .unread
+            .values_mut()
+            .for_each(|(_, at)| *at -= 600_000);
     }
 
     pub fn an_hour_without_agents(&mut self) {

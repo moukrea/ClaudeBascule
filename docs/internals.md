@@ -684,7 +684,8 @@ show the full window already, else new ones. It is out on the windows they show,
 model's week counts for the model the refusal names (« You've hit your Fable limit », after a `/model`),
 else for the one of the session's last answer, or its agent's own (any model's that is out when the mod
 does not say it). When the numbers cannot be had, the account is left for
-ten minutes. When it has room, the session is tried again on it, later each time. A limit met before
+ten minutes; until the reset the refusal names when its five hours or its week refuse again once it was
+taken back (a good read ends that). When it has room, the session is tried again on it, later each time. A limit met before
 the last switch, or within two minutes after it with the window and the reset of the account just left,
 is that account's: a session goes on for a moment with the sign-in it had (30 seconds with macOS's
 keychain, 2.1.337: the message waits as long there), and a dozen agents' reports go one at a time. Two
@@ -1400,7 +1401,8 @@ optional:
   `seven_day`, `seven_day_opus`, `seven_day_sonnet`). It only counts when the account's own numbers
   cannot be had, for ten minutes; anything else is then the week.
 - `resets_at`: its `anthropic-ratelimit-unified-reset` (Unix seconds; `resets_at_ms` in
-  milliseconds), for the journal.
+  milliseconds), for the journal, and for an account whose numbers cannot be had: until when it is
+  left, once its five hours or its week refused twice.
 - `request_at_ms`: when the refused request left. A request sent before the last switch was the
   previous account's: the report then changes nothing (`already_switched`). Without it, so does a
   report made within the collection time after a switch (`collect_seconds`, 10 s at least).
