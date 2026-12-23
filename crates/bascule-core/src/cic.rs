@@ -659,7 +659,8 @@ pub fn site(s: &Site) -> Move {
         return Move::Idle;
     };
     match &s.seat {
-        Seat::On(name) if name == to => return Move::Done,
+        // For a renewal or a move, it is there for a moment only.
+        Seat::On(name) if name == to => return if s.busy { Move::Busy } else { Move::Done },
         // Never taken from an account outside the list, except on the user's word.
         Seat::Other if s.asked.is_none() => return Move::Hold(Wait::Theirs),
         _ => {}
@@ -1086,11 +1087,14 @@ mod tests {
             ..on(a.clone())
         };
         assert_eq!(site(&off), Move::Idle);
-        let busy = Site {
-            busy: true,
-            ..on(a)
-        };
-        assert_eq!(site(&busy), Move::Busy);
+        // On b for a renewal, which puts it back on a afterwards: it has not followed.
+        for seat in [a, Seat::On("b".into())] {
+            let busy = Site {
+                busy: true,
+                ..on(seat)
+            };
+            assert_eq!(site(&busy), Move::Busy);
+        }
     }
 
     #[test]

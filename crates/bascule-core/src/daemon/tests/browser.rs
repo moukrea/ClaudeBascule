@@ -141,6 +141,26 @@ impl Lab {
         out
     }
 
+    /// The Connector's answer to where claude.ai was sent, taken by who waits for it.
+    fn answers(&mut self, how: Value) {
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut said = false;
+        loop {
+            let mut hub = self.d.web.lock().unwrap();
+            if let Some(i) = hub.queue.iter().position(|c| c["type"] == "switch") {
+                let id = hub.queue.remove(i).unwrap()["id"].as_i64().unwrap();
+                hub.answered(id, how.clone());
+                said = true;
+            }
+            if said && !hub.web_goes {
+                return;
+            }
+            drop(hub);
+            assert!(Instant::now() < end, "claude.ai is sent nowhere");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// The next service on the same folders, the browser having to connect again.
     fn restarts(&mut self) {
         self.d.keep();
@@ -377,6 +397,69 @@ fn nothing_changes_while_they_use_claude_ai() {
     l.d.cic_reconcile();
     std::thread::sleep(Duration::from_millis(60));
     assert_eq!(l.d.web.lock().unwrap().queue[0]["calm"], false);
+}
+
+/// claude.ai has to follow, and they are on it; meanwhile the sign-in of that very account is renewed.
+#[test]
+fn a_renewal_that_puts_claude_ai_on_the_account_is_not_claude_ai_following() {
+    let mut l = lab("renewed", true, false);
+    l.opens(Some("perso"));
+    l.switch("pro", None);
+    l.answers(json!({"ok": false, "in_use": true}));
+    l.d.cic_reconcile();
+    assert_eq!(l.holds().0, Some(Wait::InUse));
+    let pro = l.d.list.by_name("pro").cloned().unwrap();
+    let plan = crate::renew::Plan {
+        ways: vec![crate::renew::Way::Connector],
+        own: Some(crate::renew::Try::Due),
+        ..Default::default()
+    };
+    crate::renew::start(&l.d.web, &l.d.paths, &pro, plan, now_ms()).unwrap();
+    l.d.web.lock().unwrap().account = Some("pro".into());
+    l.d.cic_reconcile();
+    // It is over, and claude.ai went back.
+    l.d.web.lock().unwrap().left();
+    let end = Instant::now() + Duration::from_secs(20);
+    let runs = |l: &Lab| {
+        let hub = l.d.web.lock().unwrap();
+        hub.renew_flow.as_ref().is_some_and(crate::renew::running)
+    };
+    while runs(&l) {
+        assert!(Instant::now() < end, "it never ends");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    {
+        let mut hub = l.d.web.lock().unwrap();
+        (hub.renew_flow, hub.renew_back) = (None, None);
+        hub.nudge(now_ms());
+    }
+    l.opens(Some("perso"));
+    l.d.cic_reconcile();
+    assert_eq!(l.goes(), ["pro"]);
+}
+
+/// claude.ai no longer takes the session of the account: they are asked, and sign in in the window opened for that.
+/// claude.ai goes back to what it was, then follows.
+#[test]
+fn once_they_signed_in_where_they_were_asked_to_claude_ai_follows() {
+    let mut l = lab("window", true, false);
+    l.opens(Some("perso"));
+    l.switch("pro", None);
+    l.answers(json!({"ok": false, "refused": true}));
+    crate::web::forget(&l.d.paths, "pro");
+    l.turn();
+    assert_eq!((l.holds().0, l.told().len()), (Some(Wait::SignIn), 1));
+    save(&l.d, "pro");
+    {
+        let mut hub = l.d.web.lock().unwrap();
+        hub.keep_cic(&l.d.paths, |k| {
+            k.sign_in_told.remove("pro");
+        });
+        hub.signed_in("pro", now_ms());
+    }
+    l.opens(Some("perso"));
+    l.turn();
+    assert_eq!(l.goes(), ["pro"]);
 }
 
 #[test]

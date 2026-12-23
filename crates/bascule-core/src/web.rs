@@ -697,15 +697,12 @@ impl WebHub {
         };
         self.notes
             .push_back(("web.signed_in".into(), json!({"account": name})));
-        if let Some(p) = self
-            .cic_pending
-            .as_mut()
-            .filter(|p| p.to == name && waits(p))
-        {
-            p.solved(now_ms);
-        }
-        if let Some(p) = self.renew_pending.get_mut(name).filter(|p| waits(p)) {
-            p.solved(now_ms);
+        let owed = (self.cic_pending.iter_mut()).chain(self.web_pending.iter_mut());
+        let owed = owed.filter(|p| p.to == name);
+        for p in owed.chain(self.renew_pending.get_mut(name)) {
+            if waits(p) {
+                p.solved(now_ms);
+            }
         }
     }
 
