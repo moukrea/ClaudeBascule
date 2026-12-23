@@ -62,6 +62,16 @@ impl Slot {
         self
     }
 
+    /// How long a running Claude Code may go on with the sign-in it had (ms): with a file it sees the
+    /// change at its next request; it keeps the keychain's answer for 30 s (2.1.337 for macOS).
+    pub fn keeps_ms(&self) -> i64 {
+        if self.keychain.is_some() {
+            31_000
+        } else {
+            0
+        }
+    }
+
     /// The default Claude Code home: `~/.claude` with `~/.claude.json` next to it.
     pub fn main(home: &Path) -> Self {
         Slot {

@@ -615,6 +615,16 @@ pub fn end_process(pid: u32) {
     }
 }
 
+/// Which `claude` runs: the file behind PATH's entry and its time. It changes when Claude Code is
+/// installed or updates itself; None when there is none.
+pub fn claude_file() -> Option<(PathBuf, std::time::SystemTime)> {
+    let names = ["claude", "claude.exe", "claude.cmd"];
+    let file = names.iter().find_map(|n| which(n))?;
+    let file = std::fs::canonicalize(&file).unwrap_or(file);
+    let time = std::fs::metadata(&file).ok()?.modified().ok()?;
+    Some((file, time))
+}
+
 /// Rename a file or a folder to a name nobody has: an error of the kind `AlreadyExists` when it is taken,
 /// even by an empty folder. Some disks have no such rename: another error.
 pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
