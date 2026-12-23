@@ -2,11 +2,13 @@
 
 use super::strings::tr;
 use super::{app_running, Daemon, EntryState, UPDATE_HOLD_MS};
+use crate::alive;
 use crate::observe::{log, now_ms};
-use crate::update::{self, Attempt, Cause, Ended, Outcome, Package, Waits};
+use crate::sync::{Mutex, Raised};
+use crate::update::{self, Attempt, Cause, Ended, Outcome, Package, UpdateState, Waits};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -101,15 +103,19 @@ impl Updates {
 
     #[cfg(test)]
     pub(super) fn pretend_checking(&self) {
-        self.checking.store(true, Ordering::SeqCst);
+        self.checking
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
-/// Lowered at the end of the thread that raised it, whatever ends it.
-struct Raised(Arc<AtomicBool>);
-impl Drop for Raised {
+/// The installer's thread ended by a panic: what waited for the update goes on.
+struct InstallEnds(Arc<Mutex<UpdateState>>);
+
+impl Drop for InstallEnds {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        if std::thread::panicking() {
+            self.0.lock().unwrap().installing = None;
+        }
     }
 }
 
@@ -132,13 +138,12 @@ impl Daemon {
     }
 
     fn look_for_updates(&mut self) {
-        if self.upd.checking.swap(true, Ordering::SeqCst) {
+        let Some(raised) = Raised::take(&self.upd.checking) else {
             return;
-        }
+        };
         self.upd.checked = Some(Since::now());
-        let raised = Raised(self.upd.checking.clone());
         let (updates, paths) = (self.updates.clone(), self.paths.clone());
-        std::thread::spawn(move || {
+        let _ = alive::spawn("release check", move || {
             let _raised = raised;
             let st = update::check(VERSION);
             let (before, after, error) = {
@@ -239,7 +244,16 @@ impl Daemon {
         // The window shows it before the installer closes it.
         self.publish();
         let (paths, open_window) = (self.paths.clone(), app_running(&self.paths));
-        std::thread::spawn(move || update::install(&paths, &package, open_window, asked.is_some()));
+        // Not started, or stopped by a panic: nothing is installing, and the version is due again
+        // once the attempt counts as failed (`update::outcome`).
+        let ends = InstallEnds(self.updates.clone());
+        let started = alive::spawn("update", move || {
+            let _ends = ends;
+            update::install(&paths, &package, open_window, asked.is_some());
+        });
+        if started.is_err() {
+            self.updates.lock().unwrap().installing = None;
+        }
     }
 
     /// The update under way, or the last one that failed.
@@ -307,14 +321,20 @@ impl Daemon {
             self.paths.clone(),
             to.to_string(),
         );
-        std::thread::spawn(move || {
-            let r = update::fetch(&paths, &to);
+        let started = alive::spawn("release download", move || {
+            // A panic is a download that failed: the update would wait for it for ever.
+            let r = std::panic::catch_unwind(|| update::fetch(&paths, &to)).unwrap_or_else(|_| {
+                Err(("the download stopped on an error".into(), Cause::Install))
+            });
             let mut g = download.lock().unwrap();
             // Nobody waits for it any more when another version came meanwhile.
             if let Some(d) = g.as_mut().filter(|d| d.version == to) {
                 d.result = Some(r);
             }
         });
+        if started.is_err() {
+            *g = None;
+        }
         None
     }
 
@@ -564,13 +584,36 @@ impl Daemon {
     pub(super) fn mod_start(&self) {
         let paths = self.paths.clone();
         let mods = self.mods.clone();
-        std::thread::spawn(move || {
-            mods.lock().unwrap().working = true;
+        let Some(working) = crate::claude_mod::working(&mods, std::time::Duration::ZERO) else {
+            return;
+        };
+        let _ = alive::spawn("mod status", move || {
+            let _working = working;
             let st = crate::claude_mod::sync(&paths);
             log(&paths, "claude_mod.status", json!(st));
-            let mut hub = mods.lock().unwrap();
-            hub.status = Some(st);
-            hub.working = false;
+            mods.lock().unwrap().status = Some(st);
         });
+    }
+}
+
+#[cfg(test)]
+mod guards {
+    use super::*;
+
+    /// A panic in the installer's thread: nothing is being installed any more, and what waited for it
+    /// goes on. One that ends well leaves the word to the version it installed.
+    #[test]
+    fn an_install_that_stops_on_an_error_holds_nothing_back() {
+        for (fails, left) in [(true, None), (false, Some("9.9.9".to_string()))] {
+            let updates = Arc::new(Mutex::new(UpdateState::default()));
+            updates.lock().unwrap().installing = Some("9.9.9".into());
+            let ends = InstallEnds(updates.clone());
+            let thread = std::thread::spawn(move || {
+                let _ends = ends;
+                assert!(!fails, "a bug");
+            });
+            assert_eq!(thread.join().is_err(), fails);
+            assert_eq!(updates.lock().unwrap().installing, left);
+        }
     }
 }

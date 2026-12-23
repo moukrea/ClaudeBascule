@@ -241,6 +241,18 @@ struct Seen {
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
 impl Seen {
+    /// What was just read of the item, written at `stamp`; `before`: a time a little before now. One that
+    /// could not be read (a locked keychain) is read again in a moment, written since or not.
+    fn new(service: &str, stamp: Option<String>, read: Result<Option<Mark>>, before: &str) -> Seen {
+        Seen {
+            service: service.to_string(),
+            at: Instant::now(),
+            sure: read.is_ok() && stamp.as_ref().is_some_and(|s| s.as_str() < before),
+            stamp,
+            mark: read.ok().flatten(),
+        }
+    }
+
     /// Whether the item is still as it was read, now that macOS says it was written at `stamp`. Where it
     /// says nothing, what was read counts for a few seconds.
     fn holds(&self, service: &str, stamp: Option<&str>) -> bool {
@@ -263,14 +275,9 @@ fn main_mark(main: &Slot) -> Option<Mark> {
     }
     let before = chrono::Utc::now() - chrono::Duration::seconds(2);
     let before = before.format("%Y%m%d%H%M%SZ").to_string();
-    let mark = mark(main).ok().flatten();
-    *seen = Some(Seen {
-        service: service.clone(),
-        at: Instant::now(),
-        sure: stamp.as_ref().is_some_and(|s| *s < before),
-        stamp,
-        mark: mark.clone(),
-    });
+    let now = Seen::new(service, stamp, mark(main), &before);
+    let mark = now.mark.clone();
+    *seen = Some(now);
     mark
 }
 
@@ -389,5 +396,12 @@ mod tests {
             assert!(!seen(None, false, long_ago).holds("s", None));
         }
         assert!(seen(None, false, None).holds("s", None));
+        // Read while the keychain was locked, or in the second it was written: that is not all of it.
+        let read = |r: Result<Option<Mark>>, stamp: &str| {
+            Seen::new("s", Some(stamp.into()), r, "20261222184417Z").sure
+        };
+        assert!(read(Ok(None), "20261222184416Z"));
+        assert!(!read(Ok(None), "20261222184417Z"));
+        assert!(!read(Err(anyhow::anyhow!("locked")), "20261222184416Z"));
     }
 }

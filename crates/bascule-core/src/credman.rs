@@ -35,7 +35,7 @@ impl std::fmt::Display for Credman {
 /// Whether it is turned on for the Claude Code of `slot`, from its next start or already. None on the
 /// other systems.
 pub fn turned_on(slot: &Slot) -> Option<Credman> {
-    if !on_windows() {
+    if !on_windows(slot) {
         return None;
     }
     let read =
@@ -49,13 +49,13 @@ pub fn turned_on(slot: &Slot) -> Option<Credman> {
 
 /// Whether Claude Code has moved the sign-in of `slot` there: it is turned on, and the file holds none.
 pub fn took(slot: &Slot) -> Option<Credman> {
-    let gone = on_windows() && matches!(slot.oauth(), Ok(None));
+    let gone = on_windows(slot) && matches!(slot.oauth(), Ok(None));
     gone.then(|| turned_on(slot)).flatten()
 }
 
-fn on_windows() -> bool {
+fn on_windows(_slot: &Slot) -> bool {
     #[cfg(test)]
-    if tests::AS_ON_WINDOWS.get() {
+    if tests::as_on_windows().contains(&_slot.dir) {
         return true;
     }
     cfg!(windows)
@@ -95,11 +95,15 @@ fn decided(env: Option<&str>, settings: Option<&Value>, conf: Option<&Value>) ->
 pub mod tests {
     use super::*;
     use serde_json::json;
-    use std::cell::Cell;
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, MutexGuard};
 
-    thread_local! {
-        /// Set by a test that looks at what holds on Windows, so that every system checks it.
-        pub static AS_ON_WINDOWS: Cell<bool> = const { Cell::new(false) };
+    /// The folders a test looks at as on Windows, so that every system checks what holds there.
+    static AS_ON_WINDOWS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+    pub fn as_on_windows() -> MutexGuard<'static, BTreeSet<PathBuf>> {
+        AS_ON_WINDOWS.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Run `f` as on Windows, in a folder where a session learned that the servers turned it on.
@@ -110,9 +114,9 @@ pub mod tests {
             .unwrap_or_else(|| json!({}));
         conf["cachedGrowthBookFeatures"] = json!({FLAG: true});
         std::fs::write(&slot.conf, conf.to_string()).unwrap();
-        AS_ON_WINDOWS.set(true);
+        as_on_windows().insert(slot.dir.clone());
         let r = f();
-        AS_ON_WINDOWS.set(false);
+        as_on_windows().remove(&slot.dir);
         r
     }
 

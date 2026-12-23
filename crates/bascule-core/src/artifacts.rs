@@ -220,11 +220,14 @@ pub struct Registry {
 }
 
 impl Registry {
-    pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+    /// The list of the copies made. One that cannot be read is set aside, never written over
+    /// (`kept::read`): it is the only trace of what was published where.
+    pub fn load(paths: &crate::paths::Paths) -> Self {
+        crate::kept::read(paths, &Self::file(paths)).unwrap_or_default()
+    }
+
+    pub fn file(paths: &crate::paths::Paths) -> PathBuf {
+        paths.state.join("artifacts.json")
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -245,9 +248,11 @@ pub fn timeline(paths: &crate::paths::Paths) -> Vec<(i64, Option<String>, String
     let file = paths.log_file();
     let mut out = vec![];
     for f in [file.with_extension("jsonl.1"), file] {
-        let Ok(text) = std::fs::read_to_string(&f) else {
+        // A line cut in the middle of a character is no reason to lose the others.
+        let Ok(bytes) = std::fs::read(&f) else {
             continue;
         };
+        let text = String::from_utf8_lossy(&bytes);
         for line in text.lines().filter(|l| l.contains("\"switch\"")) {
             let Ok(v) = serde_json::from_str::<Value>(line) else {
                 continue;

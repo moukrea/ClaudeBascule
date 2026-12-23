@@ -31,6 +31,7 @@ impl Daemon {
             );
         }
         self.read_at.remove(account);
+        self.switched_at = Some(std::time::Instant::now());
         r
     }
 
@@ -58,7 +59,7 @@ impl Daemon {
     /// sign-in needs the user: asked once per account.
     pub(super) fn renew_drive(&mut self) {
         // An update installing stops the service soon: nothing starts that it would cut halfway.
-        if self.observe_only || self.updates.lock().unwrap().installing.is_some() {
+        if self.observe_only || self.updating() {
             return;
         }
         let now = now_ms();
@@ -161,6 +162,9 @@ impl Daemon {
             .by_name(name)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("unknown account '{name}'"))?;
+        if self.updating() {
+            anyhow::bail!("an update is being installed: try again in a minute");
+        }
         let now = now_ms();
         let mut hub = self.web.lock().unwrap();
         if hub

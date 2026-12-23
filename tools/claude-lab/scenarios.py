@@ -12,6 +12,7 @@ unseen.
 
 import json
 import os
+import signal
 import time
 
 import browser
@@ -77,6 +78,47 @@ def mod_install(w):
     left = w.run("claude", "plugin", "list", "--json").stdout
     if "bascule" in left:
         raise Failed(f"the mod is still there after its removal: {left}")
+
+
+# ---- the service ---------------------------------------------------------------------------------------
+
+
+def services():
+    """The service's processes, whoever started them."""
+    found = []
+    for p in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            if b"bascule\0daemon\0" in open(f"/proc/{p}/cmdline", "rb").read():
+                found.append(int(p))
+        except OSError:
+            pass  # it ended meanwhile
+    return found
+
+
+@scenario("No systemd: an open session starts the service that is gone, and it stays when that session leaves")
+def started_by_a_session(w):
+    # Claude Code ends what a session's programs started when the session ends, whichever way it ends.
+    write(f"{HOME}/.config/autostart/claude-bascule-service.desktop",
+          f"[Desktop Entry]\nType=Application\nExec=env PATH={HOME}/.local/bin:/usr/bin:/bin {HOME}/.local/bin/bascule daemon\n")
+    w.sign_in(w.one)
+    w.start_service()
+    w.install_mod()
+    for way in ("/exit", "its terminal closes"):
+        s = w.open()
+        s.ask("Start the task.", "one") if way == "/exit" else s.ask("Another task.", "one")
+        w.say("lab", "the service is killed")
+        for p in services():
+            os.kill(p, signal.SIGKILL)
+        # At once after 20 s; not again within the minute when it does not hold.
+        w.wait("the session starts the service again", w.state, 120)
+        w.wait("it is connected again", s.info, 30)
+        there = services()
+        w.say("lab", f"{s.name} leaves: {way}")
+        s.type("/exit") if way == "/exit" else w.tmux("kill-window", "-t", f"lab:{s.name}")
+        time.sleep(12)
+        if services() != there or not w.state():
+            raise Failed(f"the service left with the session that started it ({way})")
+    w.open().ask("Is it still there?", "one")
 
 
 # ---- usage limits --------------------------------------------------------------------------------------

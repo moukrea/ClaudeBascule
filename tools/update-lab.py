@@ -850,8 +850,7 @@ class Lab:
             m.ask_to_end()
             m.wait("the service that was asked to end is back", 60, lambda: m.answers() == self.next)
             if len(m.journal("daemon.stop")) == stops:
-                say("this service does not hear that it is asked to end")
-                break
+                raise Failed("the service did not hear that it was asked to end")
         time.sleep(5)
         if given_up():
             raise Failed("a healthy version was given up for services that were asked to end")

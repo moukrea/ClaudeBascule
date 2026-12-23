@@ -35,6 +35,7 @@ windows = { version = "0.62", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 
-# A rename that replaces nothing (claude_locks.rs), and the accessibility calls on macOS.
+# The signal that asks the service to end (stop.rs), what outlives a program (platform.rs), a rename
+# that replaces nothing (claude_locks.rs), the Accessibility API (a11y_mac.rs).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

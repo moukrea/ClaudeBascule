@@ -7,11 +7,13 @@
 //! goes to that program on its standard input: a command line shows to every user of the computer, and
 //! some companies' tools keep it.
 
+use crate::platform::TooLong;
 use anyhow::{bail, Context, Result};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// How long `security` has to answer: it can wait for the person.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -43,7 +45,7 @@ pub fn keychain_account() -> String {
 /// it would have macOS ask for its password at each look.
 pub fn keychain_read(service: &str, account: &str) -> Result<Option<String>> {
     if locked(service, account, false) {
-        bail!("the login keychain is locked");
+        return Err(is_locked());
     }
     let out = security(
         &["find-generic-password", "-a", account, "-s", service, "-w"],
@@ -74,7 +76,7 @@ fn from_hex(text: &str) -> String {
 /// Write the item's text, making the item when there is none.
 pub fn keychain_write(service: &str, account: &str, text: &str) -> Result<()> {
     if locked(service, account, true) {
-        bail!("the login keychain is locked");
+        return Err(is_locked());
     }
     let out = match put_line(service, account, text) {
         Some(line) => security(&["-i"], &line)?,
@@ -121,7 +123,22 @@ fn put_line(service: &str, account: &str, text: &str) -> Option<String> {
     (line.len() <= LINE && one).then_some(line)
 }
 
-/// Run `security` with `input` on its standard input, `PATIENCE` at most.
+/// Whether the last use of a keychain found it locked, or had no answer.
+static LOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the sign-ins are out of reach until the person gives a keychain's password, as far as its last
+/// use says: they are told once (`Daemon::look_at_keychain`).
+pub fn keychain_locked() -> bool {
+    LOCKED.load(Ordering::SeqCst)
+}
+
+fn is_locked() -> anyhow::Error {
+    LOCKED.store(true, Ordering::SeqCst);
+    anyhow::anyhow!("the login keychain is locked")
+}
+
+/// Run `security` with `input` on its standard input, `PATIENCE` at most: a keychain that is locked all
+/// the same has it wait for the person, or say that nobody may be asked (36).
 fn security(args: &[&str], input: &str) -> Result<Output> {
     let mut child = Command::new("security")
         .args(args)
@@ -130,35 +147,20 @@ fn security(args: &[&str], input: &str) -> Result<Output> {
         .stderr(Stdio::piped())
         .spawn()
         .context("run security")?;
-    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-    fn all(from: Option<impl Read>) -> Vec<u8> {
-        let mut text = vec![];
-        let _ = from.map(|mut f| f.read_to_end(&mut text));
-        text
+    // Closed at the end of the statement: `security -i` reads until then. A pipe holds more than `LINE`.
+    let _ = child
+        .stdin
+        .take()
+        .map(|mut to| to.write_all(input.as_bytes()));
+    match crate::platform::answer_within(child, PATIENCE) {
+        Ok(out) if out.status.code() == Some(36) => Err(is_locked()),
+        Ok(out) => {
+            LOCKED.store(false, Ordering::SeqCst);
+            Ok(out)
+        }
+        Err(e) if e.is::<TooLong>() => Err(is_locked()),
+        Err(e) => Err(e).context("run security"),
     }
-    std::thread::scope(|s| {
-        let out = s.spawn(|| all(stdout));
-        let err = s.spawn(|| all(stderr));
-        // Dropped at the end of the statement: `security -i` reads until then.
-        let _ = stdin.map(|mut to| to.write_all(input.as_bytes()));
-        let until = Instant::now() + PATIENCE;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if Instant::now() >= until {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("the login keychain does not answer: is it locked?");
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        Ok(Output {
-            status,
-            stdout: out.join().unwrap_or_default(),
-            stderr: err.join().unwrap_or_default(),
-        })
-    })
 }
 
 /// When the item was last written, to the second (`20261222184419Z`); None when there is none, or on
