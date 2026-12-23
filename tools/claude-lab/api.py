@@ -33,6 +33,8 @@ class Account:
         self.models = {}  # when the week of a model resets, by a word of its name: it is over until then
         self.trouble = None  # what its prompts end with, as `Api.trouble` for every account's
         self.resets = {"five_hour": time.time() + 3 * HOUR, "seven_day": time.time() + 4 * DAY}
+        self.offers = []  # the resets Anthropic offers it (`offer`)
+        self.claims = {}  # the requests that used one: by their id, which one
 
     def access(self):
         return f"lab-access-{self.name}-{self.serial}"
@@ -50,6 +52,35 @@ class Account:
 
     def model_out(self, model):
         return next((m for m, at in self.models.items() if m in (model or "") and at > time.time()), None)
+
+    def offer(self, clears=("seven_day", "seven_day_overage_included"), left=1, ends_in=5 * DAY, at_limit=False):
+        """Anthropic offers it resets of these windows; `at_limit`: they serve once a limit is reached only."""
+        self.offers.append({"id": f"lab-offer-{self.name}-{len(self.offers)}", "label": "One reset of the lab's",
+                            "resets_total": left, "resets_left": left, "clears": list(clears), "type": "weekly",
+                            "use_requires_limit": at_limit, "paused": False, "ends_at": iso(time.time() + ends_in)})
+
+    def offered(self):
+        """Its resets, as the quotas give them to Claude Code."""
+        full = self.full()
+        grants = [g | {"usable_now": g["resets_left"] > 0 and bool(full or not g["use_requires_limit"])} for g in self.offers]
+        return {"eligible": bool(grants), "ineligible_reason": None, "at_limit": bool(full), "exhausted": [full] if full else [],
+                "next_grant_id": next((g["id"] for g in grants if g["usable_now"]), None), "cooldown_until": None, "grants": grants}
+
+    def use_offer(self, offer, request):
+        """One reset for one request, however often it comes. What the real server answers to one it has served is
+        not known; Claude Code takes « already used » for the end of its own."""
+        if request in self.claims:
+            return "already_used"
+        g = next((g for g in self.offers if g["id"] == offer), None)
+        if not g or not g["resets_left"]:
+            return "already_used" if g else "ineligible"
+        g["resets_left"], self.claims[request] = g["resets_left"] - 1, offer
+        for w in self.used:
+            if w in g["clears"]:
+                self.used[w] = 0  # its day stays
+        if "seven_day_overage_included" in g["clears"]:
+            self.models = {}
+        return "reset"
 
     def comes_back(self):
         """Its windows reset now: it has room again."""
@@ -82,7 +113,6 @@ class Account:
 
     def usage(self):
         self.full()
-        iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
         weeks = [{"kind": "weekly_scoped", "group": "weekly", "percent": 100, "severity": "critical", "is_active": True,
                   "resets_at": iso(at), "scope": {"model": {"id": None, "display_name": m.capitalize()}, "surface": None}}
                  for m, at in self.models.items() if at > time.time()]
@@ -94,6 +124,10 @@ class Account:
                 "organization": {"uuid": self.org, "name": self.name, "organization_type": "claude_max",
                                  "rate_limit_tier": "default_claude_max_20x", "has_extra_usage_enabled": False,
                                  "billing_type": "stripe_subscription", "subscription_status": "active"}}
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat()
 
 
 class Api:
@@ -111,6 +145,9 @@ class Api:
         self.trouble, self.slow, self.agents, self.keeps = None, 0, 0, 0
         self.agents_model = None
         self.kept = {}
+        # How the next requests to use an offered reset end, one after the other: `lost` (it is used, the answer
+        # never comes), `held` (the same, and the connection stays open), `down` (500, it is not used).
+        self.claims = []
         api = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -124,6 +161,11 @@ class Api:
         tls.load_cert_chain(cert, key)
         http.socket = tls.wrap_socket(http.socket, server_side=True, do_handshake_on_connect=False)
         threading.Thread(target=http.serve_forever, daemon=True).start()
+
+    def resets(self):
+        """The requests to use an offered reset."""
+        with self.lock:
+            return [c for c in self.calls if c["kind"] == "claim"]
 
     def prompts(self, text, account=None, ok=None):
         """The requests of a session's own work whose new message holds `text`."""
@@ -153,6 +195,8 @@ class Api:
 
     def route(self, h, call, body, account):
         path = call["path"] if call["host"] in ("api.anthropic.com", "platform.claude.com") else None
+        if path and path.startswith("/api/organizations/") and path.endswith("/reset_rate_limits"):
+            return self.claim(h, call, body, account)
         if path == "/v1/messages":
             return self.messages(h, call, body, account)
         if path == "/v1/oauth/token":
@@ -163,7 +207,12 @@ class Api:
         if path in ("/api/oauth/usage", "/api/oauth/profile"):
             if not account:
                 return self.send(h, call, 401, error("authentication_error", "invalid bearer token"))
-            return self.send(h, call, 200, account.usage() if path.endswith("usage") else account.profile())
+            if path.endswith("profile"):
+                return self.send(h, call, 200, account.profile())
+            # Claude Code asks with `at_wall=1` once a limit is reached; the other clients get none.
+            asked = any(q in h.path for q in ("cedar_ember=1", "at_wall=1")) and "claude-cli/" in h.headers.get("user-agent", "")
+            offered = {"cedar_ember": account.offered()} if asked and account.offers else {}
+            return self.send(h, call, 200, account.usage() | offered)
         if path == "/v1/mcp_servers" and not account:
             return self.send(h, call, 401, error("authentication_error", "invalid bearer token"))
         fixed = {"/api/hello": {}, "/api/claude_cli/bootstrap": {}, "/api/event_logging/v2/batch": {},
@@ -260,6 +309,24 @@ class Api:
             h.wfile.write(f"event: {kind}\ndata: {json.dumps({**data, 'type': kind})}\n\n".encode())
         h.close_connection = True
         call["status"] = 200
+
+    def claim(self, h, call, body, account):
+        """An offered reset is used (Claude Code's `/limit-reset`, and Claude Bascule)."""
+        call["kind"], call["body"] = "claim", body
+        call["headers"] = {k: h.headers.get(k) for k in ("content-type", "anthropic-beta", "user-agent")}
+        if not account or f"/{account.org}/" not in call["path"]:
+            return self.send(h, call, 403, error("permission_error", "not a member of this organization"))
+        how = self.claims.pop(0) if self.claims else None
+        result = account.use_offer(body.get("grant_id"), body.get("request_id")) if how != "down" else None
+        self.say(f"a reset of {account.name} is asked for → {result or '500'}{f', the answer is {how}' if how in ('lost', 'held') else ''}")
+        if how == "down":
+            return self.send(h, call, 500, error("api_error", "Internal server error"))
+        if how == "held":
+            time.sleep(60)
+        if how:
+            call["status"], h.close_connection = 0, True
+            return
+        self.send(h, call, 200, {"result": result})
 
     def token(self, h, call, body):
         """OAuth: a sign-in (the code names its account, browser.py) or a refresh, each with new tokens. A

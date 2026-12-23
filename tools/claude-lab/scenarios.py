@@ -403,6 +403,104 @@ def cancelled(w):
 # ---- refusals that are not the account's -----------------------------------------------------------------
 
 
+# ---- offered resets ------------------------------------------------------------------------------------
+
+
+def shows_resets(w):
+    """The servers show Claude Code the resets they offer (`/limit-reset`, the usage-limit menu)."""
+    w.api.flags["tengu_cedar_ember"] = {"enabled": True}
+
+
+def limit_reset(w, s):
+    """The person uses the offered reset in Claude Code, and confirms."""
+    s.type("/limit-reset")
+    w.wait("Claude Code asks whether to use the reset", lambda: s.shows("Yes, use my weekly reset"), 20)
+    before = len(w.api.resets())
+    s.key("Enter")
+    return w.wait("Claude Code asks Anthropic for it", lambda: w.api.resets()[before:], 20)[0]
+
+
+@scenario("/limit-reset in Claude Code and `bascule reset` send the same request; asked for again, both send the id they had")
+def offered_reset(w):
+    shows_resets(w)
+    s = w.ready()
+    w.one.offer(left=2)
+    w.two.offer(left=2)
+    # Claude Code: the first one is used and its answer lost, the second one says so.
+    w.api.claims = ["lost"]
+    first = limit_reset(w, s)
+    w.wait("Claude Code does not know", lambda: s.shows("Couldn't confirm the reset went through"), 40)
+    again = limit_reset(w, s)
+    w.wait("Claude Code knows", lambda: s.shows("Your earlier reset went through after all"), 40)
+    # Claude Bascule: the first one is not used, and nobody says so; then the same request.
+    w.api.claims = ["down"]
+    w.call("reread", {})
+    w.run("bascule", "reset", "two", "--yes")
+    ours = w.api.resets()[2:]
+    if [a.offers[0]["resets_left"] for a in (w.one, w.two)] != [1, 1]:
+        raise Failed(f"one reset each: {w.one.offers} {w.two.offers}")
+    if len(ours) != 2 or ours[0]["body"] != ours[1]["body"] or first["body"] != again["body"]:
+        raise Failed(f"another id: {[c['body'] for c in w.api.resets()]}")
+    # Whose and which one aside, it is one request.
+    shape = lambda c, a: (c["method"], c["path"].replace(a.org, "ORG"), c["headers"],
+                          {k: "ID" if k == "request_id" else v.replace(a.name, "NAME") for k, v in c["body"].items()},
+                          [len(x) for x in c["body"]["request_id"].split("-")])
+    if shape(first, w.one) != shape(ours[0], w.two):
+        raise Failed(f"Claude Code sends {shape(first, w.one)}, Claude Bascule {shape(ours[0], w.two)}")
+
+
+@scenario("« When no account has quota left »: the reset offered to a resting account is used by itself, the stopped session goes on there")
+def reset_by_itself(w):
+    w.set(use_resets="none_left")
+    s = w.ready()
+    w.two.limit("seven_day", 3 * DAY)
+    w.two.offer(at_limit=True)
+    w.three.limit("seven_day", 4 * DAY)
+    w.restart_service()  # it reads every account's quotas again: only the first is left
+    if w.api.resets():
+        raise Failed("a reset was used while an account had room")
+    w.one.limit("seven_day", 3 * DAY)
+    s.refused("Do the next step.", "one")
+    s.goes_on("two")
+    if [c["account"] for c in w.api.resets()] != ["two"] or w.two.offers[0]["resets_left"]:
+        raise Failed(f"one reset, of two: {w.api.resets()}")
+    each_in_its_place(w, w.two)
+
+
+@scenario("The account in use has its reset used at a five-hour limit: the session goes on at once, and not once more at the time its limit was to end")
+def reset_before_its_time(w):
+    s = w.ready()
+    w.two.limit("seven_day", 3 * DAY)
+    w.three.limit("seven_day", 4 * DAY)
+    w.restart_service()
+    w.one.offer(("five_hour", "seven_day"))
+    w.one.limit("five_hour", 100)  # Claude Code sets itself to go on then, 50 to 93 s later
+    ends = w.one.resets["five_hour"]
+    s.refused("Do the next step.", "one")
+    w.call("reread", {})
+    w.run("bascule", "reset", "one", "--yes")
+    s.goes_on("one")
+    sent = len(w.api.prompts(""))
+    time.sleep(max(0, ends + 110 - time.time()))
+    if len(w.api.prompts("")) != sent:
+        raise Failed(f"Claude Code went on once more: {w.api.prompts('')[sent:]}")
+
+
+@scenario("The service is killed while Anthropic uses a reset: the next one finds out, uses no other, and the session goes on")
+def killed_in_a_reset(w):
+    w.set(use_resets="at_limit")
+    s = w.ready()
+    w.one.offer(left=2)
+    w.api.claims = ["held"]
+    w.one.limit("seven_day", 3 * DAY)
+    s.refused("Do the next step.", "one")
+    w.wait("the reset is asked for", w.api.resets, 30)
+    w.restart_service()
+    s.goes_on("one", 60)
+    if len(w.api.resets()) != 1 or w.one.offers[0]["resets_left"] != 1:
+        raise Failed(f"more than one reset: {w.api.resets()}")
+
+
 def nobody_else_is_out(w, *out):
     marked = sorted(a["name"] for a in w.state()["accounts"] if a["exhausted"])
     if marked != sorted(out):
