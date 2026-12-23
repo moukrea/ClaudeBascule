@@ -141,6 +141,12 @@ fn notices_turned_off_are_news_never_what_needs_the_person() {
     d.process_resume();
     let all = told(&d);
     assert!(all.iter().any(|(_, _, for_you)| *for_you), "{all:?}");
+    // macOS's keychain that waits for its password, a settings file somebody has to look at.
+    d.look_at_keychain(true);
+    d.settings_unreadable("line 3");
+    let all = told(&d);
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(all.iter().all(|(_, _, for_you)| *for_you), "{all:?}");
     d.settings.notify = true;
     d.settings.hide_emails = true;
     d.notify("pro@example.com", "and perso@example.com", false);

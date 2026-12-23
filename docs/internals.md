@@ -960,8 +960,9 @@ pattern that matches the service's text; that text is in the tooltip).
 
 **Without the service**, the page keeps the last numbers, greyed (they can be scrolled, not used), and
 says since when. A service that takes a question and does not answer it within 10 s counts as one that is
-away. After 12 s (2 minutes during an update) the window starts the service as the system does at login
-(`platform::start_service`), again every minute, and has a button for it.
+away. One that is gone comes back by itself, or the window's program starts it (`revive`, below). After
+25 s (2 minutes during an update) the banner says that it is not running and has a button: that one also
+starts a service the person had stopped or turned off (`revive::asked`).
 
 **The browser**: `web-seen.json` keeps when the Connector was last there, and in which browser. Without it,
 the window says that the browser is closed or its extension is off: it cannot tell. On Linux, where the
@@ -1032,7 +1033,7 @@ the service on the other one), `bascule switch` does the switch itself and says 
 
 **Started again by whoever finds it gone** (`revive.rs`). The mod's link of each session, the
 browser's host, the window and the command line start the service when nobody holds its lock and
-nobody answers for 20 s (at once for a command a person typed): through launchd, Windows' parent, or
+nobody answers for 20 s (5 s for the window, at once for a command a person typed): through launchd, Windows' parent, or
 the command of the desktop's autostart entry the installer wrote where there is no systemd session.
 Where systemd runs and has the unit it is left to it, which starts it again for ever: one that is
 stopped was stopped by somebody. One start at a time (`revive.lock`), then not again for 1, 5, 15
