@@ -507,3 +507,60 @@ impl Daemon {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{sim, Slot, Step};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// On a Mac each look at a sign-in runs a program: a read leaves the other accounts' alone.
+    #[test]
+    fn a_read_looks_at_its_own_account_only() {
+        let root = std::env::temp_dir().join(format!("bascule-reads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut paths = Paths::from_env();
+        paths.state = root.join("state");
+        paths.vault = root.join("state/accounts");
+        paths.files_only = true;
+        paths.main = Slot::config_dir(root.join("main")).files_only();
+        let mut list = AccountList::default();
+        for n in ["a", "b", "c"] {
+            list.add(&format!("{n}@x.io")).unwrap();
+            let object = json!({"emailAddress": format!("{n}@x.io"), "accountUuid": n});
+            paths.account_slot(n).set_account(Some(&object)).unwrap();
+        }
+        for (slot, n) in [(&paths.main, "a"), (&paths.account_slot("b"), "b")] {
+            crate::store::private_dir(&slot.dir).unwrap();
+            let oauth = json!({"accessToken": n, "refreshToken": n, "accountUuid": n});
+            slot.set_oauth(Some(&oauth)).unwrap();
+        }
+        // Signed out: nothing is asked of Anthropic.
+        let job = Job {
+            paths,
+            list,
+            name: "c".into(),
+            resets: false,
+            margin_ms: MARGIN_MS,
+            renewing: Arc::new(AtomicBool::new(true)),
+        };
+        let looked = Rc::new(RefCell::new(vec![]));
+        let into = looked.clone();
+        let hook = move |s: Step| {
+            if let Step::Read(f) = s {
+                if f.ends_with(".credentials.json") {
+                    let folder = f.parent().and_then(|d| d.file_name()).unwrap();
+                    into.borrow_mut().push(folder.to_owned());
+                }
+            }
+            Ok(())
+        };
+        let Ok(r) = sim::run(hook, || read(&job)) else {
+            unreachable!()
+        };
+        assert_eq!(r.error.as_deref(), Some("signed out"));
+        assert_eq!(*looked.borrow(), ["main", "c"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
