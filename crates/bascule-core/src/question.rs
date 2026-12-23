@@ -2,6 +2,10 @@
 //! its own puts it and waits for the click, out of the service's systemd unit: each update restarts the service, and
 //! systemd ends all that runs in its unit. The button of a notification the service had put itself would
 //! then do nothing, for weeks.
+//!
+//! The file a question was put with stays in the state folder for as long as it is on the screen, and says
+//! what it is about: the service, or the one an update starts in its place, takes it off once it no longer
+//! stands (`daemon/questions.rs`).
 
 use crate::observe::log;
 use crate::paths::Paths;
@@ -9,6 +13,7 @@ use crate::platform::Notice;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Names the file with the question, for the program started to put it.
@@ -124,16 +129,16 @@ pub fn answer() -> bool {
     let Some(file) = std::env::var_os(ASK) else {
         return false;
     };
-    let text = std::fs::read_to_string(&file).unwrap_or_default();
-    let _ = std::fs::remove_file(&file);
-    let Ok(q) = serde_json::from_str::<Question>(&text) else {
+    let file = Path::new(&file);
+    let question = read(file);
+    let paths = Paths::from_env();
+    let clicked = question
+        .as_ref()
+        .and_then(|q| shown(&paths, &q.notice(), file));
+    let _ = std::fs::remove_file(file);
+    let (Some(q), Some(true)) = (question, clicked) else {
         return true;
     };
-    let paths = Paths::from_env();
-    match shown(&paths, &q.notice()) {
-        Some(true) => {}
-        _ => return true,
-    }
     // The service may be starting again just then.
     let (method, params) = q.asks.call();
     let mut done = false;
@@ -155,11 +160,14 @@ pub fn answer() -> bool {
 }
 
 /// Show it, and whether its button was clicked. The desktop may not be there yet (the service starts
-/// before it at login): tried again every minute for an hour, as the service's own notices are. None:
-/// it was never shown.
-fn shown(paths: &Paths, notice: &Notice) -> Option<bool> {
+/// before it at login): tried again every minute for an hour, as the service's own notices are, for as
+/// long as the question stands (its `file`). None: it was never shown.
+fn shown(paths: &Paths, notice: &Notice, file: &Path) -> Option<bool> {
     let mut said = false;
     for _ in 0..60 {
+        if !file.exists() {
+            return None;
+        }
         match crate::platform::notify(notice) {
             Ok(clicked) => {
                 log(
@@ -180,6 +188,105 @@ fn shown(paths: &Paths, notice: &Notice) -> Option<bool> {
     }
     None
 }
+
+// ---- off the screen ---------------------------------------------------------------------------
+
+/// A question that may be on the screen.
+#[derive(Clone, Debug)]
+pub struct Open {
+    pub file: PathBuf,
+    /// What it is about. None: an older version put it, whose files did not stay.
+    pub asks: Option<Asks>,
+}
+
+fn read(file: &Path) -> Option<Question> {
+    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+}
+
+/// Those there are, whoever put them: this service, the one before it, an older version's.
+pub fn open(paths: &Paths) -> Vec<Open> {
+    let mut files: Vec<PathBuf> = on_screen().into_iter().map(|(_, file)| file).collect();
+    for e in std::fs::read_dir(&paths.state)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = e.file_name();
+        let put = name.to_str().and_then(|n| n.strip_prefix("question-"));
+        let Some(put_ms) = put.and_then(|n| n.strip_suffix(".json")?.parse::<i64>().ok()) else {
+            continue;
+        };
+        // A program that starts, or waits for the desktop, shows nothing yet: it does so for an hour at most.
+        // Later, its computer was turned off, say.
+        if files.contains(&e.path()) || crate::observe::now_ms() - put_ms < 3_660_000 {
+            files.push(e.path());
+        } else {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    files.retain(|f| f.parent() == Some(&paths.state));
+    files.sort();
+    files.dedup();
+    let all = files.into_iter().map(|file| Open {
+        asks: read(&file).map(|q| q.asks),
+        file,
+    });
+    all.collect()
+}
+
+/// Take it off the screen; the program that waits behind it then ends by itself. Returns whether nothing was
+/// left of it: else it is to be asked again a moment later, for one that was just about to show it.
+pub fn close(q: &Open) -> bool {
+    let stood = std::fs::remove_file(&q.file).is_ok();
+    let mut all = on_screen();
+    all.retain(|(_, file)| *file == q.file);
+    all.iter().for_each(|(pid, _)| take_off(*pid));
+    !stood && all.is_empty()
+}
+
+/// The `notify-send` that show our questions, and the file of each, named in the environment they have from
+/// the program that started them.
+#[cfg(target_os = "linux")]
+fn on_screen() -> Vec<(i32, PathBuf)> {
+    use std::os::unix::ffi::OsStrExt;
+    let named = format!("{ASK}=");
+    let one = |e: std::fs::DirEntry| {
+        let pid = e.file_name().to_str()?.parse().ok()?;
+        // By its name first: nobody else's environment is read.
+        let name = std::fs::read(e.path().join("comm")).ok()?;
+        if name.trim_ascii_end() != b"notify-send" {
+            return None;
+        }
+        let all = std::fs::read(e.path().join("environ")).ok()?;
+        let mut all = all.split(|b| *b == 0);
+        let file = all.find_map(|v| v.strip_prefix(named.as_bytes()))?;
+        Some((pid, std::ffi::OsStr::from_bytes(file).into()))
+    };
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter_map(one).collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn on_screen() -> Vec<(i32, PathBuf)> {
+    vec![]
+}
+
+/// `notify-send --wait` closes its notification when it is interrupted (libnotify 0.8 and later) and says that
+/// nothing was clicked. Ended in any other way it would leave it there, with a button that does nothing: one
+/// that has no answer of its own to an interrupt, or not yet, is left alone.
+#[cfg(target_os = "linux")]
+fn take_off(pid: i32) {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let caught = status.lines().find_map(|l| l.strip_prefix("SigCgt:"));
+    let caught = caught.and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
+    if caught.is_some_and(|mask| mask & (1 << (libc::SIGINT - 1)) != 0) {
+        // SAFETY: a signal to a process of this user, just seen to be that program.
+        unsafe { libc::kill(pid, libc::SIGINT) };
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn take_off(_: i32) {}
 
 #[cfg(test)]
 mod tests {

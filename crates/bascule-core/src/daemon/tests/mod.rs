@@ -248,6 +248,17 @@ fn waited(d: &mut Daemon, secs: u64) {
     at_once(|| d.held_switch_tick());
 }
 
+/// The questions on the screen, once those that no longer stand had the time to leave it.
+fn on_screen(d: &mut Daemon) -> usize {
+    d.questions_tick();
+    for p in d.questions.lock().unwrap().iter_mut() {
+        p.since = p.since.map(|t| t - crate::daemon::questions::SURE);
+    }
+    d.questions_tick();
+    let n = d.questions.lock().unwrap().len();
+    n
+}
+
 /// Claude Code renews the token there, for as long as this folder is.
 fn renews(d: &Daemon, name: &str) -> PathBuf {
     let lock = d.paths.account_slot(name).dir.join(".oauth_refresh.lock");

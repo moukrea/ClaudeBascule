@@ -53,6 +53,8 @@ pub(super) struct Rules {
     /// model nobody uses.
     near: String,
     idle: String,
+    /// The account in use is over a threshold, and nobody else has room at all.
+    pub alone: bool,
     /// How full a window of the account in use is by its sessions' own figures, past the last read.
     figures: f64,
     /// The account in use at the last turn, and for how many turns nobody has been.
@@ -740,7 +742,9 @@ impl Daemon {
         let windows: Vec<String> = over.iter().map(|(w, _)| w.clone()).collect();
         let full = |c: &Candidate| matches!(self.room(c, None, &windows), Room::Until(_));
         let others = self.others(Some(active));
-        if others.iter().filter(|c| c.available).all(full) {
+        let alone = others.iter().filter(|c| c.available).all(full);
+        self.rules.alone = alone && !over.is_empty();
+        if alone {
             self.tell_near(active, over);
         }
     }

@@ -424,6 +424,15 @@ On Linux the notification has a button. A program of its own puts it and waits f
 runs in its unit; the button would be dead from then on. A desktop that is not there yet is tried again
 every minute, for an hour. Where no browser can do it, the click opens the window, which has the other way.
 
+GNOME keeps such a question on the screen until somebody answers. It leaves it by itself ten seconds after it
+stopped standing (`daemon/questions.rs`): its accounts are signed in again; its offered reset was used, was lost, or
+would help nobody any more since an account has room. A newer one on the same subject takes its place at once. The
+file it was put with (`question-<ms>.json`) stays in the state folder meanwhile and says what it is about, so that
+the service an update starts looks after those of the one before; one of an older version, whose file did not stay,
+goes when there is nothing left to ask. `notify-send --wait` closes its own notification when it is interrupted
+(SIGINT; libnotify 0.8.0 and later, read in its sources, seen with 0.8.9), and Claude Bascule's program behind it ends as
+when the user closes it. One that would not is left alone: ended in any other way, it leaves a dead button there.
+
 The notification, the window's and the popup's banner, the account's card and `bascule renew` all do the
 same thing (`renew.start`): a **sitting**, unless an update is being installed.
 

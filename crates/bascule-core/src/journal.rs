@@ -24,6 +24,7 @@ const LEFT_OUT: &[&str] = &[
     "mod.reload",
     "moves.approved",
     "notified",
+    "question.over",
     "renew.hold",
     "renew.start",
     "request.dropped",

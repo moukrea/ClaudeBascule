@@ -12,6 +12,7 @@ mod limits;
 mod memory;
 mod mods;
 mod notices;
+mod questions;
 mod reads;
 mod renewal;
 mod resets;
@@ -360,6 +361,8 @@ pub struct Daemon {
     obstacle_at: Instant,
     /// The folder of Claude Code's the last run worked in, when it is another one: the mod leaves it.
     former: Option<Paths>,
+    /// The questions that may be on the screen.
+    questions: Arc<Mutex<Vec<questions::Put>>>,
     started_ms: i64,
     /// Nothing is asked of the user this long after the start: the browser may be connecting.
     quiet_start_ms: i64,
@@ -457,6 +460,7 @@ impl Daemon {
             obstacle: None,
             obstacle_at: Instant::now(),
             former: None,
+            questions: Default::default(),
             started_ms: now_ms(),
             quiet_start_ms: 3 * 60_000,
             hands: Hands::default(),
@@ -619,13 +623,22 @@ impl Daemon {
 
     /// Put the question with its button (`question.rs`); where notifications take no click, without.
     fn put_question(&self, q: crate::question::Question) {
+        self.replaces(&q.asks);
         #[cfg(test)]
-        self.told.borrow_mut().push(q.notice());
+        {
+            self.told.borrow_mut().push(q.notice());
+            let file = self.paths.state.join("question-0.json");
+            let asks = Some(q.asks);
+            let open = crate::question::Open { file, asks };
+            self.questions.lock().unwrap().push(open.into());
+        }
         #[cfg(not(test))]
         {
             let (paths, web) = (self.paths.clone(), self.web.clone());
-            let _ = alive::spawn("question", move || {
-                if crate::question::put(&paths, &q).is_err() {
+            let questions = self.questions.clone();
+            let _ = alive::spawn("question", move || match crate::question::put(&paths, &q) {
+                Ok(()) => questions::look(&paths, &questions),
+                Err(_) => {
                     let mut notice = q.notice();
                     notice.action = None;
                     let minute = Duration::from_secs(60);
@@ -983,6 +996,7 @@ impl Daemon {
             self.step("resume", |d| d.process_resume());
             self.step("pages", |d| d.pages_tick());
             self.step("recheck", |d| d.recheck());
+            self.step("questions", |d| d.questions_tick());
             self.step("state", |d| {
                 d.remember();
                 d.publish();
