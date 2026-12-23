@@ -567,11 +567,13 @@ async def log_words(p):
     await p.evaluate("""STATE.settings.language = 'fr'; STATE.language = 'fr'; STATE.events = [
       { kind: 'resume.failed', data: { session: 's0', why: 'no restart' } }, { kind: 'resume.failed', data: { session: 's0', why: 'not connected' } }, { kind: 'window.reloaded', data: { why: 'silent' } },
       { kind: 'resume.withdrawn', data: { session: 's0', title: 'X', why: 'update', to: '1.1.0' } }, { kind: 'cic.failed', data: { account: 'alex', error: 'Claude in Chrome did not offer to sign in' } },
-      { kind: 'web.switch_failed', data: { account: 'alex', error: 'claude.ai did not accept the saved session' } }].map((e, i) => ({ at: Date.now() - i * 1000, ...e })); FAIL.journal = "unknown method 'journal'"; go('journal')""")
+      { kind: 'web.switch_failed', data: { account: 'alex', error: 'claude.ai did not accept the saved session' } },
+      { kind: 'all_exhausted', data: { account: 'alex', why: 'signed_out', return: null, partly: false } }].map((e, i) => ({ at: Date.now() - i * 1000, ...e })); FAIL.journal = "unknown method 'journal'"; go('journal')""")
     await p.wait_for_timeout(POLL)
     text = await p.evaluate("document.getElementById('page-in').innerText")
     raw = [w for w in ("no restart", "not connected", "silent", "update", "did not") if w in text]
-    return not raw and "n'a pas affiché la page attendue" in text, f"{raw} in {text!r}"
+    # A sign-in that ended is no limit: others may have room.
+    return not raw and "n'a pas affiché la page attendue" in text and "connexion expirée" in text and "Plus aucun compte" not in text, f"{raw} in {text!r}"
 
 
 @check("a filter of the Log pressed while the service is away is asked once, and again when it is back", waits=True)
@@ -1207,6 +1209,38 @@ async def nobody_left(p):
     await p.wait_for_timeout(POLL)
     text, foot = await p.evaluate("[document.getElementById('banner').innerText, document.querySelector('.card .mt-foot').innerText]")
     return "No account left" in text and "Studio" in text and not foot, f"{text!r}, under the bar {foot!r}"
+
+
+@check("every sign-in ended: one banner, with its button; a second one only says what else can be done", st=state(3))
+async def one_banner(p):
+    seen = []
+    for rest in ("signed_out", "resting"):
+        await p.evaluate("""(rest) => { STATE.accounts.forEach((a, i) => Object.assign(a, i && rest === 'resting' ? { place: rest } : { place: 'signed_out', ended: 'time_limit', usage: null, usage_error: 'signed out', renew: { asks: true } }));
+          STATE.nowhere = { windows: '', partly: false, choose: false, back: null }; STATE.sign_in = { accounts: ['alex'], n: 1, ended: 1, before_ms: null }; }""", rest)
+        await p.wait_for_timeout(POLL)
+        seen.append(await p.evaluate("['ask', 'banner'].map((id) => document.getElementById(id)).map((b) => (b.hidden ? '' : b.innerText.replace(/\\n/g, ' ')))"))
+    card = await p.evaluate("document.querySelector('.card').innerText")
+    (ask, other), (_, both) = seen
+    return "sign in" in ask.lower() and not other and "switch to another" in both and "not read yet" not in card, f"{seen} {card!r}"
+
+
+@check("an account out of one model only says which: it goes on with the others", st=state(3))
+async def one_model_out(p):
+    chips = "[...document.querySelectorAll('.card .badge.warn')].map((b) => b.innerText)"
+    await p.evaluate("""() => { const until_ms = Date.now() + 3 * 86400000; STATE.accounts.forEach((a) => { a.exhausted = null; });
+      STATE.accounts[0].exhausted = { windows: ['model:Fable'], until_ms }; STATE.accounts[1].exhausted = { windows: ['model:Fable', 'seven_day'], until_ms }; }""")
+    await p.wait_for_timeout(POLL)
+    seen = await p.evaluate(chips)
+    return len(seen) == 2 and seen[0].startswith("Fable · exhausted") and seen[1].startswith("exhausted"), str(seen)
+
+
+@check("the popup: an account out of one model only says which", popup=popup_view())
+async def popup_one_model_out(p):
+    await p.evaluate("""() => { const at = Date.now() + 3 * 86400000; Object.assign(VIEW.accounts[0], { exhausted_until: at, exhausted_windows: ['model:Fable'] });
+      Object.assign(VIEW.accounts[1], { exhausted_until: at, exhausted_windows: ['five_hour'] }); return refresh(); }""")
+    await p.wait_for_timeout(300)
+    seen = await p.evaluate("[...document.querySelectorAll('.card')].map((c) => (c.innerText.match(/[^\\n]*exhausted[^\\n]*/) || [''])[0])")
+    return "Fable · exhausted" in seen[0] and seen[1].strip().startswith("exhausted"), str(seen)
 
 
 @check("a switch that failed says why in the person's words, and what the service said in its tooltip")

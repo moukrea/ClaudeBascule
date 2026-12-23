@@ -855,11 +855,12 @@ impl Daemon {
         let error = format!("cannot be read: {wrong}");
         self.event("error", json!({"where": "settings", "error": error}));
         let lang = self.lang();
-        let place = match wrong.strip_prefix("line ") {
-            Some(n) => tr(&lang, "at_line").replace("{n}", n),
-            None => wrong.to_string(),
+        let body = tr(&lang, "settings_unreadable");
+        let body = match wrong.strip_prefix("line ") {
+            Some(n) => body.replace("{k}", &tr(&lang, "at_line").replace("{n}", n)),
+            // The system's own words stay in the journal.
+            None => body.replace(" ({k})", ""),
         };
-        let body = tr(&lang, "settings_unreadable").replace("{k}", &place);
         self.notify_you("Claude Bascule", &body, true);
     }
 

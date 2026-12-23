@@ -280,7 +280,9 @@ function card(a) {
   else if (a.place === "signed_out") sub.push(el("span", { class: "warn", text: tr(a.ended ? "signin_ended" : "signed_out") }));
   if (a.renewing) sub.push(el("span", { text: tr("renew_running") }));
   else if (a.renew_by && a.place !== "signed_out") sub.push(el("span", { class: "warn", text: tr("renew_short", { d: fmtWhen(a.renew_by) }) }));
-  if (a.exhausted_until && a.exhausted_until > Date.now()) sub.push(el("span", { class: "warn", text: tr("until", { t: fmtWhen(a.exhausted_until) }) }));
+  // Out of some models only, it goes on with the others: which ones.
+  const out = a.exhausted_windows || [], models = out.some((w) => ["five_hour", "seven_day"].includes(w)) ? [] : out;
+  if (a.exhausted_until && a.exhausted_until > Date.now()) sub.push(el("span", { class: "warn", text: [...models.map(winName), tr("until", { t: fmtWhen(a.exhausted_until) })].join(" · ") }));
   if (a.in_rotation === false) sub.push(el("span", { text: tr("out_rot") }));
   const sw = "switch:" + a.name;
   let action;

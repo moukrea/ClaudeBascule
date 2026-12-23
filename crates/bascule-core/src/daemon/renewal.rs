@@ -571,6 +571,16 @@ impl Daemon {
             .collect()
     }
 
+    /// Whether the question about this account's sign-in was just put, or is about to be.
+    pub(super) fn asks_about(&self, name: &str) -> bool {
+        let told = |st: &Stage| self.kept.was_told(name, &st.key(self.sign_in_end(name)));
+        let due = |(n, st): &(String, Stage)| n == name && !told(st);
+        let just = |a: &renew::Asked| {
+            (now_ms() - a.at_ms).abs() < 600_000 && a.accounts.iter().any(|n| n == name)
+        };
+        self.theirs().iter().any(due) || self.kept.asked.as_ref().is_some_and(just)
+    }
+
     /// « 2 accounts to sign in again before 25/12: a minute each. »
     fn ask_title(&self, all: &[String], now: i64) -> String {
         let lang = self.lang();

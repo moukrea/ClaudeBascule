@@ -8,6 +8,7 @@ accounts[].barred
 accounts[].email
 accounts[].ended
 accounts[].exhausted.until_ms
+accounts[].exhausted.windows
 accounts[].has_alias
 accounts[].label
 accounts[].name

@@ -706,7 +706,11 @@ function renderAccounts(root) {
     const badges = a.credential_manager ? [el("span", { class: "badge warn", text: tr("credman_short") })]
       : a.place === "signed_out" ? [el("span", { class: "badge" + (a.ended ? " warn" : ""), text: tr(a.ended ? "signin_ended" : "signed_out") })] : [];
     if (plan(a)) badges.push(el("span", { text: plan(a) }));
-    if (a.exhausted && a.exhausted.until_ms > Date.now()) badges.push(el("span", { class: "badge warn", text: tr("until", { t: fmtWhen(a.exhausted.until_ms) }) }));
+    if (a.exhausted && a.exhausted.until_ms > Date.now()) {
+      // Out of some models only, it goes on with the others: which ones.
+      const out = a.exhausted.windows || [], models = out.some((w) => ["five_hour", "seven_day"].includes(w)) ? [] : out;
+      badges.push(el("span", { class: "badge warn", text: [...models.map(winName), tr("until", { t: fmtWhen(a.exhausted.until_ms) })].join(" · ") }));
+    }
     if (!rot.includes(a.name)) badges.push(el("span", { text: tr("out_rot") }));
     const inRot = rot.includes(a.name);
     const more = menuButton("moreV", () => [
@@ -731,7 +735,7 @@ function renderAccounts(root) {
       avatar(a),
       el("div", { class: "c-id" }, el("div", { class: "c-name ellipsis", text: a.label, "data-tip": a.label, "data-tip-sub": tipSub || null, ondblclick: () => openRename(a) }), el("div", { class: "c-state" }, badges)),
       el("div", { class: "c-top" }, whereIcons(a), more));
-    const unread = tr(a.credential_manager ? "unknown" : "not_read");
+    const unread = tr(a.credential_manager || a.place === "signed_out" ? "unknown" : "not_read");
     const body = el("div", { class: "c-body" },
       meter(tr("w_five_hour"), find("five_hour"), thresholdFor("five_hour"), is20x ? tr("na") : a.usage ? tr("not_running") : unread),
       meter(tr("w_seven_day"), find("seven_day"), thresholdFor("seven_day"), a.usage ? tr("not_running") : unread),
@@ -1424,7 +1428,7 @@ function evText(e) {
     case "settings.auto_send": return tr("ev_auto_send");
     case "claude_mod.broken": return tr("mod_tip_broken", { e: d.error || "" });
     case "resume.needs_you": return tr("ev_resume_needs_you", { s }) + (d.dialog ? ` · ${d.dialog}` : "");
-    case "all_exhausted": return tr("ev_all_exhausted") + (d.partly ? ` · ${prettyWindows(d.why)}` : "");
+    case "all_exhausted": return d.why === "signed_out" ? `${lab(d.account)} · ${tr("why_signed_out")}` : tr("ev_all_exhausted") + (d.partly ? ` · ${prettyWindows(d.why)}` : "");
     case "all_exhausted.over": return tr("ev_room_again", { a: lab(d.account) });
     case "usage.unreadable": return tr("ev_unreadable", { a: lab(d.account) });
     case "usage.readable": return tr("ev_readable", { a: lab(d.account) });
@@ -1819,7 +1823,8 @@ function showBanner() {
 function nowhere() {
   const n = S.nowhere, back = (n && n.back) || [];
   if (!n) return ["", ""];
-  if (!n.windows) return ["bad", tr("b_signed_out")];
+  // With nobody to switch to, the banner that asks for the sign-ins says it all.
+  if (!n.windows) return S.sign_in && !S.accounts.some((a) => a.place === "resting") ? ["", ""] : ["bad", tr("b_signed_out")];
   if (n.choose) return [n.partly ? "" : "bad", tr("b_choose", { a: lab(S.active) })];
   if (!back.length) return ["", ""];
   return n.partly ? ["", tr("b_model_out", { w: prettyWindows(n.windows), a: lab(back[0]), t: fmtWhen(back[1]) })]
