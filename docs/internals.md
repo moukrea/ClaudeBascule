@@ -443,14 +443,14 @@ restarts the service, and systemd ends everything in the service's own unit.
 ## Quotas
 
 `GET https://api.anthropic.com/api/oauth/usage?cedar_ember=1` with the account's access token,
-`anthropic-beta: oauth-2025-04-20` and a `claude-cli/<version>` user agent. It returns the 5-hour
-and weekly windows (`five_hour`, `seven_day`…, null while a window is not running), one row per
-limit in `limits[]`, told by its `kind` (`session`, `weekly_all`, `weekly_scoped` with the model it
-concerns; Claude Code's own words for it: "Classify a row on this, never on a label"), and, with
-`cedar_ember=1`, the offered resets (read only: the person uses one with `/limit-reset` in Claude
-Code 2.1.352, on that account). A row of a kind this version does not know becomes the window
-`limit:<kind>` and counts for every model when the answer says it is the limit that applies, or once it
-has stopped a session. An answer with none of these fields is no answer: it never replaces good numbers.
+`anthropic-beta: oauth-2025-04-20` and a `claude-cli/<version>` user agent. It returns the 5-hour and
+weekly windows (`five_hour`, `seven_day`…, null while a window is not running), one row per limit in
+`limits[]`, told by its `kind` (`session`, `weekly_all`, `weekly_scoped` with the model it concerns;
+Claude Code's own words for it: "Classify a row on this, never on a label"), and, with `cedar_ember=1`,
+the resets Anthropic offers (« Using an offered reset », below). A row of a kind this version does not
+know becomes the window `limit:<kind>` and counts for every model when the answer says it is the limit
+that applies, or once it has stopped a session. An answer with none of these fields is no answer: it
+never replaces good numbers.
 
 Between two reads, a window whose reset time has passed shows 0; when a read fails, the card says
 when the numbers shown were read.
@@ -488,6 +488,90 @@ The last good numbers stay meanwhile, and count less once they are old (below). 
 an account's numbers stop and why (`usage.unreadable`), and when they are back; the person is told
 when it matters: a sign-in refused, `claude` not found, the account in use unread for an hour while
 sessions work, every resting account for six.
+
+### Using an offered reset
+
+**What Claude Code does.** Observed in the lab with 2.1.352, and the request and its life with 2.1.355 too.
+`/limit-reset` exists when the servers' flag `tengu_cedar_ember` is `{"enabled": true}`. Claude Code reads
+the offers with the quotas: `?at_wall=1&skip_spend=1` as a session meets a limit, `?cedar_ember=1&skip_spend=1`
+each time the command runs otherwise. Their block, `cedar_ember`, lists `grants`:
+
+- `id`, `label`, `type`, `resets_total`, `resets_left`, `ends_at`, `paused`;
+- `clears`: the windows it refills, `seven_day_overage_included` standing for the models' weeks;
+- `use_requires_limit`: it serves once a limit is reached only; `usable_now`: Anthropic's word on it. Claude
+  Code goes by that one: at a limit it offers one with `usable_now` whatever `eligible` and `cooldown_until`
+  say, and none without it.
+
+A grant that does not refill the limit that was met is not offered. With several, it asks « Which reset do you
+want to use? », one line per kind, then it confirms (« You haven't reached a limit yet — use your weekly reset
+anyway? » before a limit) and sends:
+
+```
+POST https://api.anthropic.com/api/organizations/<organization>/reset_rate_limits
+{"program": "cedar_ember", "grant_id": "<the grant's id>", "request_id": "<a random UUID>"}
+```
+
+with the headers of a quota read. It waits 25 s for `{"result": …}`:
+
+| `result` | Claude Code says | The next request's id |
+| --- | --- | --- |
+| `reset` | « Weekly limits reset », and has the stopped session go on | a new one |
+| `already_used` | « That reset was already used »; after a request without an answer: « Your earlier reset went through after all » | a new one |
+| `not_limited`, `ineligible`, `cooldown` | nothing was used, and why | a new one |
+| anything else (`unavailable`, `rate_limited`, `auth_error`, `error`), an HTTP error, no answer | « Couldn't confirm the reset went through »; the second time « Still couldn't confirm your reset · nothing more was used » | **the same** |
+
+So the request's id is what keeps a second try from using a second reset. Claude Code has it in memory only:
+opened again, it asks with a new one. A session open elsewhere does not notice that its account was refilled
+(330 s watched).
+
+**Why Claude Bascule sends that request itself** (`resets.rs`), with the account's own sign-in, for accounts at
+rest and in use alike. A headless run has no such command (« /limit-reset isn't available in this
+environment »). An interactive one would have to be driven through its dialogs, whose words change with the
+versions, and its request's id would be lost with it: a service killed at the wrong moment could use a second
+reset. The lab's `offered-reset` compares the two requests, with each new version of Claude Code.
+
+**The life of a claim** (`resets::Claim`, in `resets.json`; `daemon/resets.rs` applies it). One at a time.
+
+1. What is asked is written on the disk, with its id. Then the account's quotas are read.
+2. On numbers read since then only, it goes, noted first on the disk. It does not when the offer is gone,
+   paused, over, cooling down or not usable now, nor when what it refills is emptier than when it was asked for
+   (ten points): the window began again by itself, and the reset would be wasted. Nor at a limit it does not
+   refill, as in Claude Code, unless it is about to be lost. Numbers that do not come within
+   three minutes end it; nothing was used.
+3. `reset`: the account has room at once, its marks go, the stopped sessions go on. For two minutes, a read
+   that does not show it yet is of before, and is made again ten seconds later.
+4. No clear answer: the quotas are read again, and one reset less of that offer says that it went through.
+   Otherwise the same request goes again after 15 s, 1 and 5 minutes, each time on numbers of then. A refusal
+   of a request sent again proves nothing (« Another reset was just started » can be this very one): the numbers
+   decide there too.
+5. After four tries the person is told that nobody knows, and nothing more is asked. The claim is kept: the same
+   offer asked for once more goes with the id it had, and a read that shows it used ends the doubt.
+
+A service that starts finds the claim on the disk: one that may have gone goes on at 4, one that had not goes on
+at 2 within ten minutes. The service does not end between a request and its answer, and an update waits for a claim
+to be over.
+
+**By itself** (`engine::decide`, the setting `use_resets`; never with the automatic switch off). `ask`, the
+default: never. `none_left`: when nobody has room for sessions that work or wait, the offer that ends first, then
+the one they can go on with for longest; it refills every window that is full there, so a weekly reset waits while
+the five hours are out too. An account nobody could read is tried first. `at_limit`: as `none_left`, and the
+account in use is not left at its threshold when an offer of its own refills it: that one is used at 98 %, or at
+the limit when it only serves there, before anybody else takes over, once a session of this computer needs it (the
+others that have the same accounts see the same numbers). Not used when what is full starts again within half an
+hour. An offer about to end is used rather than lost, in both, on any account of the rotation:
+
+| Ends within | Used once the fullest window it refills is at |
+| --- | --- |
+| 24 hours | 98 %: nothing is left to use there anyway |
+| 12 hours | 80 % |
+
+An offer that says nothing of what it refills is for the person only. One that came to nothing is left out for
+five minutes, or six hours when Anthropic does not have it any more.
+
+The sessions wait for a reset under way, a minute at most, rather than go elsewhere; the limit's answer to
+their mod says so (`switching`, with `reset`). Each use by itself is told (`reset.used`: which account, what
+it refilled, how many are left). Claude Code 2.1.352 knows another kind of reset too, of the five hours and once a
+week (`juniper_tide` in its texts, behind the flag `tengu_nifty_lemur`): Claude Bascule does not know it.
 
 ## Switching rules
 
@@ -549,13 +633,13 @@ session shows, or showed a quarter of an hour ago (`daemon/unseen.rs`, their dat
 the end of the ones that count) are Claude Code at work without the mod. Their models count in the
 choice; after an hour the journal and one notification a week say that a limit would stop them for good.
 
-**What is told** (`daemon/notices.rs`), once per situation, restarts included (`state.json`): a
-switch, why, and what becomes of the stopped sessions; nobody left, who comes back and when, what
-would help; a limit that nears with nowhere to go, with the accounts that only need a sign-in and the
-resets offered; an account that has room and could not be taken, and who comes back first when nobody
-else can take over. No notice for what the person asked for, nor, on a computer where no session is at work or
-waits, nor worked within the hour, for the switches its accounts' numbers cause (other computers use the same
-accounts): the Log has them.
+**What is told** (`daemon/notices.rs`), once per situation, restarts included (`state.json`): a switch,
+why, and what becomes of the stopped sessions; nobody left, who comes back and when, what would help; a
+limit that nears with nowhere to go, with the accounts that only need a sign-in and the resets offered,
+with a button that uses the first one on Linux; an account that has room and could not be taken, and who
+comes back first when nobody else can take over. No notice for what the person asked for, nor, on a
+computer where no session is at work or waits, nor worked within the hour, for the switches its
+accounts' numbers cause (other computers use the same accounts): the Log has them.
 
 **What Claude Code works with** (`claude_auth.rs`). `claude auth status`, asked at the start and when
 Claude Code's settings change (never with a token about to end), says whether it uses the sign-in at
@@ -728,7 +812,8 @@ refusal and does not any more. Where the refusal never showed, the message goes.
 - With an account free, the message goes as soon as Claude Code moved to it; with none, the session
   waits for the account in use to have room, whether by a switch, its reset or a change by hand.
   When the account it stopped on comes back with no switch, Claude Code may continue the session by
-  itself (below): the message then waits 5 minutes for that turn.
+  itself (below): the message then waits 5 minutes for that turn. Not when there is room before the
+  time the limit was said to end: Claude Code does not know.
 - With `auto_send` (on by default) it goes by itself, else when the user clicks Send. A settings
   file up to 0.18.1 has it off with nobody having chosen it: it is turned on once, with a
   notification once the mod is there, unless `auto_send_chosen`.
@@ -816,7 +901,10 @@ less than a day later, an interactive session shows « set to continue automatic
 by itself once the window resets, after a random delay (50 to 93 s in four tries). It drops that
 continue when the login changed (« your login changed or ended »), which is what a switch does, when
 its menu ran, and when the person types a prompt; a mod's `$.prompt.submit({ asUser: true })` does
-not cancel it.
+not cancel it. A session that goes on before that time, on the same account (an offered reset was used),
+would so be told once more to go on, hours later: its mod drops that one prompt (`prompt.submit`, origin
+`auto-continuation`, once and within a quarter of an hour of that time), with the words the resume request
+brought (`late`). Claude Code 2.1.355 then shows them, and that its automatic continue did not run.
 
 ## The lab
 
@@ -839,7 +927,8 @@ A stand-in (`api.py`) answers in the place of Anthropic's servers, under their o
 `/etc/hosts`, and a certificate that Claude Code trusts through `NODE_EXTRA_CA_CERTS` and the service through
 `SSL_CERT_FILE`), so both run as they are, with the addresses they have. It serves the Messages API, with the
 `anthropic-ratelimit-unified-*` headers of the limit a scenario sets, the quotas, the sign-ins (`/v1/oauth/token`,
-the profile) and the server's flags. Like the real one, it takes each refresh token once. The accounts sign in with
+the profile), the offered resets (`offer`, one for each request however often it comes) and the server's flags. Like
+the real one, it takes each refresh token once. The accounts sign in with
 `claude auth login` and `bascule login`, a small program standing for the person's browser (`browser.py`): the files
 are the ones this version of Claude Code writes.
 
@@ -1340,7 +1429,8 @@ version people have. A release that fails there is not published. On Apple silic
 Every update restarts the service. `state.json` (state folder) keeps what must not be said or found
 out again each time: the windows a limit was met on and until when, what was told of the accounts
 (`daemon/notices.rs`), the accounts the user was asked to sign in to claude.ai, and, on macOS, the
-version the Accessibility permission was asked for. It holds no token.
+version the Accessibility permission was asked for. It holds no token. `resets.json` has the offered reset
+being used, and those nobody knows the end of (« Using an offered reset »).
 
 ## Proxies
 
@@ -1420,7 +1510,8 @@ answer (one JSON line):
 `reason` is `already_switched`, `room` (the account's own numbers show room: nothing changes, ask
 again), `auto_off` (automatic switching or `switch_on_limit` is off: the account is still marked
 exhausted until its reset), `none_available` (`back`: the first account to come back, and when),
-`switching` (`to`: Claude Code holds the switch up, which goes on by itself) or `failed` (`tried`: the accounts that have room and could not be moved in, with the last
+`switching` (`to`: Claude Code holds the switch up, which goes on by itself; with `"reset": true`, an
+offered reset of that account is being used, a few seconds) or `failed` (`tried`: the accounts that have room and could not be moved in, with the last
 `error`). After a switch, every Claude Code session uses the new account from its next request: the
 proxy replays nothing and reads no credentials. A session that stopped on the limit is offered for
 resume as usual (the Claude Code mod).
