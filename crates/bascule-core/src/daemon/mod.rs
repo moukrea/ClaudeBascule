@@ -7,6 +7,7 @@ mod artifacts;
 mod auth;
 mod browser;
 mod custody;
+mod imports;
 mod limits;
 mod memory;
 mod mods;
@@ -26,7 +27,7 @@ mod view;
 
 pub use crate::resume::{Entry, EntryState};
 
-use self::artifacts::ArtQueue;
+use self::artifacts::Pages;
 use self::strings::tr;
 pub use self::updates::update_words;
 use crate::alive;
@@ -114,6 +115,17 @@ pub enum Cmd {
     SkipSignIn {
         reply: Reply,
     },
+    /// Publish now what the active account lacks of the open sessions' pages, by hand.
+    Pages {
+        reply: Reply,
+    },
+    /// An import put sign-ins in place for these accounts, with the quotas read on the way. The
+    /// account Claude Code uses then is `active` in the answer.
+    Imported {
+        names: Vec<String>,
+        usages: BTreeMap<String, crate::usage::Usage>,
+        reply: Reply,
+    },
     /// The person uses a reset Anthropic offers an account: the one named (its id), or the first that
     /// serves there; `by`: `person` (the window, the command line), or `notice`.
     UseReset {
@@ -152,6 +164,8 @@ impl Cmd {
             Cmd::UseReset { .. } => "reset",
             Cmd::Update { .. } => "update",
             Cmd::Restate => "accounts",
+            Cmd::Pages { .. } => "pages",
+            Cmd::Imported { .. } => "an import",
             Cmd::Asked(cmd, _) => cmd.what(),
             Cmd::Wake => "wake",
         }
@@ -229,6 +243,8 @@ pub struct Daemon {
     auth: auth::Auth,
     last_switch: Option<SwitchInfo>,
     rechecks: Vec<(Instant, String)>,
+    /// When the sign-ins an import left aside were last looked for.
+    imports_at: Option<Instant>,
     /// A switch Claude Code holds up for a moment (`custody.rs`).
     held_switch: Option<custody::HeldSwitch>,
     /// When every sign-in's place is looked at next, whether what a killed program left was removed,
@@ -280,8 +296,8 @@ pub struct Daemon {
     last_asked: i64,
     /// The mod's code each open session was last asked to load, and when.
     mod_asked: HashMap<String, (String, i64)>,
-    /// Artifacts to publish again after a switch, one run at a time.
-    art: Arc<Mutex<ArtQueue>>,
+    /// The open sessions' pages to publish again after a switch, one run at a time.
+    pages: Pages,
     /// The service's own updates (`updates.rs`).
     upd: updates::Updates,
     /// What a restart must not forget, as last written to disk (`memory.rs`).
@@ -436,6 +452,7 @@ impl Daemon {
             started_ms: now_ms(),
             quiet_start_ms: 3 * 60_000,
             hands: Hands::default(),
+            pages: Pages::new(&paths),
             settings_seen: Some(kept::stamp(&paths.settings_file())),
             paths,
             list,
@@ -465,6 +482,7 @@ impl Daemon {
             last_switch,
             rechecks: vec![],
             held_switch: None,
+            imports_at: None,
             custody_at: None,
             custody_clean: false,
             custody_error: None,
@@ -499,7 +517,6 @@ impl Daemon {
             a11y_checked_ms: 0,
             a11y_busy: Default::default(),
             follow_override: None,
-            art: Arc::new(Mutex::new(ArtQueue::default())),
             sign_in_asked: Default::default(),
             permission_asked: None,
             access_prepared: false,
@@ -726,6 +743,24 @@ impl Daemon {
             Cmd::AdoptLogin { account, reply } => {
                 self.take_in(&account, signin::Then::Nothing, Some(reply));
             }
+            Cmd::Imported {
+                names,
+                usages,
+                reply,
+            } => {
+                let active = self.imported(&names, usages);
+                let _ = reply.send(Ok(json!({"active": active})));
+            }
+            Cmd::Pages { reply } => {
+                let r = match self.active() {
+                    Some(to) => {
+                        self.pages_owed(None, &to, true);
+                        Ok(json!({"to": to}))
+                    }
+                    None => Err("no active account".into()),
+                };
+                let _ = reply.send(r);
+            }
             Cmd::Renew {
                 account,
                 only,
@@ -916,6 +951,7 @@ impl Daemon {
             self.step("sign-ins", |d| {
                 if !d.observe_only {
                     d.custody_tick();
+                    d.imports_tick();
                 }
                 d.held_switch_tick();
             });
@@ -927,6 +963,7 @@ impl Daemon {
             self.step("sessions", |d| d.mod_tick());
             self.accounts_tick();
             self.step("resume", |d| d.process_resume());
+            self.step("pages", |d| d.pages_tick());
             self.step("recheck", |d| d.recheck());
             self.step("state", |d| {
                 d.remember();
@@ -938,6 +975,7 @@ impl Daemon {
         if self.upd.lived() < crate::update::PROVEN {
             crate::update::on_stop(&self.paths);
         }
+        self.pages_stop();
         self.finish_renewals();
         self.step(turns::LAST, |d| {
             // An answer that came meanwhile is not lost.

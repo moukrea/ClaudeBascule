@@ -1,0 +1,9 @@
+{
+  "name": "bascule-pages",
+  "displayName": "Claude Bascule pages",
+  "version": "0.0.0",
+  "description": "Publishes the open sessions' pages again after a switch of account. Claude Bascule loads it in a run of its own; it is not to be installed.",
+  "author": { "name": "moukrea" },
+  "homepage": "https://github.com/moukrea/ClaudeBascule",
+  "license": "MIT"
+}

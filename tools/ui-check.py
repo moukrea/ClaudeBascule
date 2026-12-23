@@ -176,7 +176,9 @@ def fake_state(lang, n, variant=""):
               {"at": NOW - 6 * HOUR, "kind": "artifacts.republished", "data": {"to": a0, "items": [
                   {"title": "Quarterly planning board for the platform team", "url": "https://claude.ai/artifacts/0f6c2d8e-made-up-1"},
                   {"title": "Release checklist", "url": "https://claude.ai/artifacts/0f6c2d8e-made-up-2"},
-                  {"title": "Incident review: the queue that never drained", "url": "https://claude.ai/artifacts/0f6c2d8e-made-up-3"}]}},
+                  {"title": "Incident review: the queue that never drained", "url": "https://claude.ai/artifacts/0f6c2d8e-made-up-3"}],
+                  "left": [{"title": "Slides for the board", "url": "https://claude.ai/artifacts/0f6c2d8e-made-up-4", "why": "type"},
+                           {"title": "budget.html", "url": "https://claude.ai/artifacts/0f6c2d8e-made-up-5", "why": "gone"}]}},
               {"at": NOW - 5 * HOUR, "kind": "web.switch_failed", "data": {"account": a1, "error": "claude.ai did not accept the saved session"}},
               {"at": NOW - 4 * HOUR, "kind": "cic.failed", "data": {"account": a1, "error": "Claude in Chrome did not offer to sign in"}},
               {"at": NOW - 3.5 * HOUR, "kind": "resume.retry", "data": {"session": "s1", "title": SESSION_TITLES[1][0], "next_ms": NOW}},
@@ -294,8 +296,9 @@ VIEWS = {
     "update": "showUpdate();",
     "update-auto": "S.update = { ...S.update, installing: S.update.latest }; updateNotices(S);",
     "export": "await exportAccounts([]);",
-    "import": ("showImport({ accounts: S.accounts.map((a, i) => ({ name: a.name, status: ['added', 'completed', 'unchanged'][i % 3], "
-               "cli: ['restored_elsewhere', 'here', 'expired', 'none'][i % 4], web: ['restored', 'other_machine', 'here', 'none'][i % 4] })) });"),
+    "import": ("showImport({ accounts: S.accounts.map((a, i) => ({ name: a.name, status: ['added', 'completed', 'unchanged', 'refused'][i % 4], "
+               "cli: ['restored_elsewhere', 'retired', 'unchecked', 'none', 'not_theirs', 'here', 'expired', 'error'][i % 8], "
+               "web: ['restored', 'other_machine', 'here', 'none'][i % 4], error: i % 3 ? null : 'usage: HTTP 503' })), active: S.accounts[0].name });"),
 }
 VARIANT = {"accounts-hidden": "hidden", "accounts-banner": "banner", "accounts-offline": "offline", "cic": "cic",
            "accounts-closed": "closed", "accounts-no-claude": "no_claude", "settings:browser-closed": "closed", "settings:browser-offline": "offline",

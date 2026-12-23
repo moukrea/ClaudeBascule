@@ -1,30 +1,27 @@
-//! The open sessions' artifacts follow a switch (setting `republish_artifacts`,
-//! docs/internals.md): the pages those sessions published under another account are published
-//! again under the new one, from their files on disk, so that account owns a copy. Claude Code
-//! publishes them itself, headless with `CLAUDE_CODE_ARTIFACT=1` and its Read and Artifact tools
-//! only: Claude Bascule calls no artifact API and sends no token anywhere.
+//! The open sessions' pages (artifacts) follow a switch (setting `republish_artifacts`,
+//! docs/internals.md « Artifacts after a switch »). A page belongs to the account that published it:
+//! after a switch, those the open sessions published are published again under the new account, from
+//! their files on this computer, by Claude Code itself (`run.rs`): Claude Bascule calls no artifact
+//! API and sends no token anywhere, and no model is asked anything.
+//!
+//! `scan.rs` reads what the sessions published, `plan` says what an account lacks, `Registry` keeps
+//! which link each account has for a page: one per page and account, updated rather than made again.
 
-use anyhow::{bail, Context, Result};
+mod run;
+mod scan;
+#[cfg(test)]
+mod tests;
+
+pub use run::{publish, Answer, Publisher, Stopped};
+pub use scan::{scan, transcripts, Apart, Edit, File, Page, Published};
+
+use crate::paths::Paths;
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
-use std::time::{Duration, Instant};
+use serde_json::Value;
+use std::path::PathBuf;
 
-/// One page a session published, as its transcript shows it (the last publish of that link).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Published {
-    pub url: String,
-    pub at_ms: i64,
-    /// The page: its file, or its HTML when it was sent inline (`publish_version`).
-    pub page: Option<PathBuf>,
-    pub html: Option<String>,
-    /// Supporting files: published path → file.
-    pub files: Vec<(String, PathBuf)>,
-    pub icon: Option<String>,
-}
+// ---- links -------------------------------------------------------------------------------------
 
 /// A claude.ai artifact link in a text (`/artifact/<id>` or `/code/artifact/<id>`).
 pub fn find_url(text: &str) -> Option<String> {
@@ -40,211 +37,140 @@ pub fn find_url(text: &str) -> Option<String> {
     (!id.is_empty() && !id.contains('/')).then(|| url.to_string())
 }
 
-fn result_text(content: &Value) -> String {
-    match content {
-        Value::String(s) => s.clone(),
-        Value::Array(a) => a
-            .iter()
-            .filter_map(|x| x.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
-}
-
-fn timestamp(entry: &Value) -> i64 {
-    entry
-        .get("timestamp")
-        .and_then(Value::as_str)
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .map(|t| t.timestamp_millis())
-        .unwrap_or(0)
-}
-
-/// What a publish call names, its files resolved against the session's folder; None for what
-/// cannot be published again from this computer (a file of another artifact, an upload...).
-fn pending(name: &str, input: &Value, cwd: &Path, at_ms: i64) -> Option<Published> {
-    let abs = |p: &str, base: &Path| {
-        let p = PathBuf::from(p);
-        if p.is_absolute() {
-            p
-        } else {
-            base.join(p)
-        }
-    };
-    let mut out = Published {
-        url: String::new(),
-        at_ms,
-        page: None,
-        html: None,
-        files: vec![],
-        icon: input
-            .get("icon")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-    };
-    match name {
-        "Artifact" => {
-            let action = input
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("publish");
-            if action != "publish"
-                || input.get("asset").and_then(Value::as_bool) == Some(true)
-                || input.get("type_url").is_some()
-            {
-                return None;
-            }
-            let root = input
-                .get("root")
-                .and_then(Value::as_str)
-                .map(|r| abs(r, cwd))
-                .unwrap_or_else(|| cwd.to_path_buf());
-            out.page = Some(abs(input.get("file_path")?.as_str()?, cwd));
-            match input.get("files") {
-                None | Some(Value::Null) => {}
-                Some(Value::Object(m)) => {
-                    for (served, src) in m {
-                        let from = match src {
-                            Value::String(s) => s.as_str(),
-                            Value::Object(o) => o.get("from").and_then(Value::as_str)?,
-                            _ => return None,
-                        };
-                        out.files.push((served.clone(), abs(from, &root)));
-                    }
-                }
-                Some(Value::Array(a)) => {
-                    for f in a {
-                        let p = f.get("path").and_then(Value::as_str)?;
-                        out.files.push((p.to_string(), abs(p, &root)));
-                    }
-                }
-                Some(_) => return None,
-            }
-        }
-        "mcp__claude-artifacts__publish_files" => {
-            for f in input.get("files")?.as_array()? {
-                let served = f.get("as").and_then(Value::as_str)?;
-                let path = abs(f.get("path").and_then(Value::as_str)?, cwd);
-                if served == "index.html" {
-                    out.page = Some(path);
-                } else {
-                    out.files.push((served.to_string(), path));
-                }
-            }
-            out.page.as_ref()?;
-        }
-        "mcp__claude-artifacts__publish_version" => {
-            out.html = Some(input.get("content")?.as_str()?.to_string());
-        }
-        _ => return None,
-    }
-    Some(out)
-}
-
-/// The pages a transcript published, the last publish of each link, oldest first.
-pub fn scan(transcript: &Path) -> Vec<Published> {
-    let Ok(f) = std::fs::File::open(transcript) else {
-        return vec![];
-    };
-    let mut calls: BTreeMap<String, Published> = BTreeMap::new();
-    let mut found: Vec<Published> = vec![];
-    for line in BufReader::new(f).lines().map_while(Result::ok) {
-        if !line.contains("rtifact") {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let cwd = PathBuf::from(entry.get("cwd").and_then(Value::as_str).unwrap_or("/"));
-        let blocks = entry
-            .pointer("/message/content")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        for b in blocks {
-            match b.get("type").and_then(Value::as_str) {
-                Some("tool_use") => {
-                    let (Some(id), Some(name)) = (
-                        b.get("id").and_then(Value::as_str),
-                        b.get("name").and_then(Value::as_str),
-                    ) else {
-                        continue;
-                    };
-                    let input = b.get("input").cloned().unwrap_or(Value::Null);
-                    if let Some(p) = pending(name, &input, &cwd, timestamp(&entry)) {
-                        calls.insert(id.to_string(), p);
-                    }
-                }
-                Some("tool_result") => {
-                    let Some(mut p) = b
-                        .get("tool_use_id")
-                        .and_then(Value::as_str)
-                        .and_then(|id| calls.remove(id))
-                    else {
-                        continue;
-                    };
-                    if b.get("is_error").and_then(Value::as_bool) == Some(true) {
-                        continue;
-                    }
-                    let text = result_text(b.get("content").unwrap_or(&Value::Null));
-                    let Some(url) = find_url(&text) else { continue };
-                    p.url = url;
-                    // An update names no icon: the page keeps the one it was first given.
-                    if let Some(prev) = found.iter().position(|x| x.url == p.url) {
-                        let prev = found.remove(prev);
-                        p.icon = p.icon.or(prev.icon);
-                    }
-                    found.push(p);
-                }
-                _ => {}
-            }
+/// The artifact a link or a slug names. The same one has two spellings: its uuid, and that uuid in
+/// base 58, 22 characters (Claude Code 2.1.352 reads one as the other). Anything else is taken as is.
+pub fn artifact_id(link: &str) -> Option<String> {
+    let last = link.rsplit('/').next().filter(|s| !s.is_empty())?;
+    if last.len() == 22 {
+        const DIGITS: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        let n = last.chars().try_fold(0u128, |n, c| {
+            n.checked_mul(58)?.checked_add(DIGITS.find(c)? as u128)
+        });
+        if let Some(n) = n {
+            let h = format!("{n:032x}");
+            return Some(format!(
+                "{}-{}-{}-{}-{}",
+                &h[..8],
+                &h[8..12],
+                &h[12..16],
+                &h[16..20],
+                &h[20..]
+            ));
         }
     }
-    found
+    let uuid = last.len() == 36 && last.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    Some(if uuid {
+        last.to_ascii_lowercase()
+    } else {
+        last.to_string()
+    })
 }
 
-/// A copy Claude Bascule published: `origin` is the first link of that page.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+/// The page's `<title>`.
+pub fn title_of(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let start = lower.find("<title")?;
+    let open = start + lower[start..].find('>')? + 1;
+    let close = open + lower[open..].find("</title>")?;
+    let t = html[open..close].trim();
+    (!t.is_empty()).then(|| t.chars().take(80).collect())
+}
+
+// ---- what was published where ------------------------------------------------------------------
+
+/// The link an account has for a page, made by Claude Bascule.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Copy {
+    /// The page's first link.
     pub origin: String,
     pub url: String,
     pub account: String,
+    /// When its content was read for the last time.
     pub at_ms: i64,
+    /// The page's file, by which it is known again whatever its links.
+    pub page: Option<PathBuf>,
+    pub version: Option<String>,
+    /// The person had it deleted on claude.ai: it does not come back.
+    pub deleted: bool,
+}
+
+/// What an account still lacks after a switch (`daemon/artifacts.rs`): kept on disk, so that a
+/// service that restarts goes on with it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Owed {
+    pub from: Option<String>,
+    pub to: String,
+    /// Runs made for it, and when the next one goes.
+    pub tries: u32,
+    pub next_ms: i64,
+    /// The pages there since the switch, and those that stay behind.
+    pub done: Vec<Done>,
+    pub left: Vec<Left>,
+    /// Asked by hand (`bascule artifacts --publish`), whatever the setting says.
+    pub by_hand: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Registry {
-    #[serde(default)]
     pub copies: Vec<Copy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owed: Option<Owed>,
+    /// The account Claude Code was last seen on: another one there at the next start changed while
+    /// the service did not run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+    /// What was already told of the pages left behind (`Left::told_as`): said once each.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub told: Vec<String>,
+    /// The links the open sessions' pages have on that account, for the sessions (`Link`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
 }
 
-impl Registry {
-    /// The list of the copies made. One that cannot be read is set aside, never written over
-    /// (`kept::read`): it is the only trace of what was published where.
-    pub fn load(paths: &crate::paths::Paths) -> Self {
-        crate::kept::read(paths, &Self::file(paths)).unwrap_or_default()
-    }
+/// More copies than anybody has pages open: the oldest go.
+const MOST_COPIES: usize = 1000;
+const MOST_TOLD: usize = 300;
 
-    pub fn file(paths: &crate::paths::Paths) -> PathBuf {
+impl Registry {
+    pub fn file(paths: &Paths) -> PathBuf {
         paths.state.join("artifacts.json")
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
-        crate::store::atomic_write(path, &serde_json::to_value(self)?)
+    /// One that cannot be read is set aside, never written over (`kept::read`): it is the only trace of
+    /// what was published where.
+    pub fn load(paths: &Paths) -> Self {
+        crate::kept::read(paths, &Self::file(paths)).unwrap_or_default()
     }
 
-    pub fn origin(&self, url: &str) -> String {
-        self.copies
-            .iter()
-            .find(|c| c.url == url)
-            .map(|c| c.origin.clone())
-            .unwrap_or_else(|| url.to_string())
+    pub fn save(&mut self, paths: &Paths) -> Result<()> {
+        let over = self.copies.len().saturating_sub(MOST_COPIES);
+        self.copies.drain(..over);
+        let over = self.told.len().saturating_sub(MOST_TOLD);
+        self.told.drain(..over);
+        crate::store::atomic_write(&Self::file(paths), &serde_json::to_value(self)?)
+    }
+
+    /// Note the link an account has now for a page: the only one kept for it.
+    pub fn note(&mut self, copy: Copy) {
+        let same = |c: &Copy| {
+            c.account == copy.account
+                && (artifact_id(&c.url) == artifact_id(&copy.url)
+                    || artifact_id(&c.origin) == artifact_id(&copy.origin)
+                    || (c.page.is_some() && c.page == copy.page))
+        };
+        self.copies.retain(|c| !same(c));
+        self.copies.push(copy);
     }
 }
 
-/// Which account was active at each switch: (time, account), oldest first, from the event log.
-pub fn timeline(paths: &crate::paths::Paths) -> Vec<(i64, Option<String>, String)> {
+/// Which account Claude Code used since when: (time, the one before, the account), oldest first,
+/// from the service's journal.
+pub type Timeline = Vec<(i64, Option<String>, String)>;
+
+pub fn timeline(paths: &Paths) -> Timeline {
     let file = paths.log_file();
     let mut out = vec![];
     for f in [file.with_extension("jsonl.1"), file] {
@@ -253,11 +179,15 @@ pub fn timeline(paths: &crate::paths::Paths) -> Vec<(i64, Option<String>, String
             continue;
         };
         let text = String::from_utf8_lossy(&bytes);
-        for line in text.lines().filter(|l| l.contains("\"switch\"")) {
+        for line in text
+            .lines()
+            .filter(|l| l.contains("\"switch\"") || l.contains("\"account.changed\""))
+        {
             let Ok(v) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            if v.get("kind").and_then(Value::as_str) != Some("switch") {
+            let kind = v.get("kind").and_then(Value::as_str);
+            if kind != Some("switch") && kind != Some("account.changed") {
                 continue;
             }
             let at = v
@@ -265,13 +195,15 @@ pub fn timeline(paths: &crate::paths::Paths) -> Vec<(i64, Option<String>, String
                 .and_then(Value::as_str)
                 .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
                 .map(|t| t.timestamp_millis());
-            let to = v.pointer("/data/to").and_then(Value::as_str);
-            if let (Some(at), Some(to)) = (at, to) {
-                let from = v
-                    .pointer("/data/from")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                out.push((at, from, to.to_string()));
+            // `bascule switch` without the service wrote its whole report until 0.18.
+            let name = |k: &str| {
+                let v = v
+                    .pointer(&format!("/data/{k}"))
+                    .or(v.pointer(&format!("/data/report/{k}")))?;
+                v.as_str().map(str::to_string)
+            };
+            if let (Some(at), Some(to)) = (at, name("to")) {
+                out.push((at, name("from"), to));
             }
         }
     }
@@ -281,7 +213,7 @@ pub fn timeline(paths: &crate::paths::Paths) -> Vec<(i64, Option<String>, String
 
 /// The account active at `at_ms`: the one switched to last before, else the one the first later
 /// switch left, else the account active now.
-pub fn owner_at(timeline: &[(i64, Option<String>, String)], at_ms: i64, now: &str) -> String {
+pub fn owner_at(timeline: &Timeline, at_ms: i64, now: &str) -> String {
     if let Some((_, _, to)) = timeline.iter().rev().find(|(t, _, _)| *t <= at_ms) {
         return to.clone();
     }
@@ -292,435 +224,334 @@ pub fn owner_at(timeline: &[(i64, Option<String>, String)], at_ms: i64, now: &st
         .unwrap_or_else(|| now.to_string())
 }
 
-/// A page to publish under the new account.
+// ---- what an account lacks ---------------------------------------------------------------------
+
+/// A page to publish for an account.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Job {
-    pub origin: String,
-    /// The link it had (under its owner, or Claude Bascule's last copy).
-    pub from_url: String,
     pub page: Published,
-}
-
-/// The pages `to` lacks: for each page of the open sessions (by origin), the last version, unless
-/// `to` owns it (the session published it under `to`) or already has a copy of it at least as
-/// recent. Pages whose files are gone are left out.
-pub fn plan(
-    found: &[Published],
-    registry: &Registry,
-    timeline: &[(i64, Option<String>, String)],
-    now_active: &str,
-    to: &str,
-) -> Vec<Job> {
-    let mut latest: BTreeMap<String, &Published> = BTreeMap::new();
-    for p in found {
-        let o = registry.origin(&p.url);
-        if latest.get(&o).is_none_or(|q| q.at_ms <= p.at_ms) {
-            latest.insert(o, p);
-        }
-    }
-    let mut jobs = vec![];
-    for (origin, p) in latest {
-        // A copy the session republished itself, or one of ours: who owns that link.
-        let owner = registry
-            .copies
-            .iter()
-            .find(|c| c.url == p.url)
-            .map(|c| c.account.clone())
-            .unwrap_or_else(|| owner_at(timeline, p.at_ms, now_active));
-        if owner == to {
-            continue;
-        }
-        let newest_copy = registry
-            .copies
-            .iter()
-            .filter(|c| c.origin == origin)
-            .max_by_key(|c| c.at_ms);
-        if registry
-            .copies
-            .iter()
-            .any(|c| c.origin == origin && c.account == to && c.at_ms >= p.at_ms)
-        {
-            continue;
-        }
-        let present = p.html.is_some()
-            || (p.page.as_ref().is_some_and(|f| f.is_file())
-                && p.files.iter().all(|(_, f)| f.is_file()));
-        if !present {
-            continue;
-        }
-        let from_url = newest_copy
-            .filter(|c| c.at_ms > p.at_ms)
-            .map(|c| c.url.clone())
-            .unwrap_or_else(|| p.url.clone());
-        jobs.push(Job {
-            origin,
-            from_url,
-            page: p.clone(),
-        });
-    }
-    jobs
-}
-
-/// A served path kept inside its folder (no root, no `..`).
-fn safe_rel(p: &str) -> Option<PathBuf> {
-    let p = Path::new(p);
-    p.components()
-        .all(|c| matches!(c, Component::Normal(_)))
-        .then(|| p.to_path_buf())
-}
-
-/// The page's `<title>`, for the journal.
-pub fn title_of(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let start = lower.find("<title")?;
-    let open = start + lower[start..].find('>')? + 1;
-    let close = open + lower[open..].find("</title>")?;
-    let t = html[open..close].trim();
-    (!t.is_empty()).then(|| t.chars().take(80).collect())
-}
-
-/// One page published under the new account.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Done {
+    /// The conversations that published it, and the links they may know it by.
+    pub conversations: Vec<String>,
+    pub links: Vec<String>,
+    /// The page's first link, and the last one it had.
     pub origin: String,
+    pub from_url: String,
+    /// The account's own link of it, with the version it had when last seen: updated, not made
+    /// again. None: the account has none.
+    pub update: Option<(String, Option<String>)>,
+}
+
+/// A page that has several links, and the one of the account in use: what its sessions are told (the
+/// mod's `pages`). A session that goes on with another account's link can neither open nor change it,
+/// and would publish the page once more.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Link {
+    pub conversations: Vec<String>,
+    pub title: Option<String>,
+    /// Its link on this account, and the version there.
+    pub to: String,
+    pub version: Option<String>,
+    /// Its file: Claude Code's own tool knows the artifact again by it.
+    pub file: Option<PathBuf>,
+    /// The link its sessions used last, and when.
+    pub last: String,
+    pub last_ms: i64,
+    /// Its links on other accounts.
+    pub others: Vec<String>,
+}
+
+impl Link {
+    /// None: the page has no other link.
+    pub fn of(
+        page: &Published,
+        conversations: &[String],
+        links: &[String],
+        to: &str,
+        version: Option<String>,
+    ) -> Option<Link> {
+        let other = |l: &&String| artifact_id(l) != artifact_id(to);
+        let others: Vec<String> = links.iter().filter(other).cloned().collect();
+        (!others.is_empty()).then(|| Link {
+            conversations: conversations.to_vec(),
+            title: called(page),
+            to: to.to_string(),
+            version,
+            file: match &page.page {
+                Some(Page::File(f)) => Some(f.clone()),
+                _ => None,
+            },
+            last: page.url.clone(),
+            last_ms: page.at_ms,
+            others,
+        })
+    }
+}
+
+/// What `plan` finds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Plan {
+    /// The pages the account lacks.
+    pub jobs: Vec<Job>,
+    /// Those it cannot be given.
+    pub left: Vec<Left>,
+    /// Those it has a link for, beside those of other accounts.
+    pub links: Vec<Link>,
+}
+
+/// Why a page stays behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Why {
+    /// Its files are gone from this computer.
+    Gone,
+    /// Made from an Artifact type: its content is on claude.ai.
+    Type,
+    /// It keeps data on claude.ai.
+    Data,
+    /// Some of it was never on this computer.
+    Parts,
+    /// It was changed on claude.ai since.
+    Changed,
+    /// The account had it, and it was deleted there.
+    Deleted,
+    /// Others may see the one this account has: what changes there is the person's to say.
+    Shared,
+    /// Claude Code, or claude.ai, refused it (`said`).
+    Refused,
+}
+
+/// A page that stays behind.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Left {
+    pub title: Option<String>,
+    /// The link it has, under the account it belongs to.
+    pub url: String,
+    pub why: Why,
+    /// What Claude Code said, shortened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
+}
+
+/// What to call a page: its title when the call gave one, else its file.
+fn called(page: &Published) -> Option<String> {
+    let file = match &page.page {
+        Some(Page::File(f)) => f.file_name().map(|n| n.to_string_lossy().into_owned()),
+        _ => None,
+    };
+    page.title.clone().or(file)
+}
+
+impl Left {
+    pub fn of(page: &Published, why: Why) -> Left {
+        Left {
+            title: called(page),
+            url: page.url.clone(),
+            why,
+            said: None,
+        }
+    }
+
+    /// The same page left behind on the same account for the same reason is told once.
+    pub fn told_as(&self, account: &str) -> String {
+        let id = artifact_id(&self.url).unwrap_or_default();
+        format!("{account} {id} {:?}", self.why)
+    }
+}
+
+/// One page published for an account.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Done {
+    pub title: Option<String>,
     pub from_url: String,
     pub url: String,
-    pub title: Option<String>,
+    /// The account already had it: its link is the same, with the new content.
+    #[serde(default)]
+    pub updated: bool,
 }
 
-/// The `Published ... at <link>` lines of a headless run's stream-json output, by file path.
-pub fn parse_run(out: &str) -> BTreeMap<String, String> {
-    let mut paths: BTreeMap<String, String> = BTreeMap::new();
-    let mut done = BTreeMap::new();
-    for line in out.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
+/// A page with every link it had: one per account it was published under.
+struct Group<'a> {
+    last: &'a Published,
+    pages: Vec<&'a Published>,
+}
+
+impl Group<'_> {
+    fn holds(&self, c: &Copy) -> bool {
+        let file = match &self.last.page {
+            Some(Page::File(f)) => Some(f),
+            _ => None,
+        };
+        let is = |link: &str| {
+            let id = artifact_id(link);
+            self.pages.iter().any(|p| Some(&p.id) == id.as_ref())
+        };
+        (c.page.is_some() && c.page.as_ref() == file) || is(&c.url) || is(&c.origin)
+    }
+}
+
+/// What `to` lacks of the pages found: each page once, whatever its links, with its last content.
+pub fn plan(found: &[Published], registry: &Registry, timeline: &Timeline, to: &str) -> Plan {
+    let copy_of = |p: &Published| {
+        registry
+            .copies
+            .iter()
+            .find(|c| artifact_id(&c.url).as_ref() == Some(&p.id))
+    };
+    let owner = |p: &Published| match copy_of(p) {
+        Some(c) => c.account.clone(),
+        None => owner_at(timeline, p.first_ms, to),
+    };
+    let mut sorted: Vec<&Published> = found.iter().collect();
+    sorted.sort_by_key(|p| p.at_ms);
+    let mut groups: Vec<Group> = vec![];
+    for p in sorted {
+        let same = |q: &Published| match (&p.page, &q.page) {
+            _ if p.id == q.id => true,
+            // The same file under two links (two accounts, or two artifacts in turn): what is on
+            // the disk is one page.
+            (Some(Page::File(a)), Some(Page::File(b))) => a == b,
+            // Sent whole each time: the same title from the same conversation, on another account.
+            (Some(Page::Html(_)), Some(Page::Html(_))) => {
+                p.title.is_some()
+                    && p.title == q.title
+                    && p.conversation == q.conversation
+                    && owner(p) != owner(q)
+            }
+            _ => false,
+        };
+        let of_a_copy = copy_of(p);
+        let known = groups
+            .iter_mut()
+            .find(|g| g.pages.iter().any(|q| same(q)) || of_a_copy.is_some_and(|c| g.holds(c)));
+        match known {
+            Some(g) => {
+                g.pages.push(p);
+                g.last = p;
+            }
+            None => groups.push(Group {
+                last: p,
+                pages: vec![p],
+            }),
+        }
+    }
+    let mut plan = Plan::default();
+    for g in groups {
+        let p = g.last;
+        // The account's own links of it: where the session published under it, and our copy.
+        let mut own: Vec<(i64, &str, Option<String>)> = g
+            .pages
+            .iter()
+            .filter(|q| owner(q) == to)
+            .map(|q| (q.at_ms, q.url.as_str(), q.version.clone()))
+            .collect();
+        let copies: Vec<&Copy> = registry.copies.iter().filter(|c| g.holds(c)).collect();
+        for c in copies.iter().filter(|c| c.account == to) {
+            own.push((c.at_ms, &c.url, c.version.clone()));
+        }
+        own.sort_by_key(|o| o.0);
+        let own = own.pop();
+        let mut conversations: Vec<String> =
+            g.pages.iter().map(|q| q.conversation.clone()).collect();
+        conversations.sort();
+        conversations.dedup();
+        // Another page may have been in that file before (`other`): its link is not this one's.
+        let another = |q: &Published| q.title.is_some() && q.title != p.title;
+        let mut links: Vec<String> = vec![];
+        let theirs = g.pages.iter().filter(|q| !another(q)).map(|q| &q.url);
+        for l in theirs.chain(copies.iter().map(|c| &c.url)) {
+            if !links.iter().any(|k| artifact_id(k) == artifact_id(l)) {
+                links.push(l.clone());
+            }
+        }
+        let deleted = copies.iter().any(|c| c.account == to && c.deleted);
+        if let Some((_, url, version)) = own.as_ref().filter(|_| !deleted) {
+            let link = Link::of(p, &conversations, &links, url, version.clone());
+            plan.links.extend(link);
+        }
+        if own.as_ref().is_some_and(|o| o.0 >= p.at_ms) {
             continue;
+        }
+        let why = match (p.apart, &p.page) {
+            _ if deleted => Some(Why::Deleted),
+            (Some(Apart::Type), _) => Some(Why::Type),
+            (Some(Apart::Data), _) => Some(Why::Data),
+            (Some(Apart::Files), _) | (None, None) => Some(Why::Parts),
+            (None, Some(Page::File(f))) if !f.is_file() => Some(Why::Gone),
+            _ if p.files.values().any(|f| !f.from.is_file()) => Some(Why::Gone),
+            _ => None,
         };
-        for b in v
-            .pointer("/message/content")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            match b.get("type").and_then(Value::as_str) {
-                Some("tool_use") if b.get("name").and_then(Value::as_str) == Some("Artifact") => {
-                    if let (Some(id), Some(f)) = (
-                        b.get("id").and_then(Value::as_str),
-                        b.pointer("/input/file_path").and_then(Value::as_str),
-                    ) {
-                        paths.insert(id.to_string(), f.to_string());
-                    }
-                }
-                Some("tool_result") => {
-                    let Some(f) = b
-                        .get("tool_use_id")
-                        .and_then(Value::as_str)
-                        .and_then(|id| paths.get(id))
-                    else {
-                        continue;
-                    };
-                    if b.get("is_error").and_then(Value::as_bool) == Some(true) {
-                        continue;
-                    }
-                    let text = result_text(b.get("content").unwrap_or(&Value::Null));
-                    if text.contains("Published ") {
-                        if let Some(url) = find_url(&text) {
-                            done.insert(f.clone(), url);
-                        }
-                    }
-                }
-                _ => {}
-            }
+        if let Some(why) = why {
+            plan.left.push(Left::of(p, why));
+            continue;
         }
-    }
-    done
-}
-
-/// Publish the jobs under the account Claude Code uses now: their files are copied into `stage`
-/// (one folder per page), then one headless Claude Code run publishes each with its Artifact
-/// tool. Returns the pages published (a page whose publish failed is left out).
-pub fn republish(jobs: &[Job], stage: &Path, timeout: Duration) -> Result<Vec<Done>> {
-    if jobs.is_empty() {
-        return Ok(vec![]);
-    }
-    let _ = std::fs::remove_dir_all(stage);
-    crate::store::private_dir(stage)?;
-    let mut lines = vec![];
-    let mut staged: Vec<(PathBuf, Option<String>)> = vec![];
-    for (i, j) in jobs.iter().enumerate() {
-        let dir = stage.join(format!("{}", i + 1));
-        std::fs::create_dir_all(&dir)?;
-        let html = match (&j.page.html, &j.page.page) {
-            (Some(h), _) => h.clone(),
-            (None, Some(f)) => {
-                std::fs::read_to_string(f).with_context(|| format!("read {}", f.display()))?
-            }
-            (None, None) => bail!("a page without file"),
-        };
-        let name = j
-            .page
-            .page
-            .as_ref()
-            .and_then(|f| f.file_name())
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "index.html".into());
-        let page = dir.join(&name);
-        std::fs::write(&page, &html)?;
-        let mut files = serde_json::Map::new();
-        for (served, src) in &j.page.files {
-            let Some(rel) = safe_rel(served) else {
-                bail!("a supporting file outside its folder: {served}");
-            };
-            let dest = dir.join("files").join(&rel);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(src, &dest).with_context(|| format!("copy {}", src.display()))?;
-            files.insert(served.clone(), json!(dest));
-        }
-        let mut call = json!({"file_path": page, "icon": j.page.icon.clone().unwrap_or_else(|| "page".into())});
-        if !files.is_empty() {
-            call["files"] = Value::Object(files);
-        }
-        lines.push(format!("{}. {}", i + 1, call));
-        staged.push((page, title_of(&html)));
-    }
-    let prompt = format!(
-        "Publish each page below as a new artifact with your Artifact tool: one publish call per page, \
-         with exactly the arguments given (file_path, icon, and files when listed). These files were \
-         written by the user's own sessions and are copies for this account; read each page file before \
-         publishing it. Do not edit or write any file, do not open, pin or delete anything, and use no \
-         other tool. When every page is published, reply DONE.\n\n{}",
-        lines.join("\n")
-    );
-    let mut child = crate::platform::claude()
-        .args([
-            "-p",
-            "--model",
-            "sonnet",
-            "--setting-sources",
-            "project",
-            "--allowedTools",
-            "Read,Artifact",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--no-session-persistence",
-        ])
-        .env("CLAUDE_CODE_ARTIFACT", "1")
-        .env("DISABLE_AUTOUPDATER", "1")
-        .env_remove("CLAUDE_CONFIG_DIR")
-        .current_dir(stage)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("run Claude Code")?;
-    // On its standard input: its quotes and line breaks do not pass through npm's `claude.cmd`.
-    if let Some(mut to) = child.stdin.take() {
-        let _ = to.write_all(prompt.as_bytes());
-    }
-    let mut stdout = child.stdout.take().context("no output")?;
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break Some(st);
-        }
-        if Instant::now() > deadline {
-            crate::platform::end(&mut child);
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    };
-    let out = reader.join().unwrap_or_default();
-    let urls = parse_run(&out);
-    let _ = std::fs::remove_dir_all(stage);
-    let done: Vec<Done> = jobs
-        .iter()
-        .zip(staged)
-        .filter_map(|(j, (page, title))| {
-            urls.get(page.to_string_lossy().as_ref()).map(|url| Done {
-                origin: j.origin.clone(),
-                from_url: j.from_url.clone(),
-                url: url.clone(),
-                title,
-            })
-        })
-        .collect();
-    if done.is_empty() {
-        match status {
-            None => bail!("Claude Code did not finish in {} s", timeout.as_secs()),
-            Some(st) if !st.success() => bail!("Claude Code stopped ({st})"),
-            _ => bail!("Claude Code published nothing"),
-        }
-    }
-    Ok(done)
-}
-
-/// The open sessions' transcripts, by conversation id.
-pub fn transcripts(claude_dir: &Path, conversations: &[String]) -> Vec<PathBuf> {
-    let projects = claude_dir.join("projects");
-    let Ok(dirs) = std::fs::read_dir(&projects) else {
-        return vec![];
-    };
-    let dirs: Vec<PathBuf> = dirs.flatten().map(|d| d.path()).collect();
-    conversations
-        .iter()
-        .filter(|c| {
-            !c.is_empty()
-                && c.chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-        })
-        .filter_map(|c| {
-            dirs.iter()
-                .map(|d| d.join(format!("{c}.jsonl")))
-                .find(|p| p.is_file())
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finds_artifact_links() {
-        assert_eq!(
-            find_url("Published /x/a.html at https://claude.ai/artifact/XDK9Q2roy (Version 1"),
-            Some("https://claude.ai/artifact/XDK9Q2roy".into())
-        );
-        assert_eq!(
-            find_url("url: https://claude.ai/code/artifact/0b5e-11aa."),
-            Some("https://claude.ai/code/artifact/0b5e-11aa".into())
-        );
-        assert_eq!(find_url("https://claude.ai/chat/123"), None);
-    }
-
-    fn entry(at: &str, cwd: &str, content: Value) -> String {
-        json!({"timestamp": at, "cwd": cwd, "message": {"content": content}}).to_string()
-    }
-
-    #[test]
-    fn scans_publishes_and_plans_the_missing_copies() {
-        let dir = std::env::temp_dir().join(format!("bascule-art-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("site/css")).unwrap();
-        std::fs::write(dir.join("site/page.html"), "<title>Plan</title>hi").unwrap();
-        std::fs::write(dir.join("site/css/a.css"), "b{}").unwrap();
-        let cwd = dir.join("site");
-        let cwd = cwd.to_str().unwrap();
-        let t = dir.join("conv.jsonl");
-        let lines = [
-            entry(
-                "2026-12-01T10:00:00Z",
-                cwd,
-                json!([{"type": "tool_use", "id": "u1", "name": "Artifact",
-                "input": {"file_path": "page.html", "icon": "map", "files": {"css/a.css": "css/a.css"}}}]),
-            ),
-            entry(
-                "2026-12-01T10:00:05Z",
-                cwd,
-                json!([{"type": "tool_result", "tool_use_id": "u1",
-                "content": [{"type": "text", "text": "Published page.html at https://claude.ai/artifact/AAA (Version 1)"}]}]),
-            ),
-            // A failed publish and a read are not pages.
-            entry(
-                "2026-12-01T11:00:00Z",
-                cwd,
-                json!([{"type": "tool_use", "id": "u2", "name": "Artifact",
-                "input": {"file_path": "gone.html"}}, {"type": "tool_use", "id": "u3", "name": "Artifact",
-                "input": {"action": "read", "url": "https://claude.ai/artifact/ZZZ"}}]),
-            ),
-            entry(
-                "2026-12-01T11:00:01Z",
-                cwd,
-                json!([{"type": "tool_result", "tool_use_id": "u2", "is_error": true,
-                "content": "refused https://claude.ai/artifact/BBB"}, {"type": "tool_result", "tool_use_id": "u3",
-                "content": "https://claude.ai/artifact/ZZZ"}]),
-            ),
-            // The same page again, later: one entry, the last one.
-            entry(
-                "2026-12-02T09:00:00Z",
-                cwd,
-                json!([{"type": "tool_use", "id": "u4", "name": "Artifact",
-                "input": {"file_path": "page.html", "files": {"css/a.css": "css/a.css"}}}]),
-            ),
-            entry(
-                "2026-12-02T09:00:02Z",
-                cwd,
-                json!([{"type": "tool_result", "tool_use_id": "u4",
-                "content": "Published page.html at https://claude.ai/artifact/AAA (Version 2)"}]),
-            ),
-        ];
-        std::fs::write(&t, lines.join("\n")).unwrap();
-        let found = scan(&t);
-        assert_eq!(found.len(), 1);
-        let p = &found[0];
-        assert_eq!(p.url, "https://claude.ai/artifact/AAA");
-        assert_eq!(
-            p.page.as_deref(),
-            Some(dir.join("site/page.html").as_path())
-        );
-        assert_eq!(
-            p.files,
-            vec![("css/a.css".to_string(), dir.join("site/css/a.css"))]
-        );
-        assert_eq!(
-            p.icon.as_deref(),
-            Some("map"),
-            "kept from the first publish"
-        );
-
-        // pro was active until a switch to max on 2026-12-03: the page belongs to pro.
-        let tl = vec![(
-            chrono::DateTime::parse_from_rfc3339("2026-12-03T00:00:00Z")
-                .unwrap()
-                .timestamp_millis(),
-            Some("pro".to_string()),
-            "max".to_string(),
-        )];
-        let mut reg = Registry::default();
-        let jobs = plan(&found, &reg, &tl, "max", "max");
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].from_url, "https://claude.ai/artifact/AAA");
-        assert!(
-            plan(&found, &reg, &tl, "max", "pro").is_empty(),
-            "pro owns it"
-        );
-        // Once max has its copy, nothing more for max; a third account still lacks it.
-        reg.copies.push(Copy {
-            origin: "https://claude.ai/artifact/AAA".into(),
-            url: "https://claude.ai/artifact/CCC".into(),
-            account: "max".into(),
-            at_ms: p.at_ms + 1,
+        // That other page is no longer on this computer.
+        let before = g.pages.iter().filter(|q| another(q) && owner(q) != to);
+        plan.left.extend(before.map(|q| Left::of(q, Why::Gone)));
+        let newest = copies.iter().max_by_key(|c| c.at_ms);
+        plan.jobs.push(Job {
+            page: p.clone(),
+            conversations,
+            links,
+            origin: newest.map_or_else(|| g.pages[0].url.clone(), |c| c.origin.clone()),
+            from_url: newest
+                .filter(|c| c.at_ms > p.at_ms)
+                .map_or_else(|| p.url.clone(), |c| c.url.clone()),
+            update: own.map(|(_, url, version)| (url.to_string(), version)),
         });
-        assert!(plan(&found, &reg, &tl, "max", "max").is_empty());
-        let third = plan(&found, &reg, &tl, "max", "team");
-        assert_eq!(third[0].from_url, "https://claude.ai/artifact/CCC");
-        assert_eq!(third[0].origin, "https://claude.ai/artifact/AAA");
-        // Files gone: nothing to publish.
-        std::fs::remove_file(dir.join("site/css/a.css")).unwrap();
-        assert!(plan(&found, &reg, &tl, "max", "team").is_empty());
-        assert_eq!(title_of("<html><TITLE> Plan </TITLE>"), Some("Plan".into()));
-        let _ = std::fs::remove_dir_all(&dir);
     }
+    // The pages the sessions worked on last go first: an account may not take them all today.
+    plan.jobs.sort_by_key(|j| std::cmp::Reverse(j.page.at_ms));
+    plan
+}
 
-    #[test]
-    fn reads_the_links_of_a_headless_run() {
-        let out = [
-            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Artifact", "input": {"file_path": "/s/1/page.html"}}]}}).to_string(),
-            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "Published /s/1/page.html at https://claude.ai/artifact/NEW1 (Version 1)"}]}}).to_string(),
-            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t2", "name": "Artifact", "input": {"file_path": "/s/2/b.html"}}]}}).to_string(),
-            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "is_error": true, "content": "denied"}]}}).to_string(),
-        ]
-        .join("\n");
-        let m = parse_run(&out);
-        assert_eq!(m.len(), 1);
-        assert_eq!(m["/s/1/page.html"], "https://claude.ai/artifact/NEW1");
+/// How many pages these conversations published, and what `to` lacks of them.
+pub fn look(
+    paths: &Paths,
+    registry: &Registry,
+    conversations: &[String],
+    to: &str,
+) -> (usize, Plan) {
+    let found: Vec<Published> = transcripts(&paths.main.dir, conversations)
+        .iter()
+        .flat_map(|t| scan(t))
+        .collect();
+    let plan = plan(&found, registry, &timeline(paths), to);
+    (found.len(), plan)
+}
+
+/// Whether a refusal may pass by itself, and how long to wait then (ms): the network, a server in
+/// trouble, a limit. None: the answer would be the same again.
+pub fn passes(said: &str, now_ms: i64) -> Option<i64> {
+    let s = said.to_lowercase();
+    if s.contains("daily") && s.contains("limit") {
+        // A plan's limit of new artifacts is counted by day, in universal time.
+        const DAY: i64 = 86_400_000;
+        return Some(DAY - now_ms.rem_euclid(DAY) + 120_000);
     }
+    const PASSING: &[&str] = &[
+        "deploy 429",
+        "deploy 5",
+        "http 429",
+        "http 5",
+        "401",
+        "rate limit",
+        "too many",
+        "outcome unknown",
+        "network error",
+        "request failed",
+        "timed out",
+        "timeout",
+        "econn",
+        "enotfound",
+        "eai_again",
+        "enetunreach",
+        "socket",
+        "temporarily",
+        "unavailable",
+        "login",
+        "sign-in",
+        "did not finish",
+    ];
+    PASSING.iter().any(|p| s.contains(p)).then_some(0)
 }

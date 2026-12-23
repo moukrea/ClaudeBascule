@@ -65,6 +65,7 @@ impl Daemon {
         let prepare = {
             let hub = self.web.lock().unwrap();
             cfg!(target_os = "linux")
+                && !self.paths.isolated
                 && cic
                 && !self.access_prepared
                 && hub.a11y_state == "off"
@@ -444,6 +445,15 @@ impl Daemon {
             if kind == "cic.signed_out" && data["by_user"] != true {
                 self.tell_cost(data["account"].as_str().unwrap_or_default());
             }
+            // The sign-ins an import had left aside are in place, or are no good (`imports_tick`).
+            if kind == "accounts.settled" {
+                let brought = data["accounts"].as_array().into_iter().flatten();
+                let names: Vec<String> = brought
+                    .filter(|i| i["cli"] != "retired" && i["cli"] != "not_theirs")
+                    .filter_map(|i| i["name"].as_str().map(str::to_string))
+                    .collect();
+                self.imported(&names, Default::default());
+            }
             // A renewal ended (its new sign-in takes the account's place once it has worked), or the
             // user clicked « Sign in » in the notification: each writes its own lines.
             match kind.as_str() {
@@ -466,27 +476,6 @@ impl Daemon {
                     continue;
                 }
                 _ => {}
-            }
-            if kind == "artifacts.republished" || kind == "artifacts.failed" {
-                let lang = self.lang();
-                let to = data["to"].as_str().unwrap_or_default().to_string();
-                let (title, body) = if kind == "artifacts.failed" {
-                    (tr(&lang, "art_failed"), tr(&lang, "art_failed_body"))
-                } else {
-                    let n = data["items"].as_array().map(Vec::len).unwrap_or(0);
-                    let pages = if n == 1 {
-                        "art_body_one"
-                    } else {
-                        "art_body_other"
-                    };
-                    (
-                        tr(&lang, "art_title"),
-                        tr(&lang, pages)
-                            .replace("{n}", &n.to_string())
-                            .replace("{a}", &self.label(&to)),
-                    )
-                };
-                self.notify(&title, &body, false);
             }
             if kind == "cic.sign_in" {
                 let to = data["account"].as_str().unwrap_or_default().to_string();

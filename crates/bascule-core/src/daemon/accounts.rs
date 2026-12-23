@@ -100,6 +100,10 @@ impl Daemon {
             }
             Err(e.context("open sessions would stop on \"This session belongs to another account\": nothing was changed"))
         });
+        if approved.is_ok() {
+            // No page goes to the next account in place of this one.
+            self.pages_stop();
+        }
         let numbers = match trust {
             Trust::Fresh => "read",
             Trust::Old => "old",

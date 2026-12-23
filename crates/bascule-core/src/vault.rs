@@ -21,7 +21,8 @@ pub use moves::{
 };
 pub use refresh::{due, fresh_access, refresh, refresh_within, renew_refused};
 pub use whose::{
-    account_object, active_account, kept_account, misnamed, not_theirs, organization, OTHER_ORG,
+    account_object, active_account, kept_account, misnamed, not_theirs, organization, Who,
+    OTHER_ORG,
 };
 
 use crate::config::{Account, AccountList};
@@ -173,6 +174,16 @@ pub fn approve_moves(paths: &Paths, list: &AccountList) -> Result<usize> {
         return Ok(0);
     }
     paths.main.approve_moves(&logins)
+}
+
+/// Whether an account at this address may have the id `name`: nothing is in that id's folder, or
+/// what is there is its own.
+pub fn folder_free(paths: &Paths, name: &str, email: &str) -> bool {
+    let slot = paths.account_slot(name);
+    match slot.account().ok().flatten().as_ref().and_then(email_of) {
+        Some(e) => e.eq_ignore_ascii_case(email),
+        None => !matches!(slot.oauth(), Ok(Some(_)) | Err(_)),
+    }
 }
 
 /// Debug helper: a fingerprint line for a slot.

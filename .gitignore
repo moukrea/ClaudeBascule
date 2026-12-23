@@ -4,6 +4,9 @@
 .claude.json*
 *.key
 *.token
+# An account backup (it holds live sign-ins) and a saved claude.ai session.
+claude-bascule-*.json
+web-session.json
 state/
 
 # Build output

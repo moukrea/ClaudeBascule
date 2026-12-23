@@ -114,9 +114,10 @@ const VALUES = {
   st_: variants("EntryState").filter((s) => s !== "dismissed"), // kept in the service only
   status_: ["idle", "busy", "waiting", "unknown"],
   lt_: every(all, /reason: Some\("(\w+)"/g),
-  imp_cli_: every(body(all, "fn restore_cli("), /Ok\("(\w+)"\)/g),
-  imp_web_: every(core[`${CORE}/backup.rs`], /web_done = "(\w+)"/g),
-  import_: every(core[`${CORE}/backup.rs`], /"(added|completed|unchanged)"/g),
+  imp_cli_: variants("Cli").filter((v) => v !== "waits"), // « waits »: between the two halves of an import
+  art_: variants("Why"),
+  imp_web_: every(core[`${CORE}/backup.rs`], /"(restored|here|other_machine|none)"/g),
+  import_: every(core[`${CORE}/backup.rs`], /"(added|completed|unchanged|refused)"/g),
   renew_hold_: every(body(all, "fn renew_view("), /v\["hold"\] = json!\("([a-z_]+)"\)/g),
   err_: every(body(core[`${CORE}/popup.rs`], "fn error_kind("), /\{\s*"([a-z_]+)"\s*\}/g).filter((k) => k !== "rate_limited"), // err429
   waits_: every(body(all, "fn update_blocker("), /Some\("(\w+)"\)/g),
@@ -199,13 +200,17 @@ const INTERNAL = [
   // The browser that does not open for a sign-in: the window then has the other way (sit_by_hand).
   /^no command$|^not an application$|^the browser did not open$/,
   /^notifications take no click here|^start the program that asks|^a test names the program/,
-  /unexpected sign-in address|the installer is not text|no release published yet|a page without file|supporting file outside/,
+  /unexpected sign-in address|the installer is not text|no release published yet/,
+  // A run of pages stopped by a switch, and a Flatpak browser's folder: only the journal's file has them.
+  /^the account changed meanwhile$|^no folder$|is not a folder of its own$|^listen for the browser$/,
   /^a new sign-in is made in a folder|^there is no new sign-in to move/,
   /^no release in its address|^swap the folders|^which version/,
   /^open (keeper\.lock|7)$|^start the endpoint's thread|state folder is not the usual|service's endpoint is gone/,
   // Why nobody but the person starts the service again: in the journal's file, and the Log's tooltip.
   /^no way to start it on|^systemd looks after it|^it was turned off in/,
   /no launcher found|browser launcher found|no way to move Claude in Chrome now/,
+  // An import asks whose a sign-in is; without an answer, its quotas say whether it works.
+  /^profile: /,
   // Quoted in the Log, after « A notification could not be shown ».
   /^the desktop did not show the notification|^no notifications on this system/,
 ];

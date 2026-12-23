@@ -569,27 +569,62 @@ fn run() -> Result<()> {
             }
         }
         Cmd::Import { file } => {
+            use bascule_core::backup;
             let paths = Paths::from_env();
             let text = std::fs::read_to_string(&file)
                 .with_context(|| format!("read {}", file.display()))?;
-            let report =
-                bascule_core::backup::import(&paths, &bascule_core::backup::parse(&text)?)?;
-            observe::log(&paths, "accounts.import", serde_json::to_value(&report)?);
-            for i in &report.accounts {
-                let cli = match i.cli {
+            // Through the service when it runs: it shows the accounts at once, and puts Claude Code
+            // on one of them when it has none.
+            let report = if control::is_running(&paths) {
+                control::call(&paths, "accounts.import", json!({"data": text}))?
+            } else {
+                let file = backup::parse(&text)?;
+                let mut r = backup::import(&paths, &file)?;
+                backup::settle(&paths, Some(&file), &mut r, &backup::check)?;
+                let list = AccountList::load(&paths.accounts_file())?;
+                let first = r.accounts.iter().find(|i| i.cli.brought());
+                if let Some(first) = first.filter(|_| backup::nobody_signed_in(&paths)) {
+                    let s = vault::switch(&paths, &list, &first.name)?;
+                    observe::log(
+                        &paths,
+                        "switch",
+                        json!({"from": s.from, "to": s.to, "reason": "first sign-in", "manual": false}),
+                    );
+                    r.active = Some(s.to);
+                }
+                observe::log(&paths, "accounts.import", serde_json::to_value(&r)?);
+                serde_json::to_value(r)?
+            };
+            for i in report["accounts"].as_array().into_iter().flatten() {
+                let text = |k: &str| i[k].as_str().unwrap_or("");
+                let cli = match text("cli") {
                     "restored" => "Claude Code restored",
-                    "here" => "Claude Code already signed in",
                     "restored_elsewhere" => "Claude Code restored from another computer (if it stays signed in there, the first to renew keeps it)",
-                    "expired" => "Claude Code: expired in the backup, sign in again",
+                    "unchecked" => "Claude Code put back, not checked yet",
+                    "unchecked_elsewhere" => "Claude Code put back from another computer, not checked yet (if it stays signed in there, the first to renew keeps it)",
+                    "here" => "Claude Code already signed in",
+                    "retired" => "Claude Code: renewed since the backup, sign in again",
+                    "expired" => "Claude Code: its 30 days are over, sign in again",
+                    "not_theirs" => "Claude Code: the sign-in in the file is another account's, not kept",
+                    "error" => "Claude Code: could not be put back",
                     _ => "Claude Code: not in the backup",
                 };
-                let web = match i.web {
+                let web = match text("web") {
                     "restored" => "claude.ai restored",
                     "here" => "claude.ai already saved",
                     "other_machine" => "claude.ai: sign in once in this computer's browser",
                     _ => "no claude.ai session",
                 };
-                println!("{:<10} {:<12} {cli}; {web}", i.status, i.name);
+                println!("{:<10} {:<12} {cli}; {web}", text("status"), text("name"));
+                if let Some(e) = i["error"].as_str() {
+                    println!("{:<10} {:<12} {e}", "", "");
+                }
+            }
+            if let Some(e) = report["error"].as_str() {
+                println!("The names, icons and rotation could not be written: {e}");
+            }
+            if let Some(a) = report["active"].as_str() {
+                println!("Claude Code now uses {a}.");
             }
         }
         Cmd::Limit {
@@ -627,7 +662,11 @@ fn run() -> Result<()> {
                 vault::approve_moves(&paths, &list)?;
             }
             let report = vault::switch(&paths, &list, &name)?;
-            observe::log(&paths, "switch", json!({"manual": true, "report": report}));
+            observe::log(
+                &paths,
+                "switch",
+                json!({"from": report.from, "to": report.to, "reason": "manual", "manual": true}),
+            );
             std::thread::sleep(Duration::from_secs(3));
             if vault::recheck_account(&paths, &list, &name)? {
                 observe::log(&paths, "switch.account_rewritten", json!({"to": name}));
@@ -735,44 +774,73 @@ fn run() -> Result<()> {
             }
         }
         Cmd::Artifacts { publish } => {
-            use bascule_core::artifacts;
-            let (paths, list, _) = load()?;
-            let active = vault::active_account(&paths, &list)
-                .map(|a| a.name.clone())
-                .context("no active account")?;
-            let convs = conversations(&control::call(&paths, "state", json!({}))?);
-            let found: Vec<_> = artifacts::transcripts(&paths.main.dir, &convs)
-                .iter()
-                .flat_map(|t| artifacts::scan(t))
-                .collect();
-            let mut reg = artifacts::Registry::load(&paths);
-            let jobs =
-                artifacts::plan(&found, &reg, &artifacts::timeline(&paths), &active, &active);
+            let paths = Paths::from_env();
+            let st = control::call(&paths, "artifacts.list", json!({}))?;
+            let list = |key: &str| st[key].as_array().cloned().unwrap_or_default();
+            let (lacks, left) = (list("lacks"), list("left"));
+            let text = |v: &serde_json::Value| v.as_str().unwrap_or("?").to_string();
             println!(
-                "{} pages in {} open sessions; {active} lacks {}:",
-                found.len(),
-                convs.len(),
-                jobs.len()
+                "{} pages in {} open sessions; {} lacks {}:",
+                st["pages"],
+                st["sessions"],
+                text(&st["account"]),
+                lacks.len()
             );
-            for j in &jobs {
-                println!("  {}", j.from_url);
+            for l in &lacks {
+                let older = if l["update"] == true {
+                    " (it has an older version)"
+                } else {
+                    ""
+                };
+                println!("  {}{older}", text(&l["url"]));
             }
-            if publish && !jobs.is_empty() {
-                let done = artifacts::republish(
-                    &jobs,
-                    &paths.state.join("republish"),
-                    Duration::from_secs(900),
-                )?;
-                for d in &done {
-                    println!("  {} → {}", d.from_url, d.url);
-                    reg.copies.push(artifacts::Copy {
-                        origin: d.origin.clone(),
-                        url: d.url.clone(),
-                        account: active.clone(),
-                        at_ms: chrono::Utc::now().timestamp_millis(),
-                    });
+            for l in &left {
+                println!("  {} cannot follow: {}", text(&l["url"]), text(&l["why"]));
+            }
+            if publish && !lacks.is_empty() {
+                // The service publishes them, and says in its journal what became of each.
+                let since = chrono::Utc::now().timestamp_millis();
+                control::call(&paths, "artifacts.publish", json!({}))?;
+                loop {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let st = control::call(&paths, "state", json!({}))?;
+                    let ended = st["events"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .rev()
+                        .find(|e| {
+                            e["at"].as_i64() >= Some(since)
+                                && e["kind"]
+                                    .as_str()
+                                    .is_some_and(|k| k.starts_with("artifacts."))
+                        });
+                    if let Some(e) = ended {
+                        for i in e["data"]["items"].as_array().into_iter().flatten() {
+                            println!("  {} → {}", text(&i["from_url"]), text(&i["url"]));
+                        }
+                        for l in e["data"]["left"].as_array().into_iter().flatten() {
+                            let said = l["said"].as_str().map(|s| format!(" ({s})"));
+                            println!(
+                                "  {} cannot follow: {}{}",
+                                text(&l["url"]),
+                                text(&l["why"]),
+                                said.unwrap_or_default()
+                            );
+                        }
+                        if let Some(error) = e["data"]["error"].as_str() {
+                            bail!("{error}");
+                        }
+                        break;
+                    }
+                    if st["pages"]["to"].is_null() {
+                        break;
+                    }
+                    if st["pages"]["tries"].as_u64() > Some(0) {
+                        println!("  not all could be published yet: Claude Bascule tries again by itself.");
+                        break;
+                    }
                 }
-                reg.save(&artifacts::Registry::file(&paths))?;
             }
         }
         Cmd::Sessions => {

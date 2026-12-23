@@ -739,3 +739,76 @@ fn a_call_of_claude_in_chrome_waits_for_its_move() {
     assert!(waited > Duration::from_millis(2300), "{waited:?}");
     assert!(waited < Duration::from_secs(10), "{waited:?}");
 }
+
+/// Two people whose addresses start the same get the same id, one after the other.
+#[test]
+fn a_removed_account_leaves_nothing_to_the_one_that_takes_its_id() {
+    let (p, _tmp) = folders("removed");
+    let (tx, _rx) = channel();
+    let ctx = ctx(&p, tx, None);
+    let add = |email: &str| {
+        let added = dispatch(&ctx, "accounts.add", &json!({"email": email})).unwrap();
+        added["name"].as_str().unwrap().to_string()
+    };
+    let remove = || dispatch(&ctx, "accounts.remove", &json!({"name": "contact"})).unwrap();
+    let slot = p.account_slot("contact");
+    let signed_in = || {
+        let tokens = json!({"accessToken": "A", "refreshToken": "R"});
+        slot.set_oauth(Some(&tokens)).unwrap()
+    };
+    assert_eq!(add("contact@a.example"), "contact");
+    let mut s = Settings {
+        rotation: vec!["contact".into()],
+        ..Default::default()
+    };
+    s.display_names.insert("contact".into(), "Work".into());
+    s.save(&p.settings_file()).unwrap();
+    signed_in();
+    remove();
+    assert!(!slot.dir.exists());
+    assert_eq!(add("contact@b.example"), "contact");
+    let s = Settings::load(&p.settings_file()).unwrap();
+    assert!(s.display_names.is_empty() && s.rotation.is_empty());
+    remove();
+    // What is in that id's folder is nobody's here (an import cut short, a list that was lost): it is
+    // not given to the next one.
+    signed_in();
+    assert_eq!(add("contact@c.example"), "contact-2");
+}
+
+/// Chrome comes from Flathub while the service runs, then is removed with its data and installed
+/// again: it reaches the service each time, for a browser's requests only.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flatpak_browser_installed_later_is_served() {
+    use crate::flatpak;
+    let root = flatpak::tests::short(&format!("bctl-later-{}", std::process::id()));
+    let _tmp = Tmp(root.clone());
+    let _ = std::fs::remove_dir_all(&root);
+    let mut p = Paths::from_env();
+    p.home = root.join("home");
+    p.state = root.join("state");
+    p.config_dir = root.join("config");
+    std::fs::create_dir_all(&p.state).unwrap();
+    let (tx, _rx) = channel();
+    let ctx = ctx(&p, tx, None);
+    let chrome = &flatpak::APPS[0];
+    let sock = flatpak::socket(&p.home, chrome);
+    let ask = |method: &str| call_socket(&sock, method, json!({}));
+    let mut browsers = Browsers::default();
+    browsers.look(&ctx);
+    assert!(ask("web.hello").is_err(), "it is not installed");
+    let exports = p.home.join(".local/share/flatpak/exports/bin");
+    std::fs::create_dir_all(&exports).unwrap();
+    std::fs::write(exports.join(chrome.id), "").unwrap();
+    for _ in 0..2 {
+        browsers.look(&ctx);
+        assert!(ask("web.hello").is_ok());
+        assert_eq!(ask("state").unwrap_err().to_string(), "not allowed");
+        // Nothing is made again while it is there.
+        let there = flatpak::on_disk(&p.home, chrome);
+        browsers.look(&ctx);
+        assert_eq!(flatpak::on_disk(&p.home, chrome), there);
+        std::fs::remove_dir_all(p.home.join(".var/app").join(chrome.id)).unwrap();
+    }
+}

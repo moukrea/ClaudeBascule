@@ -112,6 +112,7 @@ impl Daemon {
             "accounts": accounts, "sessions": sessions,
             "resume": resume, "events": self.events, "claude_mod": claude_mod,
             "update": *self.updates.lock().unwrap(), "platform": std::env::consts::OS, "web": self.web_view(),
+            "pages": self.pages_view(),
         });
         // In demo mode no address leaves the service, in whatever text it is (an error, a title);
         // the settings go as they are: the window sends them back.

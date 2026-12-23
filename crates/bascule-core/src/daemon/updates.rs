@@ -524,7 +524,7 @@ impl Daemon {
             .is_some_and(|s| now - s.at_ms < settle)
             || self.held_switch.is_some()
             || !self.rechecks.is_empty()
-            || self.art.lock().unwrap().busy
+            || self.pages.running()
         {
             return Some("switch");
         }

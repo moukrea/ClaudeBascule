@@ -1215,6 +1215,17 @@ async def backup_without(p):
     return "3 accounts saved" in text and "Without a Claude Code sign-in" in text and "Studio Nordlicht" in text, text
 
 
+@check("« Sign in » in an import's report signs in the way the card's button does", st=state(3))
+async def import_signs_in(p):
+    await p.evaluate("STATE.accounts[0].place = 'signed_out'; RESULT['renew.start'] = { mode: 'auto' }")
+    await p.wait_for_timeout(2 * POLL)
+    await p.evaluate("showImport({ accounts: [{ name: S.accounts[0].name, status: 'added', cli: 'retired', web: 'none' }] })")
+    await p.click(".modal .imp-item .btn.ink")
+    await p.wait_for_timeout(200)
+    calls = await p.evaluate("LOG.filter((c) => /^(login|renew)/.test(c[0])).map((c) => [c[0], (c[1] || {}).by])")
+    return calls == [["renew.start", "import"]], str(calls)
+
+
 @check("an account whose sign-in is out of reach, or cannot be read just now, is never told to sign in again", st=state(3))
 async def out_of_reach(p):
     await p.evaluate("""Object.assign(STATE.accounts[0], { credential_manager: 'person', token: null, usage: null });
