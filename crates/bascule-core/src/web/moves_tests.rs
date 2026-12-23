@@ -647,6 +647,29 @@ fn signed_out_for_nothing_it_is_signed_in_again_where_it_was() {
 }
 
 #[test]
+fn a_sign_in_known_to_be_too_old_is_made_again_before_anything_is_lost() {
+    let old = |t: &Test| crate::web::note(&t.paths, "b", None, |s| s.old_ms = Some(1));
+    let t = test("old");
+    old(&t);
+    t.moves(t.plan("b"));
+    assert_eq!(t.did(), ["page", "claude.ai on b"]);
+    assert_eq!(t.cic().account.as_deref(), Some("a"));
+    let p = t.owes();
+    assert_eq!((p.cause, p.next_ms), (Some(Cause::Reauth), None));
+    // Where it follows claude.ai, that needs no consent. Nor is what they ask for refused.
+    for (tag, by_user) in [("old-follows", false), ("old-asked", true)] {
+        let t = test(tag);
+        old(&t);
+        t.set(|r| r.follows = !by_user);
+        t.moves(Plan {
+            by_user,
+            ..t.plan("b")
+        });
+        assert_eq!(t.cic().account.as_deref(), Some("b"), "{tag}");
+    }
+}
+
+#[test]
 fn a_service_that_stops_in_the_middle_knows_it_is_signed_out() {
     let t = test("stops");
     // Neither account gets through: it is left signed out, and that is what is written.

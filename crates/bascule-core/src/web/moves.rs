@@ -274,6 +274,11 @@ impl Job {
         if kept.tried.as_ref() == Some(&self.plan.to.name) {
             return waits(Wait::Tried);
         }
+        // Anthropic has already found its sign-in too old for a consent: they sign in again first.
+        let known = super::saved(&self.paths, &self.plan.to.name);
+        if !self.plan.by_user && known.is_some_and(|s| s.sign_in.old_ms.is_some()) {
+            bail!(crate::renew::REAUTH);
+        }
         Ok(())
     }
 
