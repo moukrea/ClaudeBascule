@@ -46,6 +46,9 @@ const SCRIPT: &str = include_str!("a11y_linux.py");
 /// bindings. Another one (Homebrew, conda, mise, uv) can come before it in the `PATH`.
 #[cfg(target_os = "linux")]
 fn pythons() -> Vec<std::path::PathBuf> {
+    if crate::platform::not_in_a_test().is_err() {
+        return vec![];
+    }
     if let Some(stand_in) = std::env::var_os("BASCULE_TEST_PYTHON") {
         return vec![stand_in.into()];
     }
@@ -799,6 +802,7 @@ pub fn turn_off() -> Result<()> {
 /// permission, which puts Claude Bascule on its list (the user allows it there; nothing is changed here).
 /// Windows: nothing to do.
 pub fn prepare(browser: Option<&crate::platform::Browser>) -> Result<usize> {
+    crate::platform::not_in_a_test()?;
     #[cfg(target_os = "linux")]
     {
         let ours = |family: &str| browser.is_none_or(|b| b.family() == family);
@@ -823,6 +827,7 @@ pub fn prepare(browser: Option<&crate::platform::Browser>) -> Result<usize> {
 /// Bascule, besides the system's own question (`prepare`), which leads there too. Elsewhere, and once
 /// it is allowed, nothing.
 pub fn open_settings() -> Result<()> {
+    crate::platform::not_in_a_test()?;
     #[cfg(target_os = "macos")]
     if !mac::trusted() {
         // Not through `platform::open_url`, which takes web addresses only: some come from the window.
@@ -863,6 +868,7 @@ pub struct Hand {
 
 impl Hand {
     pub fn new(pages: Pages, browser: &Browser) -> Result<Hand> {
+        crate::platform::not_in_a_test()?;
         #[cfg(target_os = "macos")]
         if !mac::trusted() {
             anyhow::bail!("Claude Bascule is not allowed to use the accessibility (System Settings, Privacy & Security, Accessibility)");

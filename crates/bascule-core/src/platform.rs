@@ -825,6 +825,9 @@ pub fn cli_path() -> Option<PathBuf> {
 
 /// Start the mini-app on its own (it outlives the service). Whether it was started.
 pub fn launch_app() -> bool {
+    if not_in_a_test().is_err() {
+        return false;
+    }
     #[cfg(target_os = "macos")]
     {
         // Our binaries live in `Claude Bascule.app/Contents/MacOS/`.
@@ -934,6 +937,7 @@ pub struct Notice {
 
 /// Show a notification. Whether its button was clicked; an error when it was not shown.
 pub fn notify(n: &Notice) -> Result<bool> {
+    not_in_a_test()?;
     notify_with("notify-send", n)
 }
 
@@ -1171,8 +1175,16 @@ fn shell_vars(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// A unit test reaches neither the desktop nor the browser of whoever runs it: one had opened a page in theirs
+/// (December 2026). Each way there begins with this.
+pub(crate) fn not_in_a_test() -> Result<()> {
+    anyhow::ensure!(!cfg!(test), "nothing is opened in a test");
+    Ok(())
+}
+
 /// Open a URL in the default browser.
 pub fn open_url(url: &str) -> Result<()> {
+    not_in_a_test()?;
     if !url.starts_with("https://") {
         bail!("only https links");
     }
@@ -1230,6 +1242,7 @@ pub fn extension_dir() -> Option<PathBuf> {
 
 /// Open a folder in the file manager.
 pub fn open_folder(path: &Path) -> Result<()> {
+    not_in_a_test()?;
     #[cfg(target_os = "linux")]
     let mut c = apart("xdg-open");
     #[cfg(target_os = "macos")]
@@ -1377,6 +1390,9 @@ impl Browser {
 /// Chrome, Chromium, Brave, Edge and Vivaldi, when installed (Chrome first; on Linux, Flatpak
 /// installs too).
 pub fn browsers() -> Vec<Browser> {
+    if not_in_a_test().is_err() {
+        return vec![];
+    }
     let mut out = Vec::new();
     let ext = extension_dir();
     let mut add = |id: &str, name: &str, page: &str, exe: Option<PathBuf>| {
@@ -1572,6 +1588,7 @@ pub fn chosen_browser(paths: &crate::paths::Paths) -> Option<Browser> {
 /// Open a page (also chrome:// pages) in a given browser (by id, else of the same family), or the
 /// first one found.
 pub fn open_in_browser(id: &str, url: &str) -> Result<()> {
+    not_in_a_test()?;
     let all = browsers();
     let family = id.trim_end_matches("-flatpak");
     let b = all
@@ -1603,6 +1620,58 @@ pub fn open_in_browser(id: &str, url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_unit_test_reaches_neither_the_browser_nor_the_desktop() {
+        use crate::{a11y, opener, question};
+        let paths = crate::paths::Paths::from_env();
+        let (title, body) = ("Title".to_string(), "Body".to_string());
+        let b = Browser {
+            id: "chrome".into(),
+            name: "Google Chrome".into(),
+            exe: "/nowhere/chrome".into(),
+            page: String::new(),
+            extension_dir: None,
+            works: true,
+        };
+        let not = |r: std::result::Result<(), opener::Not>| r.map_err(|e| anyhow::anyhow!("{e:?}"));
+        // Nothing here would open anything if it did not refuse.
+        for r in [
+            open_url("nowhere"),
+            open_folder(Path::new("/nowhere")),
+            open_in_browser("nowhere", "nowhere"),
+            opener::show(&b, "Default", "nowhere"),
+            #[cfg(target_os = "linux")]
+            opener::open_page(&b, "nowhere"),
+            not(opener::open(&paths)),
+            not(opener::restart(&paths, None)),
+            a11y::Hand::new(a11y::Pages::for_sign_in(""), &Default::default()).map(|_| ()),
+            a11y::prepare(None).map(|_| ()),
+            a11y::open_settings(),
+            question::put(
+                &paths,
+                &question::Question {
+                    title: title.clone(),
+                    body: body.clone(),
+                    button: "Open".into(),
+                    asks: Default::default(),
+                },
+            ),
+            notify(&Notice {
+                title,
+                body,
+                action: None,
+                for_you: false,
+            })
+            .map(|_| ()),
+        ] {
+            let e = r.expect_err("it was let through");
+            assert!(e.to_string().contains("in a test"), "{e:#}");
+        }
+        assert!(browsers().is_empty() && !launch_app());
+        assert_eq!(a11y::on_bus(&[1]), None);
+        assert!(crate::leave::run(&paths).is_empty());
+    }
 
     /// A desktop session hands the service its environment: none of what replaces the sign-in may
     /// reach Claude Code, whose runs would then end well and renew nothing.

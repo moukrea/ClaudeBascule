@@ -78,6 +78,7 @@ impl Question {
 
 /// Put it to the user, in a program that lives until they answered or closed it.
 pub fn put(paths: &Paths, q: &Question) -> Result<()> {
+    crate::platform::not_in_a_test()?;
     let now = crate::observe::now_ms();
     // In a private file: it names accounts, and a command line can be read by anybody.
     let file = paths.state.join(format!("question-{now}.json"));

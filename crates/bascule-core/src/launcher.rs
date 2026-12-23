@@ -65,7 +65,7 @@ fn all() -> impl Iterator<Item = (&'static str, &'static str)> {
 }
 
 /// Where the desktop looks for its entries.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Places {
     /// The user's own, taken first.
     pub own: PathBuf,
@@ -79,6 +79,9 @@ pub struct Places {
 
 impl Places {
     pub fn here() -> Places {
+        if crate::platform::not_in_a_test().is_err() {
+            return Places::default();
+        }
         let home = crate::paths::home_dir();
         let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
         let dir = |k: &str, or: &str| env(k).map_or_else(|| home.join(or), PathBuf::from);

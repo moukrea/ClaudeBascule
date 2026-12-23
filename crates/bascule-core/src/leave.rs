@@ -54,6 +54,9 @@ fn flatpaks(home: &std::path::Path) -> Vec<String> {
 /// Take everything out. The service must be stopped: it would put it back.
 pub fn run(paths: &Paths) -> Vec<Part> {
     let mut out = vec![];
+    if crate::platform::not_in_a_test().is_err() {
+        return out;
+    }
     #[cfg(target_os = "linux")]
     {
         let places = crate::launcher::Places::here();

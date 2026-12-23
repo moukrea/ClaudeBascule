@@ -215,7 +215,7 @@ const INTERNAL = [
   // An import asks whose a sign-in is; without an answer, its quotas say whether it works.
   /^profile: /,
   // « Restart Chrome » is offered on Linux only, while the browser runs.
-  /^nothing to restart on this system|^the browser is closed$/,
+  /^nothing to restart on this system|^the browser is closed$|^nothing is opened in a test/,
   // Quoted in the Log, after « A notification could not be shown ».
   /^the desktop did not show the notification|^no notifications on this system/,
 ];

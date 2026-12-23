@@ -490,12 +490,14 @@ pub(crate) fn root(b: &Browser, home: &Path) -> Option<PathBuf> {
 /// Open `page` in a window of its own, in the profile `profile` of the browser that runs. The caller knows
 /// that it runs (its Connector answers): a closed one would be started.
 pub(crate) fn show(b: &Browser, profile: &str, page: &str) -> Result<()> {
+    crate::platform::not_in_a_test()?;
     start::show(b, profile, page)
 }
 
 /// Open `page` as the browser's own icon would, whether it runs or not.
 #[cfg(target_os = "linux")]
 pub(crate) fn open_page(b: &Browser, page: &str) -> Result<()> {
+    crate::platform::not_in_a_test()?;
     let env = session_env().unwrap_or_default();
     start::run(start::command(b, &[page.to_string()]), &env)
 }
@@ -503,6 +505,7 @@ pub(crate) fn open_page(b: &Browser, page: &str) -> Result<()> {
 /// Open the browser on the Connector's page, in the profile that has it. One that runs only opens that
 /// window, which wakes the Connector.
 pub fn open(paths: &Paths) -> std::result::Result<(), Not> {
+    crate::platform::not_in_a_test().map_err(|e| Not::Failed(e.to_string()))?;
     let (b, profile) = match target(paths) {
         Some((b, Connector::On(p))) => (b, p),
         Some((_, Connector::Off)) => return Err(Not::Off),
@@ -543,6 +546,7 @@ pub fn of_process(pid: Option<u32>) -> Option<Browser> {
 /// windows: it then joins the desktop's accessibility bus (`a11y.rs`). On their click only: private windows
 /// and what is being typed in a page are lost.
 pub fn restart(paths: &Paths, pid: Option<u32>) -> std::result::Result<(), Not> {
+    crate::platform::not_in_a_test().map_err(|e| Not::Failed(e.to_string()))?;
     #[cfg(target_os = "linux")]
     {
         let (Some(pid), Some(b)) = (pid, of_process(pid)) else {
