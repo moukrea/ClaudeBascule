@@ -293,7 +293,7 @@ function moveInPop(ev) {
 }
 function menu(anchor, items) {
   popover(anchor, items.filter(Boolean).map((it) => (it === "sep" ? el("div", { class: "menu-sep" })
-    : el("button", { class: "menu-item" + (it.danger ? " danger" : ""), type: "button", role: "menuitem", title: it.title, disabled: !!it.disabled, onclick: () => { closePop(); it.onClick(); } }, it.icon ? icon(it.icon) : null, el("span", { text: it.label })))));
+    : el("button", { class: "menu-item" + (it.danger ? " danger" : ""), type: "button", role: "menuitem", "data-tip": it.tip, disabled: !!it.disabled, onclick: () => { closePop(); it.onClick(); } }, it.icon ? icon(it.icon) : null, el("span", { text: it.label })))));
 }
 // The « ⋮ » of a card or a row; what its menu holds is worked out when it opens.
 const menuButton = (glyph, items, cls = "") => el("button", { class: "icon-btn " + cls, type: "button", "aria-label": tr("menu"), "aria-haspopup": "menu",
@@ -720,7 +720,7 @@ function renderAccounts(root) {
       { icon: "smile", label: tr("change_icon"), onClick: () => openIconPicker(a) },
       { icon: "download", label: tr("export_account"), onClick: () => exportAccounts([a.name]) },
       webCan(a) ? { icon: "globe", label: tr("web_switch"), onClick: () => switchWeb(a) } : null,
-      cicCan(a) ? { icon: "puzzle", label: tr("cic_switch"), title: S.web.cic_follows_site ? null : tr("cic_move_cost"), onClick: () => startCic(a) } : null,
+      cicCan(a) ? { icon: "puzzle", label: tr("cic_switch"), tip: S.web.cic_follows_site ? null : tr("cic_move_cost"), onClick: () => startCic(a) } : null,
       a.credential_manager ? null : { icon: "key", label: a.place === "signed_out" && !a.ended ? tr("sign_in") : tr("sign_in_again"), disabled: runs("signin"), onClick: () => signIn(a, { by: "card" }) },
       "sep",
       { icon: "rotate", label: inRot ? tr("from_rot") : tr("to_rot"), onClick: () => {
@@ -827,7 +827,7 @@ function confirmSwitch(a) {
   const stopped = () => (["ok", "outdated"].includes(modState()) ? " " + tr(S.settings.auto_send ? "switch_body_auto" : "switch_body_ask") : "");
   // What the switch does to the sessions, only while Claude Code is part of it.
   const body = () => el("div", { class: "form" }, on().includes("cli") ? el("p", { text: tr("switch_body") + stopped() }) : null,
-    el("div", { class: "sw-list" }, rows().map((r) => el("div", { class: "sw-row" + (r.can || r.here ? "" : " off"), "data-k": r.key, title: r.key === "cic" && r.can && !S.web.cic_follows_site ? tr("cic_move_cost") : null },
+    el("div", { class: "sw-list" }, rows().map((r) => el("div", { class: "sw-row" + (r.can || r.here ? "" : " off"), "data-k": r.key, "data-tip": r.key === "cic" && r.can && !S.web.cic_follows_site ? tr("cic_move_cost") : null },
       el("span", { class: "sw-mark" }, r.mark), el("span", { class: "sw-label", text: r.label }),
       r.here ? el("span", { class: "chip live", text: tr("sw_here") })
         : toggle({ checked: r.can && !no.has(r.key), disabled: !r.can, onChange: (v) => { if (v) no.delete(r.key); else no.add(r.key); paint(); } })))));
