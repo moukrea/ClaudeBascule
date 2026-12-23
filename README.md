@@ -22,7 +22,7 @@ If you use several Claude accounts with Claude Code, Claude Bascule moves Claude
 account **before** you hit a usage limit, and gets the work a limit interrupted going again.
 
 - **Automatic switch**: when the account in use nears a limit (95 % by default), Claude Code moves
-  to the account with the most room left, or to the next one in your order. Your running sessions
+  to the account your sessions can go on with for longest, or to the next one in your order. They
   follow at their next message.
 - **All your quotas at a glance**: 5-hour, weekly and per-model limits of every account, and the
   resets Anthropic offers you.
@@ -66,7 +66,8 @@ starts with your session, and starts again by itself if it ever stops.
 ## First steps
 
 1. Open **Claude Bascule**. The account Claude Code is signed in with is already there.
-2. Click **Add an account** and sign in to each of your other Claude accounts in your browser.
+2. Click **Add an account** and sign in to each of your other Claude accounts in your browser. If
+   Claude Code was signed in with none, it uses the first one you add.
 3. That's it: automatic switching is on (the lightning toggle at the top).
 
 A Claude Code sign-in lasts about 30 days, using it does not extend it, and Anthropic only gives a new
@@ -94,7 +95,7 @@ listed accounts, so a switch never stops a session: **Settings → Switching** t
 ## Resume sessions after a limit: the Claude Code mod
 
 Claude Bascule works on its own: it reads every account's quotas from Anthropic (the account in
-use every 5 minutes) and switches before the threshold.
+use every 5 minutes, more often as it fills up) and switches before a limit stops your work.
 
 It installs its mod for Claude Code by itself (Claude Code 2.1.333 or later), and tells you so
 once. In each Claude Code session of a terminal, the mod:

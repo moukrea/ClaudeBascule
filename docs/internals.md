@@ -15,7 +15,9 @@ observation (Claude Code 2.1.x, November 2026); they can change with any Claude 
 - `.credentials.json` holds other keys (MCP logins under `mcpOAuth`): only `claudeAiOauth` is ever
   written, every other key is kept.
 - A running Claude Code re-reads its credentials when the file's modification time changes, before
-  its next request. A switch therefore reaches every running session at its next request.
+  its next request. A switch therefore reaches every running session at its next request. On macOS
+  it keeps the keychain's answer for 30 s (2.1.337): until then a limit is still the account left's,
+  and no session is resumed (`Slot::keeps_ms`).
 - A refresh token serves once: each refresh returns a new one, which retires it. It must have **one**
   live copy: copying it makes two holders, and the first refresh invalidates the other. Claude Code
   saves the answer only if the token it sent is still in place, and drops it otherwise.
@@ -182,7 +184,8 @@ less than five minutes are left (earlier it does nothing). What each command doe
   starts the user's servers. Tried once in the vault entry where the first changed nothing, the next
   time.
 - `claude auth status` ends after 8 seconds or less, answer or not: sent then, the new token is lost.
-  Never used.
+  Never used for that; it is asked what Claude Code works with (`claude_auth.rs`) only while the token
+  is good for 15 minutes more, when it sends none.
 - `claude plugin …` does the same behind any of its commands, in Claude Code's own place, at each start
   of the service. Claude Bascule runs them with `CLAUDE_CODE_SIMPLE=1` (`claude_mod.rs`): Claude Code
   then never reads the sign-in, and the commands give the same answers.
@@ -439,27 +442,122 @@ restarts the service, and systemd ends everything in the service's own unit.
 
 `GET https://api.anthropic.com/api/oauth/usage?cedar_ember=1` with the account's access token,
 `anthropic-beta: oauth-2025-04-20` and a `claude-cli/<version>` user agent. It returns the 5-hour
-and weekly windows, model-scoped weekly windows (`limits[]`), and, with `cedar_ember=1`, the
-offered resets (read only). A 429 is answered by backing off.
+and weekly windows (`five_hour`, `seven_day`…, null while a window is not running), one row per
+limit in `limits[]`, told by its `kind` (`session`, `weekly_all`, `weekly_scoped` with the model it
+concerns; Claude Code's own words for it: "Classify a row on this, never on a label"), and, with
+`cedar_ember=1`, the offered resets (read only: the person uses one with `/limit-reset` in Claude
+Code 2.1.352, on that account). A row of a kind this version does not know becomes the window
+`limit:<kind>` and counts for every model when the answer says it is the limit that applies, or once it
+has stopped a session. An answer with none of these fields is no answer: it never replaces good numbers.
 
-Only these numbers are shown. A session's own rate limits (its status line) are not used: they show
-what that session's last request returned, so they lag behind the account whenever another session
-works.
 Between two reads, a window whose reset time has passed shows 0; when a read fails, the card says
 when the numbers shown were read.
 
+**When an account is read** (`daemon/reads.rs`). Each read runs in a thread of its own: a dead
+network or a slow token never holds the service. The account in use is read every five minutes
+(`active_poll_seconds`), and sooner as one of its windows fills up (`engine::next_read_in`): half
+the time the fastest one needs to reach its threshold at its present speed, a minute at least, and
+only while another account could take the sessions. Five hours of a small plan were seen used up in
+82 minutes, which is more than the five points between the threshold and the limit from one read to
+the next. The other accounts are read every fifteen minutes (`reread_resting_minutes`), every five
+while nobody has room. A service that starts has the last numbers in `snapshot.json`. Whatever it is at,
+the service does not read an account twice within twenty seconds, but for a switch, a new sign-in, the
+person's « Re-read quotas » and a limit, once in ten seconds (a test counts the requests of an hour of
+each strange state that once asked without end).
+
+A session's own rate limits (`$.session.usage()`) are what its last answer said: behind the account
+whenever another session works, and the previous account's after a switch until the new one answers.
+They are never shown. They only count when they are higher than the last read, name the same reset
+as the account's own window and came after the last switch: the mod tells each point more, from ten
+points under the threshold, and the account is then left, or read, without waiting for the next
+read.
+
+What a read that fails means:
+
+| Answer | Then |
+| --- | --- |
+| 429 | nothing for that long, an hour at most (Anthropic answers an expired token with 429s and `Retry-After: 3600` on every later try). The pause is the token's: another one is read at once |
+| 401 or 403 in Anthropic's own words (`authentication_error`, `permission_error`) | its sign-in is refused. At the next refusal, Claude Code renews the token, once (`vault::renew_refused`), if Anthropic took another account's meanwhile: else the fault may be an incident, and a renewal could only lose a good sign-in. It comes back good, or the sign-in is known to be over. Still refused, the account is left and stays out until a new sign-in, and the person is told |
+| 401 or 403 with any other page | the network's (a filter, a proxy, a VPN exit): tried again, and the sign-in is not in doubt |
+| no connection, a 5xx | tried again after 30 s, then later and later, up to 5 minutes |
+| Claude Code did not renew the token | at the next regular read |
+
+The last good numbers stay meanwhile, and count less once they are old (below). The journal says when
+an account's numbers stop and why (`usage.unreadable`), and when they are back; the person is told
+when it matters: a sign-in refused, `claude` not found, the account in use unread for an hour while
+sessions work, every resting account for six.
+
 ## Switching rules
 
-- **Anticipation**: when a window of the active account reaches the threshold (95 % by default,
-  per-window thresholds possible). A model-scoped window (for example a model's weekly limit)
-  counts only while a working session uses that model.
-- **On limit**: when a session reports a usage limit, Claude Bascule waits a short collection
-  window (30 s by default) for the other sessions to report theirs, switches once, and offers to
-  resume the blocked sessions.
-- **Next account**: the one with the most headroom on the windows that matter (or a fixed order), with
-  the numbers known; when its own are more than two minutes old it is read first, alone. When nobody
-  has room, all of them are read at once, and one that answers late is still looked at then.
-  An exhausted account comes back after its reset time plus a margin.
+The decisions are functions of `engine.rs` (`decide`), and its tests are tables of situations, real
+mornings among them. `daemon/rules.rs` gives them what is known, whenever something changes (a read,
+a limit, a sign-in, a setting) and once a minute, and applies the answer.
+
+- **What an account can do** is worked out from its windows each time: the 5 hours and the week
+  always, a model's window only for the sessions that use that model (the ones at work, and the ones
+  a limit stopped). A limit that was met is a mark on the full windows alone (`exhausted`), each until
+  its own reset, or for ten minutes when the account cannot be read; a read made a minute later or
+  more that shows room removes it (an offered reset, a new plan). A model's limit leaves the account
+  to the other models.
+- **Anticipation**: when one of these windows reaches its threshold (95 % by default, per-window
+  thresholds possible), Claude Code goes to an account where every one of them is under its own, on
+  numbers read within the hour, at least three points better off, and where the sessions can go on for
+  three hours, or longer than here (three points of a large plan's week are hours of work, of a small
+  one's five hours minutes). From 98 % on, it goes where it would go at the limit, before the sessions
+  stop: to any account with three points more to its wall. An account the person chose over its
+  threshold is kept until then, also across an update; one they chose full, until a session meets the
+  limit there or a stopped one waits (its offered reset is used on it).
+- **At a limit**, Claude Code goes at once: to an account with every window under its threshold; else
+  to one with any room at all; else, when nobody is known to have some, to one whose numbers are not
+  known (the session says so if it has none).
+- **For whom**: the need is looked at from the most to the least: every model of the sessions at work
+  and of the stopped ones, the sessions at work, what every model needs. When only a model is out
+  everywhere, the sessions that use it wait and the others go on; they are not moved for an account
+  with less than three points of room, or half an hour of work. Until its own limit is near, an account
+  never gives way to one that does less at a level above: each switch climbs, and the same numbers
+  never send Claude Code back and forth (a test tries thousands of situations). A model that worked
+  within the hour is no reason to leave an account, but one that has room for it comes first.
+- **Which account**: numbers read lately come before older ones. Among equals, the one the sessions
+  can go on with for longest, at the pace of a few sessions: the room of each window, its next reset,
+  the plan's size (`rateLimitTier`), the end of the sign-in. What is left of a week that ends within
+  three days goes first when it is worth a switch (three hours of work): its reset would lose it. Or
+  the rotation's order (`next_account_rule`). An account chosen on numbers more than two minutes old
+  is read first (four seconds at most); one that cannot be taken is left out for a minute, then five,
+  then half an hour, the next one is tried, and the person is told once.
+- **Nobody has room**: the first account that will is announced, the account in use included, from
+  the numbers and the marks alike, with its day; the margin (`reset_margin_seconds`) comes after the
+  reset. One with too little of a model to be worth a switch is back when the window that fills up
+  first there starts again. Everything is looked at again at each read, sign-in or setting: an account added, signed in
+  again or reset early is taken at once, and at the announced time the choice is made anew, on a read
+  of now.
+- **Claude Code signed out** (its sign-in ended): it goes to any account that has room, else to the
+  first one back, where its sessions wait for the reset instead of asking for a sign-in.
+
+**Who is in use.** An account signed in from Claude Code itself (`/login`) joins the list
+(`accounts.adopted`; in a rotation the person made, it stays out of it and they are told), and one of
+the list takes the waiting sessions as a switch would. When nobody is signed in to Claude Code, the
+first account signed in or imported in Claude Bascule takes the place. After a `/logout`, nobody
+takes it by itself: the person may have meant it, and is asked. Claude Code can also hold a sign-in
+that is of no listed account under the name of one (the same address in another organization, a name an
+older session wrote back): after a minute, that is said once.
+
+**Sessions nobody sees.** The transcripts written to in the last ten minutes that no connected
+session shows, or showed a quarter of an hour ago (`daemon/unseen.rs`, their dates every five minutes,
+the end of the ones that count) are Claude Code at work without the mod. Their models count in the
+choice; after an hour the journal and one notification a week say that a limit would stop them for good.
+
+**What is told** (`daemon/notices.rs`), once per situation, restarts included (`state.json`): a
+switch, why, and what becomes of the stopped sessions; nobody left, who comes back and when, what
+would help; a limit that nears with nowhere to go, with the accounts that only need a sign-in and the
+resets offered; an account that has room and could not be taken, and who comes back first when nobody
+else can take over. No notice for what the person asked for.
+
+**What Claude Code works with** (`claude_auth.rs`). `claude auth status`, asked at the start and when
+Claude Code's settings change (never with a token about to end), says whether it uses the sign-in at
+all: with an API key, a helper or another provider in its settings, a switch changes nothing, and the
+window says so. On a computer whose company accepts some organizations only (`forceLoginOrgUUID` in its
+managed settings), the accounts of another one are left out, and their cards say it: Claude Code 2.1.352
+stops every new session with "This machine requires organization …".
 
 ### Sessions keep going on the new account
 
@@ -536,11 +634,14 @@ after 0.18.1) says where the session stands, so that none depends on one that wa
 now: `/clear` and `/resume` change it with no `session.start`), title (the first prompt's first line,
 else the folder), folder, `interactive` (a `claude -p` run is not offered for resume), status,
 `busy_at_ms`, `turn_at_ms` and `turn_end` (the last turn of the main loop, and how it ended), Claude
-Code's and the mod's versions, `stop` (the limit that stopped it, until a turn starts) and `request`
-(what became of the last resume request). `kind` says why it reports: `hello` (at `session.start`,
-and when the service asks: it restarted), `state`, `title`, `turn` (a turn the service waits for
-started or ended), `limit`, `resume`. A report the service does not hear is followed by a `hello`
-until it does. A report up to 0.18.1 says what its kind names only, and no turn.
+Code's and the mod's versions, `stop` (the limit that stopped it, until a turn starts), `request`
+(what became of the last resume request), and `limits` with `limits_at_ms` (what its last answer said
+of the account's usage windows, and since when: "Quotas" above). `kind` says why it reports: `hello`
+(at `session.start`, and when the service asks: it restarted), `state`, `title`, `turn` (a turn the
+service waits for started or ended), `limit`, `resume`, `usage` (while a turn runs, looked at every
+20 s: a point more of a window past `watch` percent, which the answers to its reports give). A report
+the service does not hear is followed by a `hello` until it does. A report up to 0.18.1 says what its
+kind names only, and no turn.
 
 - `limit`: a turn stopped by a usage limit, once per turn. Where settings hooks run,
   `classic.StopFailure` with `error: "rate_limit"`. Where they do not (an organization's built-in
@@ -1170,9 +1271,9 @@ version people have. A release that fails there is not published. On Apple silic
 ## What a restart remembers
 
 Every update restarts the service. `state.json` (state folder) keeps what must not be said or found
-out again each time: the accounts at their limit and until when, that « no account left » was said,
-the accounts the user was asked to sign in to claude.ai, and, on macOS, the version the
-Accessibility permission was asked for. It holds no token.
+out again each time: the windows a limit was met on and until when, what was told of the accounts
+(`daemon/notices.rs`), the accounts the user was asked to sign in to claude.ai, and, on macOS, the
+version the Accessibility permission was asked for. It holds no token.
 
 ## Proxies
 
@@ -1212,10 +1313,10 @@ of them.
 ```
 
 `place` is `active` or `rest`; window names are `five_hour`, `seven_day`, `seven_day_opus`,
-`seven_day_sonnet` and `model:<name>`; a window whose reset time has passed shows 0. No name,
-address, token or fingerprint, and no network request (it asks the local service). When the
-service does not run, or has just started and has not looked at its accounts yet, it exits with a
-non-zero code and prints nothing on stdout.
+`seven_day_sonnet`, `model:<name>` and `limit:<kind>` (a kind this version does not know); a window
+whose reset time has passed shows 0. No name, address, token or fingerprint, and no network request
+(it asks the local service). When the service does not run, or has just started and has not looked at
+its accounts yet, it exits with a non-zero code and prints nothing on stdout.
 
 ### Reporting a usage limit
 
@@ -1232,11 +1333,13 @@ or, on the local endpoint, `{"id": 1, "method": "limit.report", "params": {"sour
 optional:
 
 - `claim`: the response's `anthropic-ratelimit-unified-representative-claim` (`five_hour`,
-  `seven_day`, `seven_day_opus`, `seven_day_sonnet`); anything else counts as the week.
+  `seven_day`, `seven_day_opus`, `seven_day_sonnet`). It only counts when the account's own numbers
+  cannot be had, for ten minutes; anything else is then the week.
 - `resets_at`: its `anthropic-ratelimit-unified-reset` (Unix seconds; `resets_at_ms` in
-  milliseconds); without it, five hours.
+  milliseconds), for the journal.
 - `request_at_ms`: when the refused request left. A request sent before the last switch was the
-  previous account's: the report then changes nothing (`already_switched`).
+  previous account's: the report then changes nothing (`already_switched`). Without it, so does a
+  report made within the collection time after a switch (`collect_seconds`, 10 s at least).
 
 No token, address or account name is sent: Claude Bascule knows which account is active. The
 answer (one JSON line):
@@ -1246,12 +1349,13 @@ answer (one JSON line):
 {"switched": false, "reason": "none_available", "active": "pro", "back": {"account": "pro", "at_ms": 1796320554000}}
 ```
 
-`reason` is `already_switched`, `auto_off` (automatic switching or `switch_on_limit` is off: the
-account is still marked exhausted until its reset), `none_available` (`back`: the first account to
-come back, and when), `switching` (`to`: Claude Code holds the switch up, which goes on by itself) or
-`failed` (`error`: an account has room, and could not be moved in). After a switch, every Claude Code
-session uses the new account from its next request: the proxy replays nothing and reads no
-credentials. A session that stopped on the limit is offered for resume as usual (the Claude Code mod).
+`reason` is `already_switched`, `room` (the account's own numbers show room: nothing changes, ask
+again), `auto_off` (automatic switching or `switch_on_limit` is off: the account is still marked
+exhausted until its reset), `none_available` (`back`: the first account to come back, and when),
+`switching` (`to`: Claude Code holds the switch up, which goes on by itself) or `failed` (`tried`: the accounts that have room and could not be moved in, with the last
+`error`). After a switch, every Claude Code session uses the new account from its next request: the
+proxy replays nothing and reads no credentials. A session that stopped on the limit is offered for
+resume as usual (the Claude Code mod).
 
 ## The window
 

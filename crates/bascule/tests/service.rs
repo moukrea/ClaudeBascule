@@ -901,7 +901,7 @@ fn switches_before_the_wall() {
     w.wait("the notification", 5, |_| {
         w.calls(NOTIFIER)
             .iter()
-            .any(|c| c.to_string().contains("Claude account switched"))
+            .any(|c| c.to_string().contains("now on pro"))
     });
     // A session writes its older copy of .claude.json back: put right within seconds.
     let mut old = conf.clone();
@@ -1776,31 +1776,33 @@ fn the_command_line_reaches_the_service() {
         );
         serde_json::from_str(text.trim()).unwrap_or(json!(text.trim()))
     };
-    let sent = now().to_string();
-    let resets = (now() / 1000 + 3600).to_string();
-    let limit = [
-        "limit",
-        "--source",
-        "proxy",
-        "--claim",
-        "five_hour",
-        "--resets-at",
-        &resets,
-        "--request-at-ms",
-        &sent,
-    ];
-    // An account that still has room is left as it is: a refusal can pass.
-    let a = run(&limit);
-    assert_eq!(a["reason"], "room", "{a}");
+    let limit = |sent: i64| {
+        let (sent, resets) = (sent.to_string(), (now() / 1000 + 3600).to_string());
+        run(&[
+            "limit",
+            "--source",
+            "proxy",
+            "--claim",
+            "five_hour",
+            "--resets-at",
+            &resets,
+            "--request-at-ms",
+            &sent,
+        ])
+    };
+    let sent = now();
     w.usage("perso", &[("five_hour", 100.0, HOUR)]);
-    let a = run(&limit);
+    let a = limit(sent);
     assert_eq!(
         (&a["switched"], &a["to"]),
         (&json!(true), &json!("pro")),
         "{a}"
     );
-    let late = run(&limit);
+    let late = limit(sent);
     assert_eq!(late["reason"], "already_switched", "{late}");
+    // An account that still has room is left as it is: a refusal can pass.
+    let a = limit(now());
+    assert_eq!(a["reason"], "room", "{a}");
     assert_eq!(w.state()["active"], "pro");
     w.usage("perso", &[("five_hour", 10.0, HOUR)]);
     // Seen before it is taken again: an account that its last read found at its limit is left at once,
@@ -1917,7 +1919,7 @@ fn a_sign_ins_browser_is_not_the_services() {
     let ours = |c: &&Value| of(c, "--scope") && of(c, "claude") && of(c, "login");
     assert_eq!(apart.iter().filter(ours).count(), 1, "{apart:?}");
     let calls = w.calls("claude");
-    let login = calls.iter().find(|c| c["args"][0] == "auth").unwrap();
+    let login = calls.iter().find(|c| c["args"][1] == "login").unwrap();
     assert_eq!(login["display"], ":7");
 }
 

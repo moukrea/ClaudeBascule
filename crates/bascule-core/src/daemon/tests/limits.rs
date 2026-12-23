@@ -94,6 +94,8 @@ fn with_automatic_switching_off_claude_codes_menu_stays() {
 #[test]
 fn a_limit_told_after_its_reset_marks_nothing() {
     let (mut d, _t) = daemon("told-late", true);
+    let read = usage(&[("five_hour", 3.0), ("seven_day", 40.0)]);
+    d.accounts.get_mut("perso").unwrap().usage = Some(read);
     let at = now_ms() - 7_200_000;
     // The service was away when it came, and the window has reset an hour ago.
     let stop = json!({"at_ms": at, "claim": "five_hour", "resets_at_ms": at + 3_600_000});
@@ -314,6 +316,64 @@ fn an_account_nobody_can_read_is_left_for_ten_minutes() {
     assert_eq!(d.active().as_deref(), Some("pro"));
     let left = d.exhausted["perso"].until_ms - now_ms();
     assert!((590_000..=600_000).contains(&left), "{left}");
+    // The window is the one Claude Code's words name.
+    let (mut d, _t) = daemon("unread-model", true);
+    for name in ["perso", "pro"] {
+        numbers(&mut d, name, &[("seven_day", 40.0), ("model:Fable", 40.0)]);
+    }
+    let u = d.accounts.get_mut("perso").unwrap().usage.as_mut().unwrap();
+    u.fetched_at = old;
+    let mut stop = json!({"at_ms": now_ms(), "claim": null, "menu": true});
+    stop["message"] = json!("You've hit your Fable limit");
+    stands(&d, "s1", json!({"stop": stop}));
+    turn(&mut d);
+    assert_eq!(d.exhausted["perso"].windows, ["model:Fable"]);
+}
+
+/// What was read just before a limit says nothing of it: the account is read again at once, but one
+/// time only, however often it is told of; and once more by the time a stopped session was tried again.
+#[test]
+fn a_limit_just_after_a_read_is_looked_at_once() {
+    for full in [true, false] {
+        let (mut d, _t) = daemon(&format!("just-read-{full}"), true);
+        d.backoff.clear();
+        d.reader.apart = crate::daemon::reads::APART;
+        let asked = Arc::new(Mutex::new(vec![]));
+        let names = asked.clone();
+        d.reader.how = Arc::new(move |job: &crate::daemon::reads::Job| {
+            names.lock().unwrap().push(job.name().to_string());
+            let percent = if full && job.name() == "perso" {
+                100.0
+            } else {
+                40.0
+            };
+            crate::daemon::reads::Read::made(job, Ok(usage(&[("five_hour", percent)])))
+        });
+        for name in ["perso", "pro"] {
+            numbers(&mut d, name, &[("five_hour", 40.0)]);
+            let u = d.accounts.get_mut(name).unwrap().usage.as_mut().unwrap();
+            u.fetched_at = now_ms() - 1_000;
+            d.read_at.insert(name.into(), Instant::now());
+        }
+        let mut said = vec![];
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(3));
+            let now = Some(now_ms());
+            let r = d.limit_report("proxy", Some("five_hour".into()), None, now);
+            said.push(r.unwrap());
+        }
+        let first = if full { json!(null) } else { json!("room") };
+        assert_eq!(said[0]["reason"], first, "{said:?}");
+        assert!(said[1..].iter().all(|r| r["reason"] == "room"), "{said:?}");
+        let read = asked.lock().unwrap().join(" ");
+        // The account it went to is another one.
+        assert_eq!(read, if full { "perso pro" } else { "perso" });
+        let times = asked.lock().unwrap().len();
+        d.reader.apart = Duration::from_millis(400);
+        std::thread::sleep(Duration::from_millis(210));
+        let again = d.limit_report("proxy", None, None, Some(now_ms()));
+        assert_eq!(asked.lock().unwrap().len(), times + 1, "{again:?}");
+    }
 }
 
 /// A session goes on for a moment with the sign-in it had (30 s with macOS's keychain), and a dozen
@@ -358,4 +418,35 @@ fn a_limit_told_after_the_next_turn_began_is_no_news() {
     let r = d.mod_limit("s1", by, false);
     assert_eq!(r["reason"], "duplicate", "{r}");
     assert!(d.resume.is_empty() && d.exhausted.is_empty());
+}
+
+/// Claude Code keeps its sign-in in memory for half a minute where a keychain holds it: a session
+/// refused in that time was still on the account it left.
+#[test]
+fn where_a_keychain_holds_the_sign_in_a_switch_settles_later() {
+    let (mut d, _t) = daemon("keeps", false);
+    assert_eq!(d.settle_ms(), 0);
+    d.paths.main.keychain = Some(("a service".into(), "somebody".into()));
+    assert_eq!(d.settle_ms(), 31_000);
+    d.settings.collect_seconds = 60;
+    assert_eq!(d.settle_ms(), 60_000);
+    // A program's request that left in that time was the previous account's too.
+    d.last_switch = Some(SwitchInfo {
+        at_ms: now_ms() - 50_000,
+        from: Some("pro".into()),
+        to: "perso".into(),
+        reason: "manual".into(),
+        manual: true,
+    });
+    let sent = |d: &mut Daemon, ago: i64| {
+        let r = d.limit_report(
+            "proxy",
+            Some("five_hour".into()),
+            None,
+            Some(now_ms() - ago),
+        );
+        r.unwrap()["reason"].clone()
+    };
+    assert_eq!(sent(&mut d, 30_000), "already_switched");
+    assert_ne!(sent(&mut d, 5_000), "already_switched");
 }

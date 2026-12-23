@@ -1170,6 +1170,28 @@ async def quota_errors(p):
     return len(said) == 5 and all(any(w in t for t in said) for w in want), str(said)
 
 
+@check("a refusal that can pass asks for no sign-in, a company that accepts others only is named, and the banner says when Claude Code uses no account")
+async def not_used(p):
+    await p.evaluate("""Object.assign(STATE.accounts[0], { usage_error: 'usage: refused (HTTP 401)', refused: false });
+      Object.assign(STATE.accounts[1], { barred: true }); STATE.claude_auth = { method: 'api_key_helper' };""")
+    await p.wait_for_timeout(POLL)
+    said = await p.evaluate("[...document.querySelectorAll('.card .err')].map((e) => e.innerText)")
+    banner = await p.evaluate("document.getElementById('banner').innerText")
+    want = ["did not give the quotas", "company"]
+    return all(w in t for w, t in zip(want, said)) and "does not use your accounts" in banner, f"{said}, {banner!r}"
+
+
+@check("the banner says which sessions wait: one model's, those of an account the person has to change, or all as Claude Code is signed out")
+async def who_waits(p):
+    said = []
+    for n in ("windows: 'model:Fable', partly: true, choose: false", "windows: 'seven_day', partly: false, choose: true", "windows: '', partly: false, choose: false"):
+        await p.evaluate("STATE.nowhere = { %s, back: ['studio', Date.now() + 86400000] }" % n)
+        await p.wait_for_timeout(POLL)
+        said.append(await p.evaluate("document.getElementById('banner').innerText"))
+    want = ["No account left for Fable", "choose another account", "Claude Code is signed out"]
+    return all(w in t for w, t in zip(want, said)), str(said)
+
+
 @check("a message left blank is the usual one", st=state(resume=[ready(0)]))
 async def blank_message(p):
     await p.fill(".composer input", "  ")
@@ -1181,7 +1203,7 @@ async def blank_message(p):
 
 @check("nobody left: the banner says it, who comes back first and when; a reset that has passed is not announced")
 async def nobody_left(p):
-    await p.evaluate("STATE.waiting_return = ['studio', Date.now() + 86400000]; STATE.accounts[0].usage.windows[0].resets_at = new Date(Date.now() - 3600000).toISOString()")
+    await p.evaluate("STATE.nowhere = { windows: 'seven_day', partly: false, choose: false, back: ['studio', Date.now() + 86400000] }; STATE.accounts[0].usage.windows[0].resets_at = new Date(Date.now() - 3600000).toISOString()")
     await p.wait_for_timeout(POLL)
     text, foot = await p.evaluate("[document.getElementById('banner').innerText, document.querySelector('.card .mt-foot').innerText]")
     return "No account left" in text and "Studio" in text and not foot, f"{text!r}, under the bar {foot!r}"

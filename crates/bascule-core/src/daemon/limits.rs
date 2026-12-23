@@ -1,6 +1,8 @@
 //! Usage limits: what the Claude Code mod and other programs report, and what follows.
 
-use super::strings::{hhmm, tr};
+use super::notices::Why;
+use super::rules::Moved;
+use super::strings::tr;
 use super::{Daemon, EntryState};
 use crate::claude_mod::{LastTurn, Session};
 use crate::engine;
@@ -103,7 +105,7 @@ impl Daemon {
 
     /// A limit reported by another program (`Cmd::LimitReport`, docs/internals.md), handled as a
     /// session's. A report about a request sent before the last switch changes nothing: it was the
-    /// previous account's.
+    /// previous account's; one that does not say when its request left is, just after a switch.
     pub(super) fn limit_report(
         &mut self,
         source: &str,
@@ -126,23 +128,19 @@ impl Daemon {
                 .take(40)
                 .collect::<String>()
         });
-        if let (Some(ls), Some(at)) = (&self.last_switch, request_at_ms) {
-            if at < ls.at_ms {
-                return Ok(
-                    json!({"switched": false, "reason": "already_switched", "active": active}),
-                );
-            }
+        let late = self.settle_ms().max(10_000);
+        let keeps = self.paths.main.keeps_ms();
+        if self.last_switch.as_ref().is_some_and(|ls| {
+            request_at_ms.map_or(now < ls.at_ms + late, |at| at < ls.at_ms + keeps)
+        }) {
+            return Ok(json!({"switched": false, "reason": "already_switched", "active": active}));
         }
         self.event(
             "limit.reported",
             json!({"source": source, "account": active, "claim": claim, "resets_at": resets_at_ms}),
         );
-        let reason = format!(
-            "limit ({source}): {}",
-            claim.as_deref().unwrap_or("unknown")
-        );
         let what = Refused::default();
-        Ok(self.refused(&active, claim.as_deref(), now, &what, &reason))
+        Ok(self.refused(&active, claim.as_deref(), now, &what, Some(source)))
     }
 
     /// A usage limit refused a request of the account in use, and its own numbers decide. A
@@ -154,17 +152,24 @@ impl Daemon {
         claim: Option<&str>,
         at_ms: i64,
         what: &Refused,
-        reason: &str,
+        source: Option<String>,
     ) -> Value {
         let (windows, until) = match self.is_out(active, at_ms, what) {
             Out::Until(windows, until) => (windows, until),
             Out::No => return json!({"switched": false, "reason": "room", "active": active}),
-            Out::Unknown => (
-                engine::windows_of_claim(claim, None),
-                now_ms() + UNREAD_MARK_MS,
-            ),
+            // The window it names, for a while.
+            Out::Unknown => {
+                let model = (what.words.as_ref()).and_then(|w| self.window_in_words(w));
+                let window = model.unwrap_or_else(|| engine::window_of_claim(claim).into());
+                (vec![window], now_ms() + UNREAD_MARK_MS)
+            }
         };
-        self.limit_hit(active, windows, until, reason)
+        let why = Why::Limit {
+            source,
+            claim: claim.map(str::to_string),
+            windows: windows.clone(),
+        };
+        self.limit_met(active, windows, until, why)
     }
 
     /// Whether the account is out, as it says itself: by the numbers read since that moment, or a
@@ -177,17 +182,11 @@ impl Daemon {
                 says => return says,
             }
         }
-        let now = now_ms();
         // Anthropic asked to wait before it is read again.
-        if self
-            .backoff
-            .get(account)
-            .is_some_and(|t| std::time::Instant::now() < *t)
-        {
+        if self.read_held(account) {
             return Out::Unknown;
         }
-        self.read_account(account);
-        match self.usage_of(account).filter(|u| u.fetched_at >= now) {
+        match self.read_for_limit(account) {
             Some(u) => walls(u, what),
             None => Out::Unknown,
         }
@@ -196,32 +195,40 @@ impl Daemon {
     /// The active account is out on `windows` until `until`: it is marked exhausted,
     /// and Claude Bascule switches as the settings say (`switch_on_limit`). The answer is
     /// `limit.report`'s (docs/internals.md).
-    fn limit_hit(&mut self, active: &str, windows: Vec<String>, until: i64, reason: &str) -> Value {
+    fn limit_met(&mut self, active: &str, windows: Vec<String>, until: i64, why: Why) -> Value {
         self.mark_exhausted(active, windows.clone(), until);
-        self.switch_error = None;
+        let by_program = matches!(&why, Why::Limit { source, .. } if source.is_some());
+        let moved = self.settle(&windows, Some(why));
+        // A program goes on asking for the same model; a session is on the list to resume.
+        if by_program && matches!(moved, Moved::Nowhere | Moved::Failed(_)) {
+            self.keep_named(&windows);
+        }
+        self.publish();
         if !(self.can_auto() && self.settings.switch_on_limit) {
-            self.publish();
             return json!({"switched": false, "reason": "auto_off", "active": active});
         }
-        let switched = self.switch_away(active, &windows, &|_| 100.0, reason);
-        self.publish();
         let now_active = self.active();
-        if switched {
-            return json!({"switched": true, "from": active, "to": now_active, "active": now_active});
+        match moved {
+            Moved::To(to) => {
+                json!({"switched": true, "from": active, "to": to, "active": now_active})
+            }
+            Moved::Waits(to) => {
+                json!({"switched": false, "reason": "switching", "active": active, "to": to})
+            }
+            Moved::Failed(tried) => {
+                let error = tried.last().map(|(_, e)| e.clone());
+                json!({"switched": false, "reason": "failed", "active": active, "error": error,
+                    "tried": tried.iter().map(|(n, _)| n).collect::<Vec<_>>()})
+            }
+            Moved::Nowhere => {
+                let back = self
+                    .waiting_return
+                    .as_ref()
+                    .map(|(n, at)| json!({"account": n, "at_ms": at}));
+                json!({"switched": false, "reason": "none_available", "active": active, "back": back})
+            }
+            Moved::Stays => json!({"switched": false, "reason": "room", "active": active}),
         }
-        // Claude Code holds the switch up for a moment: it goes on by itself (`held_switch_tick`).
-        if let Some(to) = self.switching_to() {
-            return json!({"switched": false, "reason": "switching", "active": active, "to": to});
-        }
-        // An account has room, and Claude Code could not be moved to it: its own menu shows.
-        if let Some(e) = &self.switch_error {
-            return json!({"switched": false, "reason": "failed", "active": active, "error": e});
-        }
-        let back = self
-            .waiting_return
-            .as_ref()
-            .map(|(n, at)| json!({"account": n, "at_ms": at}));
-        json!({"switched": false, "reason": "none_available", "active": active, "back": back})
     }
 
     /// What the mod shows in the session after a limit: where Claude Bascule went, and how the
@@ -248,22 +255,20 @@ impl Daemon {
                 tr(&lang, next)
             ));
         }
-        if answer["reason"] == "none_available" {
-            return Some(match self.waiting_return.as_ref() {
-                Some((n, at)) => format!(
-                    "{} {}",
-                    tr(&lang, "all_out"),
-                    tr(&lang, "back_at")
-                        .replace("{a}", &self.label(n))
-                        .replace("{t}", &hhmm(*at))
-                ),
-                None => tr(&lang, "all_out"),
-            });
+        match answer["reason"].as_str() {
+            Some("none_available") => Some(self.no_account_text(&lang)),
+            Some("room") => Some(tr(&lang, "limit_with_room")),
+            // An account has room and could not be taken.
+            Some("failed") => {
+                let tried = answer["tried"].as_array().into_iter().flatten();
+                let names: Vec<String> = tried
+                    .filter_map(Value::as_str)
+                    .map(|n| self.label(n))
+                    .collect();
+                Some(tr(&lang, "limit_switch_failed").replace("{a}", &names.join(", ")))
+            }
+            _ => None,
         }
-        if answer["reason"] == "room" {
-            return Some(tr(&lang, "limit_with_room"));
-        }
-        None
     }
 
     /// What the mod answers Claude Code's usage-limit menu with.
@@ -340,8 +345,7 @@ impl Daemon {
             json!({"switched": false, "reason": "reset", "active": active})
         } else {
             let kind = by.limit_kind.as_deref();
-            let reason = format!("limit: {}", kind.unwrap_or("unknown"));
-            self.refused(&active, kind, at, &what, &reason)
+            self.refused(&active, kind, at, &what, None)
         };
         // Refused with room, or once more with the previous sign-in: tried again, later each time.
         let listed = self.resume.get(s.conversation()).filter(|_| s.interactive);

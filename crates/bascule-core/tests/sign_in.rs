@@ -24,7 +24,7 @@ fn a_sign_in_finds_claude_and_is_told_of_the_proxy() {
     let told = root.join("told");
     let claude = bin.join("claude");
     let script = format!(
-        "#!/bin/sh\necho \"$HTTPS_PROXY $(ps -o pgid= -p $$)\" > {}\n",
+        "#!/bin/sh\necho \"$HTTPS_PROXY$CLAUDE_CODE_OAUTH_TOKEN $(ps -o pgid= -p $$)\" > {}\n",
         told.display()
     );
     std::fs::write(&claude, script).unwrap();
@@ -39,6 +39,8 @@ fn a_sign_in_finds_claude_and_is_told_of_the_proxy() {
         }
     }
     std::env::set_var("HOME", &home);
+    // Another sign-in, in the desktop's environment: it is not told of that one.
+    std::env::set_var("CLAUDE_CODE_OAUTH_TOKEN", "another");
     std::env::set_var("BASCULE_STATE", root.join("state"));
     std::env::set_var("BASCULE_CONFIG", root.join("config"));
     let mut p = Paths::from_env();

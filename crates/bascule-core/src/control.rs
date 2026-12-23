@@ -580,6 +580,30 @@ fn strings(v: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
+/// Change the rotation the person made (`Settings::rotation`), when `change` changes it. Within
+/// `editing`.
+fn rotation(ctx: &Ctx, change: impl FnOnce(&mut Vec<String>)) -> Result<()> {
+    let kept::Found {
+        value: mut s,
+        wrong,
+    } = settings(ctx);
+    let before = s.rotation.clone();
+    change(&mut s.rotation);
+    if s.rotation == before {
+        return Ok(());
+    }
+    save_settings(ctx, wrong, &s)
+}
+
+/// Write the settings. What somebody wrote there by hand, with a mistake in it (`wrong`), is not lost.
+fn save_settings(ctx: &Ctx, wrong: Option<String>, s: &Settings) -> Result<()> {
+    let file = ctx.paths.settings_file();
+    if let Some(why) = wrong.filter(|w| w != kept::LOST) {
+        kept::set_aside(&ctx.paths, &file, &why);
+    }
+    s.save(&file)
+}
+
 /// What a client that waits for the next state waits on: the loop's own (`state`, its `rev`), the steps
 /// of a sign-in, and a loop that has been at one step for a minute: it publishes nothing then, and
 /// that it is stuck is news all the same.
@@ -721,12 +745,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             if !(1.0..=100.0).contains(&s.threshold_percent) {
                 bail!("threshold_percent must be between 1 and 100");
             }
-            let file = ctx.paths.settings_file();
-            // What somebody wrote there by hand, with a mistake in it, is not lost.
-            if let Some(why) = now.wrong.filter(|w| w != kept::LOST) {
-                kept::set_aside(&ctx.paths, &file, &why);
-            }
-            s.save(&file)?;
+            save_settings(ctx, now.wrong, &s)?;
             log(&ctx.paths, "settings.set", serde_json::to_value(&s)?);
             // The service reads them again now rather than at its next turn.
             let _ = ctx.tx.lock().unwrap().send(Cmd::Restate);
@@ -778,6 +797,12 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             let mut list = AccountList::load(&ctx.paths.accounts_file())?;
             let name = list.add(email)?;
             list.save(&ctx.paths.accounts_file())?;
+            // In the rotation the person made too: they add it to use it.
+            rotation(ctx, |all| {
+                if !all.is_empty() && !all.contains(&name) {
+                    all.push(name.clone());
+                }
+            })?;
             log(&ctx.paths, "accounts.add", json!({"name": name}));
             let _ = ctx.tx.lock().unwrap().send(Cmd::Restate);
             Ok(json!({"name": name}))
@@ -876,6 +901,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             login::forget(&ctx.paths.signin_slot(name));
             list.remove(name);
             list.save(&ctx.paths.accounts_file())?;
+            rotation(ctx, |all| all.retain(|n| n != name))?;
             log(&ctx.paths, "accounts.remove", json!({"name": name}));
             let _ = ctx.tx.lock().unwrap().send(Cmd::Restate);
             Ok(json!({"ok": true}))
@@ -884,12 +910,15 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
         // turn), `resume` (its answer to a resume request). Answered at once, whatever the
         // service's loop is at.
         "mod.report" => {
-            let known = ctx.mods.lock().unwrap().report(p, now_ms());
+            let (known, watch) = {
+                let mut hub = ctx.mods.lock().unwrap();
+                (hub.report(p, now_ms()), hub.watch)
+            };
             let standing = standing(ctx, p.get("session").and_then(Value::as_str));
             if p.get("kind").and_then(Value::as_str) == Some("limit") {
                 return take_limit(ctx, p, standing);
             }
-            Ok(json!({"ok": true, "known": known, "standing": standing}))
+            Ok(json!({"ok": true, "known": known, "standing": standing, "watch": watch}))
         }
         // Long poll from a session's `bascule mod link`: its next command, or null after
         // `timeout_ms`; `{"type": "hello"}` when the service does not know the session.

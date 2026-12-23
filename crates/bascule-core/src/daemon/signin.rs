@@ -197,19 +197,10 @@ impl Daemon {
                     ends_ms,
                 };
                 self.kept.done.insert(account.to_string(), done);
-                match (usage, self.accounts.get_mut(account)) {
+                match usage {
                     // The check was a read of its quotas: it need not be read again.
-                    (Some(u), Some(v)) => {
-                        v.usage = Some(*u);
-                        v.usage_error = None;
-                        self.failures.remove(account);
-                        self.retry_at.remove(account);
-                        self.backoff.remove(account);
-                        self.read_at.insert(account.to_string(), Instant::now());
-                    }
-                    _ => {
-                        self.read_at.remove(account);
-                    }
+                    Some(u) => self.numbers_came(account, *u),
+                    None => drop(self.read_at.remove(account)),
                 }
                 Ok(json!({"adopted": if active { json!(account) } else { json!(false) }}))
             }

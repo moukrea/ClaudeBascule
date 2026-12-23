@@ -9,6 +9,7 @@ use crate::sync::Mutex;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io::Read;
 use std::time::{Duration, Instant};
 
 const URL: &str = "https://api.anthropic.com/api/oauth/usage";
@@ -19,7 +20,8 @@ pub const NO_ANSWER: &str = "usage: request failed";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Window {
     /// The window's name: `five_hour`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`,
-    /// or `model:<display name>` for a model-scoped weekly limit.
+    /// `model:<display name>` for a model-scoped weekly limit, or `limit:<kind>` for a limit of a
+    /// kind this version does not know.
     pub name: String,
     pub percent: f64,
     /// ISO 8601, when the window resets.
@@ -181,23 +183,37 @@ impl Usage {
     }
 }
 
-pub fn parse(body: &Value, fetched_at: i64) -> Usage {
-    let mut windows = vec![];
-    for key in [
+/// A percentage, whether it is written as a number or as text.
+fn points(v: Option<&Value>) -> Option<f64> {
+    let v = v?;
+    v.as_f64()
+        .or_else(|| v.as_str()?.trim().trim_end_matches('%').parse().ok())
+        .filter(|p| p.is_finite())
+}
+
+/// Read Anthropic's answer: the older fields (`five_hour`, `seven_day`…, null while a window is not
+/// running), and `limits`, one row per limit, told by its `kind`. An answer with none of them is
+/// none: it must not read as an account nobody uses.
+pub fn parse(body: &Value, fetched_at: i64) -> Result<Usage> {
+    const FIELDS: [&str; 4] = [
         "five_hour",
         "seven_day",
         "seven_day_opus",
         "seven_day_sonnet",
-    ] {
+    ];
+    let known = |k: &str| body.get(k).is_some();
+    if !FIELDS.iter().any(|k| known(k)) && body.get("limits").is_none_or(|l| !l.is_array()) {
+        anyhow::bail!("usage: unknown answer (none of the fields this version reads)");
+    }
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    let mut windows: Vec<Window> = vec![];
+    for key in FIELDS {
         if let Some(w) = body.get(key).filter(|w| w.is_object()) {
-            if let Some(p) = w.get("utilization").and_then(Value::as_f64) {
+            if let Some(percent) = points(w.get("utilization")) {
                 windows.push(Window {
                     name: key.into(),
-                    percent: p,
-                    resets_at: w
-                        .get("resets_at")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
+                    percent,
+                    resets_at: text(w, "resets_at"),
                     active: false,
                     severity: None,
                 });
@@ -210,42 +226,43 @@ pub fn parse(body: &Value, fetched_at: i64) -> Usage {
         .into_iter()
         .flatten()
     {
+        let kind = l.get("kind").and_then(Value::as_str).unwrap_or("unnamed");
         let model = l
             .pointer("/scope/model/display_name")
             .and_then(Value::as_str);
-        let kind = l.get("kind").and_then(Value::as_str).unwrap_or("");
-        let percent = l.get("percent").and_then(Value::as_f64).unwrap_or(0.0);
-        let active = l.get("is_active").and_then(Value::as_bool).unwrap_or(false);
-        let severity = l
-            .get("severity")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let resets_at = l
-            .get("resets_at")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        match (model, kind) {
-            (Some(m), _) => windows.push(Window {
-                name: format!("model:{m}"),
-                percent,
-                resets_at,
-                active,
-                severity,
-            }),
-            (None, "weekly_all") => {
-                if let Some(w) = windows.iter_mut().find(|w| w.name == "seven_day") {
-                    w.active |= active;
-                    w.severity = severity;
-                }
+        let name = match (model, kind) {
+            (Some(m), _) => format!("model:{m}"),
+            (None, "session") => "five_hour".into(),
+            (None, "weekly_all") => "seven_day".into(),
+            // Not one this version knows: a limit all the same.
+            _ => match l.pointer("/scope/surface").and_then(Value::as_str) {
+                Some(s) => format!("limit:{kind}:{s}"),
+                None => format!("limit:{kind}"),
+            },
+        };
+        let row = Window {
+            name,
+            percent: points(l.get("percent")).unwrap_or(0.0),
+            resets_at: text(l, "resets_at"),
+            active: l.get("is_active").and_then(Value::as_bool).unwrap_or(false),
+            severity: text(l, "severity"),
+        };
+        match windows.iter_mut().find(|w| w.name == row.name) {
+            // Told twice: the fuller of the two.
+            Some(w) => {
+                w.active |= row.active;
+                w.severity = row.severity.or(w.severity.take());
+                w.resets_at = w.resets_at.take().or(row.resets_at);
+                w.percent = w.percent.max(row.percent);
             }
-            _ => {}
+            None => windows.push(row),
         }
     }
-    Usage {
+    Ok(Usage {
         fetched_at,
         windows,
         resets: body.get("cedar_ember").and_then(parse_resets),
-    }
+    })
 }
 
 /// Read an account's windows; with `with_resets`, also its offered resets (the request then
@@ -268,7 +285,16 @@ pub fn fetch(access_token: &str, with_resets: bool) -> Result<Usage> {
         .timeout(Duration::from_secs(20))
         .call();
     let body: Value = match resp {
-        Ok(r) => r.into_json().context("usage: bad JSON")?,
+        // A page in place of the answer is the network's (a hotel's sign-in, a filter).
+        Ok(r) => {
+            let mut text = String::new();
+            r.into_reader()
+                .take(4 * 1024 * 1024)
+                .read_to_string(&mut text)
+                .context(NO_ANSWER)?;
+            serde_json::from_str(&text)
+                .map_err(|_| anyhow::anyhow!("usage: blocked (a page, not Anthropic's answer)"))?
+        }
         Err(ureq::Error::Status(429, r)) => {
             // The usage API answers "Retry-After: 0" while still limiting: the daemon waits at
             // least `rate_limit_backoff_minutes`.
@@ -278,10 +304,54 @@ pub fn fetch(access_token: &str, with_resets: bool) -> Result<Usage> {
                 .unwrap_or(0);
             anyhow::bail!("usage: HTTP 429, retry after {wait}s")
         }
+        Err(ureq::Error::Status(code @ (401 | 403), r)) => {
+            let mut page = String::new();
+            let _ = r.into_reader().take(64 * 1024).read_to_string(&mut page);
+            anyhow::bail!("{}", refusal(code, &page))
+        }
         Err(ureq::Error::Status(code, _)) => anyhow::bail!("usage: HTTP {code}"),
         Err(e) => return Err(e).context(NO_ANSWER),
     };
-    Ok(parse(&body, chrono::Utc::now().timestamp_millis()))
+    parse(&body, chrono::Utc::now().timestamp_millis())
+}
+
+/// Who refused a read (401, 403): Anthropic, which refuses the sign-in and says so in its own JSON
+/// (`{"type": "error", "error": {"type": "authentication_error"…}}`), or something on the way (a
+/// company's filter, a VPN exit, the CDN's own page), which a new sign-in does not help.
+fn refusal(code: u16, body: &str) -> String {
+    let anthropics = serde_json::from_str::<Value>(body).is_ok_and(|v| {
+        let kind = v["error"]["type"].as_str().unwrap_or_default();
+        v["type"] == "error" && matches!(kind, "authentication_error" | "permission_error")
+    });
+    if anthropics {
+        format!("usage: refused (HTTP {code})")
+    } else {
+        format!("usage: blocked (HTTP {code})")
+    }
+}
+
+/// What kept an account's quotas from being read, from the error's text (`vault::refresh`'s, or
+/// `fetch`'s): what the window and the popup word, and what the service does about it.
+pub fn error_kind(e: &str) -> &'static str {
+    if e == "signed out" || e.contains("no token") {
+        "signed_out"
+    } else if e.starts_with("refresh:") {
+        "refresh"
+    } else if e.contains("HTTP 429") {
+        "rate_limited"
+    } else if e.starts_with("usage: refused") {
+        "refused"
+    } else if e.starts_with("usage: blocked") {
+        "blocked"
+    } else if e.starts_with("usage: unknown answer") {
+        "unknown_answer"
+    } else if e.starts_with("run claude") {
+        "claude_missing"
+    } else if e.starts_with("states:") {
+        "unreadable"
+    } else {
+        "network"
+    }
 }
 
 /// Seconds to wait after a 429 from the usage API, read from the error message.
@@ -312,7 +382,7 @@ mod tests {
                  "scope": {"model": {"id": null, "display_name": "Fable"}, "surface": null}, "is_active": true}
             ]
         });
-        let u = parse(&body, 1);
+        let u = parse(&body, 1).unwrap();
         assert_eq!(u.windows.len(), 2);
         assert_eq!(
             u.window("seven_day").unwrap().severity.as_deref(),
@@ -347,12 +417,111 @@ mod tests {
                  "use_requires_limit": false, "clears": ["seven_day", "seven_day_overage_included"], "ends_at": "2026-12-10T22:00:00+00:00", "paused": false, "type": "weekly"},
                 {"id": "g2", "label": "New model launch: one Fable reset", "resets_total": 1, "resets_left": 1, "usable_now": true,
                  "use_requires_limit": false, "clears": ["seven_day_overage_included"], "ends_at": "2027-03-09T07:59:00+00:00", "paused": false, "type": "full"}]}});
-        let u = parse(&body, 1);
+        let u = parse(&body, 1).unwrap();
         let r = u.resets.unwrap();
         assert!(r.eligible);
         let avail: Vec<_> = r.available().collect();
         assert_eq!(avail.len(), 1);
         assert!(avail[0].usable_now && avail[0].label.contains("Fable"));
         assert_eq!(avail[0].kind.as_deref(), Some("full"));
+    }
+
+    /// The rows of `limits` name their window by `kind` ("Classify a row on this, never on a label",
+    /// Claude Code 2.1.352): they count when the older fields are gone, and a full row of a kind this
+    /// version does not know is not a free account.
+    #[test]
+    fn the_rows_of_limits_are_read_by_kind() {
+        let at = "2026-12-24T07:00:00+00:00";
+        let row = |kind: &str, percent: Value, scope: Value| {
+            json!({"kind": kind, "group": "weekly", "percent": percent, "severity": "critical",
+                "resets_at": at, "scope": scope, "is_active": false})
+        };
+        let seen = |body: Value| -> Vec<(String, f64)> {
+            let u = parse(&body, 1).unwrap();
+            u.windows
+                .iter()
+                .map(|w| (w.name.clone(), w.percent))
+                .collect()
+        };
+        let named = |all: &[(&str, f64)]| -> Vec<(String, f64)> {
+            all.iter().map(|(n, p)| (n.to_string(), *p)).collect()
+        };
+        assert_eq!(
+            seen(
+                json!({"limits": [row("session", json!(97.0), Value::Null), row("weekly_all", json!("60%"), Value::Null)]})
+            ),
+            named(&[("five_hour", 97.0), ("seven_day", 60.0)])
+        );
+        // Told twice: the fuller one.
+        assert_eq!(
+            seen(
+                json!({"seven_day": {"utilization": 98.0, "resets_at": at}, "limits": [row("weekly_all", json!(100), Value::Null)]})
+            ),
+            named(&[("seven_day", 100.0)])
+        );
+        assert_eq!(
+            seen(
+                json!({"seven_day": {"utilization": 40.0, "resets_at": at}, "limits": [
+                row("weekly_scoped", json!(100), json!({"model": null, "surface": "claude_code"})),
+                row("monthly", json!(12), Value::Null)]})
+            ),
+            named(&[
+                ("seven_day", 40.0),
+                ("limit:weekly_scoped:claude_code", 100.0),
+                ("limit:monthly", 12.0)
+            ])
+        );
+    }
+
+    #[test]
+    fn an_answer_of_another_shape_is_no_answer() {
+        for body in [
+            json!({"windows": [{"kind": "weekly", "used": 100}]}),
+            json!({"limits": null}),
+            json!([]),
+            json!("x"),
+        ] {
+            let e = parse(&body, 1).unwrap_err().to_string();
+            assert_eq!(error_kind(&e), "unknown_answer", "{body}");
+        }
+        // Null fields: no window is running.
+        let u = parse(
+            &json!({"five_hour": null, "seven_day": null, "limits": []}),
+            1,
+        );
+        assert!(u.unwrap().windows.is_empty());
+    }
+
+    #[test]
+    fn a_page_of_the_network_is_not_anthropics_refusal() {
+        let json = r#"{"type":"error","error":{"type":"authentication_error","message":"x"}}"#;
+        let kind = |code, body: &str| error_kind(&refusal(code, body)).to_string();
+        assert_eq!(kind(401, json), "refused");
+        assert_eq!(
+            kind(403, &json.replace("authentication", "permission")),
+            "refused"
+        );
+        for other in [
+            "<html><title>Blocked</title></html>",
+            r#"{"error":{"type":"authentication_error"}}"#,
+            r#"{"type":"error","error":{"type":"overloaded_error"}}"#,
+        ] {
+            assert_eq!(kind(403, other), "blocked", "{other}");
+        }
+        assert_eq!(kind(403, ""), "blocked");
+        assert_eq!(error_kind("usage: HTTP 503"), "network");
+        assert_eq!(error_kind("states: the keychain is locked"), "unreadable");
+        assert_eq!(
+            error_kind("usage: HTTP 429, retry after 0s"),
+            "rate_limited"
+        );
+        assert_eq!(
+            error_kind("run claude mcp list: No such file or directory (os error 2)"),
+            "claude_missing"
+        );
+        assert_eq!(
+            error_kind("refresh: Claude Code did not refresh the token"),
+            "refresh"
+        );
     }
 }

@@ -203,10 +203,9 @@ fn a_restart_forgets_nothing_that_was_said_once() {
     let (mut d, _t) = daemon("upd-memory", false);
     let later = now_ms() + 3_600_000;
     d.mark_exhausted("perso", vec!["five_hour".into()], later);
-    d.mark_exhausted("pro", vec!["five_hour".into()], now_ms() - 1);
     d.exhausted
         .insert("gone".into(), d.exhausted["perso"].clone());
-    d.waiting_return = Some(("perso".into(), later));
+    assert!(d.said.first("nowhere all", "", later));
     d.sign_in_asked.insert("pro".into());
     d.permission_asked = Some("0.0.0".into());
     let person = Some(crate::credman::Credman::Person);
@@ -229,7 +228,7 @@ fn a_restart_forgets_nothing_that_was_said_once() {
     n.look_at_credman(person);
     assert_eq!(told(&n), [""; 0], "said already");
     assert_eq!(n.exhausted.keys().collect::<Vec<_>>(), ["perso"]);
-    assert_eq!(n.waiting_return, Some(("perso".into(), later)));
+    assert!(!n.said.first("nowhere all", "", later), "said again");
     assert!(n.sign_in_asked.contains("pro"));
     assert_eq!(n.permission_asked.as_deref(), Some("0.0.0"));
     // A file cut by a full disk costs what it held, nothing else.

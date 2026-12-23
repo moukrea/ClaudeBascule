@@ -16,11 +16,10 @@ fn a_resting_sign_in_that_ended_is_signed_out_and_never_picked() {
     assert_eq!(v.state.place, Where::SignedOut);
     assert_eq!(v.state.ended.as_deref(), Some("time_limit"));
     assert!(v.usage.is_none());
-    let c = d.candidates(Duration::from_secs(3600));
-    assert!(c.iter().all(|c| !c.available));
+    assert!(!d.candidate("pro", false).available);
     // The active account at its wall finds nowhere to go.
     d.settings.switch_on_limit = true;
-    d.after_active_read("perso");
+    d.review();
     assert_eq!(d.active().as_deref(), Some("perso"));
     // A manual switch is refused, and says why.
     let e = d.do_switch("pro", "manual", true).unwrap_err().to_string();
@@ -40,10 +39,10 @@ fn when_the_active_sign_in_ended_the_automatic_switch_moves_claude_code_away() {
     assert_eq!(d.accounts["perso"].state.place, Where::SignedOut);
     // Off: nothing moves, the card says it.
     d.settings.auto_switch = false;
-    d.after_active_read("perso");
+    d.review();
     assert_eq!(d.active().as_deref(), Some("perso"));
     d.settings.auto_switch = true;
-    d.after_active_read("perso");
+    d.review();
     assert_eq!(d.active().as_deref(), Some("pro"));
     assert_eq!(
         d.paths.main.oauth().unwrap().unwrap()["refreshToken"],
@@ -75,9 +74,15 @@ fn nothing_switches_while_claude_code_keeps_its_sign_in_out_of_reach() {
     assert_eq!(r["switched"], false, "{r}");
     assert_eq!(d.active().as_deref(), Some("perso"));
     assert!(events_of(&d, "switch.failed").is_empty());
+    // Another account has room, which is of no use: nobody is told to choose it.
+    let said = told(&d);
+    assert!(!said.iter().any(|t| t.contains("choose")), "{said:?}");
+    d.publish();
+    let nowhere = d.shared.lock().unwrap()["nowhere"].clone();
+    assert_eq!(nowhere["choose"], false, "{nowhere}");
     // Over: the account at its limit is left as usual.
     d.look_at_credman(None);
-    d.after_active_read("perso");
+    d.review();
     assert_eq!(d.active().as_deref(), Some("pro"));
 }
 
@@ -89,7 +94,6 @@ fn an_account_whose_sign_in_is_out_of_reach_stays_in_use_and_nobody_is_asked_for
     std::fs::remove_file(&main.creds).unwrap();
     crate::credman::tests::turned_on_in(&main, || {
         d.read_account("perso");
-        d.after_active_read("perso");
         assert!(!d.can_auto());
         assert_eq!(events_of(&d, "credential_manager").len(), 1);
         let a = published(&d, "perso");

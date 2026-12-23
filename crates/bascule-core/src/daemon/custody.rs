@@ -1,7 +1,9 @@
 //! The sign-ins kept in their places: what the service puts right at its start and looks at now and
 //! then (`vault::heal`), and a switch that waits for what Claude Code has under way.
 
+use super::notices::Why;
 use super::{Cmd, Daemon, Reply};
+use crate::engine::Trust;
 use crate::vault;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -9,7 +11,7 @@ use std::time::{Duration, Instant};
 /// A switch Claude Code holds up: it renews the token there, or saves its credentials.
 pub(super) struct HeldSwitch {
     to: String,
-    reason: String,
+    why: Why,
     manual: bool,
     /// What the user chose for it, and all who wait for its end.
     pub(super) follow: Option<(bool, bool)>,
@@ -36,18 +38,18 @@ impl Daemon {
     }
 
     /// Claude Code holds the switch up: nothing changed, it goes on at the next turns.
-    pub(super) fn hold_switch(&mut self, to: &str, reason: &str, manual: bool, why: &str) {
+    pub(super) fn hold_switch(&mut self, to: &str, why: &Why, manual: bool, error: &str) {
         if self.switching_to() == Some(to) {
             return;
         }
         self.end_held_switch(Err("another switch was asked for".into()));
         self.event(
             "switch.waits",
-            json!({"to": to, "reason": reason, "error": why}),
+            json!({"to": to, "reason": why.to_string(), "error": error}),
         );
         self.held_switch = Some(HeldSwitch {
             to: to.to_string(),
-            reason: reason.to_string(),
+            why: why.clone(),
             manual,
             follow: None,
             replies: vec![],
@@ -86,10 +88,10 @@ impl Daemon {
             self.end_held_switch(Err("Claude Code changed account meanwhile".into()));
             return;
         }
-        let (to, reason, manual) = (h.to.clone(), h.reason.clone(), h.manual);
+        let (to, why, manual) = (h.to.clone(), h.why.clone(), h.manual);
         let late = h.since.elapsed() > HELD_FOR;
         self.follow_override = h.follow;
-        let r = self.do_switch(&to, &reason, manual);
+        let r = self.take(&to, &why, manual, Trust::Fresh);
         self.follow_override = None;
         let Err(e) = r else { return };
         let held = crate::claude_locks::busy(&e);
@@ -100,8 +102,11 @@ impl Daemon {
         if held {
             self.event(
                 "switch.failed",
-                json!({"to": to, "reason": reason, "error": e}),
+                json!({"to": to, "reason": why.to_string(), "error": e}),
             );
+            if !manual {
+                self.leave_out_for_now(&to, &e);
+            }
         }
         self.end_held_switch(Err(e));
     }

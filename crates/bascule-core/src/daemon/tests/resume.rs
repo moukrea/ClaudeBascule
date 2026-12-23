@@ -47,6 +47,9 @@ fn due(d: &mut Daemon, id: &str) {
 fn back(d: &mut Daemon) {
     d.exhausted.clear();
     d.waiting_return = None;
+    // Read since: a new window.
+    let read = usage(&[("five_hour", 0.0), ("seven_day", 40.0)]);
+    d.accounts.get_mut("perso").unwrap().usage = Some(read);
 }
 
 /// The transcript is read at the next turn.
@@ -498,12 +501,13 @@ fn nothing_goes_on_an_account_that_is_out_again() {
 #[test]
 fn a_limit_on_an_account_that_is_not_listed_does_not_loop() {
     let (mut d, _t) = daemon("unlisted", true);
-    // /login in a session, to an account Claude Bascule does not have.
+    // Signed in by hand: with tokens of its own, whatever `.claude.json` says (`vault::active_account`).
     let other = json!({"emailAddress": "other@example.com"});
-    let mut tokens = oauth("RT-other");
-    tokens["refreshTokenExpiresAt"] = json!(4_102_444_800_000_i64 - DAY_MS);
-    d.paths.main.set_oauth(Some(&tokens)).unwrap();
+    d.paths.main.set_oauth(Some(&oauth("RT-other"))).unwrap();
     d.paths.main.set_account(Some(&other)).unwrap();
+    let mut tokens = oauth("RT-other");
+    tokens["refreshTokenExpiresAt"] = json!(4102444700000_i64);
+    d.paths.main.set_oauth(Some(&tokens)).unwrap();
     d.handle(Cmd::Restate);
     assert_eq!(d.active(), None);
     let at = now_ms();
@@ -523,7 +527,8 @@ fn a_limit_on_an_account_that_is_not_listed_does_not_loop() {
 fn an_account_changed_by_hand_frees_the_waiting_sessions() {
     let (mut d, _t, _) = waits("login");
     assert!(d.waiting_return.is_some());
-    // /login in a session, to another listed account.
+    // /login in a session, to another listed account, on a new week.
+    d.accounts.get_mut("pro").unwrap().usage = Some(usage(&[("seven_day", 1.0)]));
     let pro = json!({"emailAddress": "pro@example.com"});
     d.paths.main.set_account(Some(&pro)).unwrap();
     turn(&mut d);
@@ -602,9 +607,10 @@ fn after_a_restart_the_first_account_to_come_back_is_still_known() {
         let u = d.accounts.get_mut(name).unwrap().usage.as_mut().unwrap();
         u.windows[0].resets_at = Some(reset(at));
     }
-    assert!(d.exhausted.is_empty(), "marked with no read");
-    d.do_switch("pro", "manual", true).unwrap();
-    d.after_active_read("pro");
+    // Nothing but the numbers says it.
+    d.exhausted.clear();
+    d.do_switch("pro", "limit", false).unwrap();
+    d.review();
     let (account, back) = d.waiting_return.clone().unwrap();
     assert_eq!(account, "perso");
     assert!(back < soon + 300_000);
@@ -1183,6 +1189,7 @@ fn a_session_put_on_the_list_by_hand_marks_no_account() {
     });
     assert_eq!(rx.recv().unwrap().unwrap()["added"], json!(["s1"]));
     let mut d = restarted(d);
+    back(&mut d);
     stands(&d, "s1", json!({"kind": "hello"}));
     turn(&mut d);
     assert_eq!(state(&mut d, "s1"), EntryState::Ready);

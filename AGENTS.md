@@ -12,7 +12,9 @@
   tokens themselves (`vault::active_account`), never from `.claude.json` alone. Never end a Claude Code
   that may be refreshing a token, never run two refreshes in a row, never hold a lock around a run of
   Claude Code or a request. A `claude` command run in Claude Code's own place either reads no sign-in
-  (`CLAUDE_CODE_SIMPLE=1`, the plugin commands) or waits for the refresh's answer (`vault::refresh`). A change there runs `vault/sim.rs` with many orders
+  (`CLAUDE_CODE_SIMPLE=1`, the plugin commands), waits for the refresh's answer (`vault::refresh`), or
+  runs only while the token there is good for 15 minutes more (`claude auth status`, `daemon/auth.rs`).
+  A change there runs `vault/sim.rs` with many orders
   (`BASCULE_SIM_RUNS=50000 cargo test -p bascule-core --lib vault::sim`).
 - **Backups** (`backup.rs`, written 0600 on the user's request) carry the claude.ai session and
   Claude Code's sign-in. An import never overwrites what a machine already has; restoring a

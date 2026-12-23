@@ -60,6 +60,8 @@ const HELD_MS = 5000
 /** The prompt box counts as being typed in this long after its text last changed. */
 const TYPING_MS = 20000
 const TYPING_LOOK_MS = 2000
+/** How often the session's usage figures are looked at while a turn runs. */
+const FIGURES_MS = 20000
 /** A submit Claude Code refused is tried again this many times, this far apart. */
 const SUBMIT_TRIES = 3
 const RETRY_MS = 10000
@@ -110,6 +112,16 @@ const taken = new Set()
  * undefined: it has not answered yet.
  */
 let standing
+/**
+ * What the last answer said of the account's usage windows, since when, and from how many percent of
+ * one each point more is told at once: the service reads the account every few minutes, a window
+ * can fill up in between.
+ */
+let figures = null
+let figuresAt = null
+let watch = 85
+/** Whether the figures are being looked at, turn after turn. */
+let looking = false
 /** Reports go one at a time, in the order of the events. */
 let reports = Promise.resolve(null)
 /** The service did not hear the last report; whether the loop that says it again runs. */
@@ -347,6 +359,7 @@ function turnStarted($, e) {
   stop = null
   aside = null
   wake()
+  void watchFigures($).catch(() => {})
   t.began = now($).then((at) => {
     if (me) {
       me.turn_at_ms = at
@@ -399,6 +412,43 @@ function titleOf(text, cwd) {
   if (first) return letters.length > 60 ? letters.slice(0, 59).join('') + '…' : first
   const parts = String(cwd || '').split(/[\\/]/).filter(Boolean)
   return parts.length ? parts[parts.length - 1] : 'Claude Code'
+}
+
+// ---- the usage figures ----------------------------------------------------------------------
+
+/** Read them: they are the last answer's, a subagent's too. Returns whether they moved. */
+async function readFigures($) {
+  const usage = await maybe(() => $.session.usage(), null)
+  const all = usage && Array.isArray(usage.rateLimits) ? usage.rateLimits : []
+  const read = all.filter((w) => w && w.percentUsed >= 0).map((w) => ({ kind: w.kind, percent: w.percentUsed, resets_at_ms: Date.parse(w.resetsAt) || null }))
+  const same = JSON.stringify(read) === JSON.stringify(figures || [])
+  if (!same) {
+    figures = read
+    figuresAt = await now($)
+  }
+  return !same
+}
+
+/** The highest whole percent of each window from `watch` on, by window and reset. */
+function near() {
+  return (figures || []).filter((w) => w.percent >= watch).map((w) => `${w.kind} ${w.resets_at_ms} ${Math.floor(w.percent)}`).join()
+}
+
+/** While a turn runs, each point more of a window that nears its limit is told at once. */
+async function watchFigures($) {
+  if (looking) return
+  looking = true
+  try {
+    await readFigures($)
+    for (let told = near(); running; ) {
+      await $.clock.sleep(FIGURES_MS)
+      if (!(await readFigures($)) || near() === told) continue
+      told = near()
+      if (told) await report($, { kind: 'usage' })
+    }
+  } finally {
+    looking = false
+  }
 }
 
 // ---- a usage limit --------------------------------------------------------------------------
@@ -801,7 +851,8 @@ function report($, body) {
 async function tell($, body) {
   let answered = null
   try {
-    const line = JSON.stringify({ ...me, stop, request, ...body }, whole) + '\n'
+    await readFigures($)
+    const line = JSON.stringify({ ...me, stop, request, limits: figures, limits_at_ms: figuresAt, ...body }, whole) + '\n'
     const r = await $.process.run(command('report'), { stdin: line, cwd: FOLDER, env: environment(), timeoutMs: REPORT_MS })
     if (r && r.exitCode === 0) answered = JSON.parse(r.stdout)
   } catch {
@@ -814,6 +865,7 @@ async function tell($, body) {
   }
   unheard = false
   if ('standing' in answered) standing = answered.standing || null
+  if (answered.watch > 0) watch = answered.watch
   return answered
 }
 

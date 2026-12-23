@@ -5,6 +5,7 @@ use super::strings::{hhmm, limit_taken, tr};
 use super::{app_running, launch_app, Daemon, Entry, EntryState};
 use crate::alive;
 use crate::claude_mod::Session;
+use crate::engine::Room;
 use crate::observe::{log, now_ms};
 use crate::resume::{self, Look, Step};
 use crate::transcript::{self, End, Stop};
@@ -38,6 +39,8 @@ impl Daemon {
         let (all, answers, notes) = {
             let mut hub = self.mods.lock().unwrap();
             if slept {
+                // A read that failed as it fell asleep has not failed for all that time.
+                self.reader.unread.clear();
                 hub.sessions.values_mut().for_each(|s| s.seen_ms = now);
                 let gone = self.resume.values_mut().filter(|e| e.gone_ms.is_some());
                 gone.for_each(|e| e.gone_ms = Some(now));
@@ -372,8 +375,7 @@ impl Daemon {
     /// Code has its sign-in. Offered to the person, they are gathered first: one notification for
     /// those a limit stops together.
     pub(super) fn collect_after_switch(&mut self, now: i64) {
-        let gathered = now + self.settings.collect_seconds as i64 * 1000;
-        let ready = now + self.paths.main.keeps_ms();
+        let (gathered, ready) = (now + self.settle_ms(), now + self.paths.main.keeps_ms());
         for e in self.resume.values_mut() {
             if matches!(e.state, EntryState::Waiting | EntryState::Pending) {
                 e.state = EntryState::Pending;
@@ -497,9 +499,10 @@ impl Daemon {
         let margin = self.settings.reset_margin_seconds as i64 * 1000;
         let out = match active {
             Some(a) => {
-                let marked = self.exhausted.get(a).is_some_and(|x| x.until_ms > now);
-                let back = self.waiting_return.as_ref();
-                marked || back.is_some_and(|(n, at)| n == a && now < *at)
+                // The window that stopped it, its model's and those of every model.
+                let named: Vec<String> = e.limit_kind.iter().cloned().collect();
+                let model = self.model_of(e);
+                matches!(self.room_for(a, model.as_deref(), &named), Room::Until(_))
             }
             // An account that is not in the list: this limit is all that is known of it.
             None => {

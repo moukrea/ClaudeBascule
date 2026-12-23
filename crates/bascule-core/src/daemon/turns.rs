@@ -133,11 +133,15 @@ impl Daemon {
         if !crate::platform::has_claude() {
             crate::observe::log(&self.paths, "claude.missing", json!({}));
         }
-        // First run: the account Claude Code is signed in with becomes the first account.
+        // First run: the account Claude Code is signed in with becomes the first account. One of
+        // Anthropic's console works with an API key: there is no sign-in to move.
         self.step("first account", |d| {
             let file = d.paths.accounts_file();
             // A list that is there and cannot be read (its rights, a disk's error) is not written over.
             if !d.list.accounts.is_empty() || AccountList::load(&file).is_err() {
+                return;
+            }
+            if d.paths.main.oauth().ok().flatten().is_none() {
                 return;
             }
             let _one = crate::config::editing();
@@ -190,21 +194,6 @@ impl Daemon {
         }
     }
 
-    /// An account that was at its limit comes back: Claude Code goes to it.
-    pub(super) fn account_back(&mut self) {
-        let now = now_ms();
-        self.exhausted.retain(|_, e| e.until_ms + 120_000 > now);
-        if let Some((name, at)) = self.waiting_return.clone() {
-            if now >= at {
-                self.waiting_return = None;
-                self.read_account(&name);
-                if Some(&name) != self.active().as_ref() && self.can_auto() {
-                    let _ = self.do_switch(&name, "return after reset", false);
-                }
-            }
-        }
-    }
-
     /// A few seconds after a switch: a session may have written its older copy of the account over
     /// the new one.
     pub(super) fn recheck(&mut self) {
@@ -239,7 +228,16 @@ impl Daemon {
             // A limit reached since would be taken for one of before the switch.
             self.last_switch.as_mut().map(|s| &mut s.at_ms),
         ];
-        for t in noted.into_iter().flatten().filter(|t| **t > now) {
+        // And numbers read since for older than a limit's mark.
+        let marks = self
+            .exhausted
+            .values_mut()
+            .flat_map(|e| e.ends.values_mut());
+        let noted = noted.into_iter().flatten();
+        for t in noted
+            .chain(marks.map(|m| &mut m.at_ms))
+            .filter(|t| **t > now)
+        {
             *t -= back;
         }
     }

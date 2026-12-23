@@ -142,7 +142,8 @@ impl Daemon {
     /// When the account's sign-in ends (None once it ended, or without one).
     pub(super) fn ends_ms(&self, name: &str) -> Option<i64> {
         let st = &self.accounts.get(name)?.state;
-        if st.place == crate::vault::Where::SignedOut || st.ended.is_some() {
+        let over = st.ended.is_some() || self.is_refused(name);
+        if st.place == crate::vault::Where::SignedOut || over {
             return None;
         }
         st.token.as_ref()?.refresh_expires_at
@@ -164,7 +165,8 @@ impl Daemon {
             auto: self.settings.auto_renew,
             days: self.settings.refresh_days_before,
             ends_ms: self.ends_ms(name),
-            ended: v.state.ended.as_deref(),
+            // One Anthropic refuses for good has ended, whatever its own date says.
+            ended: (v.state.ended.as_deref()).or(self.is_refused(name).then_some("refused")),
             web: crate::web::has_for(&self.paths, name, client.as_deref())
                 .then(|| self.web_sign_in(name))
                 .flatten(),

@@ -4,18 +4,22 @@
 
 mod accounts;
 mod artifacts;
+mod auth;
 mod browser;
 mod custody;
 mod limits;
 mod memory;
 mod mods;
+mod notices;
 mod reads;
 mod renewal;
 mod resume;
+mod rules;
 mod signin;
 mod sitting;
 pub(crate) mod strings;
 mod turns;
+mod unseen;
 mod updates;
 mod view;
 
@@ -175,17 +179,6 @@ pub struct SwitchInfo {
     pub manual: bool,
 }
 
-/// A switch that found no account with room, with the numbers it had: looked for again as soon as
-/// another account's numbers come.
-struct Wanted {
-    from: String,
-    needed: Vec<String>,
-    /// Before the limit: the thresholds count, not the wall.
-    ahead: bool,
-    reason: String,
-    at: Instant,
-}
-
 pub struct Daemon {
     paths: Paths,
     list: AccountList,
@@ -209,21 +202,25 @@ pub struct Daemon {
     reader: reads::Reader,
     /// When a sign-in last changed place: what a read that began before says of it is of before.
     switched_at: Option<Instant>,
-    wanted: Option<Wanted>,
     observe_only: bool,
     accounts: BTreeMap<String, AccountView>,
     read_at: HashMap<String, Instant>,
-    /// Usage API answered 429: no read before this instant.
+    /// Usage API answered 429: no read before this instant (`read_held`).
     backoff: HashMap<String, Instant>,
     /// Network failures in a row per account, and when to try again.
     failures: HashMap<String, u32>,
     retry_at: HashMap<String, Instant>,
     exhausted: ExhaustedMap,
+    /// What the rules keep between two looks, what was told already, and the sessions the mod does
+    /// not see.
+    rules: rules::Rules,
+    said: notices::Said,
+    unseen: unseen::Unseen,
+    auth: auth::Auth,
     last_switch: Option<SwitchInfo>,
     rechecks: Vec<(Instant, String)>,
-    /// A switch Claude Code holds up for a moment (`custody.rs`), and why the last one failed.
+    /// A switch Claude Code holds up for a moment (`custody.rs`).
     held_switch: Option<custody::HeldSwitch>,
-    switch_error: Option<String>,
     /// When every sign-in's place is looked at next, whether what a killed program left was removed,
     /// the last error (said once), and since when `.claude.json` names another account.
     custody_at: Option<Instant>,
@@ -247,7 +244,6 @@ pub struct Daemon {
     models: HashMap<String, (std::time::SystemTime, String)>,
     /// Each conversation's transcript, once found.
     transcripts: HashMap<String, std::path::PathBuf>,
-    anticipation_idle_logged: Option<Instant>,
     /// The sessions to resume (`crate::resume`), and the list as last written to disk.
     resume: BTreeMap<String, Entry>,
     resume_saved: Value,
@@ -257,7 +253,6 @@ pub struct Daemon {
     events: VecDeque<Value>,
     /// When the sessions' models were last read from their transcripts.
     models_read: Option<Instant>,
-    anticipation_miss_logged: Option<Instant>,
     shared: Arc<Mutex<Value>>,
     rx: Receiver<Cmd>,
     /// Latest release check, shared with the control endpoint (`update.check`).
@@ -433,7 +428,6 @@ impl Daemon {
             keychain_said: false,
             reader: Default::default(),
             switched_at: None,
-            wanted: None,
             observe_only,
             accounts: BTreeMap::new(),
             read_at: HashMap::new(),
@@ -441,10 +435,13 @@ impl Daemon {
             failures: HashMap::new(),
             retry_at: HashMap::new(),
             exhausted: ExhaustedMap::new(),
+            rules: Default::default(),
+            said: Default::default(),
+            unseen: Default::default(),
+            auth: Default::default(),
             last_switch,
             rechecks: vec![],
             held_switch: None,
-            switch_error: None,
             custody_at: None,
             custody_clean: false,
             custody_error: None,
@@ -458,14 +455,12 @@ impl Daemon {
             tiers: HashMap::new(),
             models: HashMap::new(),
             transcripts: HashMap::new(),
-            anticipation_idle_logged: None,
             resume_saved: crate::resume::to_disk(&resume),
             ticked_ms: 0,
             resume,
             waiting_return: None,
             events: VecDeque::new(),
             models_read: None,
-            anticipation_miss_logged: None,
             shared,
             rx,
             upd: Default::default(),
@@ -615,7 +610,12 @@ impl Daemon {
         match cmd {
             Cmd::Switch { to, follow, reply } => {
                 self.follow_override = follow;
-                let r = self.do_switch(&to, "manual", true);
+                let r = self.take(
+                    &to,
+                    &notices::Why::Manual,
+                    true,
+                    crate::engine::Trust::Fresh,
+                );
                 self.follow_override = None;
                 // Who asked looks at the state as soon as it has the answer.
                 self.publish();
@@ -665,8 +665,8 @@ impl Daemon {
                 let by = LastTurn::limit(claim, resets_at_ms, at_ms);
                 let _ = reply.send(Ok(self.mod_limit(&session, by, agent)));
             }
+            // Answered once they are read (`take_reads`).
             Cmd::Reread { reply } => {
-                // Answered once they are read (`take_reads`).
                 let names = self.read_due(true);
                 self.reader.rereads.push((reply, names));
             }
@@ -750,19 +750,14 @@ impl Daemon {
         self.load_accounts();
         if let Ok(states) = vault::states(&self.paths, &self.list) {
             for st in states {
-                // It cannot be read just now: what was known of it holds.
+                // It cannot be read just now: what was known of it holds, but nothing goes to it
+                // meanwhile.
                 if let (Some(e), Some(v)) = (&st.error, self.accounts.get_mut(&st.name)) {
                     v.state.error = Some(e.clone());
                     continue;
                 }
-                let changed = self
-                    .accounts
-                    .get(&st.name)
-                    .is_none_or(|v| v.state.place != st.place);
-                if changed {
-                    self.read_at.remove(&st.name);
-                    self.retry_at.remove(&st.name);
-                }
+                let before = self.accounts.get(&st.name).map(|v| v.state.place.clone());
+                self.place_changed(&st.name, before, &st.place);
                 let name = st.name.clone();
                 match self.accounts.get_mut(&name) {
                     Some(v) => {
@@ -784,8 +779,12 @@ impl Daemon {
                 }
             }
         }
-        let names: Vec<&String> = self.list.accounts.iter().map(|a| &a.name).collect();
-        self.accounts.retain(|k, _| names.contains(&k));
+        // Nothing of a removed account is kept for another of the same name.
+        let names: Vec<String> = self.list.accounts.iter().map(|a| a.name.clone()).collect();
+        self.accounts.retain(|k, _| names.contains(k));
+        self.exhausted.retain(|k, _| names.contains(k));
+        self.backoff.retain(|k, _| names.contains(k));
+        self.reader.forget(&names);
     }
 
     /// The account list, read again when its file changed. One that is gone or cannot be read is
@@ -828,6 +827,8 @@ impl Daemon {
             let found = kept::settings(&self.paths, Some(&self.settings));
             self.settings_seen = Some(stamp);
             self.settings = found.value;
+            // A new order, new thresholds, the automatic switch turned on: they count now.
+            self.rules.look_again = true;
             match found.wrong {
                 None => self.event("settings.reloaded", json!(self.settings)),
                 Some(wrong) => self.settings_unreadable(&wrong),
@@ -890,13 +891,9 @@ impl Daemon {
             self.step("moves", |d| {
                 let _ = d.approve_moves(false);
             });
-            self.step("reads", |d| {
-                d.take_reads();
-                let _ = d.read_due(false);
-            });
             self.step("mod", |d| d.look_after_mod());
             self.step("sessions", |d| d.mod_tick());
-            self.step("return", |d| d.account_back());
+            self.accounts_tick();
             self.step("resume", |d| d.process_resume());
             self.step("recheck", |d| d.recheck());
             self.step("state", |d| {

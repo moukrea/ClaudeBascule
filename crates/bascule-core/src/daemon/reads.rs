@@ -5,19 +5,25 @@
 use super::{Daemon, Reply};
 use crate::alive;
 use crate::config::AccountList;
+use crate::engine::{self, Fill};
 use crate::observe::{now_ms, AccountView};
 use crate::paths::Paths;
+use crate::store::{fp, Slot};
 use crate::usage::{self, Usage};
 use crate::vault::{self, AccountState, Where};
 use serde_json::json;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How long what needs an account's numbers now waits for them, before it goes on with those known.
-const WAIT: Duration = Duration::from_secs(8);
+/// How long what needs numbers now waits for them, before it goes on with those known: the account in
+/// use after a limit, then the ones a switch looks at, all together. The mod waits 8 s for the answer.
+const WAIT: Duration = Duration::from_secs(4);
+/// Whatever the service is at, it does not read an account twice within this. A switch, a new sign-in,
+/// the person's « Re-read quotas » and, once, a limit go before: `read_at` is then forgotten.
+pub(super) const APART: Duration = Duration::from_secs(20);
 /// Reads made at the same moment when nothing hurries.
 const LANES: usize = 2;
 /// A token that ends within this is renewed before it is used; in a hurry, one that still lasts a
@@ -27,6 +33,48 @@ const HURRY_MS: i64 = 60 * 1000;
 /// How long a switch waits for a read to be done with the token of an account it moves. Past it, Claude
 /// Code's own locks decide (`claude_locks`), and the switch goes on at a later turn.
 const RENEWAL: Duration = Duration::from_secs(3);
+/// A pause after a refusal (429) lasts an hour at most, whatever the answer asks.
+const PAUSE_MAX_S: u64 = 3600;
+/// Read more often than the settings say, the account in use was refused: not again for this long.
+const SLOW: Duration = Duration::from_secs(6 * 3600);
+/// With nobody free, the resting accounts are read as often as the one in use.
+const STUCK_EVERY: Duration = Duration::from_secs(300);
+/// A network that fails for less than this is not worth a word.
+const HICCUP_MS: i64 = 5 * 60_000;
+
+type Token = dyn Fn(&Slot, bool, i64) -> anyhow::Result<Option<String>> + Send + Sync;
+type Renew = dyn Fn(&Slot, bool) -> anyhow::Result<()> + Send + Sync;
+type Fetch = dyn Fn(&str, bool) -> anyhow::Result<Usage> + Send + Sync;
+
+/// Where the numbers come from: Claude Code keeps the token fresh, Anthropic's usage API answers.
+/// The tests put their own.
+#[derive(Clone)]
+pub(super) struct Source {
+    pub token: Arc<Token>,
+    /// Have Claude Code renew a token Anthropic refuses, whatever its own date says.
+    pub renew: Arc<Renew>,
+    pub fetch: Arc<Fetch>,
+}
+
+impl Default for Source {
+    fn default() -> Self {
+        Source {
+            // A token to renew first: Claude Code sends the refresh token, which serves no more from
+            // then on. Never where the answer may not come back.
+            token: Arc::new(|slot, is_main, margin| match vault::due(slot, margin) {
+                Ok(true) if !crate::net::answers() => {
+                    anyhow::bail!("network: Anthropic does not answer")
+                }
+                _ => vault::fresh_access(slot, is_main, margin),
+            }),
+            renew: Arc::new(|slot, is_main| {
+                anyhow::ensure!(crate::net::answers(), "network: Anthropic does not answer");
+                vault::renew_refused(slot, is_main)
+            }),
+            fetch: Arc::new(usage::fetch),
+        }
+    }
+}
 
 /// What a read needs, taken along: the loop goes on changing its own.
 pub(super) struct Job {
@@ -35,6 +83,9 @@ pub(super) struct Job {
     name: String,
     resets: bool,
     margin_ms: i64,
+    source: Source,
+    /// The token Claude Code renews if it is refused once more (`renewable`).
+    renew: Option<String>,
     /// Claude Code may be renewing the account's token at this moment.
     renewing: Arc<AtomicBool>,
 }
@@ -46,6 +97,26 @@ pub(super) struct Read {
     state: Option<AccountState>,
     usage: Option<Usage>,
     error: Option<String>,
+    /// The token it was made with (its fingerprint), and whether Claude Code was asked to renew it.
+    token: Option<String>,
+    renewed: bool,
+}
+
+/// The numbers of an account stopped coming.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Unread {
+    pub kind: &'static str,
+    pub since_ms: i64,
+    /// The journal has it.
+    pub logged: bool,
+}
+
+/// An account refused at its last reads, since then.
+struct Denied {
+    token: String,
+    since_ms: i64,
+    /// Claude Code was asked to renew its token: once.
+    renewed: bool,
 }
 
 struct Running {
@@ -61,13 +132,26 @@ pub(super) struct Reader {
     running: BTreeMap<String, Running>,
     /// Accounts whose turn comes when a lane is free.
     queue: VecDeque<String>,
-    /// Taken while something else waited for them: still to be looked at.
-    taken: Vec<String>,
+    /// The token each pause (`Daemon::backoff`) was earned with: another one is read at once.
+    paused: HashMap<String, String>,
+    /// The accounts Anthropic refuses (401, 403), since their last good read.
+    denied: HashMap<String, Denied>,
+    /// How fast the windows of the account in use fill, in points a minute, and how soon it is read
+    /// again.
+    speeds: HashMap<String, f64>,
+    active_every: Option<Duration>,
+    pub(super) slow_until: Option<Instant>,
+    /// Why the numbers of an account stopped coming, and since when.
+    pub(super) unread: HashMap<String, Unread>,
+    pub(super) source: Source,
     /// « Re-read quotas » waits for these accounts.
     pub(super) rereads: Vec<(Reply, Vec<String>)>,
     /// How a read is made, and how long one is waited for (replaced in tests).
     pub(super) how: Arc<How>,
     pub(super) patience: Duration,
+    pub(super) apart: Duration,
+    /// The last account read for a limit, and when.
+    for_limit: Option<(String, Instant)>,
 }
 
 impl Reader {
@@ -75,6 +159,23 @@ impl Reader {
     fn renewing(&self, name: &str) -> bool {
         let r = self.running.get(name);
         r.is_some_and(|r| r.renewing.load(Ordering::SeqCst))
+    }
+
+    /// Whether an account is being read, or will be in a moment.
+    pub(super) fn reading(&self, name: &str) -> bool {
+        self.running.contains_key(name) || self.queue.iter().any(|n| n == name)
+    }
+
+    /// Reading the account in use more often than the settings say was refused lately.
+    pub(super) fn is_slow(&self) -> bool {
+        self.slow_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// An account was removed from the list: nothing of it is kept for another of the same name.
+    pub(super) fn forget(&mut self, kept: &[String]) {
+        self.paused.retain(|n, _| kept.contains(n));
+        self.denied.retain(|n, _| kept.contains(n));
+        self.unread.retain(|n, _| kept.contains(n));
     }
 
     /// Nothing is read, and nothing waits to be.
@@ -105,6 +206,8 @@ impl Read {
             state: all.into_iter().find(|s| s.name == job.name),
             error: usage.as_ref().err().cloned(),
             usage: usage.ok(),
+            token: None,
+            renewed: false,
         }
     }
 }
@@ -117,10 +220,18 @@ impl Default for Reader {
             rx,
             running: BTreeMap::new(),
             queue: VecDeque::new(),
-            taken: vec![],
+            paused: HashMap::new(),
+            denied: HashMap::new(),
+            speeds: HashMap::new(),
+            active_every: None,
+            slow_until: None,
+            unread: HashMap::new(),
+            source: Source::default(),
             rereads: vec![],
             how: Arc::new(read),
             patience: WAIT,
+            apart: APART,
+            for_limit: None,
         }
     }
 }
@@ -148,29 +259,37 @@ impl Drop for Answer {
 /// One account's place, token and quotas. Slow: Claude Code's command, then the network.
 fn read(job: &Job) -> Read {
     let place = || vault::state_of(&job.paths, &job.list, &job.name);
-    let done = |state, usage, error| Read {
+    let mut done = Read {
         name: job.name.clone(),
-        state,
-        usage,
-        error,
+        state: None,
+        usage: None,
+        error: None,
+        token: None,
+        renewed: false,
     };
     let st = match place() {
-        // A locked keychain, a disk error: what was known of it holds, until the next read; but
-        // nothing goes to it meanwhile.
-        Ok(Some(st)) if st.error.is_some() => {
-            let e = st.error.clone().unwrap_or_default();
-            return done(Some(st), None, Some(format!("states: {e}")));
-        }
         Ok(Some(st)) => st,
         // Taken off the list since.
-        Ok(None) => return done(None, None, None),
-        Err(e) => return done(None, None, Some(format!("states: {e:#}"))),
+        Ok(None) => return done,
+        Err(e) => {
+            done.error = Some(format!("states: {e:#}"));
+            return done;
+        }
     };
-    let mut renewed = false;
-    let (usage, error) = match st.place {
-        Where::SignedOut => (None, Some("signed out".to_string())),
-        // Out of reach: its numbers cannot be read, which is no failure to try again.
-        _ if st.credential_manager.is_some() => (None, None),
+    if let Some(e) = &st.error {
+        // A locked keychain, a disk error: what was known of it holds, until the next read; but
+        // nothing goes to it meanwhile.
+        done.error = Some(format!("states: {e}"));
+        done.state = Some(st);
+        return done;
+    }
+    // Out of reach: its numbers cannot be read, which is no failure to try again.
+    if st.credential_manager.is_some() {
+        done.state = Some(st);
+        return done;
+    }
+    let numbers = match st.place {
+        Where::SignedOut => Err("signed out".to_string()),
         ref place => {
             let is_main = *place == Where::Active;
             let slot = if is_main {
@@ -178,38 +297,64 @@ fn read(job: &Job) -> Read {
             } else {
                 job.paths.account_slot(&job.name)
             };
-            // A token to renew first: Claude Code sends the refresh token, which serves no more from
-            // then on. Never where the answer may not come back.
-            let due = vault::due(&slot, job.margin_ms);
-            renewed = due.as_ref().is_ok_and(|d| *d);
-            let token = match due {
-                Ok(true) if !crate::net::answers() => {
-                    Err(anyhow::anyhow!("network: Anthropic does not answer"))
-                }
-                _ => vault::fresh_access(&slot, is_main, job.margin_ms),
-            };
-            job.renewing.store(false, Ordering::SeqCst);
-            match token.and_then(|t| match t {
-                Some(t) => usage::fetch(&t, job.resets),
-                None => anyhow::bail!("no token"),
-            }) {
-                Ok(u) => (Some(u), None),
-                Err(e) => (None, Some(format!("{e:#}"))),
-            }
+            numbers(job, &slot, is_main, &mut done)
         }
     };
-    // Its token is another one only if it was renewed.
-    let again = renewed.then(|| place().ok().flatten()).flatten();
-    let state = again.filter(|s| s.error.is_none()).unwrap_or(st);
-    done(Some(state), usage, error)
+    match numbers {
+        Ok(u) => done.usage = Some(u),
+        Err(e) => done.error = Some(e),
+    }
+    // Its token is another one only if it was renewed: on a Mac, each look runs a program.
+    let seen = st.token.as_ref().map(|t| &t.access);
+    let changed = st.place != Where::SignedOut && (done.renewed || done.token.as_ref() != seen);
+    let again = changed.then(|| place().ok().flatten()).flatten();
+    done.state = again.filter(|s| s.error.is_none()).or(Some(st));
+    done
+}
+
+/// The token, and Anthropic's answer to it. A second refusal has Claude Code renew it: it comes back
+/// good, or the sign-in is known to be over (Claude Code empties it).
+fn numbers(job: &Job, slot: &Slot, is_main: bool, done: &mut Read) -> Result<Usage, String> {
+    let text = |e: anyhow::Error| format!("{e:#}");
+    let token = |margin| match (job.source.token)(slot, is_main, margin) {
+        Ok(Some(t)) => Ok(t),
+        Ok(None) => Err("no token".to_string()),
+        Err(e) => Err(text(e)),
+    };
+    let first = token(job.margin_ms)?;
+    job.renewing.store(false, Ordering::SeqCst);
+    done.token = Some(fp(&first));
+    let answer = (job.source.fetch)(&first, job.resets).map_err(text);
+    let refused = matches!(&answer, Err(e) if usage::error_kind(e) == "refused");
+    if !refused || done.token != job.renew {
+        return answer;
+    }
+    job.renewing.store(true, Ordering::SeqCst);
+    let error = (job.source.renew)(slot, is_main).err().map(text);
+    job.renewing.store(false, Ordering::SeqCst);
+    match error {
+        // Nothing to run it with: that is what there is to say.
+        Some(e) if usage::error_kind(&e) == "claude_missing" => return Err(e),
+        Some(e) if e.starts_with("network:") => return answer,
+        _ => done.renewed = true,
+    }
+    match token(0) {
+        Ok(new) if new != first => {
+            done.token = Some(fp(&new));
+            (job.source.fetch)(&new, job.resets).map_err(text)
+        }
+        // The same, none any more, or moved meanwhile (a switch).
+        _ => answer,
+    }
 }
 
 impl Daemon {
-    /// Start reading `name` now, unless it is being read.
+    /// Start reading `name` now, unless it is being read, or just was.
     fn start_read(&mut self, name: &str, margin_ms: i64) {
         self.reader.queue.retain(|n| n != name);
         // Asked to end: nothing more starts.
-        if self.reader.running.contains_key(name) || crate::stop::asked() {
+        let just = (self.read_at.get(name)).is_some_and(|t| t.elapsed() < self.reader.apart);
+        if just || self.reader.running.contains_key(name) || crate::stop::asked() {
             return;
         }
         // Until its token is known to be good.
@@ -220,6 +365,8 @@ impl Daemon {
             name: name.to_string(),
             resets: self.settings.read_resets,
             margin_ms,
+            source: self.reader.source.clone(),
+            renew: self.renewable(name),
             renewing: renewing.clone(),
         };
         let answer = Answer {
@@ -229,6 +376,8 @@ impl Daemon {
                 state: None,
                 usage: None,
                 error: Some("the read stopped on an error of its own".into()),
+                token: None,
+                renewed: false,
             }),
         };
         let since = Instant::now();
@@ -255,9 +404,6 @@ impl Daemon {
         while let Ok(r) = self.reader.rx.try_recv() {
             self.note_read(r);
         }
-        for name in std::mem::take(&mut self.reader.taken) {
-            self.after_read(&name);
-        }
         while self.reader.running.len() < LANES {
             let Some(name) = self.reader.queue.pop_front() else {
                 break;
@@ -279,14 +425,32 @@ impl Daemon {
         }
     }
 
-    /// Read `names` now, all at once, and wait for them a few seconds; what comes later is taken
-    /// at a later turn.
-    pub(super) fn read_now(&mut self, names: &[String]) {
-        for n in names {
-            self.start_read(n, HURRY_MS);
+    /// Read an account now and wait for its numbers, a few seconds at most (`patience`); what comes
+    /// later is taken at a later turn.
+    pub(super) fn read_account(&mut self, name: &str) {
+        self.read_within(name, self.reader.patience);
+    }
+
+    /// The numbers of an account a limit was met on. What a read said just before says nothing of it:
+    /// the account is read again at once, but once in ten seconds: a session refused although there was
+    /// room is tried again after fifteen, and what it is told then may be news.
+    pub(super) fn read_for_limit(&mut self, name: &str) -> Option<&Usage> {
+        let mut since = now_ms();
+        let last = self.reader.for_limit.as_ref();
+        if last.is_some_and(|(n, t)| n == name && t.elapsed() < self.reader.apart / 2) {
+            since -= self.reader.apart.as_millis() as i64;
+        } else {
+            self.reader.for_limit = Some((name.to_string(), Instant::now()));
+            self.read_at.remove(name);
         }
-        let until = Instant::now() + self.reader.patience;
-        while names.iter().any(|n| self.reader.running.contains_key(n)) {
+        self.read_account(name);
+        self.usage_of(name).filter(|u| u.fetched_at >= since)
+    }
+
+    pub(super) fn read_within(&mut self, name: &str, wait: Duration) {
+        self.start_read(name, HURRY_MS);
+        let until = Instant::now() + wait;
+        while self.reader.running.contains_key(name) {
             let left = until.saturating_duration_since(Instant::now());
             match self.reader.rx.recv_timeout(left) {
                 Ok(r) => self.note_read(r),
@@ -295,43 +459,67 @@ impl Daemon {
         }
     }
 
-    /// Fresh numbers of an account, if they come within a few seconds.
-    pub(super) fn read_account(&mut self, name: &str) {
-        self.read_now(&[name.to_string()]);
+    /// Anthropic refuses this account's reads for now (429): not before its pause is over, unless it
+    /// has another token by then (a new sign-in, or a refresh).
+    pub(super) fn read_held(&self, name: &str) -> bool {
+        let paused = self.backoff.get(name).is_some_and(|t| Instant::now() < *t);
+        let token = self
+            .accounts
+            .get(name)
+            .and_then(|v| v.state.token.as_ref())
+            .map(|t| &t.access);
+        paused
+            && match (self.reader.paused.get(name), token) {
+                (Some(refused), Some(now)) => refused == now,
+                _ => true,
+            }
     }
 
-    /// Whether an account's numbers are older than `fresh`, and a read could give better ones: none
-    /// is under way, and Anthropic does not refuse them for now.
-    pub(super) fn is_old(&self, name: &str, fresh: Duration) -> bool {
-        let held = self.backoff.get(name).is_some_and(|t| Instant::now() < *t);
-        let old = self.read_at.get(name).is_none_or(|t| t.elapsed() > fresh);
-        old && !held && !self.reader.running.contains_key(name)
+    /// Whether Anthropic refuses this account's sign-in for good: its token was renewed, or could not
+    /// be, and that changed nothing.
+    pub(super) fn is_refused(&self, name: &str) -> bool {
+        self.reader.denied.get(name).is_some_and(|d| d.renewed)
+    }
+
+    /// The token of an account Anthropic refused at its last read: refused again, it is to be renewed,
+    /// that once. Only when it took another account's since: else the fault may be an incident's, and
+    /// a renewal could then only lose a good sign-in.
+    fn renewable(&self, name: &str) -> Option<String> {
+        let d = self.reader.denied.get(name).filter(|d| !d.renewed)?;
+        let taken = |v: &AccountView| v.usage.as_ref().is_some_and(|u| u.fetched_at >= d.since_ms);
+        self.accounts.values().any(taken).then(|| d.token.clone())
+    }
+
+    /// The numbers a new sign-in was checked with (`signin.rs`).
+    pub(super) fn numbers_came(&mut self, name: &str, usage: Usage) {
+        self.note_read(Read {
+            name: name.to_string(),
+            state: None,
+            usage: Some(usage),
+            error: None,
+            token: None,
+            renewed: false,
+        });
     }
 
     /// A read ended: the account's numbers, or when to try again.
     fn note_read(&mut self, r: Read) {
-        let Read {
-            name,
-            state,
-            usage,
-            error,
-        } = r;
+        let name = r.name;
         let since = self.reader.running.remove(&name).map(|r| r.since);
         if self.list.by_name(&name).is_none() {
             return;
         }
-        self.read_at.insert(name.clone(), Instant::now());
-        self.plan_retry(&name, error.as_deref());
         // A switch since the read began: where the account is now counts, not where it was.
         let moved = since.is_none_or(|t| self.switched_at.is_some_and(|s| s >= t));
-        let state = if moved || state.is_none() {
+        let state = if moved || r.state.is_none() {
             let now = vault::state_of(&self.paths, &self.list, &name);
-            now.ok().flatten().or(state)
+            now.ok().flatten().or(r.state)
         } else {
-            state
+            r.state
         };
         let known = self.accounts.get(&name);
-        // It cannot be read just now: what was known of it holds, but for that.
+        // It cannot be read just now: what was known of it holds, but for that, and nothing goes to it
+        // until it can.
         let state = match (state, known) {
             (Some(s), Some(v)) if s.error.is_some() => AccountState {
                 error: s.error,
@@ -339,99 +527,242 @@ impl Daemon {
             },
             (Some(s), _) => s,
             (None, Some(v)) => v.state.clone(),
-            (None, None) => return,
+            (None, None) => {
+                self.read_at.insert(name, Instant::now());
+                return;
+            }
         };
+        let now = now_ms();
+        let in_use = self.active().as_deref() == Some(name.as_str());
+        let kept = known.and_then(|v| v.usage.clone());
+        let kind = r.error.as_deref().map(usage::error_kind);
+        self.plan_retry(&name, kind, r.error.as_deref(), r.token, r.renewed);
+        if let Some(u) = &r.usage {
+            if in_use {
+                self.learn_speed(kept.as_ref(), u);
+            }
+            self.unmark(&name, u);
+        }
         if let Some(t) = state.token.as_ref().and_then(|t| t.tier.clone()) {
             self.tiers.insert(name.clone(), t);
         }
-        // Keep the last good numbers when a read fails, unless the account has no usable sign-in here
-        // (none, one that ended, one out of reach): its numbers will not move.
-        let usage = match state.place {
-            Where::SignedOut => None,
-            _ if state.credential_manager.is_some() => None,
-            _ => usage.or_else(|| known.and_then(|v| v.usage.clone())),
-        };
+        // Without a usable sign-in here (none, one that ended, one out of reach), nothing could switch
+        // to it and its numbers will not move.
+        let out = state.place == Where::SignedOut || state.credential_manager.is_some();
         self.accounts.insert(
             name.clone(),
             AccountView {
                 state,
-                usage,
-                usage_error: error,
+                // The last good numbers stay when a read fails.
+                usage: r.usage.or(kept).filter(|_| !out),
+                usage_error: r.error,
             },
         );
-        self.reader.taken.push(name);
+        self.read_at.insert(name.clone(), Instant::now());
+        if in_use {
+            self.look_at_credman(crate::credman::took(&self.paths.main));
+            self.reader.active_every = Some(self.active_period(&name));
+        }
+        if out {
+            self.reader.unread.remove(&name);
+        } else {
+            self.reading_changed(&name, kind, now);
+        }
+        self.rules.look_again = true;
     }
 
     /// When an account whose read ended this way is read again, sooner or later than the regular
-    /// reads.
-    fn plan_retry(&mut self, name: &str, error: Option<&str>) {
-        // A network failure (no connection yet, a proxy, a certificate) is retried soon, with a
-        // growing delay, rather than at the next regular read.
-        match error {
-            // Claude Code did not refresh the token: try again at the next regular read (each try
-            // runs Claude Code), never with the expired token, which Anthropic answers with 429s.
-            Some(e) if e.starts_with("refresh:") => {
-                self.failures.remove(name);
-                self.retry_at.remove(name);
+    /// reads. A network failure (no connection yet, a proxy, a certificate) is tried again soon,
+    /// with a growing delay.
+    fn plan_retry(
+        &mut self,
+        name: &str,
+        kind: Option<&str>,
+        error: Option<&str>,
+        token: Option<String>,
+        renewed: bool,
+    ) {
+        if kind != Some("refused") {
+            self.reader.denied.remove(name);
+        }
+        match kind {
+            None => {
+                self.backoff.remove(name);
+                self.reader.paused.remove(name);
             }
-            Some(e) if usage::retry_after(e).is_none() && e != "signed out" => {
-                let n = self.failures.entry(name.to_string()).or_insert(0);
-                *n += 1;
-                let delay = Duration::from_secs((30u64 << (*n - 1).min(4)).min(300));
-                self.retry_at
-                    .insert(name.to_string(), Instant::now() + delay);
-                // The network is gone for every account: the others wait as long, one try is
-                // enough to know.
-                if e.contains(usage::NO_ANSWER) {
-                    for other in std::mem::take(&mut self.reader.queue) {
-                        self.read_at.insert(other.clone(), Instant::now());
-                        self.retry_at.insert(other, Instant::now() + delay);
-                    }
+            Some("rate_limited") => {
+                let asked = error.and_then(usage::retry_after).unwrap_or(600);
+                let least = self.settings.rate_limit_backoff_minutes.max(1) * 60;
+                let wait = asked.min(PAUSE_MAX_S).max(least);
+                let until = Instant::now() + Duration::from_secs(wait);
+                self.backoff.insert(name.to_string(), until);
+                if let Some(t) = token {
+                    self.reader.paused.insert(name.to_string(), t);
                 }
-                if let Some(e) = e.strip_prefix("states: ") {
-                    if *self.failures.get(name).unwrap_or(&0) == 1 {
-                        self.event("error", json!({"where": "states", "error": e}));
-                    }
-                }
+                self.reader.slow_until = Some(Instant::now() + SLOW);
+                self.event(
+                    "usage.rate_limited",
+                    json!({"account": name, "retry_after_s": wait}),
+                );
             }
-            _ => {
-                self.failures.remove(name);
-                self.retry_at.remove(name);
+            // Refused: at the regular pace, with the same token it would be refused again.
+            Some("refused") => {
+                let denied = self.reader.denied.entry(name.to_string());
+                let d = denied.or_insert_with(|| Denied {
+                    token: String::new(),
+                    since_ms: now_ms(),
+                    renewed: false,
+                });
+                d.token = token.unwrap_or_default();
+                d.renewed |= renewed;
+            }
+            // Claude Code did not refresh the token: at the next regular read (each try runs Claude
+            // Code), never with the expired token, which Anthropic answers with 429s.
+            Some("refresh" | "signed_out") => {}
+            Some(_) => return self.retry_soon(name, error.unwrap_or_default()),
+        }
+        self.failures.remove(name);
+        self.retry_at.remove(name);
+    }
+
+    fn retry_soon(&mut self, name: &str, error: &str) {
+        let n = self.failures.get(name).copied().unwrap_or(0) + 1;
+        self.failures.insert(name.to_string(), n);
+        let delay = Duration::from_secs((30u64 << (n - 1).min(4)).min(300));
+        self.retry_at
+            .insert(name.to_string(), Instant::now() + delay);
+        // The network is gone for every account: the others wait as long, one try is enough to know.
+        if error.contains(usage::NO_ANSWER) || error.starts_with("network:") {
+            for other in std::mem::take(&mut self.reader.queue) {
+                self.read_at.insert(other.clone(), Instant::now());
+                self.retry_at.insert(other, Instant::now() + delay);
             }
         }
-        if let Some(wait) = error.and_then(usage::retry_after) {
-            // A day at most: a time past what a clock can hold would stop the service.
-            let wait = wait.clamp(
-                self.settings.rate_limit_backoff_minutes.max(1) * 60,
-                24 * 3600,
-            );
-            self.backoff
-                .insert(name.to_string(), Instant::now() + Duration::from_secs(wait));
+        if let Some(e) = error.strip_prefix("states: ").filter(|_| n == 1) {
             self.event(
-                "usage.rate_limited",
-                json!({"account": name, "retry_after_s": wait}),
+                "error",
+                json!({"where": "states", "account": name, "error": e}),
             );
         }
     }
 
-    /// What an account's new numbers lead to: for the one in use its walls and thresholds, for
-    /// another one the switch that found nobody.
-    fn after_read(&mut self, name: &str) {
-        let active = self.active();
-        if active.as_deref() == Some(name) {
-            self.after_active_read(name);
+    /// How fast each window of the account in use fills, between its last two reads. (One that began
+    /// again in between shows less: nothing is known of it.) Two reads a few seconds apart say nothing.
+    fn learn_speed(&mut self, before: Option<&Usage>, now: &Usage) {
+        let Some(b) = before else {
+            self.reader.speeds.clear();
+            return;
+        };
+        let minutes = (now.fetched_at - b.fetched_at) as f64 / 60_000.0;
+        if minutes < 0.4 {
             return;
         }
-        let Some(w) = self.wanted.take() else { return };
-        // Of the account that was left since, or of long ago: the next read of the one in use
-        // decides again.
-        if active.as_deref() != Some(w.from.as_str())
-            || w.at.elapsed() > Duration::from_secs(300)
-            || !self.can_auto()
-        {
+        let speed = |w: &usage::Window| {
+            let old = b.window(&w.name)?.percent;
+            Some((w.name.clone(), (w.percent - old).max(0.0) / minutes))
+        };
+        self.reader.speeds = now.windows.iter().filter_map(speed).collect();
+    }
+
+    /// How soon the account in use is read again (`engine::next_read_in`).
+    fn active_period(&mut self, name: &str) -> Duration {
+        let every = self.settings.active_poll_seconds.max(15);
+        // Nothing new comes of asking a refused token, or a dead network, more often.
+        let failed = self
+            .accounts
+            .get(name)
+            .is_none_or(|v| v.usage_error.is_some());
+        let slow = failed || self.reader.is_slow();
+        let Some(u) = self.usage_of(name).filter(|_| !slow).cloned() else {
+            return Duration::from_secs(every);
+        };
+        let need = self.need(&[]);
+        let fills: Vec<Fill> = u
+            .windows
+            .iter()
+            .filter(|w| {
+                engine::window_model(&w.name).is_none()
+                    || engine::window_in_use(&w.name, &need.working)
+            })
+            .map(|w| Fill {
+                window: w.name.clone(),
+                percent: w.percent,
+                threshold: self.settings.threshold_for(engine::threshold_key(&w.name)),
+                speed: self.reader.speeds.get(&w.name).copied(),
+            })
+            .collect();
+        let size = self.candidate(name, true).size;
+        let working = !need.working.is_empty() || self.at_work();
+        let next = engine::next_read_in(&fills, size, every, working, self.room_elsewhere(name));
+        Duration::from_secs(next)
+    }
+
+    /// The numbers just read, later than a mark by a minute or more, are truer than it: a window
+    /// with room again (an offered reset, a new plan, a week begun early, a mark that was wrong) is
+    /// closed no more, and the others come back when the read says. Before that minute, and over the
+    /// threshold, the usage API can still say 99 % of a window a session found full. A window it does
+    /// not list keeps its mark, unless it is one of every model: those are listed while they run.
+    fn unmark(&mut self, name: &str, read: &Usage) {
+        let Some(e) = self.exhausted.get_mut(name) else {
             return;
+        };
+        let at = read.fetched_at;
+        let mut u = read.clone();
+        u.expire_resets(at);
+        let settings = &self.settings;
+        e.keep(|w, m| {
+            if at - m.at_ms < 60_000 {
+                return Some(m.until_ms);
+            }
+            let model = engine::window_model(w);
+            let same =
+                |x: &&usage::Window| model.is_some() && engine::window_model(&x.name) == model;
+            match u.window(w).or_else(|| u.windows.iter().find(same)) {
+                Some(w) => {
+                    let full = w.percent >= settings.threshold_for(engine::threshold_key(&w.name));
+                    let reset = w.resets_at.as_deref().and_then(engine::parse_ms);
+                    full.then(|| reset.filter(|t| *t > at).unwrap_or(m.until_ms))
+                }
+                None => (model.is_some() && m.until_ms > at).then_some(m.until_ms),
+            }
+        });
+        if e.ends.is_empty() {
+            self.exhausted.remove(name);
         }
-        self.switch_away_again(w);
+    }
+
+    /// The numbers of an account stopped coming, or come again: in the journal, once each time (a
+    /// pause after a 429 has its own line).
+    fn reading_changed(&mut self, name: &str, kind: Option<&'static str>, now: i64) {
+        let before = self.reader.unread.remove(name);
+        let Some(kind) = kind else {
+            if let Some(b) = before.filter(|b| b.logged || b.kind == "rate_limited") {
+                self.event(
+                    "usage.readable",
+                    json!({"account": name, "after_s": (now - b.since_ms) / 1000}),
+                );
+            }
+            return;
+        };
+        let since_ms = before.as_ref().map_or(now, |b| b.since_ms);
+        let said = before.is_some_and(|b| b.logged && b.kind == kind);
+        let new =
+            !said && kind != "rate_limited" && (kind != "network" || now - since_ms >= HICCUP_MS);
+        if new {
+            let error = self.accounts.get(name).and_then(|v| v.usage_error.clone());
+            self.event(
+                "usage.unreadable",
+                json!({"account": name, "kind": kind, "error": error}),
+            );
+        }
+        self.reader.unread.insert(
+            name.to_string(),
+            Unread {
+                kind,
+                since_ms,
+                logged: said || new,
+            },
+        );
     }
 
     /// Start the reads that are due: the account in use first, then the resting ones. `all`: every
@@ -445,14 +776,19 @@ impl Daemon {
         let active = self.active();
         let mut names: Vec<String> = self.list.accounts.iter().map(|a| a.name.clone()).collect();
         names.sort_by_key(|n| Some(n) != active.as_ref());
+        let mut resting = Duration::from_secs(self.settings.reread_resting_minutes.max(1) * 60);
+        if self.rules.stuck.is_some() {
+            resting = resting.min(STUCK_EVERY);
+        }
+        let every = Duration::from_secs(self.settings.active_poll_seconds.max(15));
         for name in names {
             let period = if Some(&name) == active.as_ref() {
-                Duration::from_secs(self.settings.active_poll_seconds.max(15))
+                self.reader.active_every.unwrap_or(every)
             } else {
-                Duration::from_secs(self.settings.reread_resting_minutes.max(1) * 60)
+                resting
             };
             let now = Instant::now();
-            let held = self.backoff.get(&name).is_some_and(|t| now < *t);
+            let held = self.read_held(&name);
             let again = self.retry_at.get(&name);
             let due = match again {
                 Some(t) => now >= *t,
@@ -462,6 +798,9 @@ impl Daemon {
                     .is_none_or(|t| t.elapsed() >= period),
             };
             if !held && (all || due) {
+                if all {
+                    self.read_at.remove(&name);
+                }
                 self.queue_read(&name);
                 asked.push(name);
             }
@@ -481,26 +820,12 @@ impl Daemon {
             }
         }
     }
+}
 
-    /// At the start: where each account stands, from the disk, and the numbers read before the
-    /// service started again (`snapshot.json`), with the time they were read, until its first
-    /// read ends. The window, and a limit in the first seconds, find them at once.
-    pub(super) fn start_accounts(&mut self) {
-        self.restate();
-        let last = crate::kept::last_state(&self.paths).unwrap_or_default();
-        let now = now_ms();
-        for a in last["accounts"].as_array().into_iter().flatten() {
-            let Some(v) = a["name"].as_str().and_then(|n| self.accounts.get_mut(n)) else {
-                continue;
-            };
-            let old = serde_json::from_value::<Usage>(a["usage"].clone()).ok();
-            // The week's window is over for all of them after that.
-            let old = old.filter(|u| (0..7 * 86_400_000).contains(&(now - u.fetched_at)));
-            let gone = v.state.place == Where::SignedOut || v.state.credential_manager.is_some();
-            if v.usage.is_none() && !gone {
-                v.usage = old;
-            }
-        }
+#[cfg(test)]
+impl Daemon {
+    pub fn active_every(&self) -> Duration {
+        self.reader.active_every.unwrap_or_default()
     }
 }
 
@@ -539,6 +864,8 @@ mod tests {
             name: "c".into(),
             resets: false,
             margin_ms: MARGIN_MS,
+            source: Source::default(),
+            renew: None,
             renewing: Arc::new(AtomicBool::new(true)),
         };
         let looked = Rc::new(RefCell::new(vec![]));

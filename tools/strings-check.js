@@ -160,7 +160,7 @@ const FORMAL = { es: word("usted|ustedes|se lo pregunta|permita|haga clic|pulse"
 // One word for each thing: the others.
 const BANNED = {
   en: word("machine|tokens?"),
-  fr: word("jetons?|machine|phrase|resets?"),
+  fr: word("jetons?|machine|phrase|(?<!/limit-)resets?"),
   de: word("Quoten?|Barrierefreiheit|Bedienungshilfe|Rechners?|Tokens?|Vorgriffs?\\p{L}*"),
   es: word("máquina|equipo|tokens?|Barra de herramientas de"),
   it: word("macchina|tokens?"),
@@ -191,6 +191,7 @@ const INTERNAL = [
   // Claude Code's own words, quoted as they are (mod_failed), and the numbers of a quota read's refusal.
   /^claude (7|plugin list): |^claude 7$|^usage: HTTP/,
   /^no answer$/, // a reason the service gives in words (`in_words`)
+  /^signed out$/, // a quota read's: the card says it with its button
   // A renewal's own error, passed on: « 7 » has the words.
   /^7: not kept|^7 \(7\)$/,
   // The browser that does not open for a sign-in: the window then has the other way (sit_by_hand).

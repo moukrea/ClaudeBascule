@@ -1,7 +1,7 @@
 //! What the service shows: the state the app, the popup and `bascule state` read.
 
 use super::Daemon;
-use crate::engine;
+use crate::engine::{self, Cause};
 use crate::observe::now_ms;
 use crate::vault;
 use serde_json::{json, Value};
@@ -9,6 +9,21 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 impl Daemon {
+    /// The sessions no account can take now: their full windows (none: Claude Code is signed out),
+    /// whether the others go on, who comes back first, and whether another account has room, which is
+    /// the person's to choose with the automatic switch off. None: the account in use has room.
+    fn nowhere_view(&self, active: Option<&String>) -> Value {
+        let Some(s) = &self.rules.stuck else {
+            return Value::Null;
+        };
+        let windows = match &s.cause {
+            Cause::Wall(w) => w.join(","),
+            _ => String::new(),
+        };
+        let choose = active.is_some_and(|a| self.theirs_to_choose(a));
+        json!({"windows": windows, "partly": s.partly, "back": s.back, "choose": choose})
+    }
+
     pub(super) fn publish(&self) {
         let active = self.active();
         let now = now_ms();
@@ -46,6 +61,10 @@ impl Daemon {
                     // A window whose reset has passed is empty, whenever it was read.
                     "usage": v.and_then(|v| v.usage.clone()).map(|mut u| { u.expire_resets(now_ms()); u }),
                     "usage_error": v.and_then(|v| v.usage_error.clone()),
+                    // Anthropic refuses its sign-in: Claude Bascule leaves it out until a new one.
+                    "refused": self.is_refused(&a.name),
+                    // This computer's company does not accept its organization (`claude_auth.rs`).
+                    "barred": self.auth.barred.contains(&a.name),
                     "exhausted": self.exhausted.get(&a.name),
                     "in_rotation": engine::rotation(&self.settings, &self.list.accounts.iter().map(|x| x.name.clone()).collect::<Vec<_>>()).contains(&a.name),
                 })
@@ -73,6 +92,8 @@ impl Daemon {
         };
         let resume = self.resume.values().filter(|e| !e.dismissed());
         let resume: Vec<Value> = resume.map(|e| e.view()).collect();
+        // Only a model is out: the rest goes on, and an older window would say that nothing does.
+        let partly = self.rules.stuck.as_ref().is_some_and(|s| s.partly);
         let mut v = json!({
             "at": now_ms(), "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "observe_only": self.observe_only,
             "language": self.lang(), "system_language": crate::config::system_language(), "default_message": self.settings.resume_text(),
@@ -85,7 +106,8 @@ impl Daemon {
                 json!({"accounts": all, "n": n, "ended": ended, "before_ms": before_ms})
             }),
             "sitting": self.sitting_view(),
-            "waiting_return": self.waiting_return, "accounts": accounts, "sessions": sessions,
+            "waiting_return": self.waiting_return.as_ref().filter(|_| !partly), "nowhere": self.nowhere_view(active.as_ref()), "claude_auth": *self.auth.other.lock().unwrap(),
+            "accounts": accounts, "sessions": sessions,
             "resume": resume, "events": self.events, "claude_mod": claude_mod,
             "update": *self.updates.lock().unwrap(), "platform": std::env::consts::OS, "web": self.web_view(),
         });
