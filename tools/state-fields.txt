@@ -115,13 +115,11 @@ web.a11y
 web.account
 web.browser
 web.browser_name
-web.cdp
 web.cic_account
 web.cic_flow.by_user
 web.cic_flow.error
 web.cic_flow.id
 web.cic_flow.mode
-web.cic_flow.restore
 web.cic_flow.stage
 web.cic_flow.to
 web.cic_follows_site
@@ -138,3 +136,7 @@ web.sessions
 web.silent
 web.unknown_email
 web.version
+web.web_hold
+web.web_pending.error
+web.web_pending.next_ms
+web.web_pending.to

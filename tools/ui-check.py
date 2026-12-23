@@ -180,13 +180,13 @@ def fake_state(lang, n, variant=""):
               {"at": NOW - 3 * HOUR, "kind": "session.limit", "data": {"session": "s2", "title": SESSION_TITLES[2][0], "lastTurn": {"limit_kind": "seven_day"}}}]
     events += [{"at": NOW - (2 - i * 0.3) * HOUR, "kind": "usage.rate_limited", "data": {"account": a0, "retry_after_s": 3600}} for i in range(3)]
     web = {"connected": True, "browser": "Mozilla/5.0 (X11; Linux x86_64) Chrome/141.0 Safari/537.36", "version": "1.0.0",
-           "cic_account": a1, "cic_flow": None, "cdp": "connected", "a11y": "off", "account": a0, "unknown_email": None, "last_error": None,
+           "cic_account": a1, "cic_flow": None, "a11y": "off", "account": a0, "unknown_email": None, "last_error": None,
            "known": True, "seen_ms": NOW, "browser_name": "Google Chrome", "pending": False, "sessions": [a["name"] for a in accts if a["place"] != "signed_out"],
            "extension_dir": "/home/user/.local/share/claude-bascule/extension/chrome-unpacked-connector"}
     if variant == "offline":
-        web.update(connected=False, cdp="off", account=None, cic_account=None, sessions=[], version=None, known=False)
+        web.update(connected=False, account=None, cic_account=None, sessions=[], version=None, known=False)
     if variant == "closed":
-        web.update(connected=False, cdp="off", known=True, seen_ms=NOW - 3 * DAY)
+        web.update(connected=False, known=True, seen_ms=NOW - 3 * DAY)
         # A move that no session needs: the longest line, with what it costs and its button.
         web.update(cic_hold="unused", cic_pending={"to": names[-1], "failures": 0, "cause": None, "next_ms": NOW, "error": None})
     if variant.startswith("a11y_"):
@@ -197,9 +197,9 @@ def fake_state(lang, n, variant=""):
         hold = {"ready": "later", "restart": "chrome", "permission": "permission"}[web["a11y"]]
         web["cic_hold"] = hold
         web["cic_pending"] = {"to": names[-1], "failures": 2, "cause": "slow", "next_ms": NOW + 300_000,
-                              "error": "DevTools: not connected to Chrome; the desktop's accessibility did not answer in time"}
+                              "error": "the desktop's accessibility did not answer in time"}
     if variant == "cic":
-        web["cic_flow"] = {"id": 7, "to": names[-1], "restore": a0, "started_ms": NOW - 20_000, "stage": "waiting", "mode": "manual"}
+        web["cic_flow"] = {"id": 7, "to": names[-1], "started_ms": NOW - 20_000, "stage": "waiting", "mode": "manual"}
     # The Claude Code mod: installed and current; older than the app ("offline"); missing ("mod_absent"); not
     # loaded by this Claude Code ("mod_broken").
     mod = {"claude": "2.1.337", "supported": True, "installed": "1.0.0", "enabled": True, "current": True, "checked_ms": NOW, "error": None}

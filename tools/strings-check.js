@@ -118,6 +118,8 @@ const VALUES = {
   renew_hold_: every(body(all, "fn renew_view("), /v\["hold"\] = json!\("([a-z_]+)"\)/g),
   err_: every(body(core[`${CORE}/popup.rs`], "fn error_kind("), /\{\s*"([a-z_]+)"\s*\}/g).filter((k) => k !== "rate_limited"), // err429
   waits_: every(body(all, "fn update_blocker("), /Some\("(\w+)"\)/g),
+  cic_hold_: variants("Wait"),
+  web_hold_: ["later", ...every(body(core[`${CORE}/cic.rs`], "pub fn site(") + body(core[`${CORE}/web.rs`], "fn connector_goes("), /Wait::([A-Z]\w+)/g).map(snake)],
   // Where an "error" event comes from; one with no words of its own has ev_error.
   ev_error_: every(all, /"where": "(\w+)"/g).filter((w) => `ev_error_${w}` in EN),
 };
@@ -187,7 +189,7 @@ const INTERNAL = [
   /needs '\w+'|needs 1 to 100|no setting given|the popup may not change|unknown method|not allowed$|invalid JSON|invalid settings|bad key/,
   /^threshold_percent must be|^only https links|^(no session|no port|no target|stdin|stdout|no output)$/,
   /service already runs|no active account|no tokens?$|no oauthAccount kept|not on this system/,
-  /^(connect |run security|open the (browser|folder)|start the browser|Claude Bascule's own program|no parent directory|no file name)/,
+  /^(connect |run security|open the (browser|folder)|start the browser|ask the browser for a window|the page was not opened|Claude Bascule's own program|no parent directory|no file name)/,
   // Claude Code's own words, quoted as they are (mod_failed), and the numbers of a quota read's refusal.
   /^claude (7|plugin list): |^claude 7$|^usage: HTTP/,
   /^no answer$/, // a reason the service gives in words (`in_words`)
@@ -260,10 +262,10 @@ const told = new Set(every(body(app, "function evText("), /case "([a-z_.]+)"/g))
 for (const k of kinds) if (!told.has(k) && !FILE_ONLY.includes(k)) wrong(`the event ${k} has no words in the Log: evText in app/ui/app.js, or LEFT_OUT in journal.rs`);
 
 // Claude in Chrome's buttons, as the guided move names them: they are the ones Claude Bascule presses.
-const cdp = core[`${CORE}/cdp.rs`];
+const pages = core[`${CORE}/pages.rs`];
 for (const [k, name] of [["cic_out", "LOGOUT"], ["cic_in", "SIGNIN"], ["cic_allow", "APPROVE"]]) {
-  const there = every((cdp.match(new RegExp(`const ${name}: &\\[&str\\] = &\\[(.*?)\\];`, "s")) || ["", ""])[1], /"([^"]+)"/g);
-  for (const l of LANGS) if (!there.includes(I18N[l][k])) wrong(`${l}.${k}: « ${I18N[l][k]} » is not a button of cdp.rs's ${name}`);
+  const there = every((pages.match(new RegExp(`const ${name}: &\\[&str\\] = &\\[(.*?)\\];`, "s")) || ["", ""])[1], /"([^"]+)"/g);
+  for (const l of LANGS) if (!there.includes(I18N[l][k])) wrong(`${l}.${k}: « ${I18N[l][k]} » is not a button of pages.rs's ${name}`);
 }
 
 for (const p of problems) console.log(p);
