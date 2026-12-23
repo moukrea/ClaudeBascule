@@ -573,7 +573,7 @@ class Machine:
     def end_install(self, p):
         """The installer stops at once, and what it was running with it; the service it started goes on."""
         if WIN:
-            run(["taskkill", "/F", "/PID", p.pid], ok=False)
+            p.kill()  # `taskkill` takes longer to start than what is left of an install
         else:
             try:
                 os.killpg(p.pid, signal.SIGKILL)
@@ -1104,6 +1104,8 @@ esac
         m, seen, half = self.m, {}, 0
         self.start_from(self.new, self.new_dir)
         first = m.dir / ("bascule-app.exe" if WIN else "bascule")
+        # How long after the service's program changes such a cut may come: less, each time one is too late.
+        aim = 0.2 if WIN else 0.04
 
         def look():
             try:
@@ -1123,7 +1125,7 @@ esac
                 end = time.time() + 120
                 while look() in (None, before) and p.poll() is None and time.time() < end:
                     time.sleep(0.001)
-                delay = random.random() * (0.2 if WIN else 0.04)
+                delay = random.random() * aim
             else:
                 m.wait("the installer's first change", 120, lambda: (m.state / "update-trial/trial.json").exists() or p.poll() is not None)
                 delay = random.random() * (2.5 if WIN else 0.8)
@@ -1139,6 +1141,8 @@ esac
             k = f"service {a}, extension {m.extension()}"
             seen[k] = seen.get(k, 0) + 1
             half += a == self.next and m.extension() != self.next
+            if i % 2 and m.extension() == self.next:
+                aim /= 2
             m.quick(self.next_dir, by_service)
             m.check(self.next, f"cut {i + 1}, then the same version again")
             m.quick(self.new_dir)
