@@ -16,6 +16,9 @@
 //   failed. One typed by hand opens. A menu that is open (opened by hand, or with the service
 //   gone) is never answered for the person: the resume waits for it to close, then goes.
 //
+// - Says when the session is about to use Claude in Chrome, which the service then takes to Claude
+//   Code's account, and holds that call until it is there.
+//
 // It never reads credentials: the service and `bascule` own them, and no token passes here. The
 // prompt box is read only to see whether its text changes (someone is typing), or that Enter
 // emptied it; the text is not sent anywhere.
@@ -32,6 +35,8 @@ const RESTART_MS = 10000
 const FOLDER = '/'
 /** A report that takes longer than this is dropped. */
 const REPORT_MS = 15000
+/** The service answers within 45 s that Claude in Chrome may be used. */
+const BROWSER_MS = 50000
 /** What the service did not hear is said again after this, then less and less often. */
 const AGAIN_MS = 10000
 const AGAIN_MAX_MS = 300000
@@ -186,6 +191,13 @@ export function register(on) {
     const result = await next(e)
     await check
     return result
+  })
+
+  // Moving Claude in Chrome to another account can cost what the person saved in it: the service does it when a
+  // session uses it. It is told before each call, which goes on once it answered: at once, unless a move runs.
+  on('tool.call', { tool: /^mcp__claude-in-chrome__/ }, async ($, e, next) => {
+    await quietly(() => browserWanted($))
+    return next(e)
   })
 
   // Claude Code opens its usage-limit menu by running /rate-limit-options itself, as if typed,
@@ -852,8 +864,7 @@ async function tell($, body) {
   let answered = null
   try {
     await readFigures($)
-    const line = JSON.stringify({ ...me, stop, request, limits: figures, limits_at_ms: figuresAt, ...body }, whole) + '\n'
-    const r = await $.process.run(command('report'), { stdin: line, cwd: FOLDER, env: environment(), timeoutMs: REPORT_MS })
+    const r = await $.process.run(command('report'), { stdin: said(body), cwd: FOLDER, env: environment(), timeoutMs: REPORT_MS })
     if (r && r.exitCode === 0) answered = JSON.parse(r.stdout)
   } catch {
     answered = null
@@ -867,6 +878,17 @@ async function tell($, body) {
   if ('standing' in answered) standing = answered.standing || null
   if (answered.watch > 0) watch = answered.watch
   return answered
+}
+
+/** Apart from the other reports, which go on meanwhile. */
+async function browserWanted($) {
+  if (!me) return
+  await $.process.run(command('report'), { stdin: said({ kind: 'browser' }), cwd: FOLDER, env: environment(), timeoutMs: BROWSER_MS })
+}
+
+/** One report, as a line: with it, where the session stands. */
+function said(body) {
+  return JSON.stringify({ ...me, stop, request, limits: figures, limits_at_ms: figuresAt, ...body }, whole) + '\n'
 }
 
 /** Half a character (a text cut inside an emoji) would make the whole report unreadable. */

@@ -297,6 +297,8 @@ pub struct Daemon {
     /// Windows: Claude Code keeps its sign-in in the Credential Manager, as last looked at: nothing
     /// is switched any more (`credman.rs`).
     credman: Option<crate::credman::Credman>,
+    /// The account of Claude Code's the use of Claude in Chrome was last looked for, and when (`look_for_use`).
+    use_looked: Option<(String, i64)>,
     /// What the renewals keep in the state folder (`renew::Kept`), and as it was last written.
     kept: crate::renew::Kept,
     kept_written: crate::renew::Kept,
@@ -483,6 +485,7 @@ impl Daemon {
             was_connected: false,
             web_tried: None,
             credman: None,
+            use_looked: None,
             #[cfg(test)]
             told: Default::default(),
             updates: Arc::new(Mutex::new(crate::update::UpdateState {

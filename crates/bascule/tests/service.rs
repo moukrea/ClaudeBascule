@@ -154,6 +154,7 @@ mod fake {
                 std::fs::write(dir().join("approved"), "").unwrap();
                 println!("{}", json!({"ok": true}));
             }
+            Some("look") => println!("{}", json!({"who": "other"})),
             Some("resign") => println!("{}", json!({"ok": true})),
             _ => println!("{}", json!({"ok": false, "error": "not in this test"})),
         }
@@ -2040,7 +2041,9 @@ fn the_browser_follows_a_switch() {
     prepared_chrome(&w);
     let s = SETTINGS.replace("cic_follow = false", "cic_follow = true\nweb_follow = true");
     std::fs::write(w.paths.settings_file(), s).unwrap();
-    bascule_core::web::save_cic(&w.paths, "perso");
+    // On perso, and used by a session a moment ago.
+    let kept = json!({"account": "perso", "follows_site": false, "used_ms": now()});
+    write(&w.paths.state.join("claude-in-chrome.json"), &kept);
     w.start();
     let asked = connector(&w, &["pro", "perso"]);
     w.wait("both sessions saved", 5, |s| {

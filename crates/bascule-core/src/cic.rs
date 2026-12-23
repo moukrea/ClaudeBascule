@@ -69,6 +69,8 @@ pub enum Cause {
     Reauth,
     /// macOS: Claude Bascule is not allowed to use the accessibility. Only the user grants it.
     Permission,
+    /// Claude in Chrome is not in the Connector's browser, or its page opened in another profile of it.
+    Absent,
     /// Anything else: Claude in Chrome's page did not do what was expected (a press lost, its
     /// layout changed).
     Other,
@@ -91,6 +93,7 @@ impl Cause {
             Cause::Reauth => 5,
             Cause::SignIn => 4,
             Cause::Permission => 3,
+            Cause::Absent => 3,
             Cause::Chrome => 2,
             Cause::Slow => 1,
             Cause::Other => 0,
@@ -107,6 +110,8 @@ pub fn cause(error: &str) -> Cause {
         Cause::Reauth
     } else if any(&["not allowed to use the accessibility"]) {
         Cause::Permission
+    } else if any(&["in another profile of the browser"]) {
+        Cause::Absent
     } else if any(&[
         "was not signed in to",
         "is not signed in with",
@@ -188,10 +193,11 @@ impl Pending {
         self.failures += 1;
         self.cause = Some(cause);
         self.error = Some(error.to_string());
-        self.next_ms = if cause.needs_user() {
-            None
-        } else {
-            Some(now_ms + retry_in(self.failures))
+        self.next_ms = match cause {
+            c if c.needs_user() => None,
+            // Each try leaves a page in the other profile.
+            Cause::Absent => Some(now_ms + retry_in(self.failures + 3)),
+            _ => Some(now_ms + retry_in(self.failures)),
         };
     }
 
@@ -203,11 +209,113 @@ impl Pending {
         }
     }
 
+    /// A session needs it now: a move that failed is tried again without waiting for its turn, unless the last try
+    /// was a moment ago (one that always fails would hold every call).
+    pub fn called(&mut self, now_ms: i64) {
+        let tried = |t: i64| t - retry_in(self.failures);
+        let long_ago = self.next_ms.is_some_and(|t| now_ms - tried(t) > 300_000);
+        if self.failures == 0 || (long_ago && self.cause != Some(Cause::Absent)) {
+            self.nudge(now_ms);
+        }
+    }
+
     /// What the user had to do is done (claude.ai signed in with the account, the permission
     /// granted): try at once.
     pub fn solved(&mut self, now_ms: i64) {
         self.next_ms = Some(now_ms);
     }
+}
+
+/// How long after a session last used Claude in Chrome it still follows Claude Code by itself.
+const USED_MS: i64 = 86_400_000;
+
+/// What is kept of Claude in Chrome, in the state folder (`claude-in-chrome.json`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Kept {
+    /// The account it is on, as last seen.
+    pub account: Option<String>,
+    /// It goes to claude.ai's account by itself, as seen at its last move (where Anthropic turned that on,
+    /// its version 1.0.121): nothing in it is lost, and the two stay together.
+    pub follows_site: bool,
+    /// When a session of Claude Code last called one of its tools.
+    pub used_ms: Option<i64>,
+    /// The user was told once what a move costs that they did not ask for.
+    pub told: bool,
+}
+
+impl Kept {
+    fn file(paths: &crate::paths::Paths) -> std::path::PathBuf {
+        paths.state.join("claude-in-chrome.json")
+    }
+
+    pub fn load(paths: &crate::paths::Paths) -> Kept {
+        let kept: Option<serde_json::Value> = crate::kept::read(paths, &Self::file(paths));
+        let Some(v) = kept else {
+            return Kept::default();
+        };
+        let known = v.get("follows_site").is_some();
+        let mut k: Kept = serde_json::from_value(v).unwrap_or_default();
+        // Up to 0.18.1, claude.ai went back after each move: where Claude in Chrome follows it, so did that.
+        k.account.take_if(|_| !known);
+        k
+    }
+
+    pub fn save(&self, paths: &crate::paths::Paths) -> anyhow::Result<()> {
+        crate::store::atomic_write(&Self::file(paths), &serde_json::to_value(self)?)
+    }
+
+    /// Whether Claude Code needs it: a session used it in the last day. Else a move waits: signed out, it loses
+    /// the shortcuts and scheduled tasks the person has in it.
+    pub fn used(&self, now_ms: i64) -> bool {
+        self.used_ms.is_some_and(|t| now_ms - t < USED_MS)
+    }
+}
+
+/// When a session, or an agent of one, called one of Claude in Chrome's tools, as the transcripts Claude Code
+/// writes in `projects` say: those written to in the last day and since `since_ms`. The end of each is read: older
+/// calls in a long one do not count.
+pub fn last_use(projects: &std::path::Path, since_ms: i64, now_ms: i64) -> Option<i64> {
+    use std::io::{Read, Seek, SeekFrom};
+    const END: u64 = 8 << 20;
+    const CALL: &str = "\"name\":\"mcp__claude-in-chrome__";
+    let since = since_ms.max(now_ms - USED_MS);
+    // The transcripts of a folder written to since then, with when they were.
+    let lately = |dir: std::path::PathBuf| {
+        let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        files.filter_map(move |f| {
+            let p = f.path();
+            let at = f.metadata().and_then(|m| m.modified()).ok()?;
+            let at = at.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
+            (p.extension()? == "jsonl" && at >= since).then_some((at, p))
+        })
+    };
+    let mut all: Vec<_> = (std::fs::read_dir(projects).ok()?.flatten())
+        .flat_map(|d| lately(d.path()))
+        .collect();
+    let agents: Vec<_> = (all.iter())
+        .flat_map(|(_, p)| lately(p.with_extension("").join("subagents")))
+        .collect();
+    all.extend(agents);
+    all.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    let last = |path: std::path::PathBuf| -> Option<i64> {
+        let mut f = std::fs::File::open(path).ok()?;
+        let long = f.metadata().ok()?.len();
+        f.seek(SeekFrom::Start(long.saturating_sub(END))).ok()?;
+        let mut text = Vec::new();
+        f.take(END).read_to_end(&mut text).ok()?;
+        let text = String::from_utf8_lossy(&text);
+        let line = text.lines().rev().find(|l| l.contains(CALL))?;
+        let at = serde_json::from_str::<serde_json::Value>(line).ok()?;
+        let at = chrono::DateTime::parse_from_rfc3339(at["timestamp"].as_str()?).ok()?;
+        Some(at.timestamp_millis())
+    };
+    // One is enough: the newest that has a call says when.
+    let used = |t: &i64| (0..USED_MS).contains(&(now_ms - t));
+    all.into_iter()
+        .take(40)
+        .filter_map(|(_, p)| last(p))
+        .find(used)
 }
 
 /// What the daemon knows when it decides.
@@ -222,6 +330,8 @@ pub struct Situation<'a> {
     pub target: Option<&'a str>,
     /// The account Claude in Chrome was last moved to.
     pub cic_account: Option<&'a str>,
+    /// Claude Code needs Claude in Chrome, or its move costs nothing (`Kept`).
+    pub wanted: bool,
     /// A move is running.
     pub moving: bool,
     pub means: Means,
@@ -229,8 +339,6 @@ pub struct Situation<'a> {
     pub access: &'a str,
     /// A claude.ai session is saved for the target.
     pub has_session: bool,
-    /// The user was already asked to sign the target in to claude.ai, and has not yet.
-    pub sign_in_asked: bool,
     pub pending: Option<&'a Pending>,
 }
 
@@ -257,11 +365,15 @@ pub fn decide(s: &Situation) -> Decision {
     if !s.follow || s.by_hand {
         return Decision::Idle;
     }
+    // What is owed stays while one runs: it may be going elsewhere, for the switch before.
+    if s.moving {
+        return Decision::Idle;
+    }
     if s.cic_account == Some(target) {
         return Decision::Done;
     }
-    if s.moving {
-        return Decision::Idle;
+    if !s.wanted {
+        return Decision::Hold("unused");
     }
     let pending = s.pending.filter(|p| p.to == target);
     let ways = ways(s.means);
@@ -274,9 +386,9 @@ pub fn decide(s: &Situation) -> Decision {
             "chrome"
         });
     }
-    // claude.ai has no session for the target: the move would open claude.ai's sign-in page.
-    // Asked once; it waits for the user after that.
-    if !s.has_session && s.sign_in_asked {
+    // claude.ai has no session for the target: signed out, Claude in Chrome could not be signed in again. The
+    // user is asked, once.
+    if !s.has_session {
         return Decision::Hold("sign_in");
     }
     if let Some(p) = pending {
@@ -292,7 +404,10 @@ pub fn decide(s: &Situation) -> Decision {
                     });
                 }
             }
-            Some(t) if s.now_ms < t => return Decision::Hold("later"),
+            Some(t) if s.now_ms < t => {
+                let absent = p.cause == Some(Cause::Absent);
+                return Decision::Hold(if absent { "absent" } else { "later" });
+            }
             Some(_) => {}
         }
     }
@@ -317,6 +432,7 @@ mod tests {
             cic_account: Some("a"),
             means: READY,
             access: "ready",
+            wanted: true,
             has_session: true,
             pending,
             ..Situation::default()
@@ -363,6 +479,9 @@ mod tests {
         assert_eq!(decide(&s), Decision::Idle);
         s.by_hand = false;
         s.moving = true;
+        assert_eq!(decide(&s), Decision::Idle);
+        // Back to where it was while it goes elsewhere: that is not done yet.
+        s.cic_account = Some("b");
         assert_eq!(decide(&s), Decision::Idle);
     }
 
@@ -442,16 +561,125 @@ mod tests {
     }
 
     #[test]
-    fn asks_to_sign_in_once() {
+    fn without_a_session_nothing_is_signed_out() {
         let mut s = at(None);
         s.has_session = false;
-        // The first move opens claude.ai's sign-in page (the user is asked there).
-        assert_eq!(decide(&s), Decision::Start(vec![Way::Access]));
-        s.sign_in_asked = true;
         assert_eq!(decide(&s), Decision::Hold("sign_in"));
         // With a session saved since, it moves.
         s.has_session = true;
         assert_eq!(decide(&s), Decision::Start(vec![Way::Access]));
+    }
+
+    #[test]
+    fn a_move_nobody_needs_waits() {
+        let mut p = Pending::new("b", 0);
+        let mut s = at(Some(&p));
+        s.wanted = false;
+        // Whatever else is missing, and where it is not known: at the first start too.
+        for (cic, means) in [
+            (Some("a"), READY),
+            (None, READY),
+            (Some("a"), Means::default()),
+        ] {
+            (s.cic_account, s.means) = (cic, means);
+            assert_eq!(decide(&s), Decision::Hold("unused"));
+        }
+        s.cic_account = Some("b");
+        assert_eq!(decide(&s), Decision::Done);
+        // One that failed waits for its turn, needed or not.
+        p.failed(Cause::Other, "x", 1_000_000);
+        assert_eq!(decide(&at(Some(&p))), Decision::Hold("later"));
+    }
+
+    #[test]
+    fn a_session_that_needs_it_does_not_wait_for_the_next_try() {
+        const MIN: i64 = 60_000;
+        let mut p = Pending::new("b", 0);
+        for _ in 0..5 {
+            p.failed(Cause::Other, "x", 0);
+        }
+        // Tried a moment ago: one that always fails would hold every call.
+        p.called(4 * MIN);
+        assert_eq!(p.next_ms, Some(360 * MIN));
+        p.called(6 * MIN);
+        assert_eq!(p.next_ms, Some(6 * MIN));
+        // Only the user can help.
+        p.failed(Cause::SignIn, "x", 6 * MIN);
+        p.called(600 * MIN);
+        assert_eq!(p.next_ms, None);
+        // It is not there: looked for again in an hour, or when the browser comes back, not for each call.
+        let mut p = Pending::new("b", 1_000_000);
+        p.failed(Cause::Absent, "x", 1_000_000);
+        p.called(1_000_000 + 59 * MIN);
+        assert_eq!(p.next_ms, Some(1_000_000 + 60 * MIN));
+        assert_eq!(decide(&at(Some(&p))), Decision::Hold("absent"));
+        p.nudge(1_000_000);
+        assert_eq!(decide(&at(Some(&p))), Decision::Start(vec![Way::Access]));
+    }
+
+    #[test]
+    fn a_session_needs_it_for_a_day() {
+        let day = USED_MS;
+        let used = |t: Option<i64>, now: i64| {
+            let k = Kept {
+                used_ms: t,
+                ..Kept::default()
+            };
+            k.used(now)
+        };
+        assert!(!used(None, day));
+        assert!(used(Some(5), 5) && used(Some(5), day) && !used(Some(5), day + 5));
+    }
+
+    #[test]
+    fn transcripts_say_when_a_session_used_it() {
+        let root = std::env::temp_dir().join(format!("bascule-use-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("-work")).unwrap();
+        let now = crate::observe::now_ms();
+        let at = |ms: i64| {
+            let t = chrono::DateTime::from_timestamp_millis(now - ms).unwrap();
+            t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        };
+        let call = |ms: i64, tool: &str| {
+            let content =
+                serde_json::json!([{"type": "tool_use", "id": "t", "name": tool, "input": {}}]);
+            let line = serde_json::json!({"type": "assistant", "timestamp": at(ms),
+                "message": {"role": "assistant", "content": content}});
+            format!("{line}\n")
+        };
+        let write =
+            |name: &str, text: String| std::fs::write(root.join("-work").join(name), text).unwrap();
+        const HOUR: i64 = 3_600_000;
+        let day = now - 24 * HOUR;
+        assert_eq!(last_use(&root, day, now), None);
+        // Another tool, a text that only names it, a call of two days ago.
+        let said = "{\"type\": \"user\", \"text\": \"mcp__claude-in-chrome__navigate\"}\n";
+        write("a.jsonl", call(HOUR, "mcp__other__navigate") + said);
+        write(
+            "b.jsonl",
+            call(48 * HOUR, "mcp__claude-in-chrome__navigate"),
+        );
+        assert_eq!(last_use(&root, day, now), None);
+        // The last call of a session counts, not the first one.
+        let two = call(30 * HOUR, "mcp__claude-in-chrome__computer")
+            + &call(2 * HOUR, "mcp__claude-in-chrome__find");
+        write("c.jsonl", two + &call(HOUR, "Bash"));
+        let last = last_use(&root, day, now).unwrap();
+        assert!((now - last - 2 * HOUR).abs() < 1000);
+        // Nothing was written since the last look.
+        assert_eq!(last_use(&root, now + HOUR, now), None);
+        // An agent's own transcript, next to its session's.
+        std::fs::remove_file(root.join("-work/c.jsonl")).unwrap();
+        assert_eq!(last_use(&root, day, now), None);
+        std::fs::create_dir_all(root.join("-work/a/subagents")).unwrap();
+        write(
+            "a/subagents/agent-1.jsonl",
+            call(HOUR, "mcp__claude-in-chrome__computer"),
+        );
+        assert!(last_use(&root, day, now).is_some());
+        assert_eq!(last_use(&root.join("nowhere"), day, now), None);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -473,6 +701,8 @@ mod tests {
             ("Claude in Chrome's options did not load", Cause::Other),
             ("Claude in Chrome did not sign out", Cause::Other),
             ("Claude in Chrome did not offer to sign in", Cause::Other),
+            (crate::a11y::LEFT, Cause::Other),
+            (crate::a11y::UNNAMED, Cause::Other),
             ("claude.ai was not signed in to", Cause::SignIn),
             ("claude.ai's sign-in page did not open", Cause::Other),
             (
@@ -505,13 +735,17 @@ mod tests {
             ),
             ("not connected to Chrome", Cause::Slow),
             ("timeout", Cause::Slow),
+            (
+                "Claude in Chrome's options opened in another profile of the browser",
+                Cause::Absent,
+            ),
         ];
         for (e, c) in cases {
             assert_eq!(cause(e), *c, "{e}");
         }
         // The Linux helper still says these (a renamed message would lose its cause).
         let helper = include_str!("a11y_linux.py");
-        for (e, _) in &cases[..11] {
+        for (e, _) in &cases[..13] {
             let head = e
                 .split(':')
                 .next()
@@ -523,6 +757,6 @@ mod tests {
             );
         }
         let flow = include_str!("a11y_flow.rs");
-        assert!(flow.contains(cases[11].0));
+        assert!(flow.contains(cases[13].0));
     }
 }
