@@ -15,7 +15,7 @@ pub(super) struct Memory {
     /// The windows a limit was met on, and until when.
     exhausted: ExhaustedMap,
     said: Said,
-    /// The accounts 0.19.0 had asked the user to sign in to claude.ai: they are in `cic::Kept` since.
+    /// The accounts 0.19.0 and 0.20.0 had asked the user to sign in to claude.ai: in `cic::Kept` since.
     #[serde(skip_serializing)]
     sign_in_asked: BTreeSet<String>,
     /// macOS: the version the Accessibility permission was asked for.
@@ -45,7 +45,9 @@ impl Daemon {
         self.exhausted = m.exhausted;
         self.exhausted.retain(|n, _| here(n));
         self.said = m.said;
-        let asked: Vec<String> = m.sign_in_asked.into_iter().filter(here).collect();
+        // An older version left one there after they had signed in: waited for, it would be for good.
+        let waits = |n: &String| here(n) && !self.has_web_session(n);
+        let asked: Vec<String> = m.sign_in_asked.into_iter().filter(waits).collect();
         self.web.lock().unwrap().keep_cic(&self.paths, |k| {
             k.sign_in_told.extend(asked);
         });

@@ -212,6 +212,23 @@ fn both_follow_a_switch_and_go_there_once() {
     assert_eq!(hub.cic.web_for.as_deref(), Some("pro"));
 }
 
+/// 0.19.0 and 0.20.0 kept an account on their list of those they had asked them to sign in to, though they had
+/// done it since, on a page of the move's or in the sitting's window.
+#[test]
+fn an_account_an_older_version_asked_for_is_followed_once_it_has_its_session() {
+    let mut l = lab("asked-before", false, true);
+    l.d.list.add("third@example.com").unwrap();
+    let left = json!({"sign_in_asked": ["pro", "third", "gone"]});
+    crate::store::atomic_write(&l.d.paths.state_file(), &left).unwrap();
+    l.d.recall();
+    let waited = l.d.web.lock().unwrap().cic.sign_in_told.clone();
+    assert_eq!(Vec::from_iter(waited), ["third"], "nothing is saved for it");
+    l.opens(Some("perso"));
+    l.switch("pro", None);
+    l.turn();
+    assert_eq!((l.moved(), l.told()), (vec!["pro".into()], NONE));
+}
+
 #[test]
 fn a_switch_of_claude_code_alone_leaves_the_browser_alone() {
     let mut l = lab("alone", true, true);

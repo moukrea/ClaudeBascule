@@ -68,14 +68,19 @@ impl Daemon {
         });
     }
 
-    /// An import may have brought back a claude.ai session the user was asked for: one, or one recent enough.
+    /// Whether the claude.ai session saved for an account serves: there, and recent enough for claude.ai to let
+    /// Claude in Chrome in with it.
+    pub(super) fn has_web_session(&self, name: &str) -> bool {
+        crate::web::has(&self.paths, name)
+            && crate::web::saved(&self.paths, name).is_some_and(|s| s.sign_in.old_ms.is_none())
+    }
+
+    /// An import may have brought back a claude.ai session the user was asked for.
     pub(super) fn sessions_restored(&mut self) {
-        let serves = |n: &String| {
-            crate::web::has(&self.paths, n)
-                && crate::web::saved(&self.paths, n).is_some_and(|s| s.sign_in.old_ms.is_none())
-        };
         let mut hub = self.web.lock().unwrap();
-        hub.keep_cic(&self.paths, |k| k.sign_in_told.retain(|n| !serves(n)));
+        hub.keep_cic(&self.paths, |k| {
+            k.sign_in_told.retain(|n| !self.has_web_session(n))
+        });
     }
 
     /// A move the user makes in part waits for them at most 10 minutes (one Claude Bascule drives has
