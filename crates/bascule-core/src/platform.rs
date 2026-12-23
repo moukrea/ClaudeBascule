@@ -857,12 +857,19 @@ fn apart_from(program: &std::ffi::OsStr, unit: bool) -> Command {
     c
 }
 
-/// `claude`, for a command that opens a page: the browser it starts is the person's (`apart`).
+/// `claude`, for a command that opens a page. The browser it starts is the person's: started by the
+/// service, it does not end with it (`apart`). In a terminal (`bascule login`), it stays with the
+/// program that waits for it, and Ctrl-C ends both.
 pub fn claude_that_opens() -> Command {
-    #[cfg(windows)]
-    return claude();
-    #[cfg(not(windows))]
-    return apart("claude");
+    let plain = claude();
+    if cfg!(windows) || !crate::stop::listens() {
+        return plain;
+    }
+    // Where it is and the proxy it goes through (`claude`) come too.
+    let mut c = apart(plain.get_program());
+    c.args(plain.get_args());
+    c.envs(plain.get_envs().filter_map(|(k, v)| Some((k, v?))));
+    c
 }
 
 /// The variables that say where the desktop is.

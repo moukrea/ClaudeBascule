@@ -956,14 +956,14 @@ the service on the other one), `bascule switch` does the switch itself and says 
 browser's host, the window and the command line start the service when nobody holds its lock and
 nobody answers for 20 s (at once for a command a person typed): through launchd, Windows' parent, or
 the command of the desktop's autostart entry the installer wrote where there is no systemd session.
-Where there is a unit it is left to systemd, which starts it again for ever: one that is stopped was
-stopped by somebody. One start at a time (`revive.lock`), then not again for 1, 5, 15 minutes, then
-an hour, while it does not hold (`revive.json`). Never while an update is under way: `update.json`,
-less than 10 minutes old and with no exit code yet, or the folder `update-lock` an installer holds.
-Never one the person turned off: an autostart entry with `Hidden=true`, an agent launchd has
-disabled, a program taken off Windows' startup programs. Elsewhere than under systemd a service
-ended by hand comes back as soon as something looks for it. The journal has `service.revived` with
-who did it.
+Where systemd runs and has the unit it is left to it, which starts it again for ever: one that is
+stopped was stopped by somebody. One start at a time (`revive.lock`), then not again for 1, 5, 15
+minutes, then an hour, while it does not hold (`revive.json`). Never while an update is under way:
+`update.json`, less than 10 minutes old and with no exit code yet, or the folder `update-lock` an
+installer holds. Never one the person turned off: an autostart entry with `Hidden=true`, an agent
+launchd has disabled, a program taken off Windows' startup programs. Elsewhere than under systemd a
+service ended by hand comes back as soon as something looks for it. The journal has `service.revived`
+with who did it.
 
 What they start (`platform::start_apart`) holds nothing of theirs: not their output, not their
 folder, not a session's `CLAUDE*`, `ANTHROPIC_*` and `BASCULE_*` variables. And it is nobody's child:
@@ -995,8 +995,10 @@ is told.
 **Asked to end** (SIGTERM, Ctrl-C; `stop.rs`), the loop is woken, starts nothing more, waits for what
 must not be cut (a minute at most: ended between Anthropic's answer and the save, an account would
 lose its sign-in), journals `daemon.stop` and ends with code 0. With nothing of the kind under way it
-ends at once: launchd refuses to load a service that has not ended, and an installer up to 0.18.1
-does not wait for that.
+ends within some tens of milliseconds: launchd refuses to load a service that has not ended. The
+installer of a version up to 0.18.1 does not wait for that at all, and without systemd the service it
+starts finds this one still there and gives up: one goes back with the latest installer
+(`CLAUDE_BASCULE_VERSION=0.18.1`), which waits.
 
 **Its files** (`kept.rs`). One that cannot be read is set aside as `<name>.bad`, said once
 (`file.unreadable`), and made again when it can be: `accounts.toml` from the vault's folders (each
