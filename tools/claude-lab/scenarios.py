@@ -16,7 +16,7 @@ import signal
 import time
 
 import browser
-from api import DAY, HOUR
+from api import DAY, HOUR, Account
 from sandbox import HOME, RESUME, ROOT, Failed, write
 
 SCENARIOS = {}
@@ -142,17 +142,39 @@ def weekly_limit(w):
     each_in_its_place(w, w.two)
 
 
-@scenario("The person takes another model, and its week is over here: the session goes on where that model has room")
-def model_changed(w):
-    s = w.ready()
-    w.one.limit_model("fable", 3 * DAY)
+def takes_fable(s):
     s.write("/model fable", enter=True)
     time.sleep(3)
     if s.info()["status"] != "idle":
         s.key("Enter")  # Claude Code asks first, in a conversation under way
     s.rests()
+
+
+@scenario("The person takes another model, and its week is over here: the session goes on where that model has room")
+def model_changed(w):
+    s = w.ready()
+    w.one.limit_model("fable", 3 * DAY)
+    takes_fable(s)
     s.refused("Do the next step.", "one")
     s.goes_on("two")
+
+
+@scenario("A model's week is over on every account: its session goes on with the first one back, and another model's is not held")
+def model_everywhere(w):
+    s, other = w.ready(), w.open()
+    other.ask("Another task.", "one")
+    takes_fable(s)
+    w.two.limit_model("fable", 4 * DAY)
+    w.three.limit_model("fable", 90)
+    w.restart_service()
+    w.one.limit_model("fable", 3 * DAY)
+    s.refused("Do the next step.", "one")
+    w.api.trouble = "throttled"
+    other.type("Go further.")
+    w.wait("the other one is refused for a moment", lambda: w.api.prompts("Go further.", ok=False), 30)
+    w.api.trouble = None
+    w.wait("it goes on where it is", lambda: w.api.prompts(RESUME, "one", ok=True), 60)
+    w.wait("the first one goes on on the account that is back", lambda: w.api.prompts(RESUME, "three", ok=True), 150)
 
 
 @scenario("Two accounts whose week resets at the same minute, the second one out just after the switch: it goes on on the third")
@@ -483,6 +505,62 @@ def menu_by_hand(w):
     s.goes_on("two", 50)
 
 
+# ---- quotas --------------------------------------------------------------------------------------------
+
+
+@scenario("The five hours fill up as a session works: Claude Code changes account before the limit, and no prompt is refused")
+def before_the_limit(w):
+    s = w.ready()
+    w.one.used["five_hour"], w.one.cost = 88, 1
+    w.restart_service()  # it read 88 %; from then on only the session tells how it goes, for five minutes
+    for i in range(12):
+        text = f"Step {i}."
+        s.type(text)
+        w.wait(f"« {text} » is answered", lambda: w.api.prompts(text, ok=True), 30)
+        s.rests()
+        # A step of real work takes minutes: the service has time to look at what it said.
+        seen = time.time() + 1
+        w.wait("the service had a turn since", lambda: w.state()["at"] / 1000 > seen + 1, 30)
+        if w.state()["active"] == "two":
+            break
+    else:
+        raise Failed("Claude Code is still on the first account")
+    s.ask("And the next one.", "two")
+    refused = [c["text"] for c in w.api.prompts("Step", ok=False)]
+    if refused:
+        raise Failed(f"refused: {refused}")
+    if not [d for _, kind, d in w.journal() if kind == "switch" and str(d.get("reason", "")).startswith("anticipate")]:
+        raise Failed("no switch before the limit in the journal")
+    each_in_its_place(w, w.two)
+
+
+@scenario("Anthropic refuses a resting account's token before its time and takes the other's: Claude Code renews it, and its quotas are read again")
+def refused_token(w):
+    w.sign_in(w.one)
+    w.sign_in(w.two)
+    w.two.retired = w.two.access()
+    w.start_service()
+    two = lambda: next(a for a in w.state()["accounts"] if a["name"] == "two")
+    refused = lambda: "refused" in (two()["usage_error"] or "")
+    w.wait("the second account is refused", refused, 60)
+    w.call("reread", {})
+    if w.two.serial != 2:
+        raise Failed("a new token was asked for before the other account's was taken")
+    w.call("reread", {})
+    w.wait("the second account's quotas are read with a new token", lambda: two()["usage"] and not two()["usage_error"], 60)
+    if w.two.serial != 3:  # its sign-in, then this one
+        raise Failed(f"{w.two.serial - 2} new tokens were asked for")
+    if tokens(w.place(w.two)).get("refreshToken") != w.two.refresh():
+        raise Failed("the new tokens are not in the second account's entry")
+    # The whole sign-in is refused: known as over, not read again and again.
+    w.two.over = True
+    w.restart_service()
+    w.wait("the second account is refused again", refused, 60)
+    w.call("reread", {})
+    w.call("reread", {})
+    w.wait("the second account is signed out", lambda: two()["place"] == "signed_out", 60)
+
+
 # ---- switches ------------------------------------------------------------------------------------------
 
 
@@ -693,6 +771,19 @@ def sign_in_over(w):
 
 
 # ---- Claude Code's commands ------------------------------------------------------------------------------
+
+
+@scenario("Signed in from Claude Code itself with an account Claude Bascule does not know: it joins the list, and the rules run")
+def signed_in_from_claude_code(w):
+    s = w.ready()
+    four = Account("four", "7", 20)
+    w.api.accounts.append(four)
+    w.run("claude", "auth", "login", "--email", four.email, env={"BROWSER": f"{ROOT}/lab/browser.py"})
+    read = lambda: any(a["name"] == "four" and a["usage"] for a in w.state().get("accounts", []))
+    w.wait("the new account is in the list, in use, its quotas read", lambda: w.state().get("active") == "four" and read(), 15)
+    four.limit("seven_day", 3 * DAY)  # until the next read, only a session can say it
+    s.refused("Do the next step.", "four")
+    s.goes_on("two")
 
 
 @scenario("Claude Code refreshes a resting account's tokens when Claude Bascule asks, and keeps the end of its 30 days")

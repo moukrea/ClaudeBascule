@@ -25,6 +25,8 @@ class Account:
     def __init__(self, name, digit, used):
         self.name, self.email, self.serial = name, f"{name}@example.com", 1
         self.over, self.slow = False, 0  # its sign-in is over; the seconds its new tokens take to arrive
+        self.retired = None  # an access token the server refuses before its time
+        self.cost = 0  # the points of its five hours each answer takes
         self.uuid = f"{digit * 8}-{digit * 4}-4{digit * 3}-8{digit * 3}-{digit * 12}"
         self.org = f"{digit * 8}-{digit * 4}-4{digit * 3}-9{digit * 3}-{digit * 12}"
         self.used = {"five_hour": used, "seven_day": used}
@@ -137,7 +139,7 @@ class Api:
             body = {}
         host, path = (h.headers.get("host") or "").split(":")[0], h.path.split("?")[0]
         token = (h.headers.get("authorization") or "").removeprefix("Bearer ")
-        account = next((a for a in self.accounts if a.access() == token and not a.over), None)
+        account = next((a for a in self.accounts if a.access() == token and not a.over and token != a.retired), None)
         call = {"at": time.time(), "kind": "other", "method": h.command, "host": host, "path": path,
                 "account": account and account.name, "status": 0, "text": ""}
         with self.lock:
@@ -160,6 +162,8 @@ class Api:
             if not account:
                 return self.send(h, call, 401, error("authentication_error", "invalid bearer token"))
             return self.send(h, call, 200, account.usage() if path.endswith("usage") else account.profile())
+        if path == "/v1/mcp_servers" and not account:
+            return self.send(h, call, 401, error("authentication_error", "invalid bearer token"))
         fixed = {"/api/hello": {}, "/api/claude_cli/bootstrap": {}, "/api/event_logging/v2/batch": {},
                  "/v1/mcp_servers": {"data": [], "has_more": False}, "/v1/messages/count_tokens": {"input_tokens": 9}}
         if path in fixed:
@@ -220,6 +224,7 @@ class Api:
             refusal = error("rate_limit_error", "This request would exceed your account's rate limit.")
             return self.send(h, call, 429, refusal,
                              {**account.model_headers(out), "retry-after": 3600, "x-should-retry": "false"})
+        account.used["five_hour"] = min(100, account.used["five_hour"] + account.cost)
         starts, self.agents = (self.agents, 0) if call["kind"] == "prompt" else (0, self.agents)
         say(f"answered on {account.name}" + (f", with {starts} agents" if starts else ""))
         text = call["answer"] = f"Answer {len(self.calls)}, on account {account.name}."
@@ -270,7 +275,7 @@ class Api:
         self.send(h, call, 200, {
             "token_type": "Bearer", "access_token": account.access(), "refresh_token": account.refresh(),
             "expires_in": 8 * HOUR, "refresh_token_expires_in": 30 * DAY,
-            "scope": "user:inference user:profile user:sessions:claude_code",
+            "scope": "user:inference user:profile user:sessions:claude_code user:mcp_servers",
             "account": {"uuid": account.uuid, "email_address": account.email},
             "organization": {"uuid": account.org, "name": account.name}})
 
