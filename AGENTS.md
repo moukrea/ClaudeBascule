@@ -39,12 +39,18 @@
   again. A window made in it is a `popup`: a normal one in a browser that has just opened takes the
   place of their last session. claude.ai is never taken from an account somebody is using, except in the
   window they asked for; it goes back to what it was, or where they put it since (`renew::finish_batch`),
-  and their pages are not loaded again for a renewal. Claude Code's consent is pressed only when the page
-  names the account; claude.ai's own sign-in is theirs alone, never worked around.
+  and their pages are not loaded again for a renewal or a move. A consent (Claude Code's, Claude in Chrome's) is
+  pressed only when the page names the account; claude.ai's own sign-in is theirs alone, never worked around.
 - **Claude in Chrome's Log out wipes what the person saved in it** (shortcuts, scheduled tasks). A move
-  looks first whom it is signed in with and lets it follow claude.ai by itself; it presses Log out only when
-  they asked, or when a session needs it (`cic::Kept::used`), and reads whom it is on again right before.
-  Never write in its storage, never give a site permission back.
+  (`web/moves.rs`) looks first whom it is signed in with and lets it follow claude.ai by itself; it presses Log out
+  only when they asked, or when a session needs it (`cic::Kept::used`), and reads whom it is on again right before.
+  It is never left signed out: claude.ai itself said before that it takes the account's session, and it is signed in
+  again where it was when the rest fails. Never write in its storage, never give a site permission back.
+- **Nothing opens nor changes while they are on claude.ai or type**, no browser is started for a move (`place.rs`),
+  and what is missing is waited for, with a word for it (`cic::Wait`), never guessed: « sign in again » is said only
+  when claude.ai said so. What is owed and where claude.ai goes back is written before anything changes.
+- **Chrome is driven through the Connector and the system's accessibility only.** Never through its DevTools: the
+  person has to allow that at each start of Chrome.
 - **The accessibility helper (`a11y_linux.py`) makes plain D-Bus calls** and walks only the pages
   it needs. libatspi loads a whole application's tree first and hangs on a browser with many tabs.
   On Windows and macOS (`a11y_win.rs`, `a11y_mac.rs`) too, only the browser's windows are walked,
@@ -59,7 +65,7 @@
 - **On Windows, Claude Code is started by `platform::claude`, never through `cmd`**: an argument would
   run as a command, and giving up on it would leave Claude Code running behind.
 - **Run the Linux end-to-end tests only through `tools/cic-e2e-linux.sh`** (`--renew` for the
-  sign-ins): it gives them a
+  sign-ins, `--moves` for what follows a switch in the browser): it gives them a
   runtime folder, D-Bus session and accessibility bus of its own. `at-spi-bus-launcher` binds
   `$XDG_RUNTIME_DIR/at-spi/bus` in any session: started with the desktop's runtime folder, it
   takes the place of the desktop's own bus and breaks every app's accessibility until the user

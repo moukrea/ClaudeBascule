@@ -297,8 +297,8 @@ computer (looked at again right before it starts), or claude.ai is on that accou
 
 `reauth` is a cause of its own (`cic::Cause::Reauth`): the saved session is kept, and nothing is tried
 again before a new claude.ai sign-in of that account. Any other failure is tried again after 1, 5, 15, 60
-minutes, then every 6 hours, and at once when the Connector connects, Chrome comes back on the
-accessibility bus or DevTools is allowed. The setting `auto_renew` turns all of this off.
+minutes, then every 6 hours, and at once when the Connector connects or Chrome comes back on the
+accessibility bus. The setting `auto_renew` turns all of this off.
 
 What a renewal does (`renew::start`), never during a Claude in Chrome move or a sign-in by hand:
 
@@ -310,12 +310,11 @@ What a renewal does (`renew::start`), never during a Claude in Chrome move or a 
    address without Claude Code's client id is refused.
 3. The Connector opens the page in a tab behind the user's and presses **Authorize** itself
    (`renew_consent`, `chrome.scripting` in the claude.ai page), only when the page names the account's whole
-   address at that moment. A page that takes real presses only is left to the next ways: Chrome's DevTools
-   on a connection Chrome already allowed, then the system's accessibility (`a11y_flow.rs`,
-   `a11y_linux.py`), which presses the page of the sign-in under way only (its `state`). These two bring the
-   page in view: by itself, only when nobody is at the computer. Both stay as long
-   as they cost nothing to keep true: when a month of journals shows that they never serve for a sign-in
-   (`way` in `renew.done`), they go, and so do the quiet tries if none was ever accepted.
+   address at that moment. A page that takes real presses only is left to the system's accessibility
+   (`a11y_flow.rs`, `a11y_linux.py`), which presses the page of the sign-in under way only (its `state`). It
+   brings the page in view: by itself, only when nobody is at the computer. It stays as long as it costs
+   nothing to keep true: when a month of journals shows that it never serves for a sign-in (`way` in
+   `renew.done`), it goes, and so do the quiet tries if none was ever accepted.
 4. Claude Code finishes by itself; its new sign-in takes its place as any other (above).
 5. Once nothing else is to renew, claude.ai goes back to what it was, or to where the user put it meanwhile
    (a sign-in on a page of their own, « Switch claude.ai here », a switch that claude.ai follows), and the
@@ -436,7 +435,7 @@ restarts the service, and systemd ends everything in the service's own unit.
 - No unit test starts Claude Code: `login::Program` names the program that signs in, and without a name
   nothing starts under `cargo test`.
 - `tests/cic_e2e.rs` (`renews_`) drives a fixture of the consent page (`fixtures/cic/code-authorize.html`)
-  through DevTools and the accessibility.
+  through the accessibility.
 - Not checked: how Claude Code reads `BROWSER` on Windows and macOS (on Windows the address may come
   quoted, which `login::url_from_args` accepts), and the browser's opening there.
 
@@ -880,28 +879,166 @@ manifest's `key`) reads and sets them with `chrome.cookies`, and talks to the se
 browser's native messaging: the installer registers the host `io.github.moukrea.claudebascule`,
 which is `bascule` itself (started with the extension's origin as argument; see
 `crates/bascule/src/native_host.rs`). The host relays `web.hello`, `web.capture` and `web.result`
-to the service, and long-polls `web.next` for commands (`switch`, `login`, the sign-ins' `renew_put`,
-`renew_consent`, `renew_end` and `renew_show`: `web.hello` says with `can` that the Connector knows them). A command
+to the service, and long-polls `web.next` for commands: `switch`, those of the sign-ins and of the moves
+(`renew_put`, `renew_consent`, `renew_end`, `renew_show`), and those of the moves alone (`move_look`, `move_page`,
+`move_consent`). `web.hello` says with `can` which of them the Connector knows (`sign_in`, `move`). A command
 with an `id` is answered with it (`web.result`). It also relays the popup's requests (below); it allows nothing
 else (`control::browser_may`).
 
 - A capture (sent when the session cookies change) asks claude.ai who is signed in
   (`/api/account`, then `/api/bootstrap` when the first answers with a challenge page), is matched
   to an account by that email, else by `lastActiveOrg` against each account's `organizationUuid`,
-  and saved to `accounts/<id>/web-session.json` (private).
+  and saved to `accounts/<id>/web-session.json` (private). claude.ai sets some of its cookies again in its
+  answers: about the very same ones it is asked once in ten minutes. The match by `lastActiveOrg` is a guess
+  (`checked: false`): it takes the place of no saved session, and nothing is moved or signed out on its word.
 - claude.ai can stop accepting a session that still has its cookies (`401`, or `403` with
   `account_session_invalid`; `/api/bootstrap` then has no account): the browser is in fact signed
   out. The capture says so (`session: "invalid"`), the service shows claude.ai as signed out and
   forgets the vault's copy of that same session, since switching to it would sign the browser out.
-- A switch saves the browser's current session, removes the session cookies, sets the target's,
-  reloads claude.ai tabs and checks that claude.ai names the account. When the target's session
-  turns out dead, the browser goes back to the session it had.
+- claude.ai goes to another account (`switch`) once the session in place is saved: the session cookies are
+  replaced and claude.ai has to name the account. Only then are its pages loaded again, once, except those the
+  browser put to sleep and those where something is typed. Else the browser goes back to the session it had, and
+  no page was touched.
 - A claude.ai session belongs to the browser that signed in: copied into another browser it is
   refused (seen on 2026-11-24). Sessions never move between browsers or computers.
-- The Claude in Chrome extension signs in on its own (OAuth with PKCE through
-  `claude.ai/oauth/authorize`, tokens in its own storage): it follows the browser's session at its
-  next sign-in only. Claude Code's browser tools only reach a Claude in Chrome signed in with the
-  same account, so Claude in Chrome follows each switch.
+- The Claude in Chrome extension signs in on its own (OAuth with PKCE through `claude.ai/oauth/authorize`,
+  tokens in its own storage), with the account claude.ai is on. Claude Code's browser tools only reach a Claude in
+  Chrome signed in with the same account, so Claude in Chrome follows each switch too.
+- The Connector gives itself a random name (`client`), and a session serves in the browser it came from only. The
+  Connector of a Flatpak browser goes by the name of that application (`<its id>/<client>`), whatever it says:
+  what runs in that sandbox cannot ask for another browser's sessions.
+
+### claude.ai and Claude in Chrome follow Claude Code
+
+They go to Claude Code's account with nothing asked of the user, as the settings say (`web_follow`,
+`cic_follow`) or as the switch was asked for. Two functions decide (`cic.rs`, tested on every system), at once on a
+switch and then every second (`Daemon::cic_reconcile`): `cic::site` for claude.ai, `cic::decide` for Claude in
+Chrome. What they know is in one place (`cic::Kept`), written to `claude-in-chrome.json` in the state folder as it
+changes: the next service goes on from there.
+
+| | |
+|---|---|
+| `account`, `out`, `other` | Where Claude in Chrome is, as its own page last said: on that account, signed out, or on one that is not known. |
+| `client`, `place` | The browser that is about (its Connector's name), and the profile. |
+| `follows_site` | It goes after claude.ai by itself (below): the two cannot be apart. |
+| `choice` | What was chosen with the last switch, or by hand since, for as long as Claude Code stays on that account. |
+| `asked`, `web_asked` | The accounts the user asked them to be on, until they are. |
+| `web_for` | The account claude.ai has already followed Claude Code to. |
+| `told` | The accounts the user was asked to sign in to claude.ai, and has not. |
+
+- **claude.ai** follows each switch once, however long the browser was closed, and is put back on Claude Code's
+  account when it is signed out. Where the user puts it after a switch, it stays until the next one. An account
+  outside the list is never taken away.
+- **Claude in Chrome** is moved until its page names the account. One the user puts elsewhere by hand stays there
+  until the next switch.
+- Nothing starts while a sign-in, a renewal or a move has the browser, nor while claude.ai is on its way back
+  after one (`renew::Back`), nor while an update is installed.
+- **What is missing is waited for**, and shown in Settings → Browser (`web_hold`, `cic_hold`):
+
+| | What is waited for | Looked at again |
+|---|---|---|
+| `unused` | A session that needs Claude in Chrome (below). | when one uses it; what sessions did is read every 5 min |
+| `browser` | The browser: it is closed, or has no Connector. | when it connects |
+| `chrome` | Chrome started again with its accessibility (Linux). | when it is there |
+| `permission` | The Accessibility permission (macOS), asked once per version. | when it is given |
+| `not_installed` | Claude in Chrome, which is not in this browser. | every 30 s |
+| `sign_in` | A session of claude.ai's for the account: the user is asked once, with a button that opens the sign-in. | when they have signed in |
+| `in_use` | The user: one of claude.ai's pages is in front of the window they use, or was less than two minutes ago; or they are typing, when a window has to open (for five minutes at most). | every 20 s |
+| `locked` | The screen: it is locked, and no window shows. | every 20 s |
+| `hidden` | Claude in Chrome's page in view: it could not be read. | every 10 min |
+| `theirs` | claude.ai, on an account outside the list, where it stays. | when it changes |
+| `offline` | claude.ai: it did not answer. | every 2 min |
+| `later` | The next try: the last one failed. | 1, 5, 15, 60 min, then every 6 h |
+
+A new switch, the browser that comes back and Chrome reachable again are tried at once. What the user asked for
+(« Switch Claude in Chrome », « Use on claude.ai ») does not wait for them to stop using claude.ai. A failed move
+gets its cause from its error (`cic::cause`); one entry per try goes to the activity list, and a move made by itself
+never opens the window nor notifies, but once, to say what signing Claude in Chrome out removed.
+
+**When Claude Code needs it.** Moving Claude in Chrome may cost what the person saved in it (below), so it is moved for
+a session that needs it: one called its tools (`mcp__claude-in-chrome__*`) in the last 24 hours, or calls one now. The
+mod says so before each call (`mod.report`, kind `browser`) and the call waits for the answer, which comes once the move
+is over, after 45 seconds at most, and at once when none runs or when it waits for something else
+(`control::browser_ready`). A call has a move that failed tried again, five minutes after its last try at the earliest;
+a pause of a second and a half in what the user types is enough for it, and after twenty seconds it does not wait for
+them to leave claude.ai any more. What sessions did before, or with an older mod or none, is read in their transcripts
+(`cic::last_use`: the end of each one written to in the last day when Claude Code comes to an account, then what was
+written since). Else the move waits, at the service's start as after a switch; Settings → Browser says so, what it
+costs, and has a button to do it now. Where Claude in Chrome follows claude.ai by itself and claude.ai follows Claude
+Code, a move costs nothing and does not wait.
+
+#### A move of Claude in Chrome (`web/moves.rs`, `a11y_flow.rs`)
+
+The service presses Claude in Chrome's own buttons like a screen reader, through the system's accessibility. The
+Connector does what concerns claude.ai: an extension may not touch another one's pages. Nothing is touched before
+everything is known to be there:
+
+1. Claude in Chrome's options page opens in the profile it was last seen in, in a window of its own
+   (`--profile-directory=… --new-window`), with the move's mark in its address (`options.html?claude-bascule=<id>`).
+   The Connector says whether that page is in its own profile (`move_page`): one opened in another profile is closed
+   and the next profile that has Claude in Chrome is tried. No browser is ever started for it (`place.rs`).
+2. The page says whom Claude in Chrome is signed in with. On the account already: nothing is pressed. A page that
+   cannot be read ends the move there (`hidden`), and so does one that names nobody where it should: since 1.0.110
+   the account's menu names it.
+3. The Connector puts claude.ai on the account (`renew_put`, as for a renewal), claude.ai's own word being needed;
+   the user's pages are not loaded again. Where no page of claude.ai's is open, a small one is, in the background
+   (`claude.ai/robots.txt`): Claude in Chrome learns of the change there. A session claude.ai refuses ends the move:
+   it goes back, and Claude in Chrome was not touched.
+4. Claude in Chrome is given six seconds to follow by itself. Else it is signed out (**Log out**, a button up to
+   1.0.109, then an item of the account menu that ends its sidebar) and **Log in** (or **Continue**, when it asks
+   about that very account) is pressed. Right before **Log out**, whom it is on is read again (it may arrive later,
+   its page showing nobody meanwhile), and whether it may be (`Job::may_sign_out`): the user asked, or a session needs
+   it, and no other switch came.
+5. The Connector presses claude.ai's consent page (`move_consent`): only the page opened since then, at
+   `https://claude.ai/oauth/authorize` with Claude in Chrome's own `client_id`, and only when it names the
+   account's whole address. After eight seconds the service's steps press it, on the same conditions. claude.ai's
+   sign-in page in its place ends the move, with what it says: signed out, or `reauth` (Anthropic wants a more
+   recent sign-in).
+6. Its page names the account. Else, when it was signed out for nothing, claude.ai is put back on the account
+   Claude in Chrome was on and it is signed in again there.
+7. The pages opened close, and claude.ai goes back to what it was, as after a renewal (`renew_end`), unless it
+   follows Claude Code too.
+
+Where claude.ai goes back is written before the first of these steps (`renew_back`), and where Claude in Chrome is
+as soon as it changes. When the accessibility cannot work on a computer and the user asks for a move, they press
+**Log out** and **Log in** themselves on the page opened for it, and the Connector does the rest.
+
+Up to 0.19.0 a move could also go through Chrome's DevTools, once the user had allowed the connection: Chrome asked
+again each time it started, so that way is gone. A small process kept that connection (`bascule cdp-keeper`): the
+service ends the one an older version left, at its start, with its `cdp.json` and `cdp.sock` (`web::end_keeper`).
+
+#### What Claude in Chrome does (read in its published package 1.0.121, and seen with it in a throwaway Chrome)
+
+- **Log in** opens claude.ai's consent page in a tab. claude.ai hands the answer to the extension with a message
+  (`oauth_redirect`, `onMessageExternal`), then shows `https://claude.ai/chrome/installed`: that tab stays, and the
+  Connector closes it.
+- **Log out** empties the extension's storage but for a short list: the person's shortcuts (`savedPrompts`), scheduled
+  tasks (`skillSchedules`) and settings are gone. Their site permissions are not: they are put away by account
+  (`permissionConsentByAccount`) and come back with it. So it is pressed only when the user asked for the move, or
+  when a session needs Claude in Chrome; the first time without having been asked, a notification says what that
+  removed, and the journal each time (`cic.signed_out`). Claude Bascule never writes in that storage, nor gives a site
+  permission back: these are the person's answers to security questions.
+- Nothing else brings it to another account. Its page has no other button while it is signed in: **Switch
+  organization** shows only where an administrator turned it off, or when Claude Desktop pairs with another organization. It takes
+  an answer from claude.ai only for a sign-in it began. When its own sign-in is refused, it tries again silently for
+  the same account, then shows **Log in**: signing in there with another account keeps the shortcuts and clears the
+  scheduled tasks. Claude Bascule does not bring that about: it would have to revoke the sign-in.
+- It may follow claude.ai by itself. A flag of Anthropic's servers, `cic_follow_site` (`on_change`, `always` or
+  `off`), makes it go after claude.ai: a script of its own on claude.ai's pages tells it of the account there when a
+  page loads or takes the focus, and when the cookies change (`lastActiveOrg`, `sessionKeyLC`). A page in the
+  background that is not loaded again is enough; with none open, it learns nothing before its side panel opens. To an
+  account it was on before, it goes without a word, what is saved in it being put away and brought back by account;
+  for another one its page asks « Continue as …? »; with claude.ai signed out, it signs out too and offers « Sign in
+  on claude.ai ». It changes account by a silent sign-in that has up to 30 seconds (it takes less than one here), its
+  page showing a loader meanwhile.
+- Whether the flag is on cannot be read: a move sees it (`follows_site` in `claude-in-chrome.json`). From then on:
+  - claude.ai stays on the account after a move: put back, it would take Claude in Chrome along.
+  - A move costs nothing in it, and runs at each switch where claude.ai follows Claude Code too. Where it does not, it
+    takes claude.ai along, so it waits for a session that needs it.
+  - claude.ai put on another account outside a move took it along (`WebHub::went_along`): the window shows it there,
+    it stays there until the next switch, and its page is read before anything counts on that (`Kept::guessed`).
+
+Up to 0.18.1 claude.ai went back after each move, so what that version kept of where it is is a guess too.
 
 ### The popup
 
@@ -966,80 +1103,15 @@ methods only (`web.hello`, `web.next`, `web.capture`, `web.result`, `web.cic_don
 popup's `popup.*`: `control::browser_may`). No Flatpak permission is changed. The browser Claude Bascule works with is the setting `browser`
 (`chrome`, `chrome-flatpak`...; Chrome first when empty).
 
-### Moving Claude in Chrome without the user
-
-The service presses Claude in Chrome's buttons through the system's accessibility, like a screen
-reader. No Chrome security prompt is involved:
-
-1. The service opens Claude in Chrome's options page, which says whom it is signed in with. On the target
-   account, that is all: nothing is pressed, and claude.ai is not touched. Nor when the Connector does not see
-   that page: it opened in another profile of the browser (`cic_look`).
-2. The Connector puts claude.ai on the target account (its session saved first), and the service waits until
-   it is there. Where no page of claude.ai's is open, it opens a small one in the background for the time of the
-   move (`claude.ai/robots.txt`): Claude in Chrome learns of the change there (below). When the user asked for
-   the move and no session is saved for that account, claude.ai is signed out, for them to sign in.
-3. Claude in Chrome has six seconds to follow claude.ai by itself. Else it is signed out, whom it is on being
-   read again right before each press: it may arrive later than that, its page showing nobody meanwhile. Its
-   **Log out** button (up to Claude in Chrome 1.0.109), or,
-   from 1.0.110 on, the **Log out** item of the account menu that ends the options page's sidebar
-   (a `button` with `aria-haspopup="menu"`; its menu, and the account's email in it, exist only
-   while it is open). The menu opens on a press (mousedown); Chrome turns an assistive press into
-   a whole mouse click (pointerdown, mousedown, mouseup, click), which opens it as a mouse does.
-4. It presses **Log in** (or **Continue**, when the page asks « Continue as …? » for that account), which opens
-   claude.ai's consent page in a tab (`claude.ai/oauth/authorize?client_id=dae2cad8-…`).
-5. It presses **Authorize** only when that page names the target's email. When claude.ai turns out
-   to be signed out, its sign-in page shows instead: the service notifies the user, who has ten
-   minutes to sign in there; **Log in** is pressed again if needed, then the consent is approved. The page
-   claude.ai shows after it (`claude.ai/chrome/installed`) is closed, in that tab only.
-
-When Chrome's remote debugging is allowed instead (`cdp.rs`), the same steps run through its
-DevTools protocol: the account menu and its **Log out** item get the events a mouse press gives,
-scripted in the page first (they also reach a page Chrome does not show, in a window covered by
-others, where Chrome drops real mouse events), then real ones (`Input.dispatchMouseEvent`). Once
-signed in again, the options page is checked to name the account, in that menu, which is closed
-again.
-
-**What a move costs** (read in the published package of Claude in Chrome 1.0.121, and seen with it in a throwaway
-Chrome). Its **Log out** empties the extension's storage but for a short list: the person's shortcuts
-(`savedPrompts`), scheduled tasks (`skillSchedules`) and settings are gone. Their site permissions are not: they are
-put away by account (`permissionConsentByAccount`) and come back with it. So **Log out** is pressed only when the
-user asked for the move, or when a session needs Claude in Chrome (below); the first time without having been asked,
-a notification says what that removed, and the journal each time (`cic.signed_out`). Since 1.0.110 the page names
-the account: where it names nobody, it may be the right one, and nothing is pressed. Claude Bascule never writes in
-that storage, nor gives a site permission back: these are the person's answers to security questions.
-
-Nothing else brings it to another account (same package). Its page has no other button while it is signed in:
-« Switch organization » shows only where an administrator turned it off, or when Claude Desktop pairs with another
-organization. It takes an answer from claude.ai only for a sign-in it began. When its own sign-in is refused, it
-tries again silently for the same account, then shows **Log in**: signing in there with another account keeps the
-shortcuts and clears the scheduled tasks. Claude Bascule does not bring that about: it would have to revoke the
-sign-in.
-
-**What it does by itself** (same package). A flag of Anthropic's servers, `cic_follow_site` (`on_change`, `always`
-or `off`), makes it go after claude.ai: a script of its own on claude.ai's pages tells it of the account there when
-a page loads or takes the focus, and when the cookies change (`lastActiveOrg`, `sessionKeyLC`). With no page of
-claude.ai's open, it learns nothing before its side panel opens. To an account it was on before, it goes without a
-word, what is saved in it being put away and brought back by account; for another one its page asks « Continue as
-…? »; with claude.ai signed out, it signs out too and offers « Sign in on claude.ai ». It changes account by a
-silent sign-in that has up to 30 seconds (it takes less than one here), its page showing a loader meanwhile.
-
-Whether the flag is on cannot be read: a move sees it (`follows_site` in `claude-in-chrome.json`). From then on:
-
-- claude.ai stays on the account after a move: put back, it would take Claude in Chrome along.
-- A move costs nothing in it, and runs at each switch where claude.ai follows Claude Code too. Where it does not, it
-  takes claude.ai along, so it waits for a session that needs it.
-- claude.ai put on another account outside a move took it along (`WebHub::went_along`): the window shows it there,
-  and it stays there until the next switch.
-
-Up to 0.18.1 claude.ai went back after each move, so what that version kept of where it is does not count.
+#### How the pages are read and pressed
 
 The pages are found by their address (the document's `URI` attribute on Linux, the document's
 value in UI Automation, `AXURL` on macOS); only the browser's windows are walked, down to the
 pages they show (never into the tab strip), and only the two pages concerned are read. The
-buttons' names are Claude in Chrome's and claude.ai's in all their languages (`cdp.rs`).
+buttons' names are Claude in Chrome's and claude.ai's in all their languages (`pages.rs`).
 
-- **Linux** (`a11y_linux.py`, plain D-Bus calls through Gio; libatspi would load a whole
-  browser's tree first). A button is pressed with its first action, Chrome's default one (a
+- **Linux** (`a11y_linux.py`, which `a11y_bus.rs` asks for the pages and the presses: plain D-Bus calls through
+  Gio; libatspi would load a whole browser's tree first). A button is pressed with its first action, Chrome's default one (a
   click); the list of actions is never asked for, since Ubuntu 22.04's AT-SPI bridge aborts Chrome
   when one of them has no name. What Chromium does, read in its sources (`main`, December 2026):
   - It joins the desktop's accessibility bus only when it starts, and only when
@@ -1072,9 +1144,8 @@ buttons' names are Claude in Chrome's and claude.ai's in all their languages (`c
   bus, never a browser's tree), and `ready` again once a browser started with its accessibility.
   Not usable without the user, so not used: `chrome://accessibility` (its switches set the same
   modes, but they are pressed by hand, and for a Chrome off the bus `InitializeAsync` still checks
-  the environment and `IsEnabled`); the DevTools protocol's `Accessibility.enable` ("turns on
-  accessibility for the page", `Accessibility.pdl`; whether that reaches the desktop's tree was not
-  checked: it needs a DevTools connection, which moves Claude in Chrome by itself anyway). Not verified on a real desktop: a
+  the environment and `IsEnabled`); anything that needs a DevTools connection, which the user has to allow
+  at each start of Chrome. Not verified on a real desktop: a
   Chrome restored by KDE's session manager (it restarts the command line, without the
   environment variable; on at-spi2-core before 2.61 `toolkit-accessibility` still makes it join).
 - **Windows** (`a11y_win.rs`, UI Automation through the `windows` crate): nothing to prepare.
@@ -1094,59 +1165,23 @@ buttons' names are Claude in Chrome's and claude.ai's in all their languages (`c
   yet and is asked again at each walk. The attribute is set back when the move ends, unless it
   was already on. Buttons are pressed with `AXPress`.
 
-Windows and macOS share `a11y_flow.rs`, the same steps and deadlines as the Linux helper.
+The steps are the same for all of them (`a11y_flow.rs`, tested with a browser made of a few variables).
 `crates/bascule-core/tests/fixtures/cic` holds pages that stand in for Claude in Chrome's options
 page (the 1.0.110 layout, with its account menu's behaviour) and claude.ai's consent and sign-in
-pages; `tests/cic_e2e.rs` drives them in a real Chrome with a throwaway profile, through the accessibility and through DevTools, in English,
+pages; `tests/cic_e2e.rs` drives them in a real Chrome with a throwaway profile, in English,
 French and Japanese, signed in, signed out, with claude.ai on another account (never approved)
-and with claude.ai signed out until the "user" signs in. The CI job "Claude in Chrome move" runs
+with claude.ai signed out, and following claude.ai by itself, at once or slowly. The CI job "Claude in Chrome move" runs
 it on ubuntu-22.04 (through `tools/cic-e2e-linux.sh`, a session of its own that never touches the
 desktop's accessibility bus), windows-latest and macos-latest: GitHub's macOS runners already allow the
 runner's shell in Privacy & Security → Accessibility, so the test program, started from it, is
 allowed too. `BASCULE_A11Y_DEBUG=1` traces what each platform sees and presses, and what the
 fixture page receives.
 
-#### When a move runs, and what is asked (`cic.rs`)
-
-Claude in Chrome follows Claude Code's account with nothing asked of the user. The decisions are
-in `cic.rs` (tested on every system); the daemon applies them every second (`Daemon::cic_drive`):
-
-- **When Claude Code needs it.** A session called one of its tools (`mcp__claude-in-chrome__*`) in the last 24
-  hours, or calls one now. The mod says so before each call (`mod.report`, kind `browser`) and the call waits
-  for the answer, which comes once the move is over, after 45 seconds at most, and at once when none runs, when
-  it waits for something else, when the person has to finish it, or when no browser of this computer has Claude in
-  Chrome. A move that failed is tried again for such a
-  call, five minutes after its last try at the earliest. What sessions did before, or with an older mod or none,
-  is read in their transcripts (`cic::last_use`: the end of each one written to in the last day when Claude Code
-  comes to an account, then every five minutes what was written since). Else the move waits (`cic_hold`:
-  `unused`), at the service's start as after a switch; Settings → Browser says so, what it costs, and has a
-  button to do it now.
-- **Ways.** DevTools first when a connection Chrome already allowed is open (the keeper's, or one
-  the user made with **Connect now**: never a new one, which would make Chrome ask), then the
-  accessibility when the Connector is connected and `a11y::state()` is `ready`. A move tries them
-  in turn (`web::start_cic`), so either one failing falls back on the other.
-- **No way now** (the browser closed, Chrome off the bus until its next start, macOS without the
-  permission): nothing runs and nothing fails; the move waits, shown in Settings → Browser
-  (`cic_hold`: `browser`, `chrome`, `permission`). It runs at the next chance: the Connector
-  connecting, `a11y::state()` turning `ready` (Chrome started again on the bus, the bus back, the
-  permission granted), DevTools allowed.
-- **A failed move** gets its cause from its error (`cic::cause`): `chrome`, `slow`, `other` are
-  tried again by themselves after 1, 5, 15, 60 minutes, then every 6 hours (`cic::retry_in`), and
-  at once on a new switch or the chances above; one log entry per try.
-- **Not there** (`absent`): its page opened in another profile of the browser than the Connector's, or a move
-  failed and no browser of this computer has it (`cdp::cic_installed`). It is looked for again an hour later,
-  then every six hours, when the browser comes back and at the next switch, not for each call.
-- **What only the user can do** is asked once and waited for: claude.ai's sign-in (`sign_in`: no session saved
-  for the account, or claude.ai no longer accepts it; one notification per account, and the move runs as soon as
-  claude.ai is signed in with that account; nothing is signed out before), and on macOS the Accessibility
-  permission (one notification and macOS's prompt per version: macOS ties the permission to the program).
-- A move Claude Bascule makes on its own never opens the window, the guided steps or a
-  notification, but once, to say what signing it out removed; the window shows a move the user asked for, and the claude.ai sign-in a move
-  waits for. The guided move (the user signs Claude in Chrome out and in) only runs when the user
-  asks for a move and no way can do it.
-
-A Claude in Chrome the user moved by hand to another account stays there until the next switch, and one a switch
-was asked to leave alone stays where it is. A switch made during a move takes its place, as long as Claude in Chrome was not signed out for it.
+`tools/moves-e2e.py` (`tools/cic-e2e-linux.sh --moves`) plays whole moves with the real service, Connector and
+Chrome, a stand-in for claude.ai and one for Claude in Chrome with its real id (`tools/claude-in-chrome`): both ways
+it has to change accounts, slowly or not, used by a session or not, a call that waits for it, a switch corrected
+seconds later, a session that is missing or refused, claude.ai that does not answer or is in use, an account outside
+the list, another profile, the service killed in the middle, the browser closed.
 
 ## Artifacts after a switch
 
@@ -1356,12 +1391,6 @@ of them.
 
 ### What an update leaves alone, and what it takes away
 
-- **The connection to Chrome stays** (`cdp.rs`). Chrome asks for each new DevTools connection, so one
-  is kept open by a small process, `bascule cdp-keeper`, for as long as Chrome runs. No update stops it:
-  it has a systemd unit of its own on Linux and a process group of its own on macOS (launchd stops the
-  service's); on Windows the installer stops `bascule-app.exe` only, and renames the file of a
-  `bascule.exe` that runs. The next service finds it where it was; what it relays does not change with
-  versions.
 - **The Accessibility permission on a Mac is lost.** macOS gives it to a program it knows by its
   signature: it keeps the app's designated requirement as it was when the person allowed it, and the app
   must still meet it. The service runs from inside the app and counts as the app
