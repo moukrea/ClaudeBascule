@@ -638,3 +638,71 @@ fn the_rotation_the_person_made_follows_the_accounts() {
     add("four@example.com");
     assert!(rotation().is_empty());
 }
+
+/// A session about to use Claude in Chrome: its call goes on once that is on Claude Code's account.
+#[test]
+fn a_call_of_claude_in_chrome_waits_for_its_move() {
+    let s = service("browser");
+    let paths = s.paths.clone();
+    let ask = move || {
+        let start = Instant::now();
+        let r = json!({"kind": "browser", "session": "s1", "protocol": 2});
+        call(&paths, "mod.report", r).unwrap();
+        start.elapsed()
+    };
+    let short = Duration::from_secs(2);
+    // Nothing is owed, or it waits for something that may take long.
+    assert!(ask() < short);
+    assert!(s.web.lock().unwrap().cic.used(now_ms()));
+    assert!(crate::cic::Kept::load(&s.paths).used(now_ms()));
+    {
+        let mut hub = s.web.lock().unwrap();
+        hub.cic_pending = Some(crate::cic::Pending::new("b", now_ms()));
+        hub.cic_hold = Some("browser".into());
+    }
+    assert!(ask() < short);
+    // It failed a moment ago: its next try is not the call's.
+    {
+        let mut hub = s.web.lock().unwrap();
+        let p = hub.cic_pending.as_mut().unwrap();
+        p.failed(crate::cic::Cause::Other, "x", now_ms());
+        hub.cic_hold = Some("later".into());
+    }
+    assert!(ask() < short);
+    // It is about to begin, then runs, then is over.
+    let flow = |stage: &str| crate::web::CicFlow {
+        id: 1,
+        to: "b".into(),
+        restore: None,
+        started_ms: now_ms(),
+        stage: stage.into(),
+        error: None,
+        mode: "auto".into(),
+        ended_ms: None,
+        by_user: false,
+    };
+    // The person has to finish it: that may take ten minutes.
+    for stage in ["waiting", "sign_in"] {
+        s.web.lock().unwrap().cic_flow = Some(flow(stage));
+        assert!(ask() < short);
+    }
+    {
+        let mut hub = s.web.lock().unwrap();
+        (hub.cic_flow, hub.cic_hold) = (None, Some("later".into()));
+        // The last of its tries was in the night.
+        hub.cic_pending.as_mut().unwrap().next_ms = Some(now_ms() - 400_000 + 60_000);
+    }
+    let web = s.web.clone();
+    let moves = [flow("working"), flow("done")];
+    std::thread::spawn(move || {
+        for f in moves {
+            std::thread::sleep(Duration::from_millis(1200));
+            let mut hub = web.lock().unwrap();
+            (hub.cic_flow, hub.cic_hold) = (Some(f), None);
+        }
+        web.lock().unwrap().cic_pending = None;
+    });
+    let waited = ask();
+    assert!(waited > Duration::from_millis(2300), "{waited:?}");
+    assert!(waited < Duration::from_secs(10), "{waited:?}");
+}

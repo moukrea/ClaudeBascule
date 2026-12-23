@@ -5,7 +5,11 @@
 #   python3 -I - probe          -> {"chrome": bool, "content": bool}
 #   python3 -I - bus            -> {"chrome": bool}: a browser is on the bus (its application only,
 #                                  never its tree)
-#   python3 -I - resign <email> [login-seconds] -> {"stage": ...} lines, then {"ok": bool, "error": str|null}
+#   python3 -I - look <email>   -> {"who": "mine"|"other"|"unnamed"|"out"|null, "error": str|null}: whom Claude in
+#                                  Chrome is signed in with; nothing in it is signed out
+#   python3 -I - resign <email> [login-seconds] [out|stay] -> {"stage": ...} lines, then {"ok": bool, "error": str|null,
+#                                  "followed": bool}: it went there by itself, following claude.ai; "stay": it
+#                                  may not be signed out for that
 #   python3 -I - authorize <email> -> {"ok": bool, "error": str|null}: Claude Code's consent page (a
 #                                  sign-in renewal, opened by Claude Bascule) approved for <email>
 # The same steps as a11y_flow.rs (Windows, macOS). Tests point the pages at fixtures with
@@ -24,6 +28,9 @@ CIC_CLIENT = "dae2cad8-15c5-43d2-9046-fcaecc135fa4"
 CC_CLIENT = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"  # Claude Code's (claude auth login, 2.1.352)
 LOGOUT = {"Abmelden", "Cerrar sesión", "Esci", "Keluar", "Log out", "Sair", "Se déconnecter", "लॉग आउट करें", "ログアウト", "로그아웃"}
 SIGNIN = {"Accedi", "Anmelden", "Fazer login", "Iniciar sesión", "Log in", "Masuk", "Se connecter", "लॉग इन करें", "ログイン", "로그인"}
+CONTINUE = {"Weiter", "Continue", "Continuar", "Continuer", "जारी रखें", "Lanjutkan", "Continua", "続ける", "계속"}
+# Signed out along with claude.ai, which it follows (its i18n id Q6DdancLr/).
+SITE_SIGNIN = {"Auf claude.ai anmelden", "Sign in on claude.ai", "Inicia sesión en claude.ai", "Iniciar sesión en claude.ai", "Connectez-vous sur claude.ai", "claude.ai पर साइन इन करें", "Masuk di claude.ai", "Accedi su claude.ai", "claude.aiでサインイン", "claude.ai에서 로그인", "Entrar em claude.ai"}
 APPROVE = {"Autoriser", "Authorize", "Allow", "Autorisieren", "Zulassen", "Autorizar", "Permitir", "Autorizza", "Consenti", "Izinkan", "許可", "허용", "अनुमति दें"}
 BROWSERS = ("Chrome", "Chromium", "Brave", "Edge", "Vivaldi")
 DOCUMENTS = ("document web", "document frame")
@@ -38,6 +45,8 @@ CLAUDE = os.environ.get("BASCULE_A11Y_CLAUDE") or "https://claude.ai"
 STATE = os.environ.get("BASCULE_A11Y_STATE")
 PIDS = {int(p) for p in os.environ.get("BASCULE_A11Y_PIDS", "").split(",") if p}
 ROOT = "/org/a11y/atspi/accessible/root"
+FOLLOW = 6  # how long Claude in Chrome has to go to claude.ai's account by itself
+CHANGES = 35  # and how long its page may show nobody meanwhile: its own silent sign-in has 30 s
 ACC = "org.a11y.atspi.Accessible"
 T = 3000  # milliseconds per call
 DEBUG = bool(os.environ.get("BASCULE_A11Y_DEBUG"))
@@ -271,28 +280,59 @@ def options_state():
         menus = menu_buttons(doc)
         if menus:
             return ("menus", menus)
+        if scan(doc, CONTINUE | SITE_SIGNIN)[0]:  # "Continue as ...?", or "Sign in on claude.ai"
+            return "out"
     return None
 
 
-def sign_out():
-    # Its Log out button (Claude in Chrome up to 1.0.109), or the Log out item of its account
-    # menu (1.0.110 and later).
+def whose(email):
+    # Whom Claude in Chrome is signed in with: "mine", "other", "unnamed" or "out"; None: its page has not
+    # loaded. The address shows in the account's menu only, which is opened for that and stays open.
+    st = options_state()
+    if st is None or st == "out":
+        return st
+    if st[0] == "menus":
+        for m in st[1][:3]:
+            press(m)
+            if wait(lambda: find(is_options, LOGOUT, BUTTONS + MENU_ITEMS), 3):
+                break
+
+    def shown():
+        for doc in page(is_options):
+            _, named, other = look(doc, (), email)
+            if named or other:
+                return "mine" if named else "other"
+        return None
+
+    # The address may come a moment after the menu.
+    return wait(shown, 3) or "unnamed"
+
+
+def sign_out(email, may):
+    # Why it is not signed out, and whether it is on the account after all. Whom it is on is read right before
+    # each press: it may have followed more slowly than FOLLOW. Its button (Claude in Chrome up to 1.0.109, whose
+    # page names nobody), or the item of its account menu (1.0.110 and later): where that one names nobody, it
+    # may be on the right account.
     for _ in range(2):
-        st = options_state()
-        if st == "out":
-            return True
-        if st and st[0] == "logout":
-            press(st[1])
-        elif st and st[0] == "menus":
-            for m in st[1][:3]:
-                press(m)
-                item = wait(lambda: find(is_options, LOGOUT, BUTTONS + MENU_ITEMS), 3)
-                if item:
-                    press(item)
-                    break
+        who = wait(lambda: whose(email), CHANGES)
+        if not who:
+            return "Claude in Chrome's options did not load", False
+        if who in ("mine", "out"):
+            return None, who == "mine"
+        if not may:
+            return "Claude in Chrome did not follow claude.ai by itself", False
+        button = find(is_options, LOGOUT)
+        if who == "unnamed" and not button:
+            return "Claude in Chrome's options do not say whom it is signed in with", False
+        button = button or find(is_options, LOGOUT, MENU_ITEMS)
+        if button:
+            # Another switch may have come: the service stops this program then.
+            stage("log_out")
+            time.sleep(0.5)
+            press(button)
         if wait(lambda: options_state() == "out", 8):
-            return True
-    return False
+            return None, False
+    return "Claude in Chrome did not sign out", False
 
 
 def wait(fn, secs, step=0.5):
@@ -343,8 +383,8 @@ def probe():
     return {"chrome": bool(apps), "content": bool(apps and documents())}
 
 
-def resign(email, login_secs=600):
-    email = email.lower()
+def options_shown():
+    # Claude in Chrome's options page is in view (None), or why not.
     # A browser just started takes a moment to join the bus.
     if not wait(browsers, 15):
         return "Chrome is not on the desktop's accessibility bus"
@@ -352,16 +392,48 @@ def resign(email, login_secs=600):
     # Claude in Chrome's options page was opened by Claude Bascule.
     if not wait(lambda: page(is_options), 8) and not (open_options() and wait(lambda: page(is_options), 15)):
         return "Claude in Chrome's options are not visible"
-    st = wait(options_state, 15)
-    if not st:
-        return "Claude in Chrome's options did not load"
-    if st != "out" and not sign_out():
-        return "Claude in Chrome did not sign out"
-    sign_in = wait(lambda: find(is_options, SIGNIN), 5)
-    if not sign_in:
-        return "Claude in Chrome did not offer to sign in"
-    press(sign_in)
-    return approve(email, login_secs)
+    return None
+
+
+def look_first(email):
+    err = options_shown()
+    who = None if err else wait(lambda: whose(email.lower()), 15)
+    return {"who": who, "error": err or (None if who else "Claude in Chrome's options did not load")}
+
+
+def resign(email, login_secs=600, may_sign_out=True):
+    # Why not, and whether it followed claude.ai, which has just gone to the account.
+    email = email.lower()
+    err = options_shown()
+    if err:
+        return err, False
+    # Its Log out also removes the shortcuts and scheduled tasks the person has in it.
+    if wait(lambda: whose(email) == "mine", FOLLOW):
+        return None, True
+    err, followed = sign_out(email, may_sign_out)
+    if err or followed:
+        return err, followed
+
+    def way_in():
+        # Log in; "Continue as ...?", for this account only, which says that it follows claude.ai; or none: it
+        # came by itself.
+        b = find(is_options, SIGNIN)
+        if b:
+            return b, False
+        for doc in page(is_options):
+            b, named, _ = look(doc, CONTINUE, email)
+            if b and named:
+                return b, True
+        return (None, True) if whose(email) == "mine" else None
+
+    found = wait(way_in, 15)
+    if not found:
+        return "Claude in Chrome did not offer to sign in", False
+    button, followed = found
+    if button:
+        press(button)
+        err = approve(email, login_secs)
+    return err, followed
 
 
 def is_login(u):
@@ -493,8 +565,10 @@ if __name__ == "__main__":
         elif cmd == "bus":
             print(json.dumps({"chrome": bool(browsers())}))
         elif cmd == "resign":
-            err = resign(sys.argv[2], float(sys.argv[3]) if len(sys.argv) > 3 else 600)
-            print(json.dumps({"ok": err is None, "error": err}))
+            err, followed = resign(sys.argv[2], float(sys.argv[3]) if len(sys.argv) > 3 else 600, sys.argv[4:] != ["stay"])
+            print(json.dumps({"ok": err is None, "error": err, "followed": followed}))
+        elif cmd == "look":
+            print(json.dumps(look_first(sys.argv[2])))
         elif cmd == "authorize":
             err = authorize(sys.argv[2])
             print(json.dumps({"ok": err is None, "error": err}))

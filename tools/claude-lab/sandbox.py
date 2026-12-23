@@ -250,8 +250,13 @@ class World:
             self.wait(f"{s.name} is connected again", s.info, 30)
 
     def install_mod(self):
-        """`bascule mod install`; the service answers « busy » while it looks at the mod itself."""
-        self.wait("the mod is installed", lambda: self.run("bascule", "mod", "install", check=False).returncode == 0, 60)
+        """`bascule mod install`, asked again while the service is busy with the mod itself."""
+        def installed():
+            r = self.run("bascule", "mod", "install", check=False)
+            if r.returncode and "busy" not in r.stderr:
+                raise Failed(f"the mod is not installed: {r.stderr.strip()}")
+            return r.returncode == 0
+        self.wait("the mod is installed", installed, 60)
         self.say("lab", "the mod is installed")
 
     def open(self, connected=True, resume=None, fork=False):

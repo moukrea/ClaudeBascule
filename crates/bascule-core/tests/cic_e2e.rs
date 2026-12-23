@@ -15,7 +15,7 @@
 //! another Chrome program. macOS needs the Accessibility permission for the test program (the
 //! accessibility tests say so and stop when it is missing).
 
-use bascule_core::a11y::{authorize_with, resign_with, Browser, Pages};
+use bascule_core::a11y::{authorize_with, look_with, resign_with, Browser, Moved, Pages, Who};
 use bascule_core::cdp::Cdp;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -41,6 +41,9 @@ struct State {
     callbacks: u32,
     /// Claude Code is not let in with the claude.ai sign-in there is: too old.
     too_old: bool,
+    /// Claude in Chrome is changing account, or was signed out along with claude.ai.
+    busy: bool,
+    site_out: bool,
 }
 
 struct Server {
@@ -122,7 +125,7 @@ fn serve(s: TcpStream, state: &Mutex<State>) {
             let st = state.lock().unwrap();
             // Its sign-in page goes back once the user signed in: not with the sign-in there was.
             let claude = st.claude.as_ref().filter(|_| !st.too_old);
-            let v = serde_json::json!({"cic": st.cic, "claude": claude});
+            let v = serde_json::json!({"cic": st.cic, "claude": claude, "busy": st.busy, "site_out": st.site_out});
             respond(s, "200 OK", "application/json", "", &v.to_string())
         }
         ("POST", "/cic/logout") => {
@@ -345,7 +348,7 @@ impl Drop for Chrome {
 }
 
 struct Outcome {
-    result: anyhow::Result<()>,
+    result: anyhow::Result<Moved>,
     stages: Vec<String>,
     state: State,
     secs: f64,
@@ -386,18 +389,29 @@ fn run_with(
     let state = server.state.clone();
     let signs_in = signs_in.map(str::to_string);
     let started = std::time::Instant::now();
-    let result = resign_with(&pages, &chrome.browser, target, 60, |stage| {
-        println!("stage: {stage}");
-        stages.push(stage.to_string());
-        if stage == "sign_in" {
-            if let Some(who) = signs_in.clone() {
-                let state = state.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_secs(3));
-                    state.lock().unwrap().claude = Some(who);
-                });
+    // Whom it is signed in with is read first, and nothing is pressed for that but its menu.
+    let who = match cic {
+        None => Who::Out,
+        Some(c) if c == target => Who::Target,
+        Some(_) => Who::Other,
+    };
+    let seen = look_with(&pages, &chrome.browser, target);
+    println!("look: {seen:?} in {:.1}s", started.elapsed().as_secs_f64());
+    let seen = seen.map(|s| assert_eq!((s, state.lock().unwrap().logouts), (who, 0)));
+    let result = seen.and_then(|()| {
+        resign_with(&pages, &chrome.browser, target, 60, &|| true, |stage| {
+            println!("stage: {stage}");
+            stages.push(stage.to_string());
+            if stage == "sign_in" {
+                if let Some(who) = signs_in.clone() {
+                    let state = state.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(3));
+                        state.lock().unwrap().claude = Some(who);
+                    });
+                }
             }
-        }
+        })
     });
     let secs = started.elapsed().as_secs_f64();
     drop(chrome);
@@ -411,20 +425,8 @@ fn run_with(
     }
 }
 
-/// The same move through Chrome's DevTools protocol (`cdp.rs`, the way that needs Chrome's remote
-/// debugging), straight to the test's own browser.
-fn run_cdp(lang: &str, cic: Option<&str>, claude: Option<&str>, target: &str) -> Outcome {
-    let server = Server::start(State {
-        cic: cic.map(str::to_string),
-        claude: claude.map(str::to_string),
-        ..State::default()
-    });
-    let pages = Pages {
-        options: format!("{}/options.html?lang={lang}", server.origin()),
-        claude: server.origin(),
-        ..Pages::default()
-    };
-    let chrome = Chrome::start("about:blank", &["--remote-debugging-port=0"]);
+/// Where that Chrome's DevTools listen.
+fn devtools_port(chrome: &Chrome) -> (u16, String) {
     // Chrome writes the port it chose, then its WebSocket path, in its profile.
     let file = chrome.profile.join("DevToolsActivePort");
     let mut endpoint = None;
@@ -441,10 +443,29 @@ fn run_cdp(lang: &str, cic: Option<&str>, claude: Option<&str>, target: &str) ->
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    let (port, path) = endpoint.expect("Chrome's DevTools port");
+    endpoint.expect("Chrome's DevTools port")
+}
+
+/// The same move through Chrome's DevTools protocol (`cdp.rs`, the way that needs Chrome's remote
+/// debugging), straight to the test's own browser.
+fn run_cdp(lang: &str, cic: Option<&str>, claude: Option<&str>, target: &str) -> Outcome {
+    let server = Server::start(State {
+        cic: cic.map(str::to_string),
+        claude: claude.map(str::to_string),
+        ..State::default()
+    });
+    let pages = Pages {
+        options: format!("{}/options.html?lang={lang}", server.origin()),
+        claude: server.origin(),
+        ..Pages::default()
+    };
+    let chrome = Chrome::start("about:blank", &["--remote-debugging-port=0"]);
+    let (port, path) = devtools_port(&chrome);
     let started = std::time::Instant::now();
-    let result =
-        Cdp::direct(port, &path).and_then(|mut cdp| cdp.resign_claude_in_chrome_at(&pages, target));
+    let result = Cdp::direct(port, &path).and_then(|mut cdp| {
+        // claude.ai is where the test put it.
+        cdp.resign_claude_in_chrome_at(&pages, target, &|| true, |_| Ok(()))
+    });
     let secs = started.elapsed().as_secs_f64();
     drop(chrome);
     let state = std::mem::take(&mut *server.state.lock().unwrap());
@@ -495,7 +516,7 @@ fn renew_when(too_old: bool, lang: &str, claude: Option<&str>, target: &str) -> 
     let state = std::mem::take(&mut *server.state.lock().unwrap());
     println!("result: {result:?} in {secs:.1}s, state {state:?}");
     Outcome {
-        result,
+        result: result.map(|()| Moved::SignedIn),
         stages: vec![],
         state,
         secs,
@@ -529,7 +550,7 @@ fn renew_cdp_when(too_old: bool, lang: &str, claude: Option<&str>, target: &str)
     let state = std::mem::take(&mut *server.state.lock().unwrap());
     println!("result: {result:?} in {secs:.1}s, state {state:?}");
     Outcome {
-        result,
+        result: result.map(|()| Moved::SignedIn),
         stages: vec![],
         state,
         secs,
@@ -584,6 +605,141 @@ fn moves_through_the_account_menu() {
     assert_eq!(o.state.cic.as_deref(), Some("bob@example.com"));
     // Fast enough with nothing to wait for.
     assert!(o.secs < 60.0, "took {:.1}s", o.secs);
+}
+
+/// Claude in Chrome, on `from` (None: signed out along with claude.ai), goes to bob after claude.ai by itself: its
+/// page shows nobody from `secs[0]` on, and bob from `secs[1]` on.
+fn follows(devtools: bool, from: Option<&str>, secs: [u64; 2]) {
+    let bob = "bob@example.com";
+    let server = Server::start(State {
+        cic: from.map(str::to_string),
+        claude: Some(bob.into()),
+        site_out: from.is_none(),
+        ..State::default()
+    });
+    let pages = Pages {
+        options: format!("{}/options.html", server.origin()),
+        claude: server.origin(),
+        ..Pages::default()
+    };
+    let state = server.state.clone();
+    let goes = move || {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(secs[0]));
+            state.lock().unwrap().busy = true;
+            std::thread::sleep(Duration::from_secs(secs[1] - secs[0]));
+            let mut st = state.lock().unwrap();
+            (st.cic, st.busy, st.site_out) = (Some(bob.into()), false, false);
+        });
+    };
+    let result = if devtools {
+        let chrome = Chrome::start("about:blank", &["--remote-debugging-port=0"]);
+        let (port, path) = devtools_port(&chrome);
+        Cdp::direct(port, &path).and_then(|mut cdp| {
+            cdp.resign_claude_in_chrome_at(&pages, bob, &|| true, |_| {
+                goes();
+                Ok(())
+            })
+        })
+    } else {
+        let chrome = Chrome::start(&pages.options, &[]);
+        let who = look_with(&pages, &chrome.browser, bob).unwrap();
+        assert_eq!(who, if from.is_some() { Who::Other } else { Who::Out });
+        goes();
+        resign_with(&pages, &chrome.browser, bob, 60, &|| true, |_| {})
+    };
+    let st = std::mem::take(&mut *server.state.lock().unwrap());
+    println!("result: {result:?}, state {st:?}");
+    assert_eq!(result.unwrap(), Moved::Followed);
+    assert_eq!((st.logouts, st.approved.len()), (0, 0));
+}
+
+/// It loses what the person has in it when it is signed out: not when it is on its way, however slowly.
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn follows_claude_ai_by_itself() {
+    if !allowed() {
+        return;
+    }
+    follows(false, Some("alice@example.com"), [1, 2]);
+    follows(false, Some("alice@example.com"), [4, 16]);
+    follows(false, None, [1, 3]);
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn devtools_follows_claude_ai_by_itself() {
+    follows(true, Some("alice@example.com"), [1, 2]);
+    follows(true, Some("alice@example.com"), [4, 16]);
+    follows(true, None, [1, 3]);
+}
+
+/// Another switch comes four seconds after the move began, before Claude in Chrome is signed out: it is not.
+fn left_by_another_switch(devtools: bool) {
+    let (alice, bob) = ("alice@example.com", "bob@example.com");
+    let server = Server::start(State {
+        cic: Some(alice.into()),
+        claude: Some(bob.into()),
+        ..State::default()
+    });
+    let pages = Pages {
+        options: format!("{}/options.html", server.origin()),
+        claude: server.origin(),
+        ..Pages::default()
+    };
+    let chrome = if devtools {
+        Chrome::start("about:blank", &["--remote-debugging-port=0"])
+    } else {
+        Chrome::start(&pages.options, &[])
+    };
+    let port = devtools.then(|| devtools_port(&chrome));
+    let start = std::time::Instant::now();
+    let may = || start.elapsed() < Duration::from_secs(4);
+    let result = match port {
+        Some((port, path)) => Cdp::direct(port, &path)
+            .and_then(|mut cdp| cdp.resign_claude_in_chrome_at(&pages, bob, &may, |_| Ok(()))),
+        None => resign_with(&pages, &chrome.browser, bob, 60, &may, |_| {}),
+    };
+    let st = std::mem::take(&mut *server.state.lock().unwrap());
+    println!("result: {result:?}, state {st:?}");
+    assert!(result.unwrap_err().to_string().contains("did not follow"));
+    assert_eq!((st.logouts, st.cic.as_deref()), (0, Some(alice)));
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn leaves_it_when_another_switch_comes() {
+    if allowed() {
+        left_by_another_switch(false);
+    }
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn devtools_leaves_it_when_another_switch_comes() {
+    left_by_another_switch(true);
+}
+
+/// Claude in Chrome is on the account: nothing in it is pressed.
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn moves_nothing_when_it_is_there() {
+    if !allowed() {
+        return;
+    }
+    let bob = "bob@example.com";
+    let o = run("en", Some(bob), Some(bob), bob, None);
+    assert_eq!(o.result.unwrap(), Moved::Followed);
+    assert_eq!((o.state.logouts, o.state.approved.len()), (0, 0));
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn devtools_moves_nothing_when_it_is_there() {
+    let bob = "bob@example.com";
+    let o = run_cdp("en", Some(bob), Some(bob), bob);
+    assert_eq!(o.result.unwrap(), Moved::Already);
+    assert_eq!((o.state.logouts, o.state.approved.len()), (0, 0));
 }
 
 #[test]
@@ -754,9 +910,16 @@ fn linux_a_chrome_off_the_bus_is_told_apart() {
     };
     let off = Chrome::start_with(&pages.options, &[], Access::Off);
     assert_eq!(bascule_core::a11y::on_bus(&off.browser.pids), Some(false));
-    let e = resign_with(&pages, &off.browser, "bob@example.com", 60, |_| {})
-        .unwrap_err()
-        .to_string();
+    let e = resign_with(
+        &pages,
+        &off.browser,
+        "bob@example.com",
+        60,
+        &|| true,
+        |_| {},
+    )
+    .unwrap_err()
+    .to_string();
     drop(off);
     println!("off the bus: {e}");
     assert_eq!(

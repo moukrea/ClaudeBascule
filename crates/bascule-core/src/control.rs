@@ -520,6 +520,44 @@ fn send(ctx: &Ctx, cmd: Cmd) -> Result<()> {
     sent.map_err(|_| anyhow::anyhow!("daemon stopped"))
 }
 
+/// A session is about to use Claude in Chrome, which waits for that to go to Claude Code's account
+/// (`cic::Kept::used`): the call goes on once it is there, so that it does not find it signed out or elsewhere. Not
+/// when it waits for something else (the browser, a sign-in): that may take long.
+fn browser_ready(ctx: &Ctx) {
+    ctx.web.lock().unwrap().cic_used(&ctx.paths, now_ms());
+    let _ = send(ctx, Cmd::Wake);
+    // No browser of this computer has it: the call goes to another computer's, or nowhere. (Not asked of the
+    // browsers of whoever runs the tests.)
+    if !cfg!(test) && crate::cdp::cic_installed() == Some(false) {
+        return;
+    }
+    let start = Instant::now();
+    let mut moved = false;
+    while start.elapsed() < Duration::from_secs(45) {
+        let (moving, begins) = {
+            let hub = ctx.web.lock().unwrap();
+            // Not one that the person has to finish (« waiting », « sign_in »).
+            let moving = (hub.cic_flow.as_ref()).is_some_and(|f| f.stage == "working");
+            let due = |p: &crate::cic::Pending| p.next_ms.is_some_and(|t| t <= now_ms());
+            let owed = hub.cic_pending.as_ref().is_some_and(due);
+            let hold = matches!(hub.cic_hold.as_deref(), None | Some("unused" | "later"));
+            (
+                moving,
+                owed && hold && start.elapsed() < Duration::from_secs(4),
+            )
+        };
+        if !(moving || begins) {
+            if moved {
+                // It takes a moment to be there for Claude Code.
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            return;
+        }
+        moved |= moving;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// How long the loop is given to come to what a person asks, then to do it.
 const COME: Duration = Duration::from_secs(45);
 const DO: Duration = Duration::from_secs(90);
@@ -915,8 +953,11 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 (hub.report(p, now_ms()), hub.watch)
             };
             let standing = standing(ctx, p.get("session").and_then(Value::as_str));
-            if p.get("kind").and_then(Value::as_str) == Some("limit") {
-                return take_limit(ctx, p, standing);
+            match p.get("kind").and_then(Value::as_str) {
+                Some("limit") => return take_limit(ctx, p, standing),
+                // The session is about to call one of Claude in Chrome's tools.
+                Some("browser") => browser_ready(ctx),
+                _ => {}
             }
             Ok(json!({"ok": true, "known": known, "standing": standing, "watch": watch}))
         }
@@ -1049,6 +1090,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             }
             hub.captured_ms = now_ms();
             if !signed_in {
+                hub.went_along(&ctx.paths, None);
                 hub.account = None;
                 hub.unknown_email = None;
                 return Ok(json!({"account": null}));
@@ -1069,6 +1111,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                             .push_back(("web.session_expired".into(), json!({"account": name})));
                     }
                 }
+                hub.went_along(&ctx.paths, None);
                 hub.account = None;
                 hub.account_checked = false;
                 hub.unknown_email = None;
@@ -1111,12 +1154,14 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                             json!({"account": name, "cic_move": cic_move}),
                         ));
                     }
+                    hub.went_along(&ctx.paths, Some(&name));
                     hub.account = Some(name.clone());
                     hub.account_checked = email_given;
                     hub.unknown_email = None;
                     Ok(json!({"account": name, "checked": email_given}))
                 }
                 None => {
+                    hub.went_along(&ctx.paths, None);
                     hub.account = None;
                     hub.unknown_email = email.map(str::to_string);
                     Ok(json!({"account": null}))
@@ -1260,8 +1305,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 .and_then(Value::as_str)
                 .context("web.cic_set needs 'account'")?;
             let mut hub = ctx.web.lock().unwrap();
-            hub.cic_account = Some(name.to_string());
-            crate::web::save_cic(&ctx.paths, name);
+            hub.keep_cic(&ctx.paths, |k| k.account = Some(name.to_string()));
             Ok(json!({"ok": true}))
         }
         "web.forget" => {

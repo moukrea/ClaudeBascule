@@ -1280,7 +1280,7 @@ fn nothing_else_drives_the_browser_during_a_sitting() {
         // claude.ai signed out for the sitting, a Claude in Chrome move owed.
         let mut hub = l.d.web.lock().unwrap();
         hub.a11y_state = "ready".into();
-        hub.cic_account = Some("work".into());
+        (hub.cic.account, hub.cic.used_ms) = (Some("work".into()), Some(now));
         hub.account = None;
     }
     l.d.cic_reconcile();
@@ -1302,7 +1302,7 @@ fn a_sign_in_by_hand_has_the_browser_to_itself() {
         // They signed claude.ai out on Claude Code's page; a Claude in Chrome move is owed.
         let mut hub = l.d.web.lock().unwrap();
         hub.a11y_state = "ready".into();
-        hub.cic_account = Some("work".into());
+        (hub.cic.account, hub.cic.used_ms) = (Some("work".into()), Some(now));
         hub.account = None;
         hub.signing.take("work").unwrap()
     };

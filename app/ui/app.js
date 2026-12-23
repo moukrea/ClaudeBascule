@@ -293,7 +293,7 @@ function moveInPop(ev) {
 }
 function menu(anchor, items) {
   popover(anchor, items.filter(Boolean).map((it) => (it === "sep" ? el("div", { class: "menu-sep" })
-    : el("button", { class: "menu-item" + (it.danger ? " danger" : ""), type: "button", role: "menuitem", disabled: !!it.disabled, onclick: () => { closePop(); it.onClick(); } }, it.icon ? icon(it.icon) : null, el("span", { text: it.label })))));
+    : el("button", { class: "menu-item" + (it.danger ? " danger" : ""), type: "button", role: "menuitem", title: it.title, disabled: !!it.disabled, onclick: () => { closePop(); it.onClick(); } }, it.icon ? icon(it.icon) : null, el("span", { text: it.label })))));
 }
 // The « ⋮ » of a card or a row; what its menu holds is worked out when it opens.
 const menuButton = (glyph, items, cls = "") => el("button", { class: "icon-btn " + cls, type: "button", "aria-label": tr("menu"), "aria-haspopup": "menu",
@@ -720,7 +720,7 @@ function renderAccounts(root) {
       { icon: "smile", label: tr("change_icon"), onClick: () => openIconPicker(a) },
       { icon: "download", label: tr("export_account"), onClick: () => exportAccounts([a.name]) },
       webCan(a) ? { icon: "globe", label: tr("web_switch"), onClick: () => switchWeb(a) } : null,
-      cicCan(a) ? { icon: "puzzle", label: tr("cic_switch"), onClick: () => startCic(a) } : null,
+      cicCan(a) ? { icon: "puzzle", label: tr("cic_switch"), title: S.web.cic_follows_site ? null : tr("cic_move_cost"), onClick: () => startCic(a) } : null,
       a.credential_manager ? null : { icon: "key", label: a.place === "signed_out" && !a.ended ? tr("sign_in") : tr("sign_in_again"), disabled: runs("signin"), onClick: () => signIn(a, { by: "card" }) },
       "sep",
       { icon: "rotate", label: inRot ? tr("from_rot") : tr("to_rot"), onClick: () => {
@@ -804,7 +804,7 @@ function whereIcons(a) {
       onTip: tr("where_web_on"), offTip: tr("where_web_off"),
       go: () => switchWeb(a) } : null,
     webOn() && (webHas(a.name) || w.cic_account === a.name) ? { mark: icon("puzzle"), on: w.cic_account === a.name, can: cicCan(a),
-      onTip: tr("where_cic_on"), offTip: tr("where_cic_off"),
+      onTip: tr("where_cic_on"), offTip: tr("where_cic_off") + (w.cic_follows_site ? "" : ". " + tr("cic_move_cost")),
       go: () => startCic(a) } : null,
   ].filter(Boolean);
   return el("div", { class: "where" }, items.map((it) => el("button", {
@@ -827,7 +827,7 @@ function confirmSwitch(a) {
   const stopped = () => (["ok", "outdated"].includes(modState()) ? " " + tr(S.settings.auto_send ? "switch_body_auto" : "switch_body_ask") : "");
   // What the switch does to the sessions, only while Claude Code is part of it.
   const body = () => el("div", { class: "form" }, on().includes("cli") ? el("p", { text: tr("switch_body") + stopped() }) : null,
-    el("div", { class: "sw-list" }, rows().map((r) => el("div", { class: "sw-row" + (r.can || r.here ? "" : " off"), "data-k": r.key },
+    el("div", { class: "sw-list" }, rows().map((r) => el("div", { class: "sw-row" + (r.can || r.here ? "" : " off"), "data-k": r.key, title: r.key === "cic" && r.can && !S.web.cic_follows_site ? tr("cic_move_cost") : null },
       el("span", { class: "sw-mark" }, r.mark), el("span", { class: "sw-label", text: r.label }),
       r.here ? el("span", { class: "chip live", text: tr("sw_here") })
         : toggle({ checked: r.can && !no.has(r.key), disabled: !r.can, onChange: (v) => { if (v) no.delete(r.key); else no.add(r.key); paint(); } })))));
@@ -1402,7 +1402,7 @@ function renderSessions(root) {
 // ---------- journal ----------
 let filter = "all";
 const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.retry": "warn", "claude_mod.broken": "lim", "resume.needs_you": "lim", all_exhausted: "lim", "all_exhausted.over": "ok",
-  "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "usage.unreadable": "warn", "usage.readable": "ok", "claude.signed_out": "warn", "claude.unlisted": "warn", "cic.switched": "sw", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn",
+  "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "usage.unreadable": "warn", "usage.readable": "ok", "claude.signed_out": "warn", "claude.unlisted": "warn", "cic.switched": "sw", "cic.signed_out": "warn", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn",
   "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim", "update.error": "lim", "update.waits": "warn", "update.repaired": "ok", "update.went_back": "lim", "update.check_failed": "warn", "claude.missing": "lim", "renew.done": "ok", "renew.failed": "lim", "renew.again": "warn", "renew.ask": "warn", "sitting.end": "ok", "login.failed": "lim",
   "notify.failed": "warn", "file.unreadable": "warn", "accounts.rebuilt": "warn", "service.revived": "warn", keychain: "warn", credential_manager: "warn", "step.failing": "lim", error: "lim" };
 const group = (k) => (k.startsWith("switch") ? "switch" : k.includes("limit") || k.startsWith("all_exhausted") || k.startsWith("anticipate.") ? "limit" : k.startsWith("resume") ? "resume" : "system");
@@ -1458,6 +1458,7 @@ function evText(e) {
     case "web.switched": return tr("ev_web_switched", { a: lab(d.account) });
     case "web.switch_failed": return tr("ev_web_switch_failed", { a: lab(d.account) });
     case "cic.switched": return tr("ev_cic_switched", { a: lab(d.account) });
+    case "cic.signed_out": return tr("ev_cic_signed_out", { a: lab(d.account) });
     case "cic.failed": return tr("ev_cic_failed", { a: lab(d.account) });
     case "web.no_session": return tr("ev_web_no_session", { a: lab(d.account) });
     case "artifacts.republished": return trn("ev_art_republished", (d.items || []).length, { a: lab(d.to) });
@@ -1683,9 +1684,15 @@ function openSettings(startTab = "switch", focusKeys = []) {
         const a = lab(pend.to);
         const text = hold === "chrome" ? tr("cic_hold_chrome", { a }) : hold === "permission" ? tr("cic_hold_permission", { a })
           : hold === "sign_in" ? tr("cic_hold_sign_in", { a }) : hold === "browser" ? tr("cic_hold_browser", { a })
+          : hold === "unused" ? tr("cic_hold_unused", { a }) : hold === "absent" ? tr("cic_hold_absent")
           : tr("cic_hold_later", { a, t: pend.next_ms ? fmtWhen(pend.next_ms) : "…" });
         out.push(el("p", { class: "muted small", text: text + (pend.error && hold === "later" ? ` ${sayError(pend.error, pend.to)}` : ""), "data-tip": pend.error || null }));
+        // For them to choose, since it can cost what is saved in it.
+        if (hold === "unused") out.push(el("div", { class: "btn-row" },
+          el("button", { class: "btn", type: "button", disabled: runs("cic"), onclick: () => elsewhere(() => startCic(acct(pend.to) || { name: pend.to, label: a })) }, icon("puzzle"), tr("cic_move_now")),
+          w.cic_follows_site ? null : el("span", { class: "muted small", text: tr("cic_move_cost") })));
       }
+      if (w.cic_follows_site) out.push(el("p", { class: "muted small", text: tr("cic_with_site") }));
       out.push(row("cic_account", select({ value: w.cic_account || "", options: [{ value: "", label: tr("unknown") }, ...S.accounts.map((a) => ({ value: a.name, label: a.label }))],
         onChange: (v) => { if (v) { w.cic_account = v; act(() => call("web.cic_set", { account: v })); } } })));
       const list = el("div", { class: "acct-list" });

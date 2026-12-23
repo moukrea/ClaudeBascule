@@ -54,7 +54,7 @@ let updateWaits = null; // the folder's version, when renewals hold the reload
 
 async function hello() {
   // `can`: what this Connector knows beyond the first ones' commands.
-  rpc("web.hello", { client: await CLIENT, version: MANIFEST.version, browser: navigator.userAgent, self_update: true, can: ["sign_in"] })
+  rpc("web.hello", { client: await CLIENT, version: MANIFEST.version, browser: navigator.userAgent, self_update: true, can: ["sign_in", "look"] })
     .then((r) => {
       selfUpdate(r && r.folder_version);
       if (r && r.sitting === false) closeWaiting();
@@ -257,13 +257,18 @@ async function handle(cmd) {
     } catch (e) {
       rpc("web.result", { ok: false, to: cmd.to, error: "Claude in Chrome move: " + e }).catch(() => {});
     }
+  } else if (cmd.type === "cic_look") {
+    // The options page Claude Bascule opened: in this profile, or beside another claude.ai?
+    answer(cmd, { ok: (await chrome.tabs.query({})).some((t) => isOptions(t.pendingUrl || t.url)) });
   } else if (cmd.type === "cic_stop") {
     cic = null;
   } else if (cmd.type === "cic_cleanup") {
     // Claude in Chrome's options and leftover sign-in pages opened for the move.
+    if (cicPage) chrome.tabs.remove(cicPage).catch(() => {});
+    cicPage = null;
     for (const t of await chrome.tabs.query({})) {
       const u = t.url || "";
-      if (u.startsWith(`chrome-extension://${CIC_ID}/options.html`) || u.startsWith("https://claude.ai/oauth/authorize")) chrome.tabs.remove(t.id).catch(() => {});
+      if (isOptions(u) || u.startsWith("https://claude.ai/oauth/authorize")) chrome.tabs.remove(t.id).catch(() => {});
     }
   } else if (cmd.type === "renew_put") {
     answer(cmd, await renewPut(cmd));
@@ -574,6 +579,10 @@ const CIC_ID = "fcoeoabgfenejglbffodgkkbkcdhcgfn";
 const CIC_CLIENT = "dae2cad8-15c5-43d2-9046-fcaecc135fa4";
 const CC_CLIENT = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"; // Claude Code's (claude auth login)
 let cic = null; // { id, authTab }
+let cicTab = null; // the consent page Claude in Chrome opened during the last move
+let cicPage = null; // a small page of claude.ai's, where none was open
+
+const isOptions = (url) => (url || "").startsWith(`chrome-extension://${CIC_ID}/options.html`);
 
 async function cicBegin(cmd) {
   // Sign-in pages left over from an earlier attempt would hide the options page.
@@ -587,6 +596,11 @@ async function cicBegin(cmd) {
     applying = false;
   }
   await reloadClaudeTabs();
+  // Its script on claude.ai's pages is what tells Claude in Chrome of the change: one of them has to be open.
+  if (!(await chrome.tabs.query({ url: "https://claude.ai/*" })).some((t) => !t.discarded)) {
+    const page = await chrome.tabs.create({ url: "https://claude.ai/robots.txt", active: false }).catch(() => null);
+    cicPage = page && page.id;
+  }
   cic = { id: cmd.id, authTab: null };
   setTimeout(capture, 1500);
   // Claude Bascule itself opens Claude in Chrome's options (an extension may not).
@@ -600,10 +614,15 @@ function cicFinish(ok, error) {
 }
 
 chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
-  if (!cic) return;
   const url = info.url || tab.url || "";
+  // claude.ai leaves it on a page that says « installed », which nobody asked for.
+  if (tabId === cicTab && url.startsWith("https://claude.ai/chrome/")) {
+    cicTab = null;
+    setTimeout(() => chrome.tabs.remove(tabId).catch(() => {}), 1000);
+  }
+  if (!cic) return;
   if (url.startsWith("https://claude.ai/oauth/authorize") && url.includes(CIC_CLIENT)) {
-    cic.authTab = tabId;
+    cic.authTab = cicTab = tabId;
   } else if (cic.authTab === tabId && info.url) {
     setTimeout(() => cicFinish(true), 1500);
   }

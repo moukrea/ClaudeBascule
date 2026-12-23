@@ -15,6 +15,9 @@ impl Daemon {
         let (web, cic) = self
             .follow_override
             .unwrap_or((self.settings.web_follow, self.settings.cic_follow));
+        // Asked without Claude in Chrome: it stays where it is until the next switch.
+        let stays = self.follow_override.is_some_and(|(_, cic)| !cic);
+        self.web.lock().unwrap().cic_by_hand = stays;
         if !web && !cic {
             return;
         }
@@ -28,7 +31,6 @@ impl Daemon {
         } else if web && hub.connected(now) && hub.account.as_deref() != Some(to) {
             missing |= hub.push_switch(&self.paths, to).is_err();
         }
-        hub.cic_by_hand = false;
         if cic {
             match hub.cic_pending.as_mut() {
                 Some(p) if p.to == to => p.nudge(now),
@@ -189,9 +191,6 @@ impl Daemon {
             .unwrap_or((self.settings.web_follow, self.settings.cic_follow));
         let target = self.active();
         let now = now_ms();
-        let sign_in_asked = target
-            .as_deref()
-            .is_some_and(|t| self.sign_in_asked.contains(t));
         let mut hub = self.web.lock().unwrap();
         let has_session = target
             .as_deref()
@@ -210,7 +209,9 @@ impl Daemon {
             follow,
             by_hand: hub.cic_by_hand,
             target: target.as_deref(),
-            cic_account: hub.cic_account.as_deref(),
+            cic_account: hub.cic.account.as_deref(),
+            // Where it follows claude.ai, a move costs nothing in it, but takes claude.ai along for good.
+            wanted: hub.cic.used(now) || (hub.cic.follows_site && web),
             // A sign-in renewal also changes claude.ai's account: the move waits for it, and for the
             // user while they sign in.
             moving: hub.cic_flow.as_ref().is_some_and(crate::web::moving)
@@ -226,7 +227,6 @@ impl Daemon {
             },
             access: &hub.a11y_state,
             has_session,
-            sign_in_asked,
             pending: pending.as_ref(),
         });
         let Some(target) = target else {
@@ -253,6 +253,12 @@ impl Daemon {
                 owe(&mut hub);
                 hub.cic_hold = Some(why.into());
                 drop(hub);
+                if why == "unused" {
+                    self.look_for_use(&target);
+                }
+                if why == "sign_in" {
+                    self.ask_cic_sign_in(&target);
+                }
                 // Only the user grants it: asked once per version (not when Claude in Chrome is
                 // not installed), with macOS's own prompt; the move runs once it is granted
                 // (a11y_tick sees it).
@@ -301,14 +307,56 @@ impl Daemon {
         };
         let cause =
             serde_json::from_value(data["cause"].clone()).unwrap_or(crate::cic::Cause::Other);
-        if cause == crate::cic::Cause::SignIn && self.sign_in_asked.insert(to.clone()) {
+        if cause == crate::cic::Cause::SignIn {
+            self.ask_cic_sign_in(&to);
+        }
+    }
+
+    /// Claude in Chrome was signed out to go to `to`, which they did not ask for: what that costs is said once.
+    fn tell_cost(&mut self, to: &str) {
+        let mut hub = self.web.lock().unwrap();
+        if std::mem::replace(&mut hub.cic.told, true) {
+            return;
+        }
+        let _ = hub.cic.save(&self.paths);
+        drop(hub);
+        let lang = self.lang();
+        let body = self.about_browser(&tr(&lang, "cic_signed_out_body"), to);
+        self.notify(&tr(&lang, "cic_signed_out_title"), &body, false);
+    }
+
+    /// Claude in Chrome needs a claude.ai session of `to`: the user is asked for it once, and it follows then.
+    fn ask_cic_sign_in(&mut self, to: &str) {
+        if self.sign_in_asked.insert(to.to_string()) {
             let lang = self.lang();
             self.notify_you(
                 &tr(&lang, "cic_sign_in_title"),
-                &self.about_browser(&tr(&lang, "cic_sign_in_once_body"), &to),
+                &self.about_browser(&tr(&lang, "cic_sign_in_once_body"), to),
                 false,
             );
         }
+    }
+
+    /// Whether a session used Claude in Chrome lately, as the transcripts say: the mod tells of the calls from
+    /// now on, not of the ones before, nor in the sessions where it is older or absent. Those of the last day once
+    /// for each account Claude Code goes to, then every five minutes what was written since.
+    fn look_for_use(&mut self, active: &str) {
+        let now = now_ms();
+        let since = match &self.use_looked {
+            Some((a, at)) if a == active => *at,
+            _ => 0,
+        };
+        if (0..300_000).contains(&(now - since)) {
+            return;
+        }
+        self.use_looked = Some((active.to_string(), now));
+        let (web, paths) = (self.web.clone(), self.paths.clone());
+        let _ = alive::spawn("claude in chrome's use", move || {
+            let projects = paths.main.dir.join("projects");
+            if let Some(at) = crate::cic::last_use(&projects, since, now) {
+                web.lock().unwrap().cic_used(&paths, at);
+            }
+        });
     }
 
     /// The browser Claude Bascule works with: its id and its name, for what is asked of the user.
@@ -360,7 +408,7 @@ impl Daemon {
         json!({"connected": connected, "browser": hub.browser, "version": hub.version,
             "known": connected || away.known, "silent": away.silent, "seen_ms": away.seen_ms,
             "browser_name": name,
-            "cic_account": hub.cic_account, "cic_flow": hub.cic_flow, "cdp": cdp_state(&hub), "a11y": hub.a11y_state,
+            "cic_account": hub.cic.account, "cic_follows_site": hub.cic.follows_site, "cic_flow": hub.cic_flow, "cdp": cdp_state(&hub), "a11y": hub.a11y_state,
             "cic_pending": hub.cic_pending, "cic_hold": hub.cic_hold,
             "account": hub.account, "unknown_email": hub.unknown_email, "last_error": hub.last_error,
             "pending": !hub.queue.is_empty(), "sessions": sessions, "elsewhere": hub.elsewhere(now_ms()),
@@ -392,6 +440,9 @@ impl Daemon {
             }
             if kind == "cic.failed" {
                 self.cic_failed(&data);
+            }
+            if kind == "cic.signed_out" && data["by_user"] != true {
+                self.tell_cost(data["account"].as_str().unwrap_or_default());
             }
             // A renewal ended (its new sign-in takes the account's place once it has worked), or the
             // user clicked « Sign in » in the notification: each writes its own lines.

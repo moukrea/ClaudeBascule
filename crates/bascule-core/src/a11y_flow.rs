@@ -2,19 +2,56 @@
 //! tree: Windows UI Automation (`a11y_win.rs`) and the macOS Accessibility API (`a11y_mac.rs`).
 //! Linux runs `a11y_linux.py`, which takes the same steps with the same deadlines.
 //!
-//! 1. Wait for Claude in Chrome's options page (open it again if it went behind another tab).
-//! 2. Sign it out: its **Log out** button (Claude in Chrome up to 1.0.109), or the **Log out** item
+//! 1. Wait for Claude in Chrome's options page (open it again if it went behind another tab), and read
+//!    whom it is signed in with (`look`), before claude.ai is touched: on the account, nothing is pressed.
+//! 2. claude.ai goes to the account (not here). Claude in Chrome has a moment to go there by itself, which it
+//!    does where Anthropic turned that on (1.0.121): its **Log out** also removes the shortcuts and scheduled
+//!    tasks the person has in it.
+//! 3. Else sign it out, whom it is on being read again right before: its **Log out** button (Claude in Chrome up to 1.0.109), or the **Log out** item
 //!    of the account menu at the bottom of its sidebar (1.0.110 and later).
-//! 3. Press **Log in**, which opens claude.ai's consent page in a tab.
-//! 4. Press **Authorize** only when that page names the target's email. When claude.ai turns out
+//! 4. Press **Log in** (or **Continue**, when it asks whether to go on as the account), which opens claude.ai's
+//!    consent page in a tab.
+//! 5. Press **Authorize** only when that page names the target's email. When claude.ai turns out
 //!    signed out, its sign-in page shows instead: `sign_in` is reported, the user has `login_secs`
 //!    to sign in, then `approving` follows.
 //!
-//! A Claude Code sign-in renewal (`renew.rs`) takes step 4 alone (`Flow::authorize`), on Claude
+//! A Claude Code sign-in renewal (`renew.rs`) takes step 5 alone (`Flow::authorize`), on Claude
 //! Code's consent page, which Claude Bascule opened; claude.ai's sign-in page there means its
 //! saved session for the account expired: nobody is waited for.
 
-use crate::cdp::{APPROVE, CC_CLIENT, CIC_CLIENT, LOGOUT, SIGNIN};
+use crate::cdp::{APPROVE, CC_CLIENT, CIC_CLIENT, CONTINUE, LOGOUT, SIGNIN, SITE_SIGNIN};
+
+/// Said when it did not, and may not be signed out for it.
+pub(crate) const LEFT: &str = "Claude in Chrome did not follow claude.ai by itself";
+/// Its page names nobody where it should (1.0.110 and later): it may be on the right account.
+pub(crate) const UNNAMED: &str = "Claude in Chrome's options do not say whom it is signed in with";
+/// How long Claude in Chrome has to go to claude.ai's account by itself, in seconds, and how long its page may
+/// show nobody meanwhile: its own silent sign-in has 30 seconds (1.0.121).
+pub(crate) const FOLLOW: f64 = 6.0;
+pub(crate) const CHANGES: f64 = 35.0;
+
+/// Whom Claude in Chrome is signed in with, as its options page says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    /// The account it should be on.
+    Target,
+    Other,
+    /// Somebody the page does not name.
+    Unnamed,
+    /// It is signed out.
+    Out,
+}
+
+/// How Claude in Chrome came to be on the account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moved {
+    /// It was on it: nothing was pressed.
+    Already,
+    /// By itself, or once it had asked whether to: it follows claude.ai, with what is saved in it.
+    Followed,
+    /// Signed out, which removed what was saved in it, and in again.
+    SignedIn,
+}
 
 /// The controls a move presses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,76 +259,152 @@ impl<D: Desktop> Flow<'_, D> {
             if !menus.is_empty() {
                 return Some(Options::Menus(menus));
             }
+            // « Continue as …? », or signed out along with claude.ai.
+            let out = |names| named(&p, &[Kind::Button], names).is_some();
+            if out(CONTINUE) || out(SITE_SIGNIN) {
+                return Some(Options::SignedOut);
+            }
         }
         None
+    }
+
+    /// Whom it is signed in with; None: its page has not loaded. The address shows in the account's menu only,
+    /// which is opened for that and stays open.
+    fn who(&mut self, email: &str) -> Option<Who> {
+        let menus = match self.options()? {
+            Options::SignedOut => return Some(Who::Out),
+            Options::LogOut(_) => vec![],
+            Options::Menus(menus) => menus,
+        };
+        // It ends the sidebar, before the settings: the first menu that shows a Log out item.
+        for m in menus.iter().take(3) {
+            self.d.press(m);
+            let open = |f: &mut Self| matches!(f.options(), Some(Options::LogOut(_))).then_some(());
+            if self.wait(3.0, open).is_some() {
+                break;
+            }
+        }
+        // The address may come a moment after the menu.
+        let named = self.wait(3.0, |f| {
+            let docs = f.docs(Pages::is_options);
+            docs.iter()
+                .find_map(|d| match names(&f.d.page(d).text, email) {
+                    Named::Mine => Some(Who::Target),
+                    Named::Other => Some(Who::Other),
+                    Named::Nobody => None,
+                })
+        });
+        Some(named.unwrap_or(Who::Unnamed))
     }
 
     fn signed_out(&mut self) -> Option<()> {
         matches!(self.options(), Some(Options::SignedOut)).then_some(())
     }
 
-    fn sign_out(&mut self) -> bool {
+    /// Signs it out (false), unless it is on the account after all (true). Whom it is on is read right before
+    /// each press: it may have followed more slowly than `FOLLOW`. Its button (up to 1.0.109, whose page names
+    /// nobody), or the item of its account menu.
+    fn sign_out(&mut self, email: &str, may: &dyn Fn() -> bool) -> Result<bool, String> {
         for _ in 0..2 {
-            match self.options() {
-                Some(Options::SignedOut) => return true,
-                Some(Options::LogOut(b)) => {
-                    self.d.press(&b);
-                }
-                Some(Options::Menus(menus)) => {
-                    // The account's menu ends the sidebar, before the settings: the first menu
-                    // button that shows a Log out item.
-                    for m in menus.iter().take(3) {
-                        self.d.press(m);
-                        let item = self.wait(3.0, |f| {
-                            f.find(
-                                Pages::is_options,
-                                &[Kind::MenuItem, Kind::Button],
-                                LOGOUT,
-                                None,
-                            )
-                        });
-                        if let Some(item) = item {
-                            self.d.press(&item);
-                            break;
-                        }
-                    }
-                }
-                None => {}
+            let who = self.wait(CHANGES, |f| f.who(email));
+            let button = self.find(Pages::is_options, &[Kind::Button], LOGOUT, None);
+            match who {
+                None => return Err("Claude in Chrome's options did not load".into()),
+                Some(Who::Target) => return Ok(true),
+                Some(Who::Out) => return Ok(false),
+                Some(_) if !may() => return Err(LEFT.into()),
+                Some(Who::Unnamed) if button.is_none() => return Err(UNNAMED.into()),
+                Some(_) => {}
+            }
+            let item = self.find(Pages::is_options, &[Kind::MenuItem], LOGOUT, None);
+            if let Some(b) = button.or(item) {
+                self.d.press(&b);
             }
             if self.wait(8.0, |f| f.signed_out()).is_some() {
-                return true;
+                return Ok(false);
             }
         }
-        false
+        Err("Claude in Chrome did not sign out".into())
     }
 
-    pub(crate) fn resign(&mut self, email: &str, login_secs: f64) -> Result<(), String> {
-        let email = email.to_lowercase();
+    /// Claude in Chrome's options page, opened by Claude Bascule, is in view.
+    fn shown(&mut self) -> Result<(), String> {
         // A browser just started takes a moment to show its windows.
         if self.wait(15.0, |f| f.d.browsers().then_some(())).is_none() {
             return Err("no Chrome window is on the accessibility tree".into());
         }
-        // Claude in Chrome's options page was opened by Claude Bascule.
         let shown = |f: &mut Self| (!f.docs(Pages::is_options).is_empty()).then_some(());
         if self.wait(8.0, shown).is_none()
             && !((self.open_options)() && self.wait(15.0, shown).is_some())
         {
             return Err("Claude in Chrome's options are not visible".into());
         }
-        let Some(state) = self.wait(15.0, |f| f.options()) else {
-            return Err("Claude in Chrome's options did not load".into());
-        };
-        if !matches!(state, Options::SignedOut) && !self.sign_out() {
-            return Err("Claude in Chrome did not sign out".into());
+        Ok(())
+    }
+
+    /// Whom Claude in Chrome is signed in with, before anything changes.
+    pub(crate) fn look(&mut self, email: &str) -> Result<Who, String> {
+        self.shown()?;
+        let email = email.to_lowercase();
+        self.wait(15.0, |f| f.who(&email))
+            .ok_or_else(|| "Claude in Chrome's options did not load".into())
+    }
+
+    /// claude.ai has just gone to the account: Claude in Chrome goes there too. `sign_out`: whether it may be signed
+    /// out for that, asked right before.
+    pub(crate) fn resign(
+        &mut self,
+        email: &str,
+        login_secs: f64,
+        sign_out: &dyn Fn() -> bool,
+    ) -> Result<Moved, String> {
+        let email = email.to_lowercase();
+        self.shown()?;
+        let end = self.d.now() + FOLLOW;
+        while self.who(&email) != Some(Who::Target) {
+            if self.d.now() >= end {
+                return self.sign_in(&email, login_secs, sign_out);
+            }
+            self.d.sleep(0.5);
         }
-        let sign_in = self.wait(5.0, |f| {
-            f.find(Pages::is_options, &[Kind::Button], SIGNIN, None)
-        });
-        let Some(sign_in) = sign_in else {
+        Ok(Moved::Followed)
+    }
+
+    /// It did not follow in time: signed out if it is in, and in again.
+    fn sign_in(
+        &mut self,
+        email: &str,
+        login_secs: f64,
+        sign_out: &dyn Fn() -> bool,
+    ) -> Result<Moved, String> {
+        if self.sign_out(email, sign_out)? {
+            return Ok(Moved::Followed);
+        }
+        let Some((button, how)) = self.wait(15.0, |f| f.way_in(email)) else {
             return Err("Claude in Chrome did not offer to sign in".into());
         };
-        self.d.press(&sign_in);
-        self.approve(&email, login_secs)
+        if let Some(b) = button {
+            self.d.press(&b);
+            self.approve(email, login_secs)?;
+        }
+        Ok(how)
+    }
+
+    /// What brings it in once it is out: **Log in**; **Continue**, when it asks whether to go on as this very
+    /// account, which says that it follows claude.ai; nothing when it came by itself.
+    fn way_in(&mut self, email: &str) -> Option<(Option<D::Node>, Moved)> {
+        let button = &[Kind::Button];
+        if let Some(b) = self.find(Pages::is_options, button, SIGNIN, None) {
+            return Some((Some(b), Moved::SignedIn));
+        }
+        for doc in self.docs(Pages::is_options) {
+            let p = self.d.page(&doc);
+            let mine = |_: &D::Node| names(&p.text, email) == Named::Mine;
+            if let Some(b) = named(&p, button, CONTINUE).filter(mine) {
+                return Some((Some(b), Moved::Followed));
+            }
+        }
+        (self.who(email) == Some(Who::Target)).then_some((None, Moved::Followed))
     }
 
     /// Claude in Chrome's sign-in opens claude.ai's consent page in a tab. When claude.ai is
@@ -533,6 +646,16 @@ mod tests {
         /// The account's sign-in is too old for Claude Code.
         too_old: bool,
         code_approved: Vec<String>,
+        /// Claude in Chrome follows claude.ai by itself, a moment later; or it asks whether to go on as claude.ai's
+        /// account.
+        follows: bool,
+        asks: bool,
+        /// It takes until then to change account, its page showing nobody from the sixth second on.
+        slow: f64,
+        /// It was signed out along with claude.ai (« Sign in on claude.ai »).
+        site_out: bool,
+        /// The account's menu names nobody.
+        nameless: bool,
         /// Times Claude Bascule opened the options page again.
         reopened: std::rc::Rc<std::cell::Cell<u32>>,
         approved: Vec<String>,
@@ -585,7 +708,16 @@ mod tests {
                 name: name.to_string(),
             };
             match doc.as_str() {
+                "options" if self.asks => Page {
+                    controls: vec![c("continue", Kind::Button, "Continue")],
+                    text: format!("continue as {}?", self.claude.clone().unwrap_or_default()),
+                },
+                "options" if self.t <= self.slow && self.t > 5.0 => Page::default(),
                 "options" => match (&self.cic, self.menu) {
+                    (None, _) if self.site_out => Page {
+                        controls: vec![c("site", Kind::Button, "Sign in on claude.ai")],
+                        text: String::new(),
+                    },
                     (None, _) => Page {
                         controls: vec![c("login", Kind::Button, "Log in")],
                         text: "log in".into(),
@@ -605,7 +737,11 @@ mod tests {
                         }
                         Page {
                             controls,
-                            text: e.clone(),
+                            text: if self.nameless {
+                                String::new()
+                            } else {
+                                e.clone()
+                            },
                         }
                     }
                 },
@@ -639,7 +775,7 @@ mod tests {
                     self.menu_open = false;
                 }
                 "account" => self.menu_open = true,
-                "login" => {
+                "login" | "continue" => {
                     if self.claude.is_some() {
                         self.consent_tab = true;
                         self.consent_at = self.t + 1.0;
@@ -654,7 +790,7 @@ mod tests {
                 "authorize" => {
                     self.approved.extend(self.claude.clone());
                     self.cic = self.claude.clone();
-                    self.consent_tab = false;
+                    (self.consent_tab, self.asks) = (false, false);
                 }
                 _ => {}
             }
@@ -665,6 +801,9 @@ mod tests {
         }
         fn sleep(&mut self, secs: f64) {
             self.t += secs;
+            if self.follows && self.t > self.slow.max(2.0) && self.cic != self.claude {
+                (self.cic, self.menu_open) = (self.claude.clone(), false);
+            }
             if let Some((at, who)) = self.user_signs_in.clone() {
                 if self.login_tab && self.t >= at {
                     // claude.ai goes on to the consent page once signed in.
@@ -678,7 +817,11 @@ mod tests {
         }
     }
 
-    fn run(f: &mut Fake, email: &str) -> (Result<(), String>, Vec<String>) {
+    fn run(f: &mut Fake, email: &str) -> (Result<Moved, String>, Vec<String>) {
+        run_as(f, email, true)
+    }
+
+    fn run_as(f: &mut Fake, email: &str, out: bool) -> (Result<Moved, String>, Vec<String>) {
         let pages = Pages::default();
         let mut stages = vec![];
         let reopened = f.reopened.clone();
@@ -693,7 +836,7 @@ mod tests {
             open_options: &mut open,
             on_stage: &mut stage,
         }
-        .resign(email, 600.0);
+        .resign(email, 600.0, &|| out);
         (r, stages)
     }
 
@@ -707,7 +850,7 @@ mod tests {
             ..Default::default()
         };
         let (r, stages) = run(&mut f, "B@x.io");
-        assert_eq!(r, Ok(()));
+        assert_eq!(r, Ok(Moved::SignedIn));
         assert!(stages.is_empty());
         assert_eq!(f.cic.as_deref(), Some("b@x.io"));
         assert_eq!(f.approved, vec!["b@x.io"]);
@@ -726,8 +869,99 @@ mod tests {
             options_tab: true,
             ..Default::default()
         };
-        assert_eq!(run(&mut f, "b@x.io").0, Ok(()));
+        assert_eq!(run(&mut f, "b@x.io").0, Ok(Moved::SignedIn));
         assert_eq!(f.presses, vec!["logout", "login", "authorize"]);
+    }
+
+    #[test]
+    fn whom_it_is_signed_in_with_is_read_first() {
+        let on = |cic: Option<&str>, menu: bool| {
+            let mut f = Fake {
+                cic: cic.map(str::to_string),
+                menu,
+                claude: Some("b@x.io".into()),
+                options_tab: true,
+                ..Default::default()
+            };
+            let who = Flow {
+                d: &mut f,
+                pages: &Pages::default(),
+                open_options: &mut || true,
+                on_stage: &mut |_: &str| {},
+            }
+            .look("B@x.io");
+            // At most the account's menu was opened.
+            assert!(f.presses.iter().all(|p| p == "account"), "{:?}", f.presses);
+            who
+        };
+        assert_eq!(on(Some("b@x.io"), true), Ok(Who::Target));
+        assert_eq!(on(Some("a@x.io"), true), Ok(Who::Other));
+        // An address that ends like it is another account.
+        assert_eq!(on(Some("ab@x.io"), true), Ok(Who::Other));
+        assert_eq!(on(None, true), Ok(Who::Out));
+        // Up to 1.0.109, the page names nobody.
+        assert_eq!(on(Some("a@x.io"), false), Ok(Who::Unnamed));
+    }
+
+    #[test]
+    fn it_follows_claude_ai_by_itself_and_loses_nothing() {
+        let alice = || Fake {
+            cic: Some("a@x.io".into()),
+            menu: true,
+            claude: Some("b@x.io".into()),
+            options_tab: true,
+            ..Default::default()
+        };
+        for out in [true, false] {
+            let mut f = Fake {
+                follows: true,
+                ..alice()
+            };
+            assert_eq!(run_as(&mut f, "b@x.io", out).0, Ok(Moved::Followed));
+            assert!(f.presses.iter().all(|p| p == "account"), "{:?}", f.presses);
+            // It asks first when it was never on that account.
+            let mut f = Fake {
+                asks: true,
+                ..alice()
+            };
+            assert_eq!(run_as(&mut f, "b@x.io", out).0, Ok(Moved::Followed));
+            assert_eq!(f.presses, ["continue", "authorize"]);
+        }
+        // It takes longer than it is given, its page showing nobody meanwhile, or it was out along with claude.ai.
+        for slow in [8.0, 30.0] {
+            for cic in [Some("a@x.io".to_string()), None] {
+                let mut f = Fake {
+                    follows: true,
+                    slow,
+                    site_out: cic.is_none(),
+                    cic,
+                    ..alice()
+                };
+                assert_eq!(run(&mut f, "b@x.io").0, Ok(Moved::Followed));
+                assert!(f.presses.iter().all(|p| p == "account"), "{:?}", f.presses);
+            }
+        }
+        // The page does not say whom it is on where it should: it may be the right account.
+        let mut f = Fake {
+            nameless: true,
+            ..alice()
+        };
+        assert_eq!(run(&mut f, "b@x.io").0, Err(UNNAMED.into()));
+        assert_eq!(f.presses, ["account"]);
+        // It does not follow, and no session needs it: it is left as it is.
+        let mut f = alice();
+        assert_eq!(run_as(&mut f, "b@x.io", false).0, Err(LEFT.into()));
+        assert_eq!(f.cic.as_deref(), Some("a@x.io"));
+        assert_eq!(f.presses, ["account"]);
+        // It asks about another account: that is not ours to answer.
+        let mut f = Fake {
+            asks: true,
+            claude: Some("c@x.io".into()),
+            ..alice()
+        };
+        let e = run(&mut f, "b@x.io").0.unwrap_err();
+        assert_eq!(e, "Claude in Chrome did not offer to sign in");
+        assert!(f.presses.is_empty() && f.approved.is_empty());
     }
 
     #[test]
@@ -756,7 +990,7 @@ mod tests {
             ..Default::default()
         };
         let (r, stages) = run(&mut f, "b@x.io");
-        assert_eq!(r, Ok(()));
+        assert_eq!(r, Ok(Moved::SignedIn));
         assert_eq!(stages, vec!["sign_in", "approving"]);
         assert_eq!(f.cic.as_deref(), Some("b@x.io"));
     }
@@ -782,7 +1016,7 @@ mod tests {
             claude: Some("b@x.io".into()),
             ..Default::default()
         };
-        assert_eq!(run(&mut f, "b@x.io").0, Ok(()));
+        assert_eq!(run(&mut f, "b@x.io").0, Ok(Moved::SignedIn));
         assert_eq!(f.reopened.get(), 1);
     }
 

@@ -153,7 +153,7 @@ impl Daemon {
             }
         });
         self.step("last state", |d| {
-            d.web.lock().unwrap().cic_account = crate::web::load_cic(&d.paths);
+            d.web.lock().unwrap().cic = crate::cic::Kept::load(&d.paths);
             d.start_accounts();
         });
         self.step("last sessions", |d| {

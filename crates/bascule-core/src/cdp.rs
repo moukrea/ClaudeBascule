@@ -5,7 +5,7 @@
 //! Chrome asks the user to allow each new connection: one connection is kept open while the
 //! browser runs. Cookies only pass through and are never logged.
 
-use crate::a11y::{names, Named, NOBODY};
+use crate::a11y::{names, Moved, Named, Who, CHANGES, FOLLOW, LEFT, NOBODY, UNNAMED};
 use crate::sync::Mutex;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -43,6 +43,34 @@ pub(crate) const SIGNIN: &[&str] = &[
     "लॉग इन करें",
     "ログイン",
     "로그인",
+];
+/// Its button when it asks whether to go on as the account claude.ai is on (« Continue as …? », its i18n id
+/// acrOozm08x, 1.0.121).
+pub(crate) const CONTINUE: &[&str] = &[
+    "Weiter",
+    "Continue",
+    "Continuar",
+    "Continuer",
+    "जारी रखें",
+    "Lanjutkan",
+    "Continua",
+    "続ける",
+    "계속",
+];
+/// Its button once it was signed out along with claude.ai, which it follows (« Sign in on claude.ai », id
+/// Q6DdancLr/).
+pub(crate) const SITE_SIGNIN: &[&str] = &[
+    "Auf claude.ai anmelden",
+    "Sign in on claude.ai",
+    "Inicia sesión en claude.ai",
+    "Iniciar sesión en claude.ai",
+    "Connectez-vous sur claude.ai",
+    "claude.ai पर साइन इन करें",
+    "Masuk di claude.ai",
+    "Accedi su claude.ai",
+    "claude.aiでサインイン",
+    "claude.ai에서 로그인",
+    "Entrar em claude.ai",
 ];
 /// claude.ai's consent page.
 pub(crate) const APPROVE: &[&str] = &[
@@ -678,16 +706,102 @@ impl Cdp {
                 || self.locate(session, Pick::MenuButton(0), &[]).is_some())
     }
 
-    /// Whether Claude in Chrome's options name `email` (lowercase): in the page, or, from 1.0.110
-    /// on, in its account menu, opened for this and closed again.
-    fn shows_account(&mut self, session: &str, email: &str) -> Result<bool> {
-        if self.find(session, LOGOUT).is_some() {
-            return Ok(self.text(session).to_lowercase().contains(email));
+    /// The button it signs in with, when it is signed out: Log in, or Continue when it asks whether to go on as
+    /// `email`.
+    fn offers(&mut self, session: &str, email: &str) -> Option<&'static [&'static str]> {
+        if self.find(session, SIGNIN).is_some() {
+            return Some(SIGNIN);
         }
-        let open = self.open_account_menu(session)?;
-        let named = open && self.text(session).to_lowercase().contains(email);
-        self.escape(session);
-        Ok(named)
+        let asks = self.find(session, CONTINUE).is_some()
+            && names(&self.text(session), email) == Named::Mine;
+        asks.then_some(CONTINUE)
+    }
+
+    /// Whom its options page says it is signed in with; None: it has not loaded, or is changing account.
+    fn whose(&mut self, session: &str, email: &str) -> Option<Who> {
+        if !self.signed_in(session) {
+            let shows = |c: &mut Self, names| c.find(session, names).is_some();
+            let out = [SIGNIN, CONTINUE, SITE_SIGNIN]
+                .into_iter()
+                .any(|n| shows(self, n));
+            return out.then_some(Who::Out);
+        }
+        // Up to 1.0.109, Log out is a button of the page; since, the account's menu names it.
+        let button = self.find(session, LOGOUT).is_some();
+        if !button && !self.open_account_menu(session).unwrap_or(false) {
+            return Some(Who::Unnamed);
+        }
+        let named = names(&self.text(session), email);
+        if !button {
+            self.escape(session);
+        }
+        Some(match named {
+            Named::Mine => Who::Target,
+            Named::Other => Who::Other,
+            Named::Nobody => Who::Unnamed,
+        })
+    }
+
+    /// `whose`, once its page says something.
+    fn whose_in(&mut self, session: &str, email: &str, secs: f64) -> Option<Who> {
+        let mut who = None;
+        self.until(Duration::from_secs_f64(secs), |c| {
+            who = c.whose(session, email);
+            who.is_some()
+        });
+        who
+    }
+
+    /// Its Log out: a button of the page (up to 1.0.109), or the item of the account's menu. Pressed by a script,
+    /// or for real (the page may ignore a scripted press).
+    fn press_log_out(&mut self, session: &str, real: bool) -> Result<()> {
+        if self.find(session, LOGOUT).is_some() {
+            if real {
+                let _ = self.call("Page.bringToFront", json!({}), Some(session));
+                self.click(session, LOGOUT, Duration::from_secs(5))?;
+            } else {
+                self.js_click(session, LOGOUT);
+            }
+        } else if self.open_account_menu(session)? {
+            std::thread::sleep(Duration::from_millis(300));
+            if !real {
+                self.js_press(session, Pick::MenuItem, LOGOUT);
+            } else if let Some(at) = self.locate(session, Pick::MenuItem, LOGOUT) {
+                self.press_at(session, at)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whom claude.ai says is signed in with the browser's session, asked in a page of its own where nothing
+    /// runs. None: nobody.
+    pub fn claude_account(&mut self) -> Result<Option<String>> {
+        let (tab, session) = self.open("https://claude.ai/robots.txt")?;
+        // As the Connector asks it (background.js, claudeAccount).
+        let ask = "(async () => { for (const path of ['/api/account', '/api/bootstrap']) { try { \
+            const r = await fetch(path, { credentials: 'include', headers: { accept: 'application/json' }, signal: AbortSignal.timeout(15000) }); \
+            if (!(r.headers.get('content-type') || '').includes('json')) continue; const j = await r.json(); \
+            if (r.ok) { const a = path === '/api/bootstrap' ? j.account : j, email = a && (a.email_address || (a.account && a.account.email_address)); \
+              if (email) return email; if (path === '/api/bootstrap') return 'none'; continue; } \
+            const code = j && j.error && j.error.details && j.error.details.error_code; \
+            if (r.status === 401 || code === 'account_session_invalid') return 'none'; \
+            } catch (e) {} } return null; })()";
+        let there = |c: &mut Self| {
+            let at = c.eval(&session, "location.origin + document.readyState");
+            at.is_ok_and(|v| v == "https://claude.aicomplete")
+        };
+        let r = if self.until(Duration::from_secs(15), there) {
+            let ask = json!({"expression": ask, "returnByValue": true, "awaitPromise": true});
+            self.call("Runtime.evaluate", ask, Some(&session))
+        } else {
+            Ok(Value::Null)
+        };
+        self.close(&tab);
+        match r?.pointer("/result/value").and_then(Value::as_str) {
+            Some("none") => Ok(None),
+            Some(email) => Ok(Some(email.to_string())),
+            None => bail!("claude.ai did not answer"),
+        }
     }
 
     fn text(&mut self, session: &str) -> String {
@@ -800,10 +914,17 @@ impl Cdp {
 
     // ---- Claude in Chrome ----
 
-    /// Sign Claude in Chrome out and in again with claude.ai's current session, approving the
-    /// consent for `email` only. Returns when its options page shows that account.
-    pub fn resign_claude_in_chrome(&mut self, email: &str) -> Result<()> {
-        self.resign_claude_in_chrome_at(&crate::a11y::Pages::default(), email)
+    /// Claude in Chrome goes to `email`. When its options page does not show that account, `change` puts claude.ai
+    /// on it; Claude in Chrome follows, or (`sign_out`, asked right before) is signed out and in again with claude.ai's session, the
+    /// consent being approved for `email` only. Returns when its options page shows the account.
+    pub fn resign_claude_in_chrome(
+        &mut self,
+        email: &str,
+        sign_out: &dyn Fn() -> bool,
+        change: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Moved> {
+        let pages = crate::a11y::Pages::default();
+        self.resign_claude_in_chrome_at(&pages, email, sign_out, change)
     }
 
     /// The same, with Claude in Chrome's options page at `pages.options` (tests point it at a
@@ -812,51 +933,62 @@ impl Cdp {
         &mut self,
         pages: &crate::a11y::Pages,
         email: &str,
-    ) -> Result<()> {
+        sign_out: &dyn Fn() -> bool,
+        change: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Moved> {
         let (otid, osid) = self.open(&pages.options)?;
-        let result = (|| -> Result<()> {
+        let lower = email.to_lowercase();
+        let result = (|| -> Result<Moved> {
             self.front(&otid);
             std::thread::sleep(Duration::from_millis(1500));
-            // The page shows its sign-out button or account menu, or its sign-in button, once
-            // loaded.
-            if !self.until(Duration::from_secs(15), |c| {
-                c.signed_in(&osid) || c.find(&osid, SIGNIN).is_some()
-            }) {
-                let shown = self.buttons(&osid);
-                bail!("Claude in Chrome's options did not load (its page shows {shown})");
-            }
-            // Sign out: a scripted click, then a real one if the page did not change.
-            if self.find(&osid, LOGOUT).is_some() {
-                self.js_click(&osid, LOGOUT);
-                if !self.until(Duration::from_secs(6), |c| c.find(&osid, SIGNIN).is_some()) {
-                    let _ = self.call("Page.bringToFront", json!({}), Some(&osid));
-                    self.click(&osid, LOGOUT, Duration::from_secs(5))?;
-                    self.until(Duration::from_secs(8), |c| c.find(&osid, SIGNIN).is_some());
-                }
-            } else if self.find(&osid, SIGNIN).is_none() {
-                // From 1.0.110 on, Log out is an item of the account menu, pressed like its
-                // button: scripted, then for real.
-                let out = |c: &mut Self| c.find(&osid, SIGNIN).is_some();
-                for _ in 0..2 {
-                    if self.open_account_menu(&osid)? {
-                        std::thread::sleep(Duration::from_millis(300));
-                        self.js_press(&osid, Pick::MenuItem, LOGOUT);
-                        if self.until(Duration::from_secs(5), out) {
-                            break;
-                        }
-                        if let Some(at) = self.locate(&osid, Pick::MenuItem, LOGOUT) {
-                            self.press_at(&osid, at)?;
-                        }
-                    }
-                    if self.until(Duration::from_secs(8), out) {
-                        break;
-                    }
+            // Nothing is touched when it is on the account.
+            match self.whose_in(&osid, &lower, 15.0) {
+                Some(Who::Target) => return Ok(Moved::Already),
+                Some(_) => {}
+                None => {
+                    let shown = self.buttons(&osid);
+                    bail!("Claude in Chrome's options did not load (its page shows {shown})");
                 }
             }
-            if !self.until(Duration::from_secs(10), |c| c.find(&osid, SIGNIN).is_some()) {
+            change(self)?;
+            // It may go there by itself: its Log out also removes the shortcuts and scheduled tasks the person has
+            // in it.
+            let follows = |c: &mut Self| c.whose(&osid, &lower) == Some(Who::Target);
+            if self.until(Duration::from_secs_f64(FOLLOW), follows) {
+                return Ok(Moved::Followed);
+            }
+            // Whom it is on is read right before each press: it may have followed more slowly than that.
+            let mut presses = [false, true, true].into_iter();
+            loop {
+                match self.whose_in(&osid, &lower, CHANGES) {
+                    None => {
+                        let shown = self.buttons(&osid);
+                        bail!("Claude in Chrome's options did not load (its page shows {shown})");
+                    }
+                    Some(Who::Target) => return Ok(Moved::Followed),
+                    Some(Who::Out) => break,
+                    Some(_) if !sign_out() => bail!("{LEFT}"),
+                    Some(Who::Unnamed) if self.find(&osid, LOGOUT).is_none() => bail!("{UNNAMED}"),
+                    Some(_) => match presses.next() {
+                        Some(real) => self.press_log_out(&osid, real)?,
+                        None => bail!("Claude in Chrome did not sign out"),
+                    },
+                }
+                self.until(Duration::from_secs(8), |c| c.find(&osid, SIGNIN).is_some());
+            }
+            let (mut offer, mut came) = (None, false);
+            self.until(Duration::from_secs(15), |c| {
+                offer = c.offers(&osid, &lower);
+                came = offer.is_none() && c.whose(&osid, &lower) == Some(Who::Target);
+                offer.is_some() || came
+            });
+            if came {
+                return Ok(Moved::Followed);
+            }
+            let Some(offer) = offer else {
                 let shown = self.buttons(&osid);
                 bail!("Claude in Chrome did not offer to sign in (its page shows {shown})");
-            }
+            };
             // Sign in: it opens claude.ai's consent page.
             let consent_open = |c: &mut Self| {
                 c.pages()
@@ -869,10 +1001,10 @@ impl Cdp {
                     })
                     .unwrap_or(false)
             };
-            self.js_click(&osid, SIGNIN);
+            self.js_click(&osid, offer);
             if !self.until(Duration::from_secs(8), consent_open) {
                 let _ = self.call("Page.bringToFront", json!({}), Some(&osid));
-                self.click(&osid, SIGNIN, Duration::from_secs(5))?;
+                self.click(&osid, offer, Duration::from_secs(5))?;
             }
             let mut done = false;
             for _attempt in 0..2 {
@@ -915,6 +1047,9 @@ impl Cdp {
                     }
                 }
                 if done {
+                    // claude.ai leaves it on a page that says « installed ».
+                    std::thread::sleep(Duration::from_millis(500));
+                    self.close(&ctid);
                     break;
                 }
             }
@@ -923,13 +1058,16 @@ impl Cdp {
             }
             self.call("Page.reload", json!({}), Some(&osid))?;
             std::thread::sleep(Duration::from_millis(800));
-            let lower = email.to_lowercase();
             self.until(Duration::from_secs(15), |c| c.signed_in(&osid));
-            if !self.signed_in(&osid) || !self.shows_account(&osid, &lower)? {
+            if self.whose_in(&osid, &lower, 5.0) != Some(Who::Target) {
                 let shown = self.buttons(&osid);
                 bail!("Claude in Chrome does not show {email} after signing in (its page shows {shown})");
             }
-            Ok(())
+            Ok(if offer == CONTINUE {
+                Moved::Followed
+            } else {
+                Moved::SignedIn
+            })
         })();
         self.close(&otid);
         result

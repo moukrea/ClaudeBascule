@@ -15,6 +15,8 @@ type Opts = {
   submits?: (() => any)[]
   /** Holds the service's answer to a limit report until it settles. */
   slowLimit?: Promise<void>
+  /** Holds its answer to a session that is about to use Claude in Chrome. */
+  slowBrowser?: Promise<void>
   /** The service is away: `bascule mod report` exits 1. */
   down?: () => boolean
   /** What `$.session.id()` answers, in place of `conv-1`; it may throw. */
@@ -98,6 +100,7 @@ function stubs(on: any, o: Opts = {}, engine: any = null) {
     reports.push(body)
     const out = body.kind === 'limit' ? (o.answer ?? '{"switched":true,"message":"Switched to the next account."}') : ((typeof o.says === 'function' ? o.says() : o.says) ?? '{"ok":true}')
     if (body.kind === 'limit' && o.slowLimit) await o.slowLimit
+    if (body.kind === 'browser' && o.slowBrowser) await o.slowBrowser
     return { value: { exitCode: 0, stdout: out + '\n', stderr: '' } }
   })
   on('process.spawn', async function* ($: any, e: any) {
@@ -1321,6 +1324,50 @@ test('does not reload a busy session', async ($, on) => {
   const s = stubs(on, { state: { status: 'busy' }, link: [line('reload')] })
   await start($, s.clock)
   expect(s.commands).toEqual([])
+})
+
+// ---- Claude in Chrome -------------------------------------------------------------------------
+
+/** What a tool's call answers here, in Claude Code's place; the names of those that ran. */
+function tools(on: any) {
+  const ran: string[] = []
+  on('tool.call', ($: any, e: any) => {
+    ran.push(e.tool)
+    return { result: 'done' }
+  })
+  return ran
+}
+
+test('a call of Claude in Chrome goes on once the service answered, and holds no other report', async ($, on) => {
+  const gate = deferred()
+  const s = stubs(on, { slowBrowser: gate.promise })
+  const ran = tools(on)
+  await start($, s.clock)
+  const call = $.tool.call({ tool: 'mcp__claude-in-chrome__navigate', url: 'https://example.com' })
+  await s.clock.settle()
+  expect(ran).toEqual([])
+  expect(last(s).kind).toBe('browser')
+  expect(last(s).session).toBe('conv-1.4242')
+  await $.session.state({ status: 'busy' })
+  await s.clock.settle()
+  expect(last(s).kind).toBe('state')
+  gate.resolve()
+  await call
+  expect(ran).toEqual(['mcp__claude-in-chrome__navigate'])
+})
+
+test('other tools are not told, and a service that is away holds nothing', async ($, on) => {
+  let away = false
+  const s = stubs(on, { down: () => away })
+  const ran = tools(on)
+  await start($, s.clock)
+  const before = s.runs.length
+  await $.tool.call({ tool: 'Bash', command: 'true' })
+  await $.tool.call({ tool: 'mcp__other__navigate' })
+  expect(s.runs.length).toBe(before)
+  away = true
+  await $.tool.call({ tool: 'mcp__claude-in-chrome__computer' })
+  expect(ran).toEqual(['Bash', 'mcp__other__navigate', 'mcp__claude-in-chrome__computer'])
 })
 
 // ---- the session comes first ----------------------------------------------------------------

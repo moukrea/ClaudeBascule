@@ -461,6 +461,22 @@ pub(crate) fn tr(lang: &str, key: &str) -> String {
             "Cada sessão aberta pergunta antes de continuar com esta conta.",
         ],
         "open" => ["Open", "Ouvrir", "Öffnen", "Abrir", "Apri", "Abrir"],
+        "cic_signed_out_title" => [
+            "Claude in Chrome changed account",
+            "Claude in Chrome a changé de compte",
+            "Claude in Chrome hat das Konto gewechselt",
+            "Claude in Chrome cambió de cuenta",
+            "Claude in Chrome ha cambiato account",
+            "O Claude in Chrome mudou de conta",
+        ],
+        "cic_signed_out_body" => [
+            "It is on {a} now, since a session uses it. It had to be signed out for that: any shortcuts and scheduled tasks saved in it are gone. To avoid it, turn off « Move Claude in Chrome with Claude Code » in the settings.",
+            "Elle est maintenant sur {a}, puisqu'une session s'en sert. Il a fallu la déconnecter : les raccourcis et les tâches planifiées qu'elle gardait sont effacés. Pour l'éviter, désactivez « Basculer Claude in Chrome avec Claude Code » dans les réglages.",
+            "Es ist jetzt bei {a}, da eine Sitzung es benutzt. Dafür musste es abgemeldet werden: Dort gespeicherte Kurzbefehle und geplante Aufgaben sind gelöscht. Um das zu vermeiden, schalten Sie „Claude in Chrome mit Claude Code wechseln“ in den Einstellungen aus.",
+            "Ahora está en {a}, ya que una sesión la usa. Hubo que cerrar su sesión: los atajos y las tareas programadas que guardaba se han borrado. Para evitarlo, desactiva « Cambiar Claude in Chrome con Claude Code » en los ajustes.",
+            "Ora è su {a}, perché una sessione la usa. È stato necessario disconnetterla: le scorciatoie e le attività pianificate che conservava sono cancellate. Per evitarlo, disattiva « Cambia Claude in Chrome con Claude Code » nelle impostazioni.",
+            "Está agora em {a}, porque uma sessão o usa. Foi preciso terminar a sessão dele: os atalhos e as tarefas agendadas que guardava foram apagados. Para o evitar, desligue « Trocar o Claude in Chrome com o Claude Code » nas definições.",
+        ],
         "cic_sign_in_once_body" => [
             "Sign {a} in to claude.ai once in {b} (its saved session is missing or no longer accepted). Claude Bascule then moves Claude in Chrome by itself.",
             "Connectez {a} une fois à claude.ai dans {b} (sa session enregistrée manque ou n'est plus acceptée). Claude Bascule bascule ensuite Claude in Chrome tout seul.",

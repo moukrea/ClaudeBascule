@@ -7,7 +7,9 @@
     (aria-haspopup="menu"); its menu holds the account's email and a "Log out" menu item, and
     exists only while the menu is open. The settings that follow hold another menu button.
   - signed out: a "Log in" heading and a "Log in" button, which opens claude.ai's consent page in
-    a new tab.
+    a new tab; signed out along with claude.ai, which it follows (1.0.121), a "Sign in on claude.ai"
+    button instead.
+  - changing account, to follow claude.ai: nothing but a loader.
   The account button opens its menu on mousedown and ignores the click that follows within 500 ms
   when it comes from no pointer (detail 0), as the extension's menu does.
 -->
@@ -45,9 +47,9 @@
 <script>
 const LANG = new URLSearchParams(location.search).get("lang") || "en";
 const T = {
-  en: { settings: "Claude in Chrome settings", permissions: "Permissions", shortcuts: "Shortcuts", options: "Options", personal: "Personal", logout: "Log out", login: "Log in", more: "More actions", forget: "Forget this site", available: "Claude in Chrome is available to all paid plan subscribers" },
-  fr: { settings: "Paramètres de Claude in Chrome", permissions: "Autorisations", shortcuts: "Raccourcis", options: "Options", personal: "Personnel", logout: "Se déconnecter", login: "Se connecter", more: "Plus d'actions", forget: "Oublier ce site", available: "Claude in Chrome est disponible pour tous les abonnés payants" },
-  ja: { settings: "Claude in Chrome の設定", permissions: "権限", shortcuts: "ショートカット", options: "オプション", personal: "個人用", logout: "ログアウト", login: "ログイン", more: "その他の操作", forget: "このサイトを削除", available: "Claude in Chrome はすべての有料プランで利用できます" },
+  en: { settings: "Claude in Chrome settings", permissions: "Permissions", shortcuts: "Shortcuts", options: "Options", personal: "Personal", logout: "Log out", login: "Log in", site: "Sign in on claude.ai", more: "More actions", forget: "Forget this site", available: "Claude in Chrome is available to all paid plan subscribers" },
+  fr: { settings: "Paramètres de Claude in Chrome", permissions: "Autorisations", shortcuts: "Raccourcis", options: "Options", personal: "Personnel", logout: "Se déconnecter", login: "Se connecter", site: "Connectez-vous sur claude.ai", more: "Plus d'actions", forget: "Oublier ce site", available: "Claude in Chrome est disponible pour tous les abonnés payants" },
+  ja: { settings: "Claude in Chrome の設定", permissions: "権限", shortcuts: "ショートカット", options: "オプション", personal: "個人用", logout: "ログアウト", login: "ログイン", site: "claude.aiでサインイン", more: "その他の操作", forget: "このサイトを削除", available: "Claude in Chrome はすべての有料プランで利用できます" },
 }[LANG];
 const root = document.getElementById("root");
 let shown = undefined;
@@ -112,7 +114,9 @@ function signedIn(st) {
     h("main", {}, h("h2", {}, T.permissions), moreRow));
 }
 
-function signedOut() {
+function signedOut(st) {
+  if (st.busy) return h("main", { class: "signedout" }, h("p", {}, "Loading"));
+  if (st.site_out) return h("main", { class: "signedout" }, h("button", { class: "primary" }, T.site));
   return h("main", { class: "signedout" },
     h("img", { alt: "Login", width: "96", height: "96", src: "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><circle cx="48" cy="48" r="40" fill="#c96442"/></svg>') }),
     h("h2", {}, T.login),
@@ -133,9 +137,10 @@ async function refresh() {
   try {
     const st = await (await fetch("/state", { cache: "no-store" })).json();
     // The page changes when the account does (the extension reloads it after a sign-in).
-    if (st.cic !== shown) {
-      shown = st.cic;
-      root.replaceChildren(st.cic ? signedIn(st) : signedOut());
+    const now = JSON.stringify([st.cic, st.busy, st.site_out]);
+    if (now !== shown) {
+      shown = now;
+      root.replaceChildren(st.cic && !st.busy ? signedIn(st) : signedOut(st));
     }
   } catch (e) {}
 }
