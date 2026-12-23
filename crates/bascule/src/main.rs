@@ -1,8 +1,10 @@
 //! `bascule`: command line for the vault, the switch, quotas and the observer.
 
 use anyhow::{bail, Context, Result};
+use bascule_core::alive;
 use bascule_core::config::{AccountList, Settings};
 use bascule_core::control;
+use bascule_core::revive;
 mod native_host;
 use bascule_core::claude_mod;
 use bascule_core::login::{self, Login};
@@ -270,13 +272,33 @@ fn ended_note(name: &str, why: &str) -> String {
     format!("sign-in ended ({what}): bascule login {name}")
 }
 
-fn run_daemon(
-    paths: Paths,
-    list: AccountList,
-    settings: Settings,
-    observe_only: bool,
-) -> Result<()> {
-    bascule_core::daemon::run_service(paths, list, settings, observe_only)
+/// The service's answer to what can be done without it too, started first when it is gone. None when
+/// nobody answers here: there is none, or one that has its place and is out of reach (said).
+fn by_the_service(
+    paths: &Paths,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<Option<serde_json::Value>> {
+    match revive::call(paths, "command line", method, params) {
+        Err(e) if e.is::<control::NotThere>() => {
+            if control::is_running(paths) {
+                eprintln!(
+                    "bascule: the service does not answer here (a computer that shares this home may \
+                     run it): done without it"
+                );
+            }
+            Ok(None)
+        }
+        r => r.map(Some),
+    }
+}
+
+fn run_daemon(paths: Paths, observe_only: bool) -> Result<()> {
+    let code = bascule_core::daemon::run_service(paths, observe_only)?;
+    if code == alive::TAKEN {
+        eprintln!("bascule: the Claude Bascule service already runs");
+    }
+    std::process::exit(code)
 }
 
 fn run() -> Result<()> {
@@ -402,8 +424,9 @@ fn run() -> Result<()> {
             request_at_ms,
         } => {
             let paths = Paths::from_env();
-            let r = control::call(
+            let r = revive::call(
                 &paths,
+                "command line",
                 "limit.report",
                 json!({"source": source, "claim": claim, "resets_at": resets_at, "request_at_ms": request_at_ms}),
             )?;
@@ -423,9 +446,8 @@ fn run() -> Result<()> {
                     bail!("cancelled");
                 }
             }
-            // Through the daemon when it runs (it then knows, and resumes blocked sessions).
-            if control::is_running(&paths) {
-                control::call(&paths, "switch", json!({"to": name}))?;
+            // Through the service: it then knows, and resumes blocked sessions.
+            if by_the_service(&paths, "switch", json!({"to": name}))?.is_some() {
                 println!("Switched {from} → {name}.");
                 return Ok(());
             }
@@ -515,8 +537,7 @@ fn run() -> Result<()> {
                 .iter()
                 .flat_map(|t| artifacts::scan(t))
                 .collect();
-            let reg_path = paths.state.join("artifacts.json");
-            let mut reg = artifacts::Registry::load(&reg_path);
+            let mut reg = artifacts::Registry::load(&paths);
             let jobs =
                 artifacts::plan(&found, &reg, &artifacts::timeline(&paths), &active, &active);
             println!(
@@ -543,12 +564,12 @@ fn run() -> Result<()> {
                         at_ms: chrono::Utc::now().timestamp_millis(),
                     });
                 }
-                reg.save(&reg_path)?;
+                reg.save(&artifacts::Registry::file(&paths))?;
             }
         }
         Cmd::Sessions => {
             let paths = Paths::from_env();
-            let st = control::call(&paths, "state", json!({}))?;
+            let st = revive::call(&paths, "command line", "state", json!({}))?;
             for s in st["sessions"].as_array().into_iter().flatten() {
                 let lt = &s["lastTurn"];
                 println!(
@@ -594,16 +615,12 @@ fn run() -> Result<()> {
                     )?
                 );
             } else {
-                run_daemon(paths, list, settings, true)?;
+                run_daemon(paths, true)?;
             }
         }
         Cmd::Daemon { observe_only } => {
             // Starts with no account too: the first run imports the signed-in one, the app adds more.
-            let paths = Paths::from_env();
-            bascule_core::update::on_start(&paths);
-            let list = AccountList::load(&paths.accounts_file())?;
-            let settings = Settings::load(&paths.settings_file())?;
-            run_daemon(paths, list, settings, observe_only)?;
+            run_daemon(Paths::from_env(), observe_only)?;
         }
         Cmd::Resume {
             send,
@@ -613,13 +630,12 @@ fn run() -> Result<()> {
         } => {
             let paths = Paths::from_env();
             if add {
-                println!(
-                    "{}",
-                    control::call(&paths, "resume.add", json!({"sessions": sessions}))?
-                );
+                let all = json!({"sessions": sessions});
+                let r = revive::call(&paths, "command line", "resume.add", all)?;
+                println!("{r}");
                 return Ok(());
             }
-            let st = control::call(&paths, "state", json!({}))?;
+            let st = revive::call(&paths, "command line", "state", json!({}))?;
             let entries = st["resume"].as_array().cloned().unwrap_or_default();
             if send {
                 let ids: Vec<String> = if sessions.is_empty() {
@@ -708,10 +724,8 @@ fn run() -> Result<()> {
         }
         Cmd::State => {
             let paths = Paths::from_env();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&control::call(&paths, "state", json!({}))?)?
-            );
+            let state = control::call(&paths, "state", json!({}))?;
+            println!("{}", serde_json::to_string_pretty(&state)?);
         }
         Cmd::Config => {
             let (paths, _, settings) = load()?;
@@ -752,11 +766,12 @@ fn conversations(state: &serde_json::Value) -> Vec<String> {
 fn run_mod(cmd: ModCmd) -> Result<()> {
     let paths = Paths::from_env();
     // Install, remove and status go through the service when it runs, so the app sees the result.
-    let through = |method: &str, direct: fn(&Paths) -> Result<claude_mod::ModStatus>| {
-        if control::is_running(&paths) {
-            control::call(&paths, method, json!({"refresh": true}))
-        } else {
-            Ok(json!(direct(&paths)?))
+    let through = |method: &str,
+                   direct: fn(&Paths) -> Result<claude_mod::ModStatus>|
+     -> Result<serde_json::Value> {
+        match by_the_service(&paths, method, json!({"refresh": true}))? {
+            Some(st) => Ok(st),
+            None => Ok(json!(direct(&paths)?)),
         }
     };
     match cmd {
@@ -821,6 +836,11 @@ fn mod_link(paths: &Paths) -> Result<()> {
     let intro: serde_json::Value = serde_json::from_str(line.trim()).context("introduction")?;
     let session = intro["session"].as_str().context("no session")?.to_string();
     let pid = intro["pid"].as_u64().map(|p| p as u32);
+    // The mod names the service's folder each time. The usual one needs no name: what this program
+    // starts would be taken for a test's.
+    if paths.state == bascule_core::paths::default_folders(&paths.home).0 {
+        std::env::remove_var("BASCULE_STATE");
+    }
     #[cfg(unix)]
     let parent = std::os::unix::process::parent_id();
     let alive = || {
@@ -845,6 +865,8 @@ fn mod_link(paths: &Paths) -> Result<()> {
             json!({"session": session, "timeout_ms": 20_000}),
         );
         let Ok(command) = next else {
+            // Gone for a while: where the system does not start it again, the session does.
+            revive::missed(paths, "session");
             let since = *silent.get_or_insert_with(std::time::Instant::now);
             if !away && since.elapsed() >= AWAY {
                 away = true;

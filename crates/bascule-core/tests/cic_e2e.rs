@@ -417,7 +417,8 @@ fn run_cdp(lang: &str, cic: Option<&str>, claude: Option<&str>, target: &str) ->
     // Chrome writes the port it chose, then its WebSocket path, in its profile.
     let file = chrome.profile.join("DevToolsActivePort");
     let mut endpoint = None;
-    for _ in 0..40 {
+    // Half a minute: the first Chrome of a new computer sorts its fonts before anything.
+    for _ in 0..120 {
         if let Ok(text) = std::fs::read_to_string(&file) {
             let mut lines = text.lines();
             if let (Some(port), Some(path)) = (lines.next(), lines.next()) {

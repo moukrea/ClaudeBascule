@@ -9,9 +9,11 @@ mod custody;
 mod limits;
 mod memory;
 mod mods;
+mod reads;
 mod renewal;
 mod resume;
 pub(crate) mod strings;
+mod turns;
 mod updates;
 mod view;
 
@@ -20,18 +22,23 @@ pub use crate::resume::{Entry, EntryState};
 use self::artifacts::ArtQueue;
 use self::strings::tr;
 pub use self::updates::update_words;
+use crate::alive;
 use crate::claude_mod::{LastTurn, ModHub, Session};
 use crate::config::{AccountList, Settings};
 use crate::engine::ExhaustedMap;
-use crate::observe::{log, now_ms, AccountView};
+use crate::kept::{self, Stamp};
+use crate::observe::{log, log_within, now_ms, AccountView};
 use crate::paths::Paths;
+use crate::sync::Mutex;
 use crate::vault::{self, Where};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 pub type Reply = Sender<Result<Value, String>>;
@@ -102,6 +109,51 @@ pub enum Cmd {
     /// Accounts or their sign-ins changed on disk (an import, an account added or removed):
     /// show where each one stands now, and read the ones that changed at once.
     Restate,
+    /// What a person asked and waits for: not carried out once they gave up (`Wish`).
+    Asked(Box<Cmd>, Arc<Wish>),
+    /// Nothing to do but look at the time: the service was asked to end (`stop`).
+    Wake,
+}
+
+impl Cmd {
+    /// Its name, for the journal and for `state` while the loop is at it.
+    fn what(&self) -> &'static str {
+        match self {
+            Cmd::Switch { .. } => "switch",
+            Cmd::Reread { .. } => "reread",
+            Cmd::LimitReport { .. } => "limit report",
+            Cmd::ModLimit { .. } => "session limit",
+            Cmd::Send { .. } => "resume",
+            Cmd::Dismiss { .. } => "dismiss",
+            Cmd::Add { .. } => "resume list",
+            Cmd::AdoptLogin { .. } => "new sign-in",
+            Cmd::Renew { .. } => "renewal",
+            Cmd::Update { .. } => "update",
+            Cmd::Restate => "accounts",
+            Cmd::Asked(cmd, _) => cmd.what(),
+            Cmd::Wake => "wake",
+        }
+    }
+}
+
+/// Whether what a person asked is still wanted: the loop takes it, or who asked gives it up,
+/// whichever comes first. The one who comes second knows it.
+#[derive(Default)]
+pub struct Wish(AtomicU8);
+
+impl Wish {
+    fn settle(&self, to: u8) -> bool {
+        let (now, all) = (0, Ordering::SeqCst);
+        self.0.compare_exchange(now, to, all, all).is_ok()
+    }
+
+    pub fn take(&self) -> bool {
+        self.settle(1)
+    }
+
+    pub fn give_up(&self) -> bool {
+        self.settle(2)
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -113,11 +165,41 @@ pub struct SwitchInfo {
     pub manual: bool,
 }
 
+/// A switch that found no account with room, with the numbers it had: looked for again as soon as
+/// another account's numbers come.
+struct Wanted {
+    from: String,
+    needed: Vec<String>,
+    /// Before the limit: the thresholds count, not the wall.
+    ahead: bool,
+    reason: String,
+    at: Instant,
+}
+
 pub struct Daemon {
     paths: Paths,
     list: AccountList,
     settings: Settings,
-    settings_mtime: Option<SystemTime>,
+    /// The settings file as last read.
+    settings_seen: Option<Stamp>,
+    /// The account list as last read.
+    list_seen: Option<Stamp>,
+    /// The settings and the account list, when they are gone or empty: since when (`kept::gone`).
+    settings_gone: Option<Instant>,
+    list_gone: Option<Instant>,
+    /// What `snapshot.json` holds, but for the time, and when it was written (`save_snapshot`).
+    saved: RefCell<Option<(Instant, Value)>>,
+    /// The loop: the steps that panicked, the clock, systemd's watchdog as last fed.
+    failing: turns::Failing,
+    clock: turns::Clock,
+    fed: Option<Instant>,
+    /// macOS: the keychain is locked, and that was said.
+    keychain_said: bool,
+    /// The quota reads under way.
+    reader: reads::Reader,
+    /// When a sign-in last changed place: what a read that began before says of it is of before.
+    switched_at: Option<Instant>,
+    wanted: Option<Wanted>,
     observe_only: bool,
     accounts: BTreeMap<String, AccountView>,
     read_at: HashMap<String, Instant>,
@@ -153,6 +235,8 @@ pub struct Daemon {
     tiers: HashMap<String, String>,
     /// Model each conversation last answered with (from its transcript): (file mtime, model id).
     models: HashMap<String, (std::time::SystemTime, String)>,
+    /// Each conversation's transcript, once found.
+    transcripts: HashMap<String, std::path::PathBuf>,
     anticipation_idle_logged: Option<Instant>,
     /// The sessions to resume (`crate::resume`), and the list as last written to disk.
     resume: BTreeMap<String, Entry>,
@@ -162,7 +246,7 @@ pub struct Daemon {
     waiting_return: Option<(String, i64)>,
     events: VecDeque<Value>,
     /// When the sessions' models were last read from their transcripts.
-    models_read: Instant,
+    models_read: Option<Instant>,
     anticipation_miss_logged: Option<Instant>,
     shared: Arc<Mutex<Value>>,
     rx: Receiver<Cmd>,
@@ -224,12 +308,21 @@ impl Daemon {
         };
         let last_switch = last_switch(&paths);
         Daemon {
-            settings_mtime: std::fs::metadata(paths.settings_file())
-                .and_then(|m| m.modified())
-                .ok(),
+            settings_seen: Some(kept::stamp(&paths.settings_file())),
             paths,
             list,
             settings,
+            list_seen: None,
+            settings_gone: None,
+            list_gone: None,
+            saved: Default::default(),
+            failing: Default::default(),
+            clock: turns::Clock::new(now_ms()),
+            fed: None,
+            keychain_said: false,
+            reader: Default::default(),
+            switched_at: None,
+            wanted: None,
             observe_only,
             accounts: BTreeMap::new(),
             read_at: HashMap::new(),
@@ -253,13 +346,14 @@ impl Daemon {
             looked_at: HashSet::new(),
             tiers: HashMap::new(),
             models: HashMap::new(),
+            transcripts: HashMap::new(),
             anticipation_idle_logged: None,
             resume_saved: crate::resume::to_disk(&resume),
             ticked_ms: 0,
             resume,
             waiting_return: None,
             events: VecDeque::new(),
-            models_read: Instant::now() - Duration::from_secs(60),
+            models_read: None,
             anticipation_miss_logged: None,
             shared,
             rx,
@@ -335,7 +429,7 @@ impl Daemon {
         let (title, body) = (title.to_string(), body.to_string());
         let open_label = tr(&self.lang(), "open");
         let paths = self.paths.clone();
-        std::thread::spawn(move || {
+        let _ = alive::spawn("notification", move || {
             if crate::platform::notify(&title, &body, open_app.then_some(open_label.as_str())) {
                 launch_app(&paths);
             }
@@ -379,49 +473,16 @@ impl Daemon {
                     }
                 }
             }
+            Cmd::Asked(cmd, wish) => {
+                if wish.take() {
+                    self.handle(*cmd);
+                } else {
+                    self.event("request.dropped", json!({"what": cmd.what()}));
+                }
+            }
+            Cmd::Wake => {}
             Cmd::Restate => {
-                if let Ok(l) = AccountList::load(&self.paths.accounts_file()) {
-                    self.list = l;
-                }
-                if let Ok(states) = vault::states(&self.paths, &self.list) {
-                    for st in states {
-                        // It cannot be read just now: what was known of it holds.
-                        if let (Some(e), Some(v)) = (&st.error, self.accounts.get_mut(&st.name)) {
-                            v.state.error = Some(e.clone());
-                            continue;
-                        }
-                        let changed = self
-                            .accounts
-                            .get(&st.name)
-                            .is_none_or(|v| v.state.place != st.place);
-                        if changed {
-                            // Read at the next turn rather than at the next regular read.
-                            self.read_at.remove(&st.name);
-                            self.retry_at.remove(&st.name);
-                        }
-                        let name = st.name.clone();
-                        match self.accounts.get_mut(&name) {
-                            Some(v) => {
-                                if st.place == Where::SignedOut {
-                                    v.usage = None;
-                                }
-                                v.state = st;
-                            }
-                            None => {
-                                self.accounts.insert(
-                                    name,
-                                    AccountView {
-                                        state: st,
-                                        usage: None,
-                                        usage_error: None,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-                let names: Vec<&String> = self.list.accounts.iter().map(|a| &a.name).collect();
-                self.accounts.retain(|k, _| names.contains(&k));
+                self.restate();
                 self.publish();
             }
             Cmd::LimitReport {
@@ -446,8 +507,9 @@ impl Daemon {
                 let _ = reply.send(Ok(self.mod_limit(&session, by, agent)));
             }
             Cmd::Reread { reply } => {
-                self.read_due(true);
-                let _ = reply.send(Ok(json!({"ok": true})));
+                // Answered once they are read (`take_reads`).
+                let names = self.read_due(true);
+                self.reader.rereads.push((reply, names));
             }
             Cmd::Send {
                 sessions,
@@ -495,131 +557,191 @@ impl Daemon {
     /// « Resume without asking » is on unless the person turned it off. A settings file written by
     /// a version up to 0.18.1 holds every setting, this one off with nobody having chosen it: it
     /// is turned on once, and said once the mod is there to do it (`mod_is_there`).
-    fn resume_by_default(&mut self) {
+    pub(super) fn resume_by_default(&mut self) {
+        let file = self.paths.settings_file();
         if self.observe_only || self.settings.auto_send || self.settings.auto_send_chosen {
             return;
         }
+        // One that cannot be read may say otherwise, and is not written over.
+        if Settings::load(&file).is_err() {
+            return;
+        }
+        let _one = crate::config::editing();
         self.settings.auto_send = true;
-        if self.settings.save(&self.paths.settings_file()).is_ok() {
+        if self.settings.save(&file).is_ok() {
             self.event("settings.auto_send", json!({"auto_send": true}));
             self.say_auto_send = true;
         }
     }
 
-    fn reload_settings(&mut self) {
-        let m = std::fs::metadata(self.paths.settings_file())
-            .and_then(|m| m.modified())
-            .ok();
-        if m != self.settings_mtime {
-            self.settings_mtime = m;
-            match Settings::load(&self.paths.settings_file()) {
-                Ok(s) => {
-                    self.settings = s;
-                    self.event("settings.reloaded", json!(self.settings));
+    /// Where each listed account stands now, from the disk; the ones that moved are read at the
+    /// next turn rather than at their next regular read.
+    fn restate(&mut self) {
+        self.switched_at = Some(Instant::now());
+        self.load_accounts();
+        if let Ok(states) = vault::states(&self.paths, &self.list) {
+            for st in states {
+                // It cannot be read just now: what was known of it holds.
+                if let (Some(e), Some(v)) = (&st.error, self.accounts.get_mut(&st.name)) {
+                    v.state.error = Some(e.clone());
+                    continue;
                 }
-                Err(e) => self.event(
-                    "error",
-                    json!({"where": "settings", "error": format!("{e:#}")}),
-                ),
+                let changed = self
+                    .accounts
+                    .get(&st.name)
+                    .is_none_or(|v| v.state.place != st.place);
+                if changed {
+                    self.read_at.remove(&st.name);
+                    self.retry_at.remove(&st.name);
+                }
+                let name = st.name.clone();
+                match self.accounts.get_mut(&name) {
+                    Some(v) => {
+                        if st.place == Where::SignedOut {
+                            v.usage = None;
+                        }
+                        v.state = st;
+                    }
+                    None => {
+                        self.accounts.insert(
+                            name,
+                            AccountView {
+                                state: st,
+                                usage: None,
+                                usage_error: None,
+                            },
+                        );
+                    }
+                }
             }
         }
-        if let Ok(l) = AccountList::load(&self.paths.accounts_file()) {
-            self.list = l;
+        let names: Vec<&String> = self.list.accounts.iter().map(|a| &a.name).collect();
+        self.accounts.retain(|k, _| names.contains(&k));
+    }
+
+    /// The account list, read again when its file changed. One that is gone or cannot be read is
+    /// made again (`kept::accounts`), and said.
+    fn load_accounts(&mut self) {
+        let file = self.paths.accounts_file();
+        let stamp = kept::stamp(&file);
+        if self.list_seen.as_ref() == Some(&stamp) {
+            return;
+        }
+        let some = !self.list.accounts.is_empty();
+        if left_alone(&file, &mut self.list_gone, some) {
+            return;
+        }
+        let found = {
+            let _one = crate::config::editing();
+            let found = kept::accounts(&self.paths, &self.list);
+            self.list_seen = Some(kept::stamp(&file));
+            found
+        };
+        self.list = found.value;
+        if let Some(wrong) = found.wrong {
+            self.accounts_rebuilt(&wrong);
         }
     }
 
-    fn wait(&mut self) {
-        if let Ok(cmd) = self.rx.recv_timeout(Duration::from_secs(1)) {
-            self.handle(cmd);
+    fn accounts_rebuilt(&mut self, wrong: &str) {
+        let n = self.list.accounts.len();
+        self.event("accounts.rebuilt", json!({"file": wrong, "accounts": n}));
+        let lang = self.lang();
+        let body = tr(&lang, "accounts_rebuilt").replace("{n}", &n.to_string());
+        self.notify("Claude Bascule", &body, true);
+    }
+
+    fn reload_settings(&mut self) {
+        let file = self.paths.settings_file();
+        let stamp = kept::stamp(&file);
+        let changed = self.settings_seen.as_ref() != Some(&stamp);
+        if changed && !left_alone(&file, &mut self.settings_gone, true) {
+            let found = kept::settings(&self.paths, Some(&self.settings));
+            self.settings_seen = Some(stamp);
+            self.settings = found.value;
+            match found.wrong {
+                None => self.event("settings.reloaded", json!(self.settings)),
+                Some(wrong) => self.settings_unreadable(&wrong),
+            }
         }
+        self.load_accounts();
+    }
+
+    /// The settings file cannot be read: the settings stay as they were, and the person is told where
+    /// it stops. One that was lost is written again, with every value: nothing to do about it.
+    fn settings_unreadable(&mut self, wrong: &str) {
+        if wrong == kept::LOST {
+            let file = self.paths.settings_file();
+            let _one = crate::config::editing();
+            // Somebody wrote it meanwhile: read at the next look.
+            if kept::gone(&file) && self.settings.save(&file).is_ok() {
+                self.settings_seen = Some(kept::stamp(&file));
+                self.event("settings.rebuilt", json!(self.settings));
+            } else {
+                self.settings_seen = None;
+            }
+            return;
+        }
+        let error = format!("cannot be read: {wrong}");
+        self.event("error", json!({"where": "settings", "error": error}));
+        let lang = self.lang();
+        let place = match wrong.strip_prefix("line ") {
+            Some(n) => tr(&lang, "at_line").replace("{n}", n),
+            None => wrong.to_string(),
+        };
+        let body = tr(&lang, "settings_unreadable").replace("{k}", &place);
+        self.notify("Claude Bascule", &body, true);
     }
 
     pub fn run(&mut self, stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
         crate::store::private_dir(&self.paths.state)?;
-        // Before anything looks at the accounts: a switch that was cut short is finished or undone.
-        self.custody_tick();
-        self.event("daemon.start", json!({"version": env!("CARGO_PKG_VERSION"), "observe_only": self.observe_only, "settings": self.settings}));
-        self.recall();
-        self.update_start();
-        if let Some(why) = crate::proxy::current().unusable() {
-            self.event("error", json!({"where": "proxy", "error": why}));
-        }
-        if !crate::platform::has_claude() {
-            log(&self.paths, "claude.missing", json!({}));
-        }
-        // First run: the account Claude Code is signed in with becomes the first account.
-        if self.list.accounts.is_empty() {
-            if let Some(email) = self.paths.main.email() {
-                if self.list.add(&email).is_ok()
-                    && self.list.save(&self.paths.accounts_file()).is_ok()
-                {
-                    self.event("accounts.imported", json!({"email": email}));
-                    self.custody_at = None;
-                }
-            }
-        }
-        self.web.lock().unwrap().cic_account = crate::web::load_cic(&self.paths);
-        if !self.resume.is_empty() {
-            let ids: Vec<String> = self.resume.keys().cloned().collect();
-            self.event("resume.restored", json!({"sessions": ids}));
-        }
-        self.look_after_mod();
-        self.resume_by_default();
-        // The app can show the accounts at once, before the first (possibly slow) quota reads.
-        self.publish();
+        self.begin();
         while !stop() {
-            self.reload_settings();
-            self.update_tick();
-            self.auto_update_tick();
-            self.cic_tick();
-            self.cic_reconcile();
-            self.a11y_tick();
-            self.take_web_notes();
-            while let Ok(cmd) = self.rx.try_recv() {
-                self.handle(cmd);
-            }
-            if !self.observe_only {
-                self.custody_tick();
-            }
-            self.held_switch_tick();
-            self.renew_drive();
-            let _ = self.approve_moves(false);
-            self.read_due(false);
-            self.look_after_mod();
-            self.mod_tick();
-            let now = now_ms();
-            self.exhausted.retain(|_, e| e.until_ms + 120_000 > now);
-            if let Some((name, at)) = self.waiting_return.clone() {
-                if now >= at {
-                    self.waiting_return = None;
-                    self.read_account(&name);
-                    if Some(&name) != self.active().as_ref() && self.can_auto() {
-                        let _ = self.do_switch(&name, "return after reset", false);
-                    }
+            self.look_at_clock();
+            self.look_at_keychain(crate::platform::keychain_locked());
+            self.step("settings", |d| d.reload_settings());
+            self.step("updates", |d| {
+                d.update_tick();
+                d.auto_update_tick();
+            });
+            self.step("claude in chrome", |d| {
+                d.cic_tick();
+                d.cic_reconcile();
+            });
+            self.step("chrome", |d| d.a11y_tick());
+            self.step("browser", |d| d.take_web_notes());
+            self.commands();
+            self.step("sign-ins", |d| {
+                if !d.observe_only {
+                    d.custody_tick();
                 }
-            }
-            self.process_resume();
-            let due: Vec<String> = self
-                .rechecks
-                .iter()
-                .filter(|(t, _)| Instant::now() >= *t)
-                .map(|(_, n)| n.clone())
-                .collect();
-            self.rechecks.retain(|(t, _)| Instant::now() < *t);
-            for n in due {
-                if let Ok(true) = vault::recheck_account(&self.paths, &self.list, &n) {
-                    self.event("switch.account_rewritten", json!({"to": n}));
-                }
-                // A session that rewrote `.claude.json` from an older copy may have dropped them.
-                let _ = self.approve_moves(true);
-            }
-            self.remember();
-            self.publish();
-            self.wait();
+                d.held_switch_tick();
+            });
+            self.step("renewals", |d| d.renew_drive());
+            self.step("moves", |d| {
+                let _ = d.approve_moves(false);
+            });
+            self.step("reads", |d| {
+                d.take_reads();
+                let _ = d.read_due(false);
+            });
+            self.step("mod", |d| d.look_after_mod());
+            self.step("sessions", |d| d.mod_tick());
+            self.step("return", |d| d.account_back());
+            self.step("resume", |d| d.process_resume());
+            self.step("recheck", |d| d.recheck());
+            self.step("state", |d| {
+                d.remember();
+                d.publish();
+            });
+            self.wait()?;
         }
+        alive::tell_systemd("STOPPING=1");
         if self.upd.lived() < crate::update::PROVEN {
             crate::update::on_stop(&self.paths);
         }
+        self.finish_renewals();
+        self.step(turns::LAST, |d| d.publish_last());
         self.event("daemon.stop", json!({}));
         Ok(())
     }
@@ -640,6 +762,16 @@ fn last_switch(paths: &Paths) -> Option<SwitchInfo> {
     })
 }
 
+/// Whether a file of ours that is gone or empty is left alone for now: `since`, for a few seconds only,
+/// somebody may be writing it. `held`: the service has what it said.
+fn left_alone(file: &std::path::Path, since: &mut Option<Instant>, held: bool) -> bool {
+    if !held || !kept::gone(file) {
+        *since = None;
+        return false;
+    }
+    since.get_or_insert_with(Instant::now).elapsed() < kept::LEFT
+}
+
 /// The mini-app writes its pid here while it runs.
 pub fn app_running(paths: &Paths) -> bool {
     std::fs::read_to_string(paths.state.join("app.pid"))
@@ -651,34 +783,50 @@ pub fn app_running(paths: &Paths) -> bool {
 
 /// Start the mini-app on its own, unless it already runs.
 pub fn launch_app(paths: &Paths) {
-    if !app_running(paths) {
-        crate::platform::launch_app();
+    if !app_running(paths) && turns::may_open_window() {
+        // systemd is asked first, and may take a moment to answer.
+        let _ = alive::spawn("window", crate::platform::launch_app);
     }
 }
 
-/// The service: control endpoint plus the daemon loop (used by `bascule daemon` and `bascule-daemon`).
-pub fn run_service(
-    paths: Paths,
-    list: AccountList,
-    settings: Settings,
-    observe_only: bool,
-) -> anyhow::Result<()> {
+/// The service: control endpoint plus the daemon loop (used by `bascule daemon` and `bascule-app
+/// --service`). Returns the exit code to end with (`stop::code`, `alive::TAKEN`).
+pub fn run_service(paths: Paths, observe_only: bool) -> anyhow::Result<i32> {
+    crate::stop::listen();
+    alive::tell_systemd("STATUS=waiting for the service that is ending");
     crate::store::private_dir(&paths.state)?;
-    if crate::control::is_running(&paths) {
-        anyhow::bail!("the Claude Bascule service already runs");
-    }
+    alive::journal_panics(&paths);
+    let Some(_place) = alive::Place::take(&paths, alive::patience())? else {
+        let asked = crate::stop::asked();
+        return Ok(if asked { 0 } else { alive::TAKEN });
+    };
+    // Only the one that has the place counts, and before it reads or writes anything.
+    crate::update::on_start(&paths);
+    // A file that cannot be read stops nothing: what the service had before counts.
+    let list = kept::accounts(&paths, &AccountList::default());
+    let settings = kept::settings(&paths, None);
     let shared = Arc::new(Mutex::new(json!({})));
     let (tx, rx) = std::sync::mpsc::channel();
-    let daemon = Daemon::new(
+    let mut daemon = Daemon::new(
         paths.clone(),
-        list,
-        settings,
+        list.value,
+        settings.value,
         observe_only,
         shared.clone(),
         rx,
     );
+    if let Some(wrong) = &list.wrong {
+        daemon.accounts_rebuilt(wrong);
+    }
+    if let Some(wrong) = &settings.wrong {
+        daemon.settings_unreadable(wrong);
+    }
+    let wake = tx.clone();
+    crate::stop::wake_with(move || {
+        let _ = wake.send(Cmd::Wake);
+    });
     crate::control::serve(
-        paths,
+        paths.clone(),
         shared,
         tx,
         daemon.updates.clone(),
@@ -686,8 +834,18 @@ pub fn run_service(
         daemon.mods.clone(),
         daemon.login.clone(),
     )?;
-    let mut daemon = daemon;
-    daemon.run(&|| false)
+    let (asked, lost) = (paths.clone(), paths.clone());
+    alive::watch(
+        alive::silence(),
+        move || crate::control::is_open(&asked),
+        move |why, step, silent| {
+            let data = json!({"step": step, "s": silent.as_secs()});
+            log_within(&lost, why, data, Duration::from_secs(2));
+        },
+    )?;
+    alive::tell_systemd("READY=1\nSTATUS=");
+    daemon.run(&crate::stop::asked)?;
+    Ok(crate::stop::code())
 }
 
 #[cfg(test)]

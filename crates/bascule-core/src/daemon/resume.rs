@@ -68,13 +68,15 @@ impl Daemon {
         self.looked_at.retain(|k| all.contains_key(k));
         self.sessions = all;
         self.new_stops();
-        if self.models_read.elapsed() >= Duration::from_secs(10) {
-            self.models_read = Instant::now();
+        let read = self.models_read.map(|t| t.elapsed());
+        if read.is_none_or(|t| t >= Duration::from_secs(10)) {
+            self.models_read = Some(Instant::now());
             let convs = self.conversations();
             for c in &convs {
                 self.session_model(c);
             }
             self.models.retain(|k, _| convs.contains(k));
+            self.transcripts.retain(|k, _| convs.contains(k));
         }
         for a in answers {
             self.resume_answer(&a);

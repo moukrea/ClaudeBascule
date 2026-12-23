@@ -72,6 +72,14 @@
   mod never reads credentials and no token passes through it; it reads the prompt box only to see
   that it changes. What it says must stay readable by the service of another version, both ways:
   sessions stay open for days. Its tests run with `claude plugin test` in `mod/bascule`.
+- **The service never stops for good and never hangs unseen** (docs/internals.md, « The service »).
+  Nothing slow runs in its loop (`daemon/turns.rs`): what waits for a program, a disk or the network
+  runs on a thread (`alive::spawn`), or has a limit of seconds (`platform::output_within`); a loop
+  silent for three minutes in one step ends the service. What threads share is behind `sync::Mutex`,
+  a flag is a `sync::Raised`: a panic frees both. A file of its own is read with `kept::read`, never
+  with an error that stops the service.
+- **Tests and scripts end only the processes they started**, by their number. `pkill bascule` ends the
+  service of whoever runs them.
 - **An update never leaves a machine without its service** (docs/internals.md, "Updates"). The versions
   already out run the next release's `dist/install.sh` and `dist/install.ps1`: these stay plain `sh`
   and Windows PowerShell 5.1 (ASCII), check before they change anything, replace a program in one

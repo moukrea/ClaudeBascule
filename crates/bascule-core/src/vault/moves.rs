@@ -107,6 +107,8 @@ struct Desk<'a> {
     taken: Vec<PathBuf>,
     wait: Duration,
     book: Book,
+    /// The service does not end halfway (`stop`).
+    _whole: crate::stop::Hold,
 }
 
 impl<'a> Desk<'a> {
@@ -125,6 +127,7 @@ impl<'a> Desk<'a> {
             taken: vec![],
             wait,
             book: Book::default(),
+            _whole: crate::stop::hold(),
         };
         let mut all = vec![&paths.main];
         all.extend(folders);

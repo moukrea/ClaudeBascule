@@ -20,11 +20,12 @@
 use crate::cic::{Cause, Means, Pending, Way};
 use crate::config::Account;
 use crate::paths::Paths;
+use crate::sync::Mutex;
 use crate::web::WebHub;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A renewal running or just ended (kept a moment so the window shows the outcome).
@@ -156,7 +157,13 @@ pub fn start(
         });
     }
     let (web, paths, account, ways) = (web.clone(), paths.clone(), account.clone(), ways.to_vec());
-    std::thread::spawn(move || {
+    let ends = RenewalEnds {
+        web: web.clone(),
+        account: account.name.clone(),
+        id: now_ms,
+    };
+    crate::alive::spawn("renewal", move || {
+        let _ends = ends;
         let mut errors = Vec::new();
         let mut causes = Vec::new();
         let mut ok = false;
@@ -183,8 +190,36 @@ pub fn start(
         let error = (!ok).then(|| errors.join("; "));
         let cause = (!ok).then(|| crate::cic::worst(&causes));
         end(&web, &account.name, error, cause);
-    });
+    })?;
     Ok(())
+}
+
+/// A renewal's thread: whatever stops it, the renewal ends with it, and is tried again later like
+/// any other that failed.
+struct RenewalEnds {
+    web: Arc<Mutex<WebHub>>,
+    account: String,
+    id: i64,
+}
+
+impl Drop for RenewalEnds {
+    fn drop(&mut self) {
+        let left = {
+            let hub = self.web.lock().unwrap();
+            hub.renew_flow
+                .as_ref()
+                .is_some_and(|f| f.id == self.id && running(f))
+        };
+        if left {
+            let error = "the renewal stopped on an error of its own (service.panic in the journal)";
+            end(
+                &self.web,
+                &self.account,
+                Some(error.into()),
+                Some(Cause::Other),
+            );
+        }
+    }
 }
 
 /// The renewal of `name` ended: what is owed is updated at once (the daemon must not start the
@@ -402,6 +437,37 @@ fn access_renew(web: &Arc<Mutex<WebHub>>, paths: &Paths, account: &Account) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panic in a renewal's thread: it failed, and the next one may start.
+    #[test]
+    fn a_renewal_that_stops_on_an_error_is_over() {
+        let web: Arc<Mutex<WebHub>> = Default::default();
+        web.lock().unwrap().renew_flow = Some(Flow {
+            id: 7,
+            account: "pro".into(),
+            stage: "working".into(),
+            by_user: false,
+            started_ms: 7,
+            ended_ms: None,
+            error: None,
+            restore: None,
+            follow: None,
+        });
+        let ends = RenewalEnds {
+            web: web.clone(),
+            account: "pro".into(),
+            id: 7,
+        };
+        let thread = std::thread::spawn(move || {
+            let _ends = ends;
+            panic!("a bug");
+        });
+        assert!(thread.join().is_err());
+        let hub = web.lock().unwrap();
+        let f = hub.renew_flow.as_ref().unwrap();
+        assert!(!running(f) && f.ended_ms.is_some() && f.error.is_some());
+        assert!(hub.notes.iter().any(|(kind, _)| kind == "renew.failed"));
+    }
 
     const READY: Means = Means {
         extension: true,

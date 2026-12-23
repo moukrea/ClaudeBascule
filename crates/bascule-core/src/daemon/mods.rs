@@ -64,14 +64,13 @@ impl Daemon {
         let (paths, mods) = (self.paths.clone(), self.mods.clone());
         // Only a copy the installer put there installs things by itself, never a build under test.
         let may = crate::update::installed_copy();
-        std::thread::spawn(move || {
+        let _ = crate::alive::spawn("mod", move || {
             let _working = working;
             let (st, note) = claude_mod::look_after(&paths, may);
             log(&paths, "claude_mod.status", json!(st));
-            if let Ok(mut hub) = mods.lock() {
-                hub.status = Some(st);
-                hub.notes.extend(note);
-            }
+            let mut hub = mods.lock().unwrap();
+            hub.status = Some(st);
+            hub.notes.extend(note);
         });
     }
 

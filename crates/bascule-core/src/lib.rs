@@ -1,6 +1,7 @@
 //! Bascule core: vault and switch, quotas, the Claude Code mod's sessions, settings, observer.
 
 pub mod a11y;
+pub mod alive;
 pub mod artifacts;
 pub mod backup;
 pub mod cdp;
@@ -12,6 +13,7 @@ pub mod control;
 pub mod daemon;
 pub mod engine;
 pub mod flatpak;
+pub mod kept;
 pub mod login;
 pub mod net;
 pub mod observe;
@@ -21,7 +23,10 @@ pub mod popup;
 pub mod proxy;
 pub mod renew;
 pub mod resume;
+pub mod revive;
+pub mod stop;
 pub mod store;
+pub mod sync;
 pub mod transcript;
 pub mod update;
 pub mod usage;

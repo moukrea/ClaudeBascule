@@ -14,12 +14,13 @@
 
 use crate::observe::now_ms;
 use crate::paths::Paths;
+use crate::sync::Mutex;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The plugin's id in Claude Code: plugin `bascule` from marketplace `bascule`.
@@ -76,11 +77,9 @@ pub fn code() -> String {
 /// first: a session that starts in between finds what the other files read from it.
 fn files(paths: &Paths, version: &str, cli: Option<&Path>) -> Vec<(String, String)> {
     let lit = |v: Option<String>| v.map(|s| json!(s).to_string()).unwrap_or("null".into());
-    // The mod reaches the service that installed it: its state folder only when it was given one
-    // (BASCULE_STATE, tests); otherwise `bascule` finds the default.
-    let state = std::env::var_os("BASCULE_STATE")
-        .filter(|v| !v.is_empty())
-        .map(|_| paths.state.display().to_string());
+    // The mod reaches the service that installed it, whatever folders the session's shell names
+    // (XDG_STATE_HOME).
+    let state = Some(paths.state.display().to_string());
     let mut out = vec![(
         "bascule/hooks/where.js".to_string(),
         format!(
@@ -463,12 +462,19 @@ pub fn look_after(paths: &Paths, may: bool) -> (ModStatus, Option<(&'static str,
 
 /// Keep what the person chose (they installed the mod, or removed it) in « install it by itself ».
 pub fn want(paths: &Paths, wanted: bool) {
-    if let Ok(mut s) = crate::config::Settings::load(&paths.settings_file()) {
-        if s.offer_claude_mod != wanted {
-            s.offer_claude_mod = wanted;
-            let _ = s.save(&paths.settings_file());
-        }
+    let _one = crate::config::editing();
+    let file = paths.settings_file();
+    let found = crate::kept::settings(paths, None);
+    let mut s = found.value;
+    if s.offer_claude_mod == wanted {
+        return;
     }
+    // What somebody wrote there by hand, with a mistake in it, is not lost.
+    if let Some(why) = found.wrong.filter(|w| w != crate::kept::LOST) {
+        crate::kept::set_aside(paths, &file, &why);
+    }
+    s.offer_claude_mod = wanted;
+    let _ = s.save(&file);
 }
 
 // ---- sessions -------------------------------------------------------------------------------
@@ -638,13 +644,8 @@ pub struct Working(Arc<Mutex<ModHub>>);
 
 impl Drop for Working {
     fn drop(&mut self) {
-        locked(&self.0).working = false;
+        self.0.lock().unwrap().working = false;
     }
-}
-
-/// The hub, even after a thread panicked with it: its data is plain.
-fn locked(hub: &Arc<Mutex<ModHub>>) -> MutexGuard<'_, ModHub> {
-    hub.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Start working on the mod; None while something else does, after waiting for it `patience`.
@@ -652,7 +653,7 @@ pub fn working(hub: &Arc<Mutex<ModHub>>, patience: Duration) -> Option<Working> 
     let until = std::time::Instant::now() + patience;
     loop {
         {
-            let mut h = locked(hub);
+            let mut h = hub.lock().unwrap();
             if !h.working {
                 h.working = true;
                 return Some(Working(hub.clone()));
@@ -842,6 +843,12 @@ mod tests {
         assert!(w.contains("export const VERSION = \"1.2.3\"\n"));
         // Written before the module that reads it: a session may start in between.
         assert!(f[0].0.ends_with("where.js"));
+        // Always the service's own folder: a session's shell may name another one.
+        let state = json!(p.state.display().to_string());
+        assert!(
+            w.contains(&format!("export const STATE = {state}\n")),
+            "{w}"
+        );
         // The tests and the repository's own where.js are not shipped.
         assert!(!f.iter().any(|(k, _)| k.contains("test")));
         assert_eq!(f.iter().filter(|(k, _)| k.ends_with("where.js")).count(), 1);

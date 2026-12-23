@@ -4,9 +4,10 @@ use super::Daemon;
 use crate::config::AccountList;
 use crate::observe::now_ms;
 use crate::paths::Paths;
+use crate::sync::Mutex;
 use crate::vault;
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// A switch whose artifacts are to be published again.
@@ -49,7 +50,26 @@ impl Daemon {
             self.paths.clone(),
             self.list.clone(),
         );
-        std::thread::spawn(move || artifacts_worker(art, web, paths, list));
+        let ends = WorkEnds(self.art.clone());
+        let started = crate::alive::spawn("artifacts", move || {
+            let _ends = ends;
+            artifacts_worker(art, web, paths, list)
+        });
+        if started.is_err() {
+            self.art.lock().unwrap().busy = false;
+        }
+    }
+}
+
+/// The worker says itself when it is done; one that a panic stopped leaves its place to the next
+/// switch's.
+struct WorkEnds(Arc<Mutex<ArtQueue>>);
+
+impl Drop for WorkEnds {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.lock().unwrap().busy = false;
+        }
     }
 }
 
@@ -86,8 +106,7 @@ fn artifacts_worker(
             continue;
         }
         let found: Vec<_> = req.transcripts.iter().flat_map(|t| scan(t)).collect();
-        let reg_path = paths.state.join("artifacts.json");
-        let mut reg = Registry::load(&reg_path);
+        let mut reg = Registry::load(&paths);
         let jobs = plan(&found, &reg, &timeline(&paths), &req.to, &req.to);
         if jobs.is_empty() {
             continue;
@@ -108,7 +127,7 @@ fn artifacts_worker(
                             at_ms: now_ms(),
                         });
                     }
-                    let _ = reg.save(&reg_path);
+                    let _ = reg.save(&Registry::file(&paths));
                 }
                 note(
                     "artifacts.republished",
@@ -120,5 +139,23 @@ fn artifacts_worker(
                 json!({"to": req.to, "count": jobs.len(), "error": format!("{e:#}")}),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod guards {
+    use super::*;
+
+    #[test]
+    fn a_worker_that_stops_on_an_error_leaves_its_place() {
+        let art = Arc::new(Mutex::new(ArtQueue::default()));
+        art.lock().unwrap().busy = true;
+        let ends = WorkEnds(art.clone());
+        let thread = std::thread::spawn(move || {
+            let _ends = ends;
+            panic!("a bug");
+        });
+        assert!(thread.join().is_err());
+        assert!(!art.lock().unwrap().busy);
     }
 }

@@ -6,12 +6,13 @@
 use crate::config::AccountList;
 use crate::paths::Paths;
 use crate::store::atomic_write;
+use crate::sync::Mutex;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// The cookies that make a claude.ai session (both `claude.ai` and `.claude.ai` hosts).
 pub const SESSION_COOKIES: &[&str] = &[
@@ -36,8 +37,7 @@ fn file(paths: &Paths, name: &str) -> PathBuf {
 }
 
 pub fn load(paths: &Paths, name: &str) -> Option<WebSession> {
-    let text = std::fs::read_to_string(file(paths, name)).ok()?;
-    serde_json::from_str(&text).ok()
+    crate::kept::read(paths, &file(paths, name))
 }
 
 pub fn has(paths: &Paths, name: &str) -> bool {
@@ -213,7 +213,7 @@ fn cic_file(paths: &Paths) -> PathBuf {
 }
 
 pub fn load_cic(paths: &Paths) -> Option<String> {
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(cic_file(paths)).ok()?).ok()?;
+    let v: Value = crate::kept::read(paths, &cic_file(paths))?;
     v.get("account").and_then(Value::as_str).map(str::to_string)
 }
 
@@ -427,7 +427,7 @@ pub fn cdp_switch(web: &Arc<Mutex<WebHub>>, paths: &Paths, name: &str) -> Result
         format!("no claude.ai session saved for {name}: sign it in in the browser once")
     })?;
     let (web, paths, name) = (web.clone(), paths.clone(), name.to_string());
-    std::thread::spawn(move || {
+    crate::alive::spawn("claude.ai", move || {
         let r = (|| -> Result<()> {
             cdp_connect(&web)?;
             let handle = web.lock().unwrap().cdp.clone();
@@ -462,7 +462,7 @@ pub fn cdp_switch(web: &Arc<Mutex<WebHub>>, paths: &Paths, name: &str) -> Result
                 ));
             }
         }
-    });
+    })?;
     Ok(())
 }
 
@@ -471,7 +471,7 @@ pub fn cdp_switch(web: &Arc<Mutex<WebHub>>, paths: &Paths, name: &str) -> Result
 /// has signed in (within 10 minutes).
 pub fn cdp_login(web: &Arc<Mutex<WebHub>>, paths: &Paths) {
     let (web, paths) = (web.clone(), paths.clone());
-    std::thread::spawn(move || {
+    let _ = crate::alive::spawn("claude.ai sign-in", move || {
         let r = (|| -> Result<Option<String>> {
             cdp_connect(&web)?;
             let handle = web.lock().unwrap().cdp.clone();
@@ -595,7 +595,13 @@ pub fn start_cic(
         by_user,
     });
     let (web, paths, name, ways) = (web.clone(), paths.clone(), name.to_string(), ways.to_vec());
-    std::thread::spawn(move || {
+    let ends = MoveEnds {
+        web: web.clone(),
+        paths: paths.clone(),
+        id,
+    };
+    crate::alive::spawn("claude in chrome", move || {
+        let _ends = ends;
         let mut errors: Vec<String> = Vec::new();
         let mut causes = Vec::new();
         let mut ok = false;
@@ -633,8 +639,28 @@ pub fn start_cic(
             let cause = (!ok).then(|| crate::cic::worst(&causes));
             hub.end_cic(&paths, ok, error, cause);
         }
-    });
+    })?;
     Ok("auto".into())
+}
+
+/// A move's thread: whatever stops it, the move ends with it, and is tried again later like any
+/// other that failed.
+struct MoveEnds {
+    web: Arc<Mutex<WebHub>>,
+    paths: Paths,
+    id: i64,
+}
+
+impl Drop for MoveEnds {
+    fn drop(&mut self) {
+        if current(&self.web, self.id) {
+            let error = "the move stopped on an error of its own (service.panic in the journal)";
+            let mut hub = self.web.lock().unwrap();
+            hub.queue.push_back(json!({"type": "cic_stop"}));
+            let cause = Some(crate::cic::Cause::Other);
+            hub.end_cic(&self.paths, false, Some(error.into()), cause);
+        }
+    }
 }
 
 /// Open Claude in Chrome's options in the browser Claude Bascule works with. Chrome does not let
@@ -643,7 +669,7 @@ pub fn start_cic(
 fn open_options(paths: &Paths) {
     let browser_id =
         crate::platform::chosen_browser(paths).map_or("chrome".to_string(), |b| b.id.clone());
-    std::thread::spawn(move || {
+    let _ = crate::alive::spawn("options page", move || {
         std::thread::sleep(std::time::Duration::from_millis(1500));
         let _ = crate::platform::open_in_browser(
             &browser_id,
@@ -764,6 +790,47 @@ fn devtools_move(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panic in a move's thread: it failed, and the next one may start.
+    #[test]
+    fn a_move_that_stops_on_an_error_is_over() {
+        let web: Arc<Mutex<WebHub>> = Default::default();
+        web.lock().unwrap().cic_flow = Some(CicFlow {
+            id: 7,
+            to: "pro".into(),
+            restore: None,
+            started_ms: 7,
+            stage: "working".into(),
+            error: None,
+            mode: "auto".into(),
+            ended_ms: None,
+            by_user: false,
+        });
+        assert!(current(&web, 7));
+        let mut paths = Paths::from_env();
+        paths.state = std::env::temp_dir().join(format!("bascule-move-{}", std::process::id()));
+        std::fs::create_dir_all(&paths.state).unwrap();
+        let ends = MoveEnds {
+            web: web.clone(),
+            paths: paths.clone(),
+            id: 7,
+        };
+        let thread = std::thread::spawn(move || {
+            let _ends = ends;
+            panic!("a bug");
+        });
+        assert!(thread.join().is_err());
+        assert!(!current(&web, 7));
+        assert!(web
+            .lock()
+            .unwrap()
+            .cic_flow
+            .as_ref()
+            .unwrap()
+            .error
+            .is_some());
+        let _ = std::fs::remove_dir_all(&paths.state);
+    }
 
     #[test]
     fn keeps_session_cookies_only() {

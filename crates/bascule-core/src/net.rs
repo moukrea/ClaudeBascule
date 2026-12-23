@@ -5,6 +5,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// How long a connection may take to open, all its addresses together (the first one of two has half
+/// of it: an IPv6 that goes nowhere). A network that lets nothing through says nothing, and the
+/// request's own limit only counts from there.
+const CONNECT: Duration = Duration::from_secs(6);
+
 /// The address to ask for `real`: itself, or, in the tests of the whole service, the same path on the
 /// local server `BASCULE_TEST_SERVER` names (`http://127.0.0.1:<port>`). Nothing but this computer is
 /// accepted there: a token never leaves because of it.
@@ -61,7 +66,9 @@ fn agent_for(host: &str, files: bool) -> ureq::Agent {
             .timeout_connect(Duration::from_secs(20))
             .timeout_read(Duration::from_secs(60))
     } else {
-        builder.timeout(Duration::from_secs(20))
+        builder
+            .timeout(Duration::from_secs(20))
+            .timeout_connect(CONNECT)
     };
     if let Some(p) = kind.0.as_ref().and_then(|p| ureq::Proxy::new(p).ok()) {
         builder = builder.proxy(p);
@@ -87,4 +94,14 @@ fn tls_config(authorities: &[PathBuf]) -> Option<rustls::ClientConfig> {
         .with_safe_default_protocol_versions()
         .ok()
         .map(|b| b.with_root_certificates(roots).with_no_client_auth())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_this_computer_stands_in_for_a_server() {
+        assert_eq!(address("https://api.x.io/a?b"), "https://api.x.io/a?b");
+    }
 }
