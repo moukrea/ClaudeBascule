@@ -38,6 +38,7 @@ jobs:
           node --check app/ui/i18n.js
           node --check extension/chrome/background.js
           node --check extension/chrome/popup.js
+          node --check extension/chrome/renew.js
           node -e '
             const vm = require("vm"); const c = {}; vm.createContext(c);
             vm.runInContext(require("fs").readFileSync("app/ui/i18n.js", "utf8") + ";this.I = I18N;", c);
@@ -201,7 +202,9 @@ jobs:
   cic:
     # The unattended Claude in Chrome move, end to end: a real Chrome (throwaway profile) shows
     # fixture pages that stand in for Claude in Chrome's options and claude.ai's consent, and the
-    # service's accessibility code drives them (crates/bascule-core/tests/cic_e2e.rs).
+    # service's accessibility code drives them (crates/bascule-core/tests/cic_e2e.rs). On Linux, the
+    # sign-ins too: the whole service and the real Connector, with stand-ins for claude.ai, Claude Code
+    # and the user (tools/renew-e2e.py).
     name: Claude in Chrome move (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -244,6 +247,11 @@ jobs:
           BASCULE_A11Y_DEBUG: "1"
         # A session of its own: private runtime folder, accessibility bus and display.
         run: tools/cic-e2e-linux.sh
+      - name: Sign-ins (Linux)
+        if: runner.os == 'Linux' && !cancelled()
+        env:
+          RENEW_E2E_JOBS: "3"
+        run: tools/cic-e2e-linux.sh --renew
       - name: Run
         if: runner.os != 'Linux'
         shell: bash
