@@ -793,7 +793,8 @@ class Lab:
         if m.install() == 0 or "checksum" not in m.said or m.version() or m.answers():
             raise Failed(f"an archive that is not the published one was used: {m.version()}")
         self.site.faults(ARCHIVE, "cut", "silent")
-        if m.install() != 0:
+        # In a shell whose Claude Code keeps its files elsewhere than the one that is signed in.
+        if m.install(None, {"CLAUDE_CONFIG_DIR": str(HOME / "lab-claude")}) != 0:
             raise Failed("the README's command did not install it")
         m.settled()
         m.check(self.new, "from scratch, a download cut and a silent one")
@@ -1118,12 +1119,13 @@ esac
             by_service = {"CLAUDE_BASCULE_RELAUNCH": "1", "CLAUDE_BASCULE_VERSION": self.next}
             before = look()
             p = m.start_install(self.next_dir, by_service)
-            m.wait("the installer's first change", 120, lambda: (m.state / "update-trial/trial.json").exists() or p.poll() is not None)
             if i % 2:
-                while look() in (None, before) and p.poll() is None:
+                end = time.time() + 120
+                while look() in (None, before) and p.poll() is None and time.time() < end:
                     time.sleep(0.001)
-                delay = random.random() * 0.1
+                delay = random.random() * (0.2 if WIN else 0.04)
             else:
+                m.wait("the installer's first change", 120, lambda: (m.state / "update-trial/trial.json").exists() or p.poll() is not None)
                 delay = random.random() * (2.5 if WIN else 0.8)
             time.sleep(delay)
             m.end_install(p)

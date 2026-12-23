@@ -93,9 +93,9 @@ macOS) it also looks for a second copy of a sign-in, a sign-in filed in another 
 (left by 0.18.1 and before), and one that waits in the active account's directory.
 
 0.18.1 and before kept no note, and the sign-ins of before December 2026 do not say whose they are: after
-the update, the first look asks that version's journal which account it switched to last
-(`moves::put_by_an_older_version`), before it believes `.claude.json`. `vault/older.rs` tries every state
-such a version can leave.
+the update, the first look asks that version's journal which account it switched to last, and the vault
+which account's sign-in left its entry (`moves::put_by_an_older_version`), before it believes
+`.claude.json`. `vault/older.rs` tries every state such a version can leave.
 
 When Claude Code holds a lock for more than three seconds (a slow refresh), nothing changes and the
 switch is tried again each second, for a minute and a half (`switch.waits` in the journal); the window
@@ -825,6 +825,10 @@ them. In this order:
    vault](#the-vault)), and switch accounts without it: when one comes back, by itself or by hand,
    the installer removes that note, and the version that follows looks for whose sign-in is in
    place as it does after 0.18.1.
+
+An install typed in a shell where `CLAUDE_CONFIG_DIR` is set ends with `bascule status`, which tells
+the service of that folder: it cannot see a shell's variables. The service then starts again there;
+the installer waits for it, and starts it where the system does not.
 
 Their exit codes: 0 installed; 1, 3 (no room) and 75 (the network, a systemd that is busy): nothing
 changed; 4: the version does not work here, the one before is back; 5: refused, it did not work here
