@@ -1178,13 +1178,26 @@ async def closed_browser(p):
     return text == "browser" and "is closed, or its extension is off" in tip and "idle" in lamp and "is closed, or its extension is off" in pane and "Install it again" in pane and "Not installed" not in pane, f"{text} / {tip} / {lamp} / {pane[:80]!r}"
 
 
-@check("without a browser that could have the extension, the guide says which ones would do", st=state(3, variant="offline"), browsers=[])
+@check("without a browser that could have the extension, the guide and the settings say which ones would do", st=state(3, variant="offline"), browsers=[])
 async def no_browser(p):
     lamp = await p.evaluate("document.querySelector('#web .lamp').className")
     await p.click("#web")
     await p.wait_for_timeout(100)
     text = await p.evaluate("document.querySelector('.modal').innerText")
-    return "idle" in lamp and "Vivaldi" in text and "chrome://" not in text and "Waiting" not in text, f"{lamp} / {text!r}"
+    ok = "idle" in lamp and "Vivaldi" in text and "chrome://" not in text and "Waiting" not in text
+    # Windows says that its accessibility is ready, whatever is installed.
+    settings = "modals.at(-1).close(); openSettings('browser')"
+    await p.evaluate("STATE.web.a11y = 'ready'")
+    await p.wait_for_timeout(POLL)
+    await p.evaluate(settings)
+    pane = await p.evaluate("document.querySelector('.modal').innerText")
+    ok = ok and "Vivaldi" in pane and not any(t in pane for t in ("Ready: ", "Connect the browser", "Not signed in"))
+    # One was installed since: seen when the settings open.
+    await p.evaluate("BROWSERS_.push({ id: 'chrome', name: 'Google Chrome', page: 'chrome://extensions', extension_dir: null }); " + settings)
+    await p.wait_for_timeout(100)
+    then = await p.evaluate("document.querySelector('.modal').innerText")
+    ok = ok and "Connect the browser" in then and "Vivaldi" not in then and "Ready: " not in then
+    return ok, f"{lamp} / {text!r} / {pane!r} / {then!r}"
 
 
 @check("an action says how it ended: done, done in part, or not", st=state(3, resume=[ready(0), ready(1)]))

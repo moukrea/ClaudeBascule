@@ -9,6 +9,8 @@
 #                                                  BASCULE_BIN: a program already built
 #   tools/cic-e2e-linux.sh --moves [scenario...]   the whole service, claude.ai and Claude in Chrome following a
 #                                                  switch (tools/moves-e2e.py), the same way
+#   tools/cic-e2e-linux.sh --reach [scenario...]   the same, in a Chrome that others start, install or update
+#                                                  (tools/reach-e2e.py)
 # BASCULE_E2E_DESKTOP=wayland: in GNOME's compositor without a screen (mutter), where a window can be
 # minimized or covered, rather than on a bare X server. BASCULE_E2E_LAUNCHER: another at-spi-bus-launcher.
 #

@@ -128,7 +128,7 @@ class Lab(base.Lab):
         check(r["ok"], f"Claude Code goes to {to} {r.get('error', '')}")
 
     def cic_on(self, who, secs=120):
-        self.wait(f"Claude in Chrome is on {who}", lambda: self.web.cic["signed"] and self.web.cic["account"] == who + "@example.com", secs, lambda: json.dumps(self.web.cic))
+        self.wait(f"Claude in Chrome is on {who}", lambda: self.web.cic["signed"] and self.web.cic["account"] == who + "@example.com", secs, lambda: json.dumps(self.web.cic) + " " + self.where())
         self.wait("the service knows", lambda: self.state()["web"]["cic_account"] == who, secs, self.where)
 
     def tidy(self):

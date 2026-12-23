@@ -253,7 +253,8 @@ class Lab:
     WEB = Web
 
     def __init__(self, program):
-        self.dir = tempfile.mkdtemp(prefix="bascule-renew-", dir=os.environ.get("TMPDIR") or "/tmp")
+        # Short: the path of a socket in there has a hundred characters at most.
+        self.dir = tempfile.mkdtemp(prefix="bsc-", dir=os.environ.get("TMPDIR") or "/tmp")
         os.chmod(self.dir, 0o700)
         self.home, self.bin = self.dir + "/home", self.dir + "/bin"
         self.profiles = self.home + "/.config/google-chrome"
