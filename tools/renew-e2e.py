@@ -148,6 +148,8 @@ class Web:
                     token = self.headers.get("authorization", "").removeprefix("Bearer ")
                     ok = token.startswith("AT-") and token.split("-")[1] not in web.refused
                     self.send(200 if ok else 401, json.dumps({"five_hour": {"utilization": 3.0, "resets_at": None}, "seven_day": {"utilization": 10.0, "resets_at": None}} if ok else {}), "application/json")
+                elif web.more(self, host, path, who, q):
+                    pass
                 elif host == "claude.com":
                     self.send(307, location="https://claude.ai/oauth/authorize?" + self.path.split("?", 1)[-1])
                 elif host == "platform.claude.com":
@@ -174,7 +176,7 @@ class Web:
                     web.signed.append(q["as"])
                     self.send_response(302)
                     for k, v in (("sessionKey", f"F-{q['as']}-{len(web.signed)}"), ("lastActiveOrg", "o-" + q["as"])):
-                        self.send_header("set-cookie", f"{k}={v}; Domain=.claude.ai; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=2000000")
+                        self.send_header("set-cookie", f"{k}={v}; Domain=.claude.ai; Path=/; Secure; {'HttpOnly; ' if k == 'sessionKey' else ''}SameSite=Lax; Max-Age=2000000")
                     self.send_header("location", q["from"] if web.comes_back else "/new")
                     self.send_header("content-length", "0")
                     self.end_headers()
@@ -204,6 +206,10 @@ class Web:
         # The service's requests go through it, and nowhere else.
         self.proxy = socket.create_server(("127.0.0.1", 0))
         threading.Thread(target=self.relay, daemon=True).start()
+
+    def more(self, page, host, path, who, q):
+        """Another test's own pages: whether it answered."""
+        return False
 
     def relay(self):
         def pipe(a, b):
@@ -242,6 +248,8 @@ class Web:
 
 
 class Lab:
+    WEB = Web
+
     def __init__(self, program):
         self.dir = tempfile.mkdtemp(prefix="bascule-renew-", dir=os.environ.get("TMPDIR") or "/tmp")
         os.chmod(self.dir, 0o700)
@@ -255,7 +263,7 @@ class Lab:
             self.write(f"{self.bin}/{name}", text, 0o755)
         self.idle(0)
         self.certificates()
-        self.web = Web(self)
+        self.web = self.WEB(self)
         self.env = {"HOME": self.home, "LAB": self.dir, "PATH": self.bin + ":/usr/bin:/bin", "LANG": "en_US.UTF-8", "TMPDIR": self.dir,
             "DISPLAY": os.environ["DISPLAY"], "XDG_RUNTIME_DIR": os.environ["XDG_RUNTIME_DIR"], "DBUS_SESSION_BUS_ADDRESS": os.environ["DBUS_SESSION_BUS_ADDRESS"],
             "XDG_CURRENT_DESKTOP": "TEST", "BASCULE_STATE": self.dir + "/state", "BASCULE_CONFIG": self.dir + "/config", "BASCULE_CLAUDE_DIR": self.dir + "/main",
@@ -312,7 +320,7 @@ class Lab:
 
     def cookies(self, name):
         def c(k, v):
-            return {"name": k, "value": v, "domain": ".claude.ai", "path": "/", "secure": True, "httpOnly": True, "sameSite": "lax", "hostOnly": False, "session": False, "expirationDate": time.time() + 20 * 86400, "storeId": "0"}
+            return {"name": k, "value": v, "domain": ".claude.ai", "path": "/", "secure": True, "httpOnly": k == "sessionKey", "sameSite": "lax", "hostOnly": False, "session": False, "expirationDate": time.time() + 20 * 86400, "storeId": "0"}
 
         return [c("sessionKey", "S-" + name), c("lastActiveOrg", "o-" + name)]
 
@@ -362,13 +370,21 @@ class Lab:
 
         return p, call
 
+    def extensions(self):
+        """Those the person has, by their id: the folder of each."""
+        return {EXT: self.ext}
+
+    def sign_in(self, call, name):
+        call("Storage.setCookies", cookies=[{"name": c["name"], "value": c["value"], "domain": c["domain"], "path": "/", "secure": True, "httpOnly": c["httpOnly"], "expires": c["expirationDate"]} for c in self.cookies(name)])
+
     def prepare(self, signed_in):
         """The Connector loaded from its folder, claude.ai signed in with `signed_in`, two pages open."""
         prefs = self.profiles + "/Default/Preferences"
         self.write(prefs, json.dumps({"extensions": {"ui": {"developer_mode": True}}, "session": {"restore_on_startup": 1}}))
         p, call = self.pipe(*PAGES)
-        call("Extensions.loadUnpacked", path=self.ext)
-        call("Storage.setCookies", cookies=[{"name": c["name"], "value": c["value"], "domain": c["domain"], "path": "/", "secure": True, "httpOnly": True, "expires": c["expirationDate"]} for c in self.cookies(signed_in)])
+        for folder in self.extensions().values():
+            call("Extensions.loadUnpacked", path=folder)
+        self.sign_in(call, signed_in)
         self.wait("the person's pages open", lambda: self.open_pages(call) == PAGES and self.loaded() == PAGES, 60, lambda: self.open_pages(call))
         self.wait("claude.ai is signed in", lambda: self.session(call), 20)
         time.sleep(4)  # Chrome writes its session down every few seconds
@@ -376,7 +392,8 @@ class Lab:
         # Loaded that way it goes with this run; as « Load unpacked » does it, it stays.
         with open(prefs) as f:
             v = json.load(f)
-        v["extensions"]["settings"][EXT]["creation_flags"] = 38
+        for i in self.extensions():
+            v["extensions"]["settings"][i]["creation_flags"] = 38
         v["extensions"].setdefault("ui", {})["developer_mode"] = True
         self.write(prefs, json.dumps(v))
         os.path.exists(self.dir + "/calls") and os.remove(self.dir + "/calls")
@@ -1089,36 +1106,37 @@ def together(names, jobs):
     return bad + sum(bool(run(n)) for n in alone)
 
 
-def main():
+def main(scenarios=SCENARIOS, lab=Lab):
     if len(sys.argv) < 2 or not CHROME:
         sys.exit("usage: renew-e2e.py <bascule program> [scenario...] (and Chrome installed)")
     rt = os.environ.get("XDG_RUNTIME_DIR", "")
     if not rt or rt.startswith("/run/user/") or not os.environ.get("DISPLAY") or "/run/user/" in os.environ.get("DBUS_SESSION_BUS_ADDRESS", "/run/user/"):
         sys.exit("run it through tools/cic-e2e-linux.sh: it needs a session of its own")
     os.umask(0o077)
-    names, jobs = sys.argv[2:] or list(SCENARIOS), int(os.environ.get("RENEW_E2E_JOBS", "1"))
+    names, jobs = sys.argv[2:] or list(scenarios), int(os.environ.get("RENEW_E2E_JOBS", "1"))
     if jobs > 1 and len(names) > 1:
         sys.exit(1 if together(names, jobs) else 0)
     bad = 0
     for name in names:
         t0 = time.time()
-        print(f"== {name}: {SCENARIOS[name].__doc__.splitlines()[0]}", flush=True)
+        print(f"== {name}: {scenarios[name].__doc__.splitlines()[0]}", flush=True)
         # A step that hangs says where, and ends the run.
         faulthandler.dump_traceback_later(int(os.environ.get("RENEW_E2E_SECS", "900")), exit=True)
-        lab = Lab(sys.argv[1])
+        l = lab(sys.argv[1])
         try:
-            SCENARIOS[name](lab)
+            scenarios[name](l)
         except Exception as e:
             bad += 1
             print(f"   FAILED: {type(e).__name__}: {e}")
-            for ev in lab.events()[-60:]:
+            for ev in l.events()[-60:]:
                 print("     ", ev["at"][11:23], ev["kind"], json.dumps(ev["data"])[:400])
-            print("      last pages:", lab.web.seen[-20:])
-            print("      calls:", [c.strip()[:160] for c in lab.calls("")][-12:])
+            print("      last pages:", l.web.seen[-20:])
+            print("      calls:", [c.strip()[:160] for c in l.calls("")][-12:])
         finally:
-            lab.close()
+            l.close()
         print("   (%.0f s)" % (time.time() - t0), flush=True)
     sys.exit(1 if bad else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()

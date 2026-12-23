@@ -7,6 +7,8 @@
 #   tools/cic-e2e-linux.sh --renew [scenario...]   the whole service renewing sign-ins in a browser it
 #                                                  opens (tools/renew-e2e.py; needs openssl too).
 #                                                  BASCULE_BIN: a program already built
+#   tools/cic-e2e-linux.sh --moves [scenario...]   the whole service, claude.ai and Claude in Chrome following a
+#                                                  switch (tools/moves-e2e.py), the same way
 #
 # at-spi-bus-launcher binds $XDG_RUNTIME_DIR/at-spi/bus, whatever D-Bus session it runs in: started
 # with the desktop's runtime folder, it would replace the desktop's accessibility bus socket. It is
@@ -34,7 +36,7 @@ case "$rt" in
   /run/user/*) echo "refusing: $rt is in the desktop's runtime folder" >&2; exit 1 ;;
 esac
 
-if [ "${1:-}" = --renew ]; then
+if [ "${1:-}" = --renew ] || [ "${1:-}" = --moves ]; then
   command -v openssl >/dev/null || { echo "missing: openssl" >&2; exit 1; }
   [ -n "${BASCULE_BIN:-}" ] || { cargo build -p bascule; BASCULE_BIN="${CARGO_TARGET_DIR:-target}/debug/bascule"; }
   export BASCULE_BIN
@@ -61,9 +63,9 @@ print(s.call_sync(\"org.a11y.Bus\", \"/org/a11y/bus\", \"org.a11y.Bus\", \"GetAd
     esac
     "$registry" & reg=$!
     sleep 1
-    if [ "${1:-}" = --renew ]; then
-      shift
-      set -- python3 -I tools/renew-e2e.py "$BASCULE_BIN" "$@"
+    if [ "${1:-}" = --renew ] || [ "${1:-}" = --moves ]; then
+      program=tools/${1#--}-e2e.py; shift
+      set -- python3 -I "$program" "$BASCULE_BIN" "$@"
     else
       set -- cargo test -p bascule-core --test cic_e2e -- --ignored --nocapture --test-threads=1 "$@"
     fi
