@@ -230,7 +230,7 @@ function paintBar() {
 function paintBanner() {
   const b = document.getElementById("banner");
   const text = down === "host" ? tr("popup_no_host") : down === "service" ? tr("popup_down")
-    : S && S.busy_since ? tr("b_busy", { t: fmtTime(S.busy_since) }) : S && S.observe_only ? tr("b_observe") : "";
+    : S && S.busy_since ? tr("b_busy", { t: fmtTime(S.busy_since) }) : S && S.observe_only ? tr("b_observe") : (S && (S.obstacle || S.switching)) || "";
   b.hidden = !text;
   b.className = "banner" + (down ? " bad" : "");
   if (text) draw(b, icon("alert"), el("span", { text }));

@@ -6,8 +6,9 @@
 //! Claude Bascule takes them before it changes a file Claude Code changes too: neither side then
 //! writes over what the other just wrote, and no token moves while Claude Code has it renewed.
 
-use crate::store::{pause, step, Step};
+use crate::store::{pause, step, Slot, Step};
 use anyhow::{bail, Context, Result};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -52,12 +53,22 @@ impl Guards {
 
 /// Claude Code (or another of Claude Bascule's programs) holds the lock: nothing was done, and the
 /// same thing can be done a moment later.
-#[derive(Clone, Copy, Debug)]
-pub struct Busy(pub Guards);
+#[derive(Clone, Debug)]
+pub struct Busy {
+    guards: Guards,
+    lock: PathBuf,
+}
+
+impl Busy {
+    /// As if this lock were held: what it guards is not whole just now.
+    pub fn of((lock, guards): (PathBuf, Guards)) -> Busy {
+        Busy { guards, lock }
+    }
+}
 
 impl std::fmt::Display for Busy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0.held_for())
+        f.write_str(self.guards.held_for())
     }
 }
 
@@ -66,6 +77,15 @@ impl std::error::Error for Busy {}
 /// Whether an error says that Claude Code holds a lock for a moment.
 pub fn busy(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Busy>().is_some()
+}
+
+/// Whether the lock it says is held is one of this folder's.
+pub fn busy_in(e: &anyhow::Error, slot: &Slot) -> bool {
+    let of = |b: &Busy| {
+        let locks = slot.renewal_locks().into_iter();
+        locks.chain([slot.creds_lock()]).any(|(l, _)| l == b.lock)
+    };
+    e.downcast_ref::<Busy>().is_some_and(of)
 }
 
 /// The part of a second in the times Claude Bascule gives to the folders it makes: a folder with this
@@ -157,22 +177,87 @@ fn watched_for(ours: bool, guards: Guards) -> Duration {
     }
 }
 
-/// Whether the program that made the folder is gone: it was not touched for its time, and does not
-/// move while it is looked at. The computer's clock can be set back, which makes an old folder look
-/// new: one that has not moved for as long while it was looked at counts too. Returns the time the folder
-/// had then, None when its program may be at work.
+/// Which process holds Claude Code's renewal locks, as it notes it in the folder of the token
+/// (`.oauth_refresh.lock.owner`; 2.1.332 to 2.1.357): its number, the computer and the view of its
+/// processes that number counts in, and when it made each of the two folders.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Holder {
+    pid: u32,
+    proc_start: Option<String>,
+    pid_domain: String,
+    pid_space: String,
+    lock_birthtime_ms: f64,
+    legacy_lock_birthtime_ms: Option<f64>,
+}
+
+impl Holder {
+    fn ended(&self) -> bool {
+        #[cfg(test)]
+        if crate::store::simulated() {
+            return crate::store::sim::has_died(self.pid);
+        }
+        let here = crate::platform::pid_space().is_some_and(|(domain, space)| {
+            domain.eq_ignore_ascii_case(&self.pid_domain)
+                && space.eq_ignore_ascii_case(&self.pid_space)
+        });
+        here && crate::platform::processes_show()
+            && crate::platform::process_ended(self.pid, self.proc_start.as_deref())
+    }
+}
+
+/// Whether the Claude Code that made this renewal lock is known to have ended, by the rule Claude
+/// Code has for it: its note is about this very folder, and about this computer, where that process
+/// is no more. A session killed while it renewed its token would hold a switch up for a minute.
+fn holder_ended(lock: &Path, guards: Guards) -> bool {
+    let known = || -> Option<bool> {
+        let (folder, old) = match guards {
+            Guards::Renewal => (lock.parent()?.to_path_buf(), false),
+            // Next to the folder: `<folder>.lock`.
+            Guards::OldRenewal => (lock.with_extension(""), true),
+            Guards::Credentials | Guards::Config => return None,
+        };
+        let note = std::fs::read(folder.join(".oauth_refresh.lock.owner")).ok()?;
+        let holder: Holder = serde_json::from_slice(&note).ok()?;
+        let noted = if old {
+            holder.legacy_lock_birthtime_ms?
+        } else {
+            holder.lock_birthtime_ms
+        };
+        let made = std::fs::metadata(lock).ok()?.created().ok()?;
+        let made = made.duration_since(UNIX_EPOCH).ok()?.as_secs_f64() * 1000.0;
+        // As JavaScript rounds it.
+        Some((made - noted).abs() < 0.01 && holder.ended())
+    };
+    known().unwrap_or(false)
+}
+
+/// Left alone for that long, a lock is the one its note is about. A new holder writes its own just after
+/// it made the folder: until then the note is that of the one before, whose folder can say that it was
+/// made at the same time (half a millisecond apart on Windows' disks, more where times are coarser).
+const NOTED: Duration = Duration::from_secs(2);
+
+/// Whether the program that made the folder is gone: it is known to have ended; or it did not touch
+/// it for its time, and the folder does not move while it is looked at. The computer's clock can be
+/// set back, which makes an old folder look new: one that has not moved for as long while it was
+/// looked at counts too. Returns the time the folder had then, None when its program may be at work.
 fn abandoned(dir: &Path, guards: Guards) -> std::io::Result<Option<SystemTime>> {
     static SEEN: Mutex<Option<HashMap<PathBuf, (SystemTime, Instant)>>> = Mutex::new(None);
     let t = std::fs::metadata(dir)?.modified()?;
     let ours = is_ours(t);
+    let untouched_for = |d: Duration| {
+        let age = crate::store::now().duration_since(t);
+        age.is_ok_and(|age| age > d)
+    };
+    if !ours && untouched_for(NOTED) && holder_ended(dir, guards) {
+        return Ok(Some(t));
+    }
     let limit = if ours {
         LEFT.min(guards.abandoned_after())
     } else {
         guards.abandoned_after()
     };
-    let old = crate::store::now()
-        .duration_since(t)
-        .is_ok_and(|age| age > limit);
+    let old = untouched_for(limit);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let seen = seen.get_or_insert_with(HashMap::new);
     let watched = match seen.get(dir) {
@@ -307,7 +392,7 @@ impl Held {
                         held.lock().held.push(Folder { dir, time });
                     }
                     Ok(None) => {
-                        other = Some(*guards);
+                        other = Some(Busy::of((dir.clone(), *guards)));
                         break;
                     }
                     // Claude Code goes on without this one as well when it cannot be made (it stands
@@ -316,13 +401,13 @@ impl Held {
                     Err(e) => return Err(e),
                 }
             }
-            let Some(guards) = other else {
+            let Some(busy) = other else {
                 return Ok(held.kept_touched());
             };
             // Given back while waiting: Claude Code may want one of them to finish.
             drop(held);
             if waited >= wait {
-                bail!(Busy(guards));
+                bail!(busy);
             }
             waited += pause(Duration::from_millis(40));
         }
@@ -530,6 +615,68 @@ mod tests {
         assert!(is_ours(ours) && ours == std::fs::metadata(&lock).unwrap().modified().unwrap());
         assert_eq!(make(&lock).unwrap_err().kind(), ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_renewal_lock_goes_with_the_session_that_noted_it_holds_it() {
+        let d = tmp("dead");
+        let folder = d.join("claude.home");
+        let locks = [
+            (folder.join(".oauth_refresh.lock"), Guards::Renewal),
+            (d.join("claude.home.lock"), Guards::OldRenewal),
+        ];
+        let mut c = std::process::Command::new(if cfg!(windows) { "ping" } else { "sleep" });
+        c.args(if cfg!(windows) {
+            &["-n", "60", "127.0.0.1"][..]
+        } else {
+            &["60"]
+        });
+        let mut session = crate::platform::detach(&mut c).spawn().unwrap();
+        let number = session.id();
+        let made = |lock: &Path| {
+            let t = std::fs::metadata(lock).unwrap().created().unwrap();
+            t.duration_since(UNIX_EPOCH).unwrap().as_secs_f64() * 1000.0
+        };
+        // What Claude Code does, then notes: the names it gives this computer are its own.
+        let (domain, space) = crate::platform::pid_space().unwrap();
+        let takes = |ago: u64| {
+            for (l, _) in &locks {
+                std::fs::create_dir_all(l).unwrap();
+                age(l, ago, false);
+            }
+        };
+        let notes = |space: &str| {
+            let note = serde_json::json!({"pid": number, "pidDomain": domain, "pidSpace": space,
+                "lockBirthtimeMs": made(&locks[0].0), "legacyLockBirthtimeMs": made(&locks[1].0), "parentPid": 1});
+            std::fs::write(folder.join(".oauth_refresh.lock.owner"), note.to_string()).unwrap();
+        };
+        let taken = || Held::take(&locks, Duration::ZERO).map(drop).is_ok();
+        takes(3);
+        notes(&space);
+        assert!(!taken(), "it runs");
+        notes("elsewhere");
+        session.kill().unwrap();
+        session.wait().unwrap();
+        assert!(
+            !taken(),
+            "a process of another computer cannot be seen here"
+        );
+        notes(&space);
+        let seen = crate::platform::processes_show();
+        assert_eq!(is_held(&locks[0].0, Guards::Renewal), !seen);
+        // Taken by another one a moment ago, the note is still that of the one before.
+        takes(0);
+        assert!(!taken());
+        takes(3);
+        assert_eq!(taken(), seen);
+        // Another session took it since, and has not noted it yet.
+        for (l, _) in &locks {
+            let _ = std::fs::remove_dir(l);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        takes(0);
+        assert!(!taken());
         std::fs::remove_dir_all(d).unwrap();
     }
 

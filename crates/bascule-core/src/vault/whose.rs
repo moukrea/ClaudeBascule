@@ -326,6 +326,38 @@ pub fn organization(paths: &Paths, account: &Account, tokens: &Value) -> Option<
     of(tokens).or_else(|| of(&account_object(paths, account, tokens)))
 }
 
+/// A listed account whose address changed at Anthropic, and the new one: Claude Code's own object has
+/// its ids and an address nobody has here.
+pub fn new_address(paths: &Paths, list: &AccountList) -> Option<(String, String)> {
+    let object = paths.main.account_seen().ok().flatten()?;
+    let (who, email) = (Who::of(&object)?, email_of(&object)?);
+    if list.by_email(&email).is_some() {
+        return None;
+    }
+    let is = |a: &&Account| known(paths, a).is_some_and(|k| k.is(&who));
+    let account = list.accounts.iter().find(is)?;
+    Some((account.name.clone(), email))
+}
+
+/// The account goes by its new address from now on: in the list, which is returned, and in its vault
+/// entry, which tells who it is by it.
+pub fn readdress(paths: &Paths, name: &str, email: &str) -> Result<AccountList> {
+    let _one = crate::config::editing();
+    let file = paths.accounts_file();
+    let mut list = AccountList::load(&file)?;
+    anyhow::ensure!(
+        list.set_email(name, email),
+        "{email} is another account's address"
+    );
+    list.save(&file)?;
+    let object = paths.main.account().ok().flatten();
+    let its = |o: &Value| email_of(o).is_some_and(|e| e.eq_ignore_ascii_case(email));
+    if let Some(object) = object.filter(its) {
+        let _ = paths.account_slot(name).set_account(Some(&object));
+    }
+    Ok(list)
+}
+
 /// Whether `.claude.json` names the account these tokens belong to.
 pub(super) fn named_right(paths: &Paths, account: &Account, tokens: &Mark) -> bool {
     let Ok(object) = paths.main.account_seen() else {
@@ -333,8 +365,10 @@ pub(super) fn named_right(paths: &Paths, account: &Account, tokens: &Mark) -> bo
         return true;
     };
     let Some(object) = object else { return false };
-    match (Who::of(&object), &tokens.who) {
-        (Some(a), Some(b)) => a.is(b),
+    // An older sign-in does not say who it is for: what is known of the account does.
+    let theirs = tokens.who.clone().or_else(|| known(paths, account));
+    match (Who::of(&object), theirs) {
+        (Some(a), Some(b)) => a.is(&b),
         _ => addressed(&object, account),
     }
 }

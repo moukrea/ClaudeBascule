@@ -180,9 +180,16 @@ impl Daemon {
                 self.signins.remove(account);
                 Ok(json!({"adopted": false}))
             }
-            Ok(Settled::Placed { active, usage }) => {
+            Ok(Settled::Placed {
+                active,
+                usage,
+                address,
+            }) => {
                 self.signins.remove(account);
                 self.refused.remove(account);
+                if let Some(email) = address {
+                    self.new_address(account, &email);
+                }
                 self.event(
                     "login.adopted",
                     json!({"account": account, "ok": true, "active": active, "checked": usage.is_some()}),

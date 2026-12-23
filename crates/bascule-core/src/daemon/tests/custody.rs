@@ -3,8 +3,10 @@
 
 use super::*;
 use crate::daemon::notices::Why;
+use crate::daemon::rules::Moved;
 #[cfg(unix)]
 use crate::engine::Trust;
+use crate::store::{sim, Step};
 
 fn token(slot: &crate::store::Slot) -> String {
     let o = slot.oauth().unwrap();
@@ -92,6 +94,62 @@ fn all_who_ask_for_a_switch_that_waits_hear_how_it_ends() {
     assert_eq!(second.try_recv().unwrap().unwrap()["to"], "pro");
 }
 
+/// Claude Code is renewing the token of the account a limit goes to, and it lasts: the sessions do not
+/// wait for it when another account has room.
+#[test]
+fn sessions_at_a_limit_go_to_another_account_than_one_that_stays_held() {
+    let (mut d, _t) = daemon("held-target", false);
+    let lock = d.paths.account_slot("pro").dir.join(".oauth_refresh.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let limit = Why::Limit {
+        source: None,
+        claim: None,
+        windows: vec!["five_hour".into()],
+    };
+    let lasts = |d: &mut Daemon| {
+        let h = d.held_switch.as_mut().unwrap();
+        h.since = Instant::now() - Duration::from_secs(11);
+        d.held_switch_tick();
+    };
+    let view = |d: &Daemon| {
+        d.publish();
+        d.shared.lock().unwrap()["switching"].clone()
+    };
+    hello(&d, "s1", true);
+    d.mod_tick();
+    d.sessions.get_mut("s1").unwrap().status = "waiting".into();
+    d.mark_exhausted("perso", vec!["five_hour".into()], now_ms() + 3_600_000);
+    d.hold_switch("pro", &limit, false, "test");
+    d.held_switch_tick();
+    d.held_switch.as_mut().unwrap().since = Instant::now();
+    assert!(view(&d).is_null(), "a second or two is nothing to say");
+    // Nobody else has room: it goes on waiting, and says for what, once.
+    lasts(&mut d);
+    lasts(&mut d);
+    let v = view(&d);
+    assert_eq!(v["to"], "pro");
+    let text = v["text"].as_str().unwrap();
+    assert!(text.contains("renewing") && text.contains("pro@example.com"));
+    assert_eq!(d.told.borrow().len(), 1);
+    assert!(events_of(&d, "switch.failed").is_empty() && events_of(&d, "all_exhausted").is_empty());
+    assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
+    // One has, but the person chose this one meanwhile.
+    with_a_third(&mut d);
+    d.hold_switch("pro", &Why::Manual, true, "test");
+    lasts(&mut d);
+    assert_eq!(d.switching_to(), Some("pro"));
+    // Else it goes there.
+    d.end_held_switch(Err("test".into()));
+    d.hold_switch("pro", &limit, false, "test");
+    lasts(&mut d);
+    assert_eq!(d.active().as_deref(), Some("third"));
+    assert_eq!(d.last_switch.as_ref().unwrap().reason, "limit: five_hour");
+    assert!(d.held_switch.is_none() && view(&d).is_null());
+    assert!(lock.exists(), "never taken from its holder");
+    let said = d.told.borrow();
+    assert!(said.iter().all(|n| !n.title.contains("could not")));
+}
+
 #[test]
 fn another_switch_takes_the_place_of_one_that_waits() {
     let (mut d, _t) = daemon("held2", false);
@@ -141,6 +199,32 @@ fn a_name_a_session_puts_back_never_counts_and_is_put_right() {
 }
 
 #[test]
+fn an_account_goes_by_its_new_address() {
+    let (mut d, _t) = daemon("address", false);
+    let object = |email: &str| json!({"emailAddress": email, "accountUuid": "u-perso", "organizationUuid": "o-perso"});
+    let main = d.paths.main.clone();
+    main.set_account(Some(&object("perso@example.com")))
+        .unwrap();
+    d.custody_tick();
+    // Changed at Anthropic; a session read the account again.
+    main.set_account(Some(&object("new@example.com"))).unwrap();
+    for _ in 0..2 {
+        d.custody_at = None;
+        d.custody_tick();
+    }
+    let list = AccountList::load(&d.paths.accounts_file()).unwrap();
+    assert_eq!(list.by_name("perso").unwrap().email, "new@example.com");
+    assert_eq!(list.accounts.len(), 2, "no second card");
+    assert_eq!(events_of(&d, "accounts.email_changed").len(), 1);
+    assert_eq!(published(&d, "perso")["label"], "new@example.com");
+    // It is known by it, away from Claude Code's place too.
+    d.do_switch("pro", "manual", true).unwrap();
+    d.do_switch("perso", "manual", true).unwrap();
+    assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
+    assert_eq!(main.email().as_deref(), Some("new@example.com"));
+}
+
+#[test]
 fn a_switch_cut_halfway_is_put_right_at_the_next_start() {
     // An older version, stopped between the credentials and `.claude.json`.
     let (d, _t) = daemon("halfway", false);
@@ -169,6 +253,53 @@ fn a_sign_in_nobody_moved_in_reaches_claude_code() {
     d.custody_tick();
     assert_eq!(places(&d), ["RT-perso-2", "", "RT-pro"]);
     assert_eq!(d.accounts["perso"].state.place, Where::Active);
+}
+
+/// The disk is full: a limit moves nothing, no account is left out for it, the person hears it once, in
+/// words, and everything goes on by itself once there is room.
+#[test]
+fn a_full_disk_is_no_accounts_fault() {
+    let (mut d, _t) = daemon("disk", false);
+    fn full<T>(f: impl FnOnce() -> T) -> T {
+        let hook = |s: Step| match s {
+            Step::Write(_) => Err(std::io::ErrorKind::StorageFull.into()),
+            _ => Ok(()),
+        };
+        sim::run(hook, f).ok().unwrap()
+    }
+    for _ in 0..2 {
+        let claim = Some("five_hour".to_string());
+        let r = full(|| d.limit_report("test", claim, None, None).unwrap());
+        assert_eq!(r["reason"], "failed", "{r}");
+        assert!(r["error"]
+            .as_str()
+            .unwrap()
+            .contains("nothing can be saved"));
+        d.obstacle_at = Instant::now() - Duration::from_secs(6);
+        full(|| d.obstacle_tick());
+    }
+    assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
+    assert_eq!(events_of(&d, "obstacle").len(), 1);
+    assert_eq!(events_of(&d, "switch.failed").len(), 1, "not tried again");
+    assert_eq!(d.told.borrow().len(), 1);
+    d.publish();
+    let text = d.shared.lock().unwrap()["obstacle"]["text"].clone();
+    assert_eq!(json!(d.told.borrow()[0].body), text);
+    assert!(text.as_str().unwrap().contains("is full"), "{text}");
+    // Nor is a token asked for that could not be saved.
+    let mut old = oauth("RT-pro");
+    old["expiresAt"] = json!(now_ms() - 1);
+    let pro = d.paths.account_slot("pro");
+    pro.set_oauth(Some(&old)).unwrap();
+    let e = full(|| vault::refresh(&pro, false, 0).unwrap_err());
+    assert_eq!(crate::usage::error_kind(&format!("{e:#}")), "disk");
+    pro.set_oauth(Some(&oauth("RT-pro"))).unwrap();
+    d.obstacle_at = Instant::now() - Duration::from_secs(6);
+    d.obstacle_tick();
+    assert!(d.obstacle.is_none() && d.rules.look_again);
+    assert_eq!(d.review(), Moved::To("pro".into()));
+    d.publish();
+    assert!(d.shared.lock().unwrap()["obstacle"].is_null());
 }
 
 #[test]

@@ -760,6 +760,113 @@ pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Whether this process is known to have ended: none has its number, or the one that has it started at
+/// another time (`start`, as Claude Code notes it: Linux's own count). In doubt it has not.
+pub fn process_ended(pid: u32, start: Option<&str>) -> bool {
+    #[cfg(unix)]
+    {
+        let Some(p) = i32::try_from(pid).ok().filter(|p| *p > 1) else {
+            return false;
+        };
+        // SAFETY: signal 0 is not sent, it only asks whether the process is there.
+        let there = unsafe { libc::kill(p, 0) } == 0
+            // Another user's.
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+        if !there {
+            return true;
+        }
+        if cfg!(target_os = "linux") {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            // After the program's name, in parentheses: its state, then numbers, its start the 20th.
+            let mut rest = stat
+                .rsplit_once(')')
+                .map_or("", |(_, r)| r)
+                .split_whitespace();
+            let dead = matches!(rest.next(), Some("Z" | "X"));
+            let another = |t: &str| start.is_some_and(|s| s != t);
+            return dead || rest.nth(18).is_some_and(another);
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+        let _ = start;
+        // SAFETY: the handle is this function's own, closed once.
+        unsafe {
+            match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                Ok(h) => {
+                    let ended = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+                    let _ = CloseHandle(h);
+                    ended
+                }
+                Err(e) => pid != 0 && e.code() == ERROR_INVALID_PARAMETER.to_hresult(),
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (pid, start);
+        false
+    }
+}
+
+/// The names Claude Code gives this computer and its view of the processes (`pidDomain`, `pidSpace`):
+/// a process number noted under them counts here. A container has its own.
+pub fn pid_space() -> Option<(String, String)> {
+    let host = hostname()?;
+    #[cfg(target_os = "linux")]
+    {
+        let ns = std::fs::read_link("/proc/self/ns/pid").ok()?;
+        let ns = ns.to_string_lossy();
+        let id = std::fs::read_to_string("/etc/machine-id").unwrap_or_default();
+        Some((format!("linux:{}:{ns}", id.trim()), format!("{host}#{ns}")))
+    }
+    #[cfg(target_os = "macos")]
+    return Some(("darwin".into(), host));
+    #[cfg(windows)]
+    return Some((format!("win32:{host}"), host));
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = host;
+        None
+    }
+}
+
+/// Whether this computer's processes show here. Where few do, or another view's, one that does not
+/// may be alive (a sandbox): Claude Code's own rule.
+pub fn processes_show() -> bool {
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
+    let number = |e: &std::fs::DirEntry| {
+        let name = e.file_name();
+        name.to_string_lossy().bytes().all(|b| b.is_ascii_digit())
+    };
+    let me = PathBuf::from(std::process::id().to_string());
+    std::fs::read_link("/proc/self").is_ok_and(|p| p == me)
+        && std::fs::read_dir("/proc").is_ok_and(|d| d.flatten().filter(number).count() >= 16)
+}
+
+/// This computer's name, as Claude Code reads it.
+fn hostname() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let mut name = [0u8; 256];
+        // SAFETY: at most the array's length is written.
+        if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } != 0 {
+            return None;
+        }
+        let end = name.iter().position(|b| *b == 0)?;
+        Some(String::from_utf8_lossy(&name[..end]).into_owned())
+    }
+    #[cfg(not(unix))]
+    std::env::var("COMPUTERNAME").ok()
+}
+
 /// The mini-app's executable next to ours (all binaries are installed together).
 pub fn app_path() -> Option<PathBuf> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
@@ -1807,6 +1914,42 @@ mod tests {
             all[all.len() - 3..],
             ["--", "google-chrome", "https://claude.ai/login"]
         );
+    }
+
+    #[test]
+    fn a_process_that_ended_is_told_from_one_that_runs() {
+        assert!(!process_ended(std::process::id(), None));
+        // Its own number, given to a program that started at another time since.
+        let other = process_ended(std::process::id(), Some("1"));
+        assert_eq!(other, cfg!(target_os = "linux"));
+        // One of the system's, which this user may not signal.
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string("/proc/2/stat") {
+            let start = stat.rsplit_once(')').unwrap().1.split(' ').nth(20);
+            assert!(process_ended(2, Some("1")) && !process_ended(2, start));
+        }
+        let mut c = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/D", "/C", "exit 0"]);
+            c
+        } else {
+            Command::new("true")
+        };
+        let mut child = quiet(&mut c).spawn().unwrap();
+        let pid = child.id();
+        if cfg!(target_os = "linux") {
+            // Over, and nobody asked how it ended yet.
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(process_ended(pid, None));
+        }
+        child.wait().unwrap();
+        drop(child);
+        assert!(process_ended(pid, None));
+        // No process is ever asked for by these; on Windows none has them.
+        for never in [0, 1, u32::MAX] {
+            let ended = process_ended(never, None);
+            assert_eq!(ended, cfg!(windows) && never > 0, "{never}");
+        }
     }
 
     #[test]

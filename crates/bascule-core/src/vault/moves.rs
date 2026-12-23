@@ -360,8 +360,15 @@ fn plan(paths: &Paths, list: &AccountList, target: &Account) -> Result<Plan> {
     let outgoing = held(&paths.main)?;
     let from = owner(paths, list, outgoing.as_ref().map(Mark::of).as_ref()).map(|a| a.name.clone());
     if from.is_none() && outgoing.as_ref().is_some_and(usable) {
-        // `.claude.json` may still name a listed account over the tokens of another one.
-        let email = paths.main.email().filter(|e| list.by_email(e).is_none());
+        let email = paths.main.email();
+        // The address of a listed account, in another organization: to add it is of no use.
+        let named = email.as_deref().and_then(|e| list.by_email(e));
+        if let Some(a) = named.filter(|a| whose::not_theirs(paths, a, &paths.main).is_some()) {
+            bail!(
+                "Claude Code is signed in to another organization than the one {} uses here: run /login there and choose that one, or remove the account here and add it again",
+                a.email
+            );
+        }
         bail!(
             "the account signed in to Claude Code ({}) is not in accounts.toml: add it before switching, or its tokens would be lost",
             email.unwrap_or_else(|| "unknown".into())
@@ -522,6 +529,9 @@ pub struct Placed {
     pub active: bool,
     /// The fingerprint of its refresh token.
     pub now_live: String,
+    /// The account's address, when it is another one than in the list: it changed at Anthropic.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
 /// Put the new sign-in of `name` found in `from` (the vault folder it was made in) where that
@@ -563,9 +573,13 @@ pub fn place(
     let in_place = held(&paths.main)?;
     let active = owner(paths, list, in_place.as_ref().map(Mark::of).as_ref())
         .is_some_and(|a| a.name == name);
+    let object = from.account().ok().flatten();
+    let address = object.as_ref().and_then(crate::store::email_of);
+    let address = address.filter(|e| !e.eq_ignore_ascii_case(&account.email));
     let done = |refresh: &str| Placed {
         active,
         now_live: refresh.to_string(),
+        address: address.clone(),
     };
     if !active && from.dir == entry.dir {
         return Ok(done(&incoming.refresh));
@@ -597,7 +611,6 @@ pub fn place(
             return Ok(done(&o.refresh));
         }
     }
-    let object = from.account().ok().flatten();
     let object = object.or_else(|| Some(whose::account_object(paths, account, &new)));
     desk.carry(
         Move {

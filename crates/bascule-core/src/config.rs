@@ -106,6 +106,10 @@ pub struct Settings {
     /// sessions go on with the account Claude Bascule switched to (`vault::approve_moves`). On by
     /// default.
     pub continue_sessions: bool,
+    /// The folder Claude Code keeps its files in, where it is not `~/.claude`: its
+    /// `CLAUDE_CONFIG_DIR`, to the letter (macOS names the keychain item after that text). Empty:
+    /// Claude Code's default. The service starts again when it changes.
+    pub claude_config_dir: String,
 }
 
 /// The languages Claude Bascule ships.
@@ -150,6 +154,7 @@ impl Default for Settings {
             browser: String::new(),
             republish_artifacts: false,
             continue_sessions: true,
+            claude_config_dir: String::new(),
         }
     }
 }
@@ -441,6 +446,18 @@ impl AccountList {
         Ok(name)
     }
 
+    /// Give an account another address (it changed at Anthropic): false when it is not listed, or when
+    /// that address is another account's.
+    pub fn set_email(&mut self, name: &str, email: &str) -> bool {
+        if self.by_email(email).is_some_and(|a| a.name != name) {
+            return false;
+        }
+        let account = self.accounts.iter_mut().find(|a| a.name == name);
+        account
+            .map(|a| a.email = email.trim().to_string())
+            .is_some()
+    }
+
     pub fn remove(&mut self, name: &str) -> bool {
         let n = self.accounts.len();
         self.accounts.retain(|a| a.name != name);
@@ -608,6 +625,9 @@ mod tests {
         let free = |n: &str| n != "pro";
         assert_eq!(l.add_where("pro@example.com", free).unwrap(), "pro-2");
         assert!(l.remove("pro-2"));
+        assert!(!l.set_email("some-one", "Some.One@other.org"), "taken");
+        assert!(l.set_email("some-one", "new@example.com") && !l.set_email("nobody", "a@b.c"));
+        assert_eq!(l.by_email("New@example.com").unwrap().name, "some-one");
         assert!(l.remove("some-one"));
         assert_eq!(l.accounts.len(), 1);
     }

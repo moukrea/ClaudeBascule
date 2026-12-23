@@ -10,6 +10,7 @@ not how the service or the mod go about it, so that a scenario outlives both.
 unseen.
 """
 
+import ctypes
 import json
 import os
 import shutil
@@ -753,6 +754,43 @@ def stalled_in_a_refresh(w):
     each_in_its_place(w, w.two)
 
 
+@scenario("A session is killed while it waits for new tokens: the lock it left holds up no switch")
+def killed_in_a_refresh(w):
+    s = w.ready()
+    w.set(active_poll_seconds=3600)
+    for _ in range(16):  # as on a real computer: where fewer programs show, one that does not may be alive
+        w.start("sleep", "infinity")
+    w.token_ends(f"{HOME}/.claude")
+    before, w.one.slow = w.one.serial, 60
+    s.type("Do the next step.")
+    w.wait("Claude Code asks for new tokens", lambda: w.one.serial > before, 20)
+    s.kill()
+    asked = time.time()
+    w.run("bascule", "switch", "two", "--yes")
+    if time.time() - asked > 8:
+        raise Failed(f"the switch waited {time.time() - asked:.0f} s for a session that is no more")
+    each_in_its_place(w, w.two, but=[w.one])  # its new tokens went with the session
+    w.open().ask("Go on.", "two")
+
+
+@scenario("A limit while a slow server gives the next account its new tokens: the session goes on with a third one instead")
+def limit_while_the_next_is_renewed(w):
+    s = w.ready()
+    w.set(auto_send=True, active_poll_seconds=3600)
+    folder = w.place(w.two)
+    w.token_ends(folder)
+    before, w.two.slow = w.two.serial, 25
+    w.start("claude", "mcp", "get", "claude-bascule-none", cwd=folder, env={"CLAUDE_CONFIG_DIR": folder})
+    w.wait("Claude Code asks for two's new tokens", lambda: w.two.serial > before, 30)
+    w.one.limit("five_hour", 2 * HOUR)
+    s.refused("Do the next step.", "one")
+    s.goes_on("three", 30)
+    if tokens(folder).get("refreshToken") == w.two.refresh():
+        raise Failed("the lab is blind: two's new tokens had arrived already")
+    w.wait("two's new tokens are in place", lambda: tokens(folder).get("refreshToken") == w.two.refresh(), 30)
+    each_in_its_place(w, w.three)
+
+
 @scenario("Switches 100 ms apart under a session at work, five times: every sign-in in its place, the session on the last")
 def switches_under_a_session(w):
     s, active = w.ready(), w.one
@@ -849,6 +887,41 @@ def unlinked_config(w):
     s.ask("And over there.", "two")
 
 
+@scenario("Claude Code keeps its files elsewhere (CLAUDE_CONFIG_DIR): a command typed there, and a switch reaches it")
+def other_folder(w):
+    folder, default = f"{HOME}/.config/claude", f"{HOME}/.claude"
+    there = {"CLAUDE_CONFIG_DIR": folder, "BROWSER": f"{ROOT}/lab/browser.py"}
+    os.makedirs(folder, mode=0o700)
+    os.rename(f"{HOME}/.claude.json", f"{folder}/.claude.json")
+    w.service = w.start("bascule", "daemon", cwd=HOME)  # as installed: it knows nothing of the terminals' variable
+    w.wait("the service looks at the default folder", lambda: w.state().get("claude_dir") == default, 20)
+    w.run("claude", "auth", "login", "--email", w.one.email, env=there)
+    typed = w.start("bascule", "status", env=there)
+    w.wait("the service ends, to start again there", lambda: w.service.poll() is not None, 15)
+    w.start_service()  # systemd does
+    w.wait("the command is over", lambda: typed.poll() is not None, 30)
+    if w.state()["claude_dir"] != folder:
+        raise Failed(f"the service works in {w.state()['claude_dir']}")
+    w.run("bascule", "login", "two", env=there)
+    w.run("bascule", "switch", "two", "--yes", env=there)
+    if tokens(folder).get("refreshToken") != w.two.refresh() or tokens(w.place(w.one)).get("refreshToken") != w.one.refresh():
+        raise Failed("the switch did not reach the folder Claude Code uses")
+    w.run("claude", "-p", "Who answers?", env=there)
+    w.wait("two answers", lambda: w.api.prompts("Who answers?", "two", ok=True), 10)
+    if os.path.exists(f"{default}/.credentials.json"):
+        raise Failed("a sign-in went to the folder nobody uses")
+    # A terminal without it: its Claude Code is another one, where somebody signs in one day.
+    w.run("claude", "auth", "login", "--email", w.three.email, env={"BROWSER": there["BROWSER"]})
+    said = w.run("bascule", "status").stderr
+    if default not in said or folder not in said:
+        raise Failed(f"nothing says that this terminal's Claude Code is another one: {said}")
+    with open(f"{HOME}/.config/bascule/config.toml", "a") as f:
+        f.write("\nnot = a setting\n")
+    w.restart_service()
+    if w.state()["claude_dir"] != folder:
+        raise Failed("a settings file nobody can read sends the service to the default folder")
+
+
 # ---- sign-ins ------------------------------------------------------------------------------------------
 
 
@@ -870,6 +943,28 @@ def sign_in(w):
     left = (three["token"]["refresh_expires_at"] or 0) / 1000 - time.time()
     if login.returncode or three["place"] != "resting" or not 29 * DAY < left < 31 * DAY:
         raise Failed(f"claude auth login ended with {login.returncode}; Claude Bascule sees {three}")
+
+
+@scenario("`/login` with a listed address in another of its organizations: it is not taken for the one kept here, and /login again ends it")
+def other_organization(w):
+    for a in w.accounts:
+        w.sign_in(a)
+    w.start_service()
+    usual, kept, its = w.two.org, tokens(w.place(w.two)), {"BROWSER": f"{ROOT}/lab/browser.py"}
+    w.two.org = "33333333-3333-4333-b333-333333333333"
+    w.run("claude", "auth", "login", "--email", w.two.email, env=its)
+    w.wait("nobody is in use", lambda: "active" in (s := w.state()) and s["active"] is None, 20)
+    r = w.run("bascule", "switch", "three", "--yes", check=False)
+    if r.returncode == 0 or "another organization" not in r.stderr:
+        raise Failed(f"bascule switch ended with {r.returncode}: {(r.stdout + r.stderr).strip()}")
+    if tokens(w.place(w.two)) != kept:
+        raise Failed("the sign-in kept here changed")
+    # Then as it says: the usual one again.
+    w.two.org = usual
+    w.run("claude", "auth", "login", "--email", w.two.email, env=its)
+    w.wait("two is in use", lambda: w.state().get("active") == "two", 20)
+    w.run("bascule", "switch", "three", "--yes")
+    each_in_its_place(w, w.three, but=[w.one])  # one's went with the first /login, as Claude Code does
 
 
 @scenario("A sign-in whose 30 days are over is recognised, and Claude Code moves on, open session included")
@@ -937,6 +1032,36 @@ def slow_start(w):
     w.wait("Claude Code asks for new tokens", lambda: w.one.serial > before, 30)
     w.wait("they are in place", lambda: tokens(f"{HOME}/.claude").get("refreshToken") == w.one.refresh(), 30)
     each_in_its_place(w, w.one, but=[w.three])
+
+
+@scenario("The disk is full when a resting account's tokens are due: none is asked for, and it goes on by itself with room again")
+def full_disk(w):
+    for a in w.accounts:
+        os.makedirs(w.place(a), mode=0o700)
+    # A small disk of its own for what Claude Bascule keeps, the resting sign-ins with it.
+    if ctypes.CDLL(None, use_errno=True).mount(b"tmpfs", STATE.encode(), b"tmpfs", 0, b"size=8m,mode=0700"):
+        raise Failed(f"no small disk: {os.strerror(ctypes.get_errno())}")
+    for a in w.accounts:
+        w.sign_in(a)
+    w.token_ends(w.place(w.two))
+    before = w.two.serial
+    with open(f"{STATE}/something-large", "wb", buffering=0) as f:
+        try:
+            while f.write(b"x" * 4096):
+                pass
+        except OSError:
+            pass
+    w.start_service()
+    w.wait("the service says that the disk is full", lambda: (w.state().get("obstacle") or {}).get("full"), 20)
+    if "is full" not in w.run("bascule", "status").stderr:
+        raise Failed("bascule status does not say it")
+    if w.two.serial != before:
+        raise Failed("Claude Code asked for new tokens it could not save")
+    os.remove(f"{STATE}/something-large")
+    w.wait("the service sees that there is room", lambda: "active" in (s := w.state()) and not s["obstacle"], 20)
+    w.wait("two's tokens are renewed by themselves", lambda: w.two.serial > before
+           and tokens(w.place(w.two)).get("refreshToken") == w.two.refresh(), 40)
+    each_in_its_place(w, w.one)
 
 
 @scenario("The service is stopped while Claude Code waits for a resting account's new tokens: they arrive all the same")

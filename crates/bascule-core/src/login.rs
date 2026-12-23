@@ -167,6 +167,8 @@ impl Login {
         let mut cmd = program.command(handover.is_none())?;
         let slot = paths.signin_slot(&account.name);
         private_dir(&paths.vault)?;
+        // A sign-in that could not be saved is one to do again.
+        crate::store::takes(&paths.vault)?;
         forget(&slot);
         private_dir(&slot.dir)?;
         cmd.args(["auth", "login", "--email", &account.email])
@@ -270,21 +272,6 @@ fn waiting(paths: &Paths, name: &str) -> Result<Option<Value>> {
     Ok(slot.oauth()?.filter(|o| sign_in_ended(o, now).is_none()))
 }
 
-/// Why the sign-in in `slot` is not this account's: another address, or the same one in another
-/// organization (`vault::not_theirs`).
-fn not_this(paths: &Paths, account: &Account, slot: &Slot) -> Option<String> {
-    let theirs = crate::vault::not_theirs(paths, account, slot);
-    match slot.email() {
-        Some(e) if e.eq_ignore_ascii_case(&account.email) => theirs,
-        // The same person, whose address changed at Anthropic: here the account goes by its address.
-        Some(e) if theirs.is_none() => Some(format!(
-            "the address of {} is now {e} at Anthropic (remove the account and add it again)",
-            account.email
-        )),
-        _ => theirs,
-    }
-}
-
 /// After `claude auth login` exits: its folder must hold a usable sign-in of the account. Another
 /// one's is dropped and reported; what the account had is untouched either way.
 pub fn verify(paths: &Paths, account: &Account) -> Result<()> {
@@ -292,7 +279,7 @@ pub fn verify(paths: &Paths, account: &Account) -> Result<()> {
     if waiting(paths, &account.name)?.is_none() {
         bail!("no new tokens after sign-in: the login did not finish");
     }
-    if let Some(why) = not_this(paths, account, &slot) {
+    if let Some(why) = crate::vault::not_theirs(paths, account, &slot) {
         forget(&slot);
         bail!("{why}: not kept, sign in again with the right account");
     }
@@ -359,10 +346,12 @@ pub enum Settled {
     /// No sign-in waits for this account.
     Nothing,
     /// It took the account's place: Claude Code's for the active account (`active`), else its vault
-    /// entry; with the account's quotas when they were read.
+    /// entry; with the account's quotas when they were read, and its address when that changed at
+    /// Anthropic.
     Placed {
         active: bool,
         usage: Option<Box<Usage>>,
+        address: Option<String>,
     },
     /// It is kept aside, the account goes on with what it has: it could not be checked yet (why), or
     /// it was and Claude Code holds the place for a moment (`soon`).
@@ -375,7 +364,7 @@ pub enum Settled {
 pub fn found(paths: &Paths, list: &AccountList, account: &Account) -> Result<Option<Slot>> {
     let aside = paths.signin_slot(&account.name);
     if waiting(paths, &account.name)?.is_some() {
-        if let Some(why) = not_this(paths, account, &aside) {
+        if let Some(why) = crate::vault::not_theirs(paths, account, &aside) {
             forget(&aside);
             bail!("{why}: not kept");
         }
@@ -459,6 +448,7 @@ pub fn place(
             Proof::Works(u) => Some(u),
             _ => None,
         },
+        address: placed.address,
     })
 }
 
@@ -783,14 +773,13 @@ mod tests {
     }
 
     #[test]
-    fn another_organization_or_a_new_address_is_not_kept() {
+    fn another_organization_is_not_kept_and_a_new_address_is() {
         let l = lab("whose");
         ids(&l.paths.account_slot("b"), "b@x.io", "ub", "max");
         // However it was made: by hand, by a renewal, or found after a restart.
         for by_verify in [true, false] {
             for (email, org, says) in [
                 ("b@x.io", "team", crate::vault::OTHER_ORG),
-                ("new@x.io", "max", "is now new@x.io"),
                 ("z@x.io", "z", "z@x.io instead of b@x.io"),
             ] {
                 l.signs_in("b", email, "NEW");
@@ -807,6 +796,15 @@ mod tests {
                 assert_eq!(l.entry("b"), "BR");
             }
         }
+        // The same account, whose address changed at Anthropic.
+        l.signs_in("b", "new@x.io", "NEW");
+        ids(&l.paths.signin_slot("b"), "new@x.io", "ub", "max");
+        verify(&l.paths, l.account("b")).unwrap();
+        match l.settle("b", works()) {
+            Ok(Settled::Placed { address, .. }) => assert_eq!(address.unwrap(), "new@x.io"),
+            r => panic!("{r:?}"),
+        }
+        assert_eq!(l.entry("b"), "NEW");
     }
 
     #[test]

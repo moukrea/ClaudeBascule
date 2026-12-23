@@ -597,6 +597,26 @@ impl Daemon {
         self.rules.unfit.insert(name.to_string(), unfit);
     }
 
+    /// The switch to `held` waits for Claude Code, which renews its token there, and sessions are stopped:
+    /// they go to another account with room, when there is one. Whether that was tried.
+    pub(super) fn take_another(&mut self, held: &str, why: &Why) -> bool {
+        let named = match why {
+            Why::Limit { windows, .. } | Why::Wall(windows) => &windows[..],
+            _ => &[],
+        };
+        let others = self.others(self.active().as_deref());
+        let roomy =
+            |c: &Candidate| c.name != held && c.available && self.room(c, None, named) == Room::Yes;
+        if !others.iter().any(roomy) {
+            return false;
+        }
+        // Nothing is wrong with it: it is left out for a minute, and there is nothing to tell of it.
+        self.leave_out_for_now(held, "");
+        self.end_held_switch(Err("another switch was made".into()));
+        let _ = self.settle(named, Some(why.clone()));
+        true
+    }
+
     /// The accounts that have room on `windows` but could not be taken lately, or not be read: which
     /// ones, and why.
     fn kept_out(&self, active: &str, windows: &[String]) -> Vec<(String, String)> {
@@ -604,7 +624,7 @@ impl Daemon {
         let why = |name: &str| {
             let unread = self.accounts.get(name)?.state.error.clone();
             let unfit = self.rules.unfit.get(name);
-            let unfit = unfit.filter(|u| u.until > Instant::now());
+            let unfit = unfit.filter(|u| u.until > Instant::now() && !u.why.is_empty());
             unread.or_else(|| unfit.map(|u| u.why.clone()))
         };
         others

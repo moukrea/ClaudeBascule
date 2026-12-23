@@ -8,6 +8,7 @@
 //! resting ones.
 
 mod moves;
+mod obstacle;
 #[cfg(test)]
 mod older;
 mod refresh;
@@ -19,10 +20,11 @@ pub use moves::{
     clean, heal, place, recheck_account, switch, switch_within, waiting, Cut, Healed, Placed,
     SwitchReport, PATIENCE,
 };
+pub use obstacle::{obstacle, Obstacle};
 pub use refresh::{due, fresh_access, refresh, refresh_within, renew_refused};
 pub use whose::{
-    account_object, active_account, kept_account, misnamed, not_theirs, organization, Who,
-    OTHER_ORG,
+    account_object, active_account, kept_account, misnamed, new_address, not_theirs, organization,
+    readdress, Who, OTHER_ORG,
 };
 
 use crate::config::{Account, AccountList};
@@ -776,6 +778,34 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Somebody signs in to Claude Code between a switch's tokens and its name: theirs is the one that stays.
+    #[test]
+    fn a_name_never_goes_over_the_one_of_a_later_sign_in() {
+        use crate::store::Step;
+        let (p, mut list, root) = setup("late");
+        with_ids(&p);
+        also_c(&p, &mut list);
+        let (main, c) = (p.main.clone(), p.account_slot("c"));
+        let mut new = c.oauth().unwrap().unwrap();
+        new["refreshToken"] = json!("CR-2");
+        let name = c.account().unwrap().unwrap();
+        let (lock, mut done) = (main.conf_lock().0, false);
+        let hook = move |s: Step| {
+            if matches!(s, Step::Lock(l) if l == lock) && !done {
+                done = true;
+                main.put_oauth(Some(&new)).unwrap();
+                main.set_account(Some(&name)).unwrap();
+            }
+            Ok(())
+        };
+        let r = crate::store::sim::run(hook, || switch(&p, &list, "b"));
+        let r = r.ok().unwrap().unwrap();
+        assert!(!r.account_written && r.name_error.is_none());
+        assert_eq!(custody(&p)[..2], ["CR-2", "c@x.io"]);
+        assert_eq!(active_account(&p, &list).unwrap().name, "c");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_sign_in_found_in_the_entry_of_the_account_that_is_left_is_kept() {
         // b's, in the entry of a: put there by a switch of an older version, under the wrong name.
@@ -1038,6 +1068,8 @@ mod tests {
         assert_eq!(active_account(&p, &list).unwrap().name, "a");
         assert_eq!(states(&p, &list).unwrap()[0].place, Where::Active);
         assert!(heal(&p, &list).unwrap().is_empty() && !misnamed(&p, &list));
+        let new = Some(("a".to_string(), "new-a@x.io".to_string()));
+        assert_eq!(new_address(&p, &list), new);
         // It can be left, and taken again.
         switch(&p, &list, "b").unwrap();
         switch(&p, &list, "a").unwrap();

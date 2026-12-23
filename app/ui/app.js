@@ -673,6 +673,7 @@ function renderAccounts(root) {
     root.append(el("div", { class: "empty" },
       el("div", { class: "empty-ico" }, icon("user")),
       el("h2", { text: tr("empty_title") }), el("p", { text: tr("empty_body") }),
+      S.claude_dir ? el("p", { class: "muted small", text: tr("empty_folder", { d: S.claude_dir }) }) : null,
       el("button", { class: "btn ink", type: "button", onclick: openAddAccount }, icon("plus"), tr("add_account"))));
     return;
   }
@@ -1469,7 +1470,7 @@ let filter = "all";
 const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.retry": "warn", "claude_mod.broken": "lim", "resume.needs_you": "lim", all_exhausted: "lim", "all_exhausted.over": "ok", "reset.used": "ok", "reset.failed": "warn", "reset.unclear": "warn",
   "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "usage.unreadable": "warn", "usage.readable": "ok", "claude.signed_out": "warn", "claude.unlisted": "warn", "cic.switched": "sw", "cic.signed_out": "warn", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn",
   "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim", "update.error": "lim", "update.waits": "warn", "update.repaired": "ok", "update.went_back": "lim", "update.check_failed": "warn", "claude.missing": "lim", "renew.done": "ok", "renew.failed": "lim", "renew.again": "warn", "renew.ask": "warn", "sitting.end": "ok", "login.failed": "lim",
-  "notify.failed": "warn", "file.unreadable": "warn", "accounts.rebuilt": "warn", "service.revived": "warn", keychain: "warn", credential_manager: "warn", "step.failing": "lim", error: "lim" };
+  "notify.failed": "warn", "file.unreadable": "warn", "accounts.rebuilt": "warn", "service.revived": "warn", keychain: "warn", credential_manager: "warn", obstacle: "warn", "step.failing": "lim", error: "lim" };
 const group = (k) => (k.startsWith("switch") ? "switch" : k.includes("limit") || k.startsWith("all_exhausted") || k.startsWith("anticipate.") || k.startsWith("reset.") ? "limit" : k.startsWith("resume") ? "resume" : "system");
 // The pages an event names (artifacts published again), as links opened in the browser, and how many
 // could not follow.
@@ -1513,6 +1514,8 @@ function evText(e) {
     case "usage.readable": return tr("ev_readable", { a: lab(d.account) });
     case "claude.signed_out": return tr("ev_signed_out", { a: lab(d.account) });
     case "claude.unlisted": return tr("ev_unlisted", { a: lab(d.name) });
+    case "accounts.email_changed": return tr("ev_email_changed", { a: lab(d.account) });
+    case "obstacle": return tr(d.over ? "ev_obstacle_over" : "ev_obstacle");
     case "anticipate.no_room": return tr("ev_no_room", { w: prettyWindows(d.over) });
     case "anticipate.model_idle": return tr("ev_model_idle", { w: prettyWindows(d.over) });
     case "login": return tr("ev_login", { a: lab(d.account || d.name) });
@@ -1908,6 +1911,8 @@ function showBanner() {
   else if (S.observe_only) say("", tr("b_observe"));
   else if (modState() === "no_claude") say("", tr("b_no_claude"));
   else if (S.claude_auth) say("", tr("b_other_auth"));
+  else if (S.obstacle) say("bad", S.obstacle.text);
+  else if (S.switching) say("calm", S.switching.text);
   else say(...nowhere());
 }
 // What to say when no account can take some sessions (`S.nowhere`), and in which colour.

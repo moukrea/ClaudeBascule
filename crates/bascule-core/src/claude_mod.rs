@@ -136,9 +136,7 @@ fn claude(paths: &Paths) -> std::process::Command {
     // second before a switch writes the previous account's name back into its config. With this it never
     // reads the sign-in, and the commands give the same answers.
     c.env("CLAUDE_CODE_SIMPLE", "1");
-    if let Some(dir) = &paths.claude_config {
-        c.env("CLAUDE_CONFIG_DIR", dir);
-    }
+    paths.tell_claude(&mut c);
     if paths.files_only {
         c.env("HOME", &paths.home).env("USERPROFILE", &paths.home);
     }

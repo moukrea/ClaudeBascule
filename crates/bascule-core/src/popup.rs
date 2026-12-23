@@ -117,6 +117,8 @@ fn error_kind(e: &str) -> &'static str {
     let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
     if e.starts_with("refresh:") {
         "refresh"
+    } else if e.starts_with("disk:") {
+        "disk"
     } else if e.starts_with("states:") {
         "unread"
     } else if has(&["429"]) {
@@ -238,6 +240,9 @@ pub fn view(state: &Value) -> Value {
             all.iter().filter(|s| s["interactive"] == true).count()
         }),
         "resume": resume,
+        // Why nothing can be saved on this computer, and what a switch waits for, in words.
+        "obstacle": state["obstacle"]["text"],
+        "switching": state["switching"]["text"],
         "web_account": state["web"]["account"],
         "browser_name": state["web"]["browser_name"],
         "update": if update["available"] == true { update["latest"].clone() } else { Value::Null },
@@ -338,6 +343,7 @@ mod tests {
             ("usage: blocked (HTTP 403)", "blocked"),
             ("usage: HTTP 429, retry after 0s", "rate_limited"),
             ("refresh: Claude Code did not refresh the token", "refresh"),
+            ("disk: a new token was not asked for: write x", "disk"),
             ("run claude mcp list: not found", "claude"),
             ("usage: HTTP 503", "server"),
             ("network: Anthropic does not answer", "network"),

@@ -9,13 +9,14 @@ mod native_host;
 use bascule_core::claude_mod;
 use bascule_core::login::{self, Login};
 use bascule_core::observe;
-use bascule_core::paths::Paths;
+use bascule_core::paths::{Here, Paths};
 use bascule_core::usage::Usage;
 use bascule_core::vault::{self, Where};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::io::{BufRead, Write};
-use std::time::Duration;
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(
@@ -322,10 +323,7 @@ fn renew_note(account: &serde_json::Value) -> Option<String> {
 }
 
 /// Each account's `renew_note`, when the service runs.
-fn renew_notes(paths: &Paths) -> std::collections::HashMap<String, String> {
-    let Ok(state) = control::call(paths, "state", json!({})) else {
-        return Default::default();
-    };
+fn renew_notes(state: &serde_json::Value) -> std::collections::HashMap<String, String> {
     state["accounts"]
         .as_array()
         .into_iter()
@@ -459,16 +457,85 @@ fn run_daemon(paths: Paths, observe_only: bool) -> Result<()> {
     std::process::exit(code)
 }
 
+/// Before a command a person types: this terminal may give Claude Code another folder than the one
+/// Claude Bascule switches (`CLAUDE_CONFIG_DIR`). Taken where nobody is signed in to the other, else
+/// said: « Switched » would be true of a Claude Code they do not use. The installers show the lines
+/// that hold the folder, exactly as the variable gives it.
+fn look_at_this_terminal() -> Result<()> {
+    if std::env::var_os("BASCULE_CLAUDE_DIR").is_some() {
+        return Ok(());
+    }
+    let paths = Paths::from_env();
+    let var = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty());
+    match paths.here(var.map(Into::into)) {
+        Here::Same => {}
+        Here::Take(dir) => {
+            let ran = control::is_running(&paths);
+            let file = paths.settings_file();
+            let mut settings = Settings::load(&file)?;
+            settings.claude_config_dir = dir.to_string_lossy().into_owned();
+            settings.save(&file)?;
+            eprintln!(
+                "Claude Code keeps its files in {}: Claude Bascule switches that one from now on.",
+                dir.display()
+            );
+            // The service ends, and starts again there.
+            let there = || {
+                let state = revive::call(&paths, "command line", "state", json!({}));
+                state.is_ok_and(|s| s["claude_dir"] == json!(dir))
+            };
+            let until = Instant::now() + Duration::from_secs(30);
+            while ran && !there() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+        Here::Other(dir) => eprintln!(
+            "This terminal's Claude Code keeps its files in {}. Claude Bascule switches the one in {}: the sessions of this terminal do not follow (setting claude_config_dir in {}).",
+            dir.display(),
+            paths.main.dir.display(),
+            paths.settings_file().display()
+        ),
+    }
+    Ok(())
+}
+
+/// While the service switches: what Claude Code holds it up with, once that lasts. Until what this gives
+/// is dropped.
+fn say_what_it_waits_for(paths: &Paths) -> Sender<()> {
+    let (done, over) = channel();
+    let paths = paths.clone();
+    std::thread::spawn(move || {
+        while over.recv_timeout(Duration::from_secs(2)) == Err(RecvTimeoutError::Timeout) {
+            let state = control::call(&paths, "state", json!({})).unwrap_or_default();
+            if let Some(text) = state["switching"]["text"].as_str() {
+                eprintln!("{text}");
+                return;
+            }
+        }
+    });
+    done
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    if matches!(
+        cli.cmd,
+        Cmd::Status { .. } | Cmd::Switch { .. } | Cmd::Login { .. } | Cmd::Refresh { .. }
+    ) {
+        look_at_this_terminal()?;
+    }
     match cli.cmd {
         Cmd::Status { quotas, json } => {
             let (paths, list, settings) = load()?;
-            let next = if json {
-                Default::default()
-            } else {
-                renew_notes(&paths)
-            };
+            let state = (!json).then(|| control::call(&paths, "state", json!({})));
+            let state = state.and_then(Result::ok).unwrap_or_default();
+            let next = renew_notes(&state);
+            // Why nothing can be saved on this computer, and what a switch waits for.
+            for what in ["obstacle", "switching"] {
+                if let Some(text) = state[what]["text"].as_str() {
+                    eprintln!("{text}");
+                }
+            }
             if quotas {
                 let views = observe::read_accounts(&paths, &list, settings.reads_resets())?;
                 if json {
@@ -651,7 +718,10 @@ fn run() -> Result<()> {
                 confirm(&format!("Switch Claude Code from {from} to {name}? Every running session follows at its next request."))?;
             }
             // Through the service: it then knows, and resumes blocked sessions.
-            if by_the_service(&paths, "switch", json!({"to": name}))?.is_some() {
+            let waits = say_what_it_waits_for(&paths);
+            let done = by_the_service(&paths, "switch", json!({"to": name}));
+            drop(waits);
+            if done?.is_some() {
                 println!("Switched {from} → {name}.");
                 return Ok(());
             }
@@ -689,7 +759,7 @@ fn run() -> Result<()> {
                 .clone();
             let mut l = Login::start(&paths, &account, None, None, &Default::default())?;
             eprintln!("Signing in {} ({}). Claude Code opens your browser; if the page shows a code, paste it here.", account.name, account.email);
-            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let (tx, rx) = channel::<String>();
             std::thread::spawn(move || {
                 for line in std::io::stdin().lock().lines().map_while(Result::ok) {
                     if tx.send(line).is_err() {
@@ -729,6 +799,13 @@ fn run() -> Result<()> {
                     login::prove(s, settings.reads_resets())
                 })? {
                     login::Settled::Waits { why, .. } => Some(why),
+                    login::Settled::Placed {
+                        address: Some(email),
+                        ..
+                    } => {
+                        vault::readdress(&paths, &account.name, &email)?;
+                        None
+                    }
                     _ => None,
                 }
             };

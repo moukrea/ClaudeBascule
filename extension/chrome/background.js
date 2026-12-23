@@ -193,6 +193,15 @@ async function capture() {
   }
 }
 
+// Before the account in place is left: its session is kept, or nothing is changed. One that could not be
+// saved (a full disk) would be lost.
+async function keep() {
+  if (await capture()) return;
+  if ((await sessionCookies()).some((c) => c.name === "sessionKey" || c.name === "sessionKeyV3")) {
+    throw new Error("claude.ai's session could not be saved: nothing was changed");
+  }
+}
+
 async function clearSession() {
   for (const c of await sessionCookies()) {
     await chrome.cookies.remove({ url: urlOf(c), name: c.name, storeId: c.storeId });
@@ -221,7 +230,7 @@ async function handle(cmd) {
   if (cmd.type === "switch") {
     let ok = false, error = null;
     try {
-      await capture(); // the outgoing account's latest session is kept
+      await keep(); // the outgoing account's latest session
       const before = await sessionCookies();
       applying = true;
       await clearSession();
@@ -278,9 +287,12 @@ async function handle(cmd) {
     await renewEnd(cmd);
   } else if (cmd.type === "login") {
     try {
-      await capture();
+      await keep();
       applying = true;
       await clearSession();
+    } catch (e) {
+      rpc("web.result", { ok: false, to: null, error: String(e) }).catch(() => {});
+      return;
     } finally {
       applying = false;
     }
@@ -588,7 +600,7 @@ async function cicBegin(cmd) {
   // Sign-in pages left over from an earlier attempt would hide the options page.
   for (const t of await chrome.tabs.query({ url: "https://claude.ai/oauth/authorize*" })) chrome.tabs.remove(t.id).catch(() => {});
   try {
-    await capture();
+    await keep();
     applying = true;
     await clearSession();
     await setCookies(cmd.cookies || []);

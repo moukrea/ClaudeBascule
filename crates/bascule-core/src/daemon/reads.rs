@@ -604,6 +604,9 @@ impl Daemon {
             self.reading_changed(&name, kind, now);
         }
         self.rules.look_again = true;
+        if kind == Some("disk") {
+            self.cannot_save();
+        }
     }
 
     /// When an account whose read ended this way is read again, sooner or later than the regular
