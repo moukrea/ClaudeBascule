@@ -37,15 +37,21 @@
   again. A window made in it is a `popup`: a normal one in a browser that has just opened takes the
   place of their last session. claude.ai is never taken from an account somebody is using, except in the
   window they asked for; it goes back to what it was, or where they put it since (`renew::finish_batch`),
-  and their pages are not loaded again for a renewal. Claude Code's consent is pressed only when the page
-  names the account; claude.ai's own sign-in is theirs alone, never worked around.
+  and their pages are not loaded again for a renewal or a move. A consent (Claude Code's, Claude in Chrome's) is
+  pressed only when the page names the account; claude.ai's own sign-in is theirs alone, never worked around.
+- **Claude in Chrome is never left signed out** (`web/moves.rs`): it is looked at before anything is pressed,
+  signed out only once claude.ai itself said that it takes the account's session, and signed in again where it
+  was when the rest fails. Nothing opens nor changes while they are on claude.ai or type, no browser is started
+  for it (`place.rs`), and what is missing is waited for, with a word for it (`cic::Wait`), never guessed: « sign
+  in again » is said only when claude.ai said so. What is owed and where claude.ai goes back is written before
+  anything changes.
 - **The accessibility helper (`a11y_linux.py`) makes plain D-Bus calls** and walks only the pages
   it needs. libatspi loads a whole application's tree first and hangs on a browser with many tabs.
   On Windows and macOS (`a11y_win.rs`, `a11y_mac.rs`) too, only the browser's windows are walked,
   down to the pages they show, never into the tab strip. Never change a macOS privacy setting:
   only the user grants the Accessibility permission.
 - **Run the Linux end-to-end tests only through `tools/cic-e2e-linux.sh`** (`--renew` for the
-  sign-ins): it gives them a
+  sign-ins, `--moves` for what follows a switch in the browser): it gives them a
   runtime folder, D-Bus session and accessibility bus of its own. `at-spi-bus-launcher` binds
   `$XDG_RUNTIME_DIR/at-spi/bus` in any session: started with the desktop's runtime folder, it
   takes the place of the desktop's own bus and breaks every app's accessibility until the user
