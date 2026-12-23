@@ -884,6 +884,10 @@ them. In this order:
    the installer removes that note, and the version that follows looks for whose sign-in is in
    place as it does after 0.18.1.
 
+An install typed in a shell where `CLAUDE_CONFIG_DIR` is set ends with `bascule status`, which tells
+the service of that folder: it cannot see a shell's variables. The service then starts again there;
+the installer waits for it, and starts it where the system does not.
+
 Their exit codes: 0 installed; 1, 3 (no room) and 75 (the network, a systemd that is busy): nothing
 changed; 4: the version does not work here, the one before is back; 5: refused, it did not work here
 before; 6: no service answers. The last line of the output says why.
