@@ -384,7 +384,8 @@ fn client(ctx: &Arc<Ctx>, stream: Stream, app: Option<&str>) -> Result<()> {
                 } else if method == "web.next" {
                     // The browser started the program that asks.
                     if let Some(p) = params.as_object_mut() {
-                        p.insert("pid".into(), json!(peer.parent_of_peer()));
+                        let pid = peer.parent_of_peer().and_then(crate::a11y::browser_above);
+                        p.insert("pid".into(), json!(pid));
                     }
                     (id, Ok(web_next(ctx, &params, &|| peer.gone())))
                 } else {

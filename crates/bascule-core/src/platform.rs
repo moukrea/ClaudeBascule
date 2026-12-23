@@ -75,11 +75,7 @@ impl Stream {
                     &mut len,
                 )
             };
-            let stat =
-                (r == 0).then(|| std::fs::read_to_string(format!("/proc/{}/stat", c.pid)))?;
-            // `<pid> (<name>) <state> <parent>`: the name can hold anything.
-            let stat = stat.ok()?;
-            return stat.rsplit_once(')')?.1.split(' ').nth(2)?.parse().ok();
+            return parent(c.pid as u32).filter(|_| r == 0);
         }
         None
     }
@@ -183,6 +179,14 @@ pub fn random_key() -> String {
             format!("{:016x}", h.finish())
         })
         .collect()
+}
+
+/// The process that started `pid`.
+#[cfg(target_os = "linux")]
+pub(crate) fn parent(pid: u32) -> Option<u32> {
+    // `<pid> (<name>) <state> <parent>`: the name can hold anything.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split(' ').nth(2)?.parse().ok()
 }
 
 /// Hide the console of a child on Windows and detach it from ours.

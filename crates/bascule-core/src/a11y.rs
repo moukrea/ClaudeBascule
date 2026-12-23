@@ -578,16 +578,11 @@ fn is_of(program: &str, family: &str) -> bool {
     }
 }
 
-/// Whether a command line is a Chromium-based browser's main process: not one of its helpers
-/// (`--type=...`), nor a browser some program drives (without a window, or automated), which nobody uses.
+/// Whether a program is a Chromium-based browser's.
 #[cfg(target_os = "linux")]
-fn main_browser(cmdline: &[u8]) -> bool {
-    let mut words = words(cmdline);
-    let Some(prog) = words.next() else {
-        return false;
-    };
+fn is_browser(program: &str) -> bool {
     matches!(
-        prog.rsplit('/').next().unwrap_or(""),
+        program.rsplit('/').next().unwrap_or(""),
         "chrome"
             | "google-chrome"
             | "chromium"
@@ -595,12 +590,37 @@ fn main_browser(cmdline: &[u8]) -> bool {
             | "brave"
             | "msedge"
             | "vivaldi-bin"
-    ) && !words.any(|a| {
-        a.starts_with("--type=")
-            || a.starts_with("--headless")
-            || a == "--enable-automation"
-            || a == "--remote-debugging-pipe"
-    })
+    )
+}
+
+/// The browser that started the process `pid`, or is it: something may stand between them, such as a script
+/// that wraps the program the browser starts for its Connector. None: no browser did.
+pub fn browser_above(pid: u32) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let up = |p: &u32| crate::platform::parent(*p).filter(|p| *p > 1);
+        let browser = |p: &u32| command_of(*p).is_some_and(|(c, _)| is_browser(&c));
+        std::iter::successors(Some(pid), up).take(5).find(browser)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Whether a command line is a Chromium-based browser's main process: not one of its helpers
+/// (`--type=...`), nor a browser some program drives (without a window, or automated), which nobody uses.
+#[cfg(target_os = "linux")]
+fn main_browser(cmdline: &[u8]) -> bool {
+    let mut words = words(cmdline);
+    words.next().is_some_and(|p| is_browser(&p))
+        && !words.any(|a| {
+            a.starts_with("--type=")
+                || a.starts_with("--headless")
+                || a == "--enable-automation"
+                || a == "--remote-debugging-pipe"
+        })
 }
 
 /// Linux: whether a Chromium-based browser (only the processes `pids`, when given) is on the
@@ -803,6 +823,36 @@ mod tests {
             b"/opt/google/chrome/chrome --type=renderer --lang=fr\0\0"
         ));
         assert!(!is(&[]));
+    }
+
+    /// The program the browser starts for its Connector may be wrapped.
+    #[test]
+    fn the_browser_is_found_above_what_it_started() {
+        let dir = std::env::temp_dir().join(format!("bascule-above-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A shell under a browser's name, which starts another one, which starts a program.
+        let chrome = dir.join("chrome");
+        std::fs::copy("/bin/sh", &chrome).unwrap();
+        let mut child = std::process::Command::new(&chrome)
+            .args(["-c", "sh -c 'sleep 60 & echo $!; wait' & wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        std::io::BufRead::read_line(&mut out, &mut said).unwrap();
+        let last: u32 = said.trim().parse().unwrap();
+        assert_eq!(browser_above(last), Some(child.id()));
+        assert_eq!(browser_above(child.id()), Some(child.id()));
+        // Nobody's browser started this test.
+        assert_eq!(browser_above(std::process::id()), None);
+        for pid in [last, child.id()] {
+            // SAFETY: a number and a signal, to processes started here.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
