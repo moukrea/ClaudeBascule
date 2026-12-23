@@ -65,10 +65,18 @@ dropped), and a credentials save under way put the old account back over the new
 `security` program (2.1.337 for macOS), and macOS lets that program alone read it: any other has macOS
 ask the person for their password. An item another program writes (through the system's framework)
 becomes that program's: `security`, so Claude Code, can then no longer read it without the person (tried
-on macOS 26). So Claude Bascule goes through `security` both ways, with a deadline, and not at all while
-the keychain that holds the item is locked, which macOS says without a question. The default keychain
-only counts to make a new item: it may be another one, or be locked and empty on a Mac used over SSH,
-where Claude Code keeps its sign-in in the file.
+on macOS 26). So Claude Bascule goes through `security` both ways, and never where it knows that macOS
+would ask the person something:
+
+- While the keychain that holds the item is locked, which macOS says without a question. The default
+  keychain only counts to make a new item: it may be another one, or be locked and empty on a Mac used
+  over SSH, where Claude Code keeps its sign-in in the file.
+- After `security` had no answer for ten seconds (macOS asks whether it may use an item another program
+  wrote): that item is tried again once it was written, or after 1, 5, 15, 60 minutes, then every 6 hours.
+
+The person is told once that a keychain is in the way (`keychain` in the journal). What cannot be read
+just now says nothing of the sign-in: its account stays where it was, with the error on its card, and
+nobody is asked to sign it in. It is read again as soon as the keychain opens.
 
 A sign-in goes to `security` on its standard input (`security -i`), as Claude Code gives it: a command
 line shows to every user of the computer, and stays in the logs of some companies' tools. `security -i`
@@ -103,6 +111,9 @@ Anthropic's servers:
   2.1.337's code).
 - Neither `claude mcp get` nor `claude mcp list` learns the flag: an account's vault entry, where nothing
   else runs, keeps its file.
+
+Two states are not seen: a sign-in left in the Credential Manager while the file holds one too (0.18.1
+could write one there after the move), and a company's managed settings that turn it on.
 
 No sign of it in use for ordinary accounts: the public reports that name the flag say it is off (August
 and September 2026), and one person who turned it on by hand lost a sign-in to it (October 2026). So

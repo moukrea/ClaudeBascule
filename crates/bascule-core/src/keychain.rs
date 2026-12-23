@@ -13,7 +13,8 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// How long `security` has to answer: it can wait for the person.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -41,16 +42,11 @@ pub fn keychain_account() -> String {
         .unwrap_or_else(|_| "claude".into())
 }
 
-/// The keychain item's text, None when there is none. A locked keychain is an error: read all the same,
-/// it would have macOS ask for its password at each look.
+/// The keychain item's text, None when there is none. A locked keychain is an error (`KeychainLocked`):
+/// read all the same, it would have macOS ask for its password at each look.
 pub fn keychain_read(service: &str, account: &str) -> Result<Option<String>> {
-    if locked(service, account, false) {
-        return Err(is_locked());
-    }
-    let out = security(
-        &["find-generic-password", "-a", account, "-s", service, "-w"],
-        "",
-    )?;
+    let args = ["find-generic-password", "-a", account, "-s", service, "-w"];
+    let out = use_item(service, account, false, &args, "")?;
     if out.status.code() == Some(44) {
         return Ok(None);
     }
@@ -75,11 +71,8 @@ fn from_hex(text: &str) -> String {
 
 /// Write the item's text, making the item when there is none.
 pub fn keychain_write(service: &str, account: &str, text: &str) -> Result<()> {
-    if locked(service, account, true) {
-        return Err(is_locked());
-    }
     let out = match put_line(service, account, text) {
-        Some(line) => security(&["-i"], &line)?,
+        Some(line) => use_item(service, account, true, &["-i"], &line)?,
         // Longer than it reads (a sign-in kept with the logins of several MCP servers): on its command
         // line, where Claude Code puts this same item each time it renews the token.
         None => {
@@ -93,7 +86,7 @@ pub fn keychain_write(service: &str, account: &str, text: &str) -> Result<()> {
                 "-w",
                 text,
             ];
-            security(&put, "")?
+            use_item(service, account, true, &put, "")?
         }
     };
     if !out.status.success() {
@@ -123,6 +116,32 @@ fn put_line(service: &str, account: &str, text: &str) -> Option<String> {
     (line.len() <= LINE && one).then_some(line)
 }
 
+/// The keychain that holds the item waits for its password (it locks itself after some time, or when the
+/// computer sleeps): nothing was read nor written, nobody was asked, and it can be tried again at once.
+#[derive(Clone, Copy, Debug)]
+pub struct KeychainLocked;
+
+impl std::fmt::Display for KeychainLocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the login keychain is locked")
+    }
+}
+
+impl std::error::Error for KeychainLocked {}
+
+/// `security` did not answer: macOS asks the person whether it may use the item (another program wrote
+/// it last). Not asked again for a while (`Asked`).
+#[derive(Clone, Copy, Debug)]
+pub struct Unanswered;
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the login keychain does not answer: macOS asks whether its item may be used")
+    }
+}
+
+impl std::error::Error for Unanswered {}
+
 /// Whether the last use of a keychain found it locked, or had no answer.
 static LOCKED: AtomicBool = AtomicBool::new(false);
 
@@ -132,13 +151,79 @@ pub fn keychain_locked() -> bool {
     LOCKED.load(Ordering::SeqCst)
 }
 
-fn is_locked() -> anyhow::Error {
-    LOCKED.store(true, Ordering::SeqCst);
-    anyhow::anyhow!("the login keychain is locked")
+/// An item macOS asked about in vain: each time opens a window on the person's screen. It is used again once
+/// it was written since, or later and later (`cic::retry_in`).
+struct Asked {
+    service: String,
+    /// When it had been written.
+    stamp: Option<String>,
+    times: u32,
+    at: Instant,
+}
+static ASKED: Mutex<Vec<Asked>> = Mutex::new(vec![]);
+
+fn asked() -> MutexGuard<'static, Vec<Asked>> {
+    ASKED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Run `security` with `input` on its standard input, `PATIENCE` at most: a keychain that is locked all
-/// the same has it wait for the person, or say that nobody may be asked (36).
+/// Use the item through `security`, unless that would have macOS ask the person: `args`, with `input` on
+/// its standard input, for `PATIENCE` at most. `make`: the item is made when it is not there.
+fn use_item(
+    service: &str,
+    account: &str,
+    make: bool,
+    args: &[&str],
+    input: &str,
+) -> Result<Output> {
+    let stamp = keychain_stamp(service, account);
+    let out = if locked(service, account, make) {
+        Err(KeychainLocked.into())
+    } else if in_vain(&asked(), service, stamp.as_deref()) {
+        Err(Unanswered.into())
+    } else {
+        security(args, input)
+    };
+    let out = match out {
+        // Locked since, or in a session where nobody may be asked.
+        Ok(o) if o.status.code() == Some(36) => Err(KeychainLocked.into()),
+        Err(e) if e.is::<TooLong>() => {
+            note_asked(&mut asked(), service, stamp);
+            Err(Unanswered.into())
+        }
+        Ok(o) => {
+            asked().retain(|a| a.service != service);
+            Ok(o)
+        }
+        Err(e) => Err(e),
+    };
+    let silent = |e: &anyhow::Error| e.is::<KeychainLocked>() || e.is::<Unanswered>();
+    LOCKED.store(out.as_ref().is_err_and(silent), Ordering::SeqCst);
+    out
+}
+
+/// macOS asked about this item in vain, once more if it was not written since.
+fn note_asked(asked: &mut Vec<Asked>, service: &str, stamp: Option<String>) {
+    let before = asked.iter().find(|a| a.service == service);
+    let times = before.filter(|a| a.stamp == stamp).map_or(0, |a| a.times) + 1;
+    asked.retain(|a| a.service != service);
+    asked.push(Asked {
+        service: service.to_string(),
+        stamp,
+        times,
+        at: Instant::now(),
+    });
+}
+
+/// Whether macOS asked about this item in vain a short time ago, and it was not written since.
+fn in_vain(asked: &[Asked], service: &str, stamp: Option<&str>) -> bool {
+    let same = |a: &&Asked| a.service == service && a.stamp.as_deref() == stamp;
+    let again = |a: &Asked| Duration::from_millis(crate::cic::retry_in(a.times).max(0) as u64);
+    asked
+        .iter()
+        .find(same)
+        .is_some_and(|a| a.at.elapsed() < again(a))
+}
+
 fn security(args: &[&str], input: &str) -> Result<Output> {
     let mut child = Command::new("security")
         .args(args)
@@ -152,15 +237,7 @@ fn security(args: &[&str], input: &str) -> Result<Output> {
         .stdin
         .take()
         .map(|mut to| to.write_all(input.as_bytes()));
-    match crate::platform::answer_within(child, PATIENCE) {
-        Ok(out) if out.status.code() == Some(36) => Err(is_locked()),
-        Ok(out) => {
-            LOCKED.store(false, Ordering::SeqCst);
-            Ok(out)
-        }
-        Err(e) if e.is::<TooLong>() => Err(is_locked()),
-        Err(e) => Err(e).context("run security"),
-    }
+    crate::platform::answer_within(child, PATIENCE).context("run security")
 }
 
 /// When the item was last written, to the second (`20261222184419Z`); None when there is none, or on
@@ -177,8 +254,9 @@ pub fn keychain_stamp(service: &str, account: &str) -> Option<String> {
 }
 
 /// Whether macOS would ask the person for a keychain's password before this item is read or written: the
-/// keychain that holds it is locked or, to make one that is not there (`make`), the default keychain is.
-/// Asked of the system in this program, which asks nobody (`security` would).
+/// keychain that holds it is locked or, to make one that is not there (`make`), the default keychain is, or
+/// there is none (`security` would have macOS offer to make one). Asked of the system in this program,
+/// which asks nobody.
 fn locked(service: &str, account: &str, make: bool) -> bool {
     #[cfg(target_os = "macos")]
     return system::locked(service, account, make);
@@ -280,16 +358,22 @@ mod system {
 
     pub fn locked(service: &str, account: &str, make: bool) -> bool {
         const UNLOCKED: u32 = 1;
-        let keychain = match item(service, account) {
-            Some(i) => Given::by(|it| unsafe { SecKeychainItemCopyKeychain(i.0, it) }),
-            None if make => Given::by(|it| unsafe { SecKeychainCopyDefault(it) }),
-            None => None,
-        };
-        keychain.is_some_and(|k| {
+        let is_open = |k: Given| {
             let mut status = 0;
             let known = unsafe { SecKeychainGetStatus(k.0, &mut status) } == 0;
-            known && status & UNLOCKED == 0
-        })
+            known.then_some(status & UNLOCKED != 0)
+        };
+        match item(service, account) {
+            Some(i) => {
+                let holds = Given::by(|it| unsafe { SecKeychainItemCopyKeychain(i.0, it) });
+                holds.and_then(is_open) == Some(false)
+            }
+            None if make => {
+                let default = Given::by(|it| unsafe { SecKeychainCopyDefault(it) });
+                default.and_then(is_open) != Some(true)
+            }
+            None => false,
+        }
     }
 
     pub fn written(service: &str, account: &str) -> Option<String> {
@@ -343,6 +427,30 @@ mod tests {
         assert!(put_line("s", "a", &"\"".repeat((LINE - around) / 2 + 1)).is_none());
         assert!(put_line("s", "a\ndelete-keychain", "{}").is_none());
         assert!(put_line("s", "a", "{\n}").is_none());
+    }
+
+    #[test]
+    fn a_question_nobody_answers_comes_back_later_and_later() {
+        let mut all = vec![];
+        let (then, later) = (Some("20261222184416Z"), Some("20261222184419Z"));
+        assert!(!in_vain(&all, "s", then));
+        note_asked(&mut all, "s", then.map(str::to_string));
+        assert!(in_vain(&all, "s", then));
+        assert!(!in_vain(&all, "another", then));
+        assert!(!in_vain(&all, "s", later), "written since");
+        let ago = |all: &mut Vec<Asked>, s: u64| match Instant::now()
+            .checked_sub(Duration::from_secs(s))
+        {
+            Some(at) => all[0].at = at,
+            None => all.clear(), // a computer started a moment ago
+        };
+        ago(&mut all, 61);
+        assert!(!in_vain(&all, "s", then), "a minute later, once more");
+        note_asked(&mut all, "s", then.map(str::to_string));
+        ago(&mut all, 61);
+        assert!(all.is_empty() || in_vain(&all, "s", then), "then five");
+        note_asked(&mut all, "s", later.map(str::to_string));
+        assert_eq!((all.len(), all[0].times), (1, 1), "another item now");
     }
 
     #[test]
@@ -497,6 +605,21 @@ mod tests {
             // A Mac used over SSH: nothing else, locked and without the item.
             in_list(&[&other]);
             assert_eq!(ask("read bascule-none"), "nothing");
+            // An item no program may use before the person says so: asked once, for ten seconds.
+            in_list(&[&login]);
+            tool(&["default-keychain", "-d", "user", "-s", &login]);
+            let item = of_user("bascule-login");
+            let mut put = vec!["add-generic-password"];
+            put.extend(item.iter().map(String::as_str));
+            put.extend(["-w", "{}", "-T", "", &login]);
+            keychain_delete("bascule-login", &user);
+            tool(&put);
+            let start = Instant::now();
+            for _ in 0..4 {
+                let e = keychain_read("bascule-login", &user).unwrap_err();
+                assert!(e.is::<Unanswered>(), "{e:#}");
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "{start:?}");
         }));
         in_list(&list.iter().map(String::as_str).collect::<Vec<_>>());
         tool(&["default-keychain", "-d", "user", "-s", &login]);

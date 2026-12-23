@@ -4,7 +4,7 @@
 
 pub use crate::keychain::{
     keychain_account, keychain_delete, keychain_locked, keychain_read, keychain_service,
-    keychain_stamp, keychain_write,
+    keychain_stamp, keychain_write, KeychainLocked,
 };
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};

@@ -7,6 +7,7 @@
 use super::moves;
 use crate::config::{Account, AccountList};
 use crate::paths::Paths;
+use crate::platform::KeychainLocked;
 use crate::store::{email_of, fp, sign_in_ended, Slot, TokenInfo};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -241,8 +242,8 @@ struct Seen {
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
 impl Seen {
-    /// What was just read of the item, written at `stamp`; `before`: a time a little before now. One that
-    /// could not be read (a locked keychain) is read again in a moment, written since or not.
+    /// What was just read of the item, written at `stamp`; `before`: a time a little before now. One
+    /// that could not be read is read again in a moment, written since or not.
     fn new(service: &str, stamp: Option<String>, read: Result<Option<Mark>>, before: &str) -> Seen {
         Seen {
             service: service.to_string(),
@@ -275,7 +276,14 @@ fn main_mark(main: &Slot) -> Option<Mark> {
     }
     let before = chrono::Utc::now() - chrono::Duration::seconds(2);
     let before = before.format("%Y%m%d%H%M%SZ").to_string();
-    let now = Seen::new(service, stamp, mark(main), &before);
+    let read = mark(main);
+    // Asked again at the next turn: a locked keychain costs nothing and nobody's time, and what it
+    // holds has not changed when it opens.
+    if read.as_ref().is_err_and(|e| e.is::<KeychainLocked>()) {
+        *seen = None;
+        return None;
+    }
+    let now = Seen::new(service, stamp, read, &before);
     let mark = now.mark.clone();
     *seen = Some(now);
     mark
@@ -396,12 +404,12 @@ mod tests {
             assert!(!seen(None, false, long_ago).holds("s", None));
         }
         assert!(seen(None, false, None).holds("s", None));
-        // Read while the keychain was locked, or in the second it was written: that is not all of it.
+        // Not read at all, or in the second it was written: that is not all of it.
         let read = |r: Result<Option<Mark>>, stamp: &str| {
             Seen::new("s", Some(stamp.into()), r, "20261222184417Z").sure
         };
         assert!(read(Ok(None), "20261222184416Z"));
         assert!(!read(Ok(None), "20261222184417Z"));
-        assert!(!read(Err(anyhow::anyhow!("locked")), "20261222184416Z"));
+        assert!(!read(Err(anyhow::anyhow!("no answer")), "20261222184416Z"));
     }
 }

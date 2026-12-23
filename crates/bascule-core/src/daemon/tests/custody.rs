@@ -214,6 +214,45 @@ fn a_sign_in_that_cannot_be_read_just_now_is_not_signed_out() {
     assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
 }
 
+/// The same with nothing known before: the service starts then (an update in the night). Nobody is asked to
+/// sign in, and nothing is switched.
+#[test]
+fn a_service_that_starts_on_sign_ins_it_cannot_read_takes_none_for_ended() {
+    let (d, _t) = daemon("locked-start", false);
+    let files = [
+        d.paths.main.creds.clone(),
+        d.paths.account_slot("pro").creds,
+    ];
+    for f in &files {
+        std::fs::rename(f, f.with_extension("away")).unwrap();
+        std::fs::create_dir(f).unwrap();
+    }
+    let mut d = restarted(&d);
+    d.settings.auto_switch = true;
+    for n in ["perso", "pro"] {
+        d.read_account(n);
+    }
+    d.after_active_read("perso");
+    d.renew_drive();
+    for (n, place) in [("perso", "active"), ("pro", "resting")] {
+        let a = published(&d, n);
+        assert_eq!(a["place"], place);
+        assert_eq!((&a["ended"], &a["renew"]), (&Value::Null, &Value::Null));
+        let e = a["usage_error"].as_str().unwrap();
+        assert!(e.starts_with("states: "), "{e}");
+    }
+    let all = d.candidates(Duration::from_secs(3600));
+    assert!(all.iter().all(|c| !c.available));
+    assert_eq!(d.active().as_deref(), Some("perso"));
+    for f in &files {
+        std::fs::remove_dir(f).unwrap();
+        std::fs::rename(f.with_extension("away"), f).unwrap();
+    }
+    d.handle(Cmd::Restate);
+    assert!(d.accounts.values().all(|v| v.state.error.is_none()));
+    assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
+}
+
 /// The best account cannot be read (an error of the disk, of the keychain): the next one is used.
 #[cfg(unix)]
 #[test]

@@ -272,10 +272,13 @@ fn ended_note(name: &str, why: &str) -> String {
     format!("sign-in ended ({what}): bascule login {name}")
 }
 
-/// What a status line says of an account's sign-in when no number or date can: it ended, or Claude Code
-/// keeps it where only Claude Code reads it.
+/// What a status line says of an account's sign-in when no number or date can: it cannot be read just
+/// now, it ended, or Claude Code keeps it where only Claude Code reads it.
 fn sign_in_note(s: &vault::AccountState) -> Option<String> {
     let apart = "its sign-in is in Windows' Credential Manager, where only Claude Code reads it";
+    if let Some(e) = &s.error {
+        return Some(format!("its sign-in cannot be read just now: {e}"));
+    }
     let ended = s.ended.as_ref().map(|why| ended_note(&s.name, why));
     ended.or_else(|| s.credential_manager.map(|_| apart.to_string()))
 }
@@ -887,6 +890,30 @@ fn usage_view(state: &serde_json::Value, now_ms: i64) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_status_line_asks_for_a_sign_in_only_when_one_ended() {
+        let mut s = vault::AccountState {
+            name: "a".into(),
+            email: "a@example.com".into(),
+            place: Where::Resting,
+            token: None,
+            ended: None,
+            credential_manager: None,
+            error: None,
+        };
+        assert_eq!(sign_in_note(&s), None);
+        s.error = Some("the login keychain is locked".into());
+        let unread = sign_in_note(&s).unwrap();
+        s.error = None;
+        s.credential_manager = Some(bascule_core::credman::Credman::Anthropic);
+        let apart = sign_in_note(&s).unwrap();
+        assert!(unread.contains("keychain is locked") && apart.contains("Credential Manager"));
+        assert!(!unread.contains("bascule login") && !apart.contains("bascule login"));
+        s.credential_manager = None;
+        s.ended = Some("time_limit".into());
+        assert!(sign_in_note(&s).unwrap().ends_with("bascule login a"));
+    }
 
     #[test]
     fn usage_is_numbers_only() {

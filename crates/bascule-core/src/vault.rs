@@ -57,9 +57,9 @@ pub struct AccountState {
     /// nothing here reaches it (who turned that on: `credman.rs`). Claude Code goes on with it: the
     /// place is `Active`, with no token.
     pub credential_manager: Option<Credman>,
-    /// Why its sign-in could not be read just now (a locked keychain, a disk error): what was known of
-    /// the account still holds.
-    #[serde(skip)]
+    /// Why its sign-in could not be read just now (a locked keychain, a disk error): that says nothing of
+    /// the sign-in. The place is where it belongs, and what was known of the account still holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -118,11 +118,11 @@ fn look(paths: &Paths, list: &AccountList, only: Option<&str>) -> Result<Vec<Acc
             }
             // It is there and holds nothing: only a new sign-in helps.
             Err(e) if unreadable(&e) => (None, Some("unreadable".into()), None),
-            Err(e) => (None, Some("unreadable".into()), Some(format!("{e:#}"))),
+            Err(e) => (None, None, Some(format!("{e:#}"))),
         };
         let place = match (&oauth, &ended) {
             (Some(_), None) => place,
-            _ if credential_manager.is_some() => place,
+            _ if credential_manager.is_some() || error.is_some() => place,
             _ => Where::SignedOut,
         };
         out.push(AccountState {
