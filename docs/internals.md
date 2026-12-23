@@ -666,31 +666,31 @@ its kind names only, and no turn.
   `$.session.messages()`: the last answer is « You've hit your … limit ». Its stop says
   `how: "start"`, and the service reads the rest in the transcript.
 
-The answer to a limit comes at once, whatever the service's loop is at (`control::take_limit`: a
-quota read can hold it for minutes): what the loop did when it is quick, else what stands. It
-carries a message the mod shows as a toast, and `menu`, the text it answers Claude Code's
-usage-limit menu with (below), when Claude Bascule takes the session on. With no account left, both say
-what would get the session going now: a sign-in only the person can make, a reset Anthropic offers. `menu` is null for a
-`claude -p` run, for a session that is only shown, and when automatic switching or `switch_on_limit`
-is off: the menu is then Claude Code's as usual. A mod that hears nothing (the service restarts) asks
-again every second, for as long as the menu can wait. Every answer has the same as `standing`, for a limit that comes while the service
-restarts; when it stays away for two minutes the link says so (`{"type": "service", "up": false}`)
-and the mod drops that promise, with a toast in a stopped session.
+The answer to a limit comes at once, whatever the service's loop is at (`control::take_limit`: a quota read
+can hold it for minutes): what the loop did when it is quick, else what stands. It carries a message the mod
+shows as a toast, and `menu`, the text it answers Claude Code's usage-limit menu with (below), when Claude
+Bascule takes the session on. With no account left, both say what would get the session going now: a sign-in
+only the person can make, a reset Anthropic offers. `menu` is null for a `claude -p` run, for a session that
+is only shown, and when automatic switching or `switch_on_limit` is off: the menu is then Claude Code's as
+usual. A mod that hears nothing (the service restarts) asks again every second, for as long as the menu can
+wait. Every answer has the same as `standing`, for a limit that comes while the service restarts; when it
+stays away for two minutes the link says so (`{"type": "service", "up": false}`) and the mod drops that
+promise, with a toast in a stopped session.
 
-**The account.** A session's word marks no account as out (`limits.rs`): a refusal can pass (« Server
-is temporarily limiting requests (not your usage limit) »), be told late, or be another account's.
-The account's own numbers decide: those read since the refusal, or less than a minute before when they
-show the full window already, else new ones. It is out on the windows they show, until they say; a
-model's week counts for the model the refusal names (« You've hit your Fable limit », after a `/model`),
-else for the one of the session's last answer, or its agent's own (any model's that is out when the mod
-does not say it). When the numbers cannot be had, the account is left for
-ten minutes; until the reset the refusal names when its five hours or its week refuse again once it was
-taken back (a good read ends that). When it has room, the session is tried again on it, later each time. A limit met before
-the last switch, or within two minutes after it with the window and the reset of the account just left,
-is that account's: a session goes on for a moment with the sign-in it had (30 seconds with macOS's
-keychain, 2.1.337: the message waits as long there), and a dozen agents' reports go one at a time. Two
-accounts can reset at the same minute: after the switch, it is the account in use's when its own
-numbers show that window full.
+**The account.** A session's word marks no account as out (`limits.rs`): a refusal can pass (« Server is
+temporarily limiting requests (not your usage limit) »), be told late, or be another account's. The
+account's own numbers decide: those read since the refusal, or less than a minute before when they show the
+full window already, else new ones. It is out on the windows they show, until they say (from 98 % on for the
+one the refusal names: they lag behind when several computers use the last points); a model's week counts
+for the model the refusal names (« You've hit your Fable limit », after a `/model`), else for the one of the
+session's last answer, or its agent's own (any model's that is out when the mod does not say it). When the
+numbers cannot be had, the account is left for ten minutes; until the reset the refusal names when its five
+hours or its week refuse again once it was taken back (a good read ends that). When it has room, the session
+is tried again on it, later each time. A limit met before the last switch, or within two minutes after it
+with the window and the reset of the account just left, is that account's: a session goes on for a moment
+with the sign-in it had (30 seconds with macOS's keychain, 2.1.337: the message waits as long there), and a
+dozen agents' reports go one at a time. Two accounts can reset at the same minute: after the switch, it is
+the account in use's when its own numbers show that window full.
 
 **The transcript** (`transcript.rs`). Claude Code writes each row in
 `<claude dir>/projects/*/<conversation>.jsonl` as it happens, whatever mod the session runs. The end of
@@ -742,13 +742,12 @@ refusal and does not any more. Where the refusal never showed, the message goes.
 - Then: `sent`; `busy` (a turn started by itself, nothing sent); `refused` (Claude Code's reason,
   after three tries ten seconds apart); `gone` (« no session is bound in this process »: the
   conversation went on in another one, whose mod says its stop; or the person took it back).
-- A try that came to nothing (no word of the mod for a minute, a refusal, no turn within
-  `confirm_seconds`, a turn the API failed, a refusal although the account has room) is made again
-  after 15 seconds, then 1, 5, 15, 30 and 60 minutes. Tries made with no account left do not count.
-  Then the session is given up: the card, the journal and one notification say why; at once when no
-  try can help (`invalid_request`, `billing_error`). Given up on refusals, it goes again after a switch, or
-  once the reset its limit named has passed on an account with room. A dialog that holds a session for 30 seconds is
-  told too.
+- A try that came to nothing (no word of the mod for a minute, a refusal, no turn within `confirm_seconds`,
+  a turn the API failed, a refusal although the account has room) is made again after 15 seconds, then 1, 5,
+  15, 30 and 60 minutes. Tries made with no account left do not count. Then the session is given up: the
+  card, the journal and one notification say why; at once when no try can help (`invalid_request`,
+  `billing_error`). Given up on refusals, it goes again after a switch, or once the reset its limit named
+  has passed on an account with room. A dialog that holds a session for 30 seconds is told too.
 - Dismissing a session sends its mod `{"type": "cancel", "id", "at_ms"}`: it drops the message it
   may hold, and that stop.
 
@@ -1399,7 +1398,7 @@ optional:
 
 - `claim`: the response's `anthropic-ratelimit-unified-representative-claim` (`five_hour`,
   `seven_day`, `seven_day_opus`, `seven_day_sonnet`). It only counts when the account's own numbers
-  cannot be had, for ten minutes; anything else is then the week.
+  show that window at 98 % or more, or cannot be had, for ten minutes; anything else is then the week.
 - `resets_at`: its `anthropic-ratelimit-unified-reset` (Unix seconds; `resets_at_ms` in
   milliseconds), for the journal, and for an account whose numbers cannot be had: until when it is
   left, once its five hours or its week refused twice.

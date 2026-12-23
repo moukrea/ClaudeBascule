@@ -310,6 +310,38 @@ fn the_refusals_own_words_name_the_model() {
     }
 }
 
+/// Several computers use up the last point of a window in seconds, and the usage API still says 99 %: from 98 % on,
+/// a refusal that names the window is believed, or the session is sent again and again to the same account.
+#[test]
+fn a_window_the_refusal_names_is_full_from_98_on() {
+    let fable = Some(FABLE_OUT);
+    for (tag, five, model, claim, words, out) in [
+        ("claim", 98.0, 10.0, Some("five_hour"), None, "five_hour"),
+        ("words", 10.0, 99.0, None, fable, "model:Fable"),
+        ("below", 97.0, 97.0, Some("five_hour"), fable, ""),
+        ("another", 99.0, 10.0, Some("seven_day"), fable, ""),
+        ("unnamed", 99.0, 99.0, None, None, ""),
+    ] {
+        let (mut d, _t) = daemon(&format!("late-{tag}"), true);
+        let all = [
+            ("five_hour", five),
+            ("seven_day", 20.0),
+            ("model:Fable", model),
+        ];
+        numbers(&mut d, "perso", &all);
+        let resets = Some(now_ms() + 3_600_000);
+        let said = json!({"at_ms": now_ms(), "claim": claim, "resets_at_ms": resets, "menu": true,
+            "message": words});
+        stands(&d, "s1", json!({"stop": said}));
+        turn(&mut d);
+        let to = if out.is_empty() { "perso" } else { "pro" };
+        assert_eq!(d.active().as_deref(), Some(to), "{tag}");
+        let marks: Vec<_> = d.exhausted.values().flat_map(|e| &e.windows).collect();
+        assert_eq!(marks.is_empty(), out.is_empty(), "{tag}: {marks:?}");
+        assert!(marks.iter().all(|w| *w == out), "{tag}: {marks:?}");
+    }
+}
+
 /// Two accounts whose week resets at the same minute: the second one is out just after the switch.
 /// Its own numbers say whose limit it is.
 #[cfg(unix)]

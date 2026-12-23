@@ -42,7 +42,11 @@ struct Refused {
 /// The full windows that stop a session: the five hours, the week, else the model's that the refusal
 /// names, else its own model's (any model's when it is not known).
 fn walls(u: &Usage, what: &Refused) -> Out {
-    let full = engine::at_wall(u);
+    let words = what.words.as_slice();
+    let full = engine::at_wall(u, |w| {
+        let model = || engine::window_model(w).is_some() && engine::window_in_use(w, words);
+        what.claim.as_deref() == Some(w) || model()
+    });
     let (global, models): (Vec<_>, Vec<_>) = full
         .into_iter()
         .partition(|(w, _)| engine::GLOBAL_WINDOWS.contains(&w.as_str()));
