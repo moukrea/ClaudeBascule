@@ -229,7 +229,7 @@ jobs:
           }
           bad=0
           play --reach || bad=1
-          play --moves move move-minimized move-profile || bad=1
+          play --moves move move-minimized move-profile two-connectors || bad=1
           exit $bad
 
   cic:

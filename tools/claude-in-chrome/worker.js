@@ -4,11 +4,12 @@
 // - « Log out » also removes the shortcuts saved in the browser (`shortcuts` here).
 // - With `follow` (a flag of Anthropic's servers), it goes by itself to the account claude.ai is on, as its
 //   script on claude.ai's pages reports it: silently for an account it was on before, after « Continue » for
-//   another one; signed out of claude.ai, it signs out too. The shortcuts are kept, by account.
+//   another one; signed out of claude.ai, it signs out too. The shortcuts are kept, by account. On an account whose
+//   plan does not have it (`free`), it says so and waits for another one.
 // Its first state is start.json, written by the test; each change is told to the test's claude.ai.
 "use strict";
 const CLIENT = "dae2cad8-15c5-43d2-9046-fcaecc135fa4";
-const NONE = { account: null, signed: false, stop: null, follow: false, known: [], shortcuts: null, away: {}, outs: 0, state: null };
+const NONE = { account: null, signed: false, stop: null, follow: false, known: [], free: [], shortcuts: null, away: {}, outs: 0, state: null };
 let turn = Promise.resolve();
 const one = (f) => (turn = turn.then(f).catch((e) => console.error(e)));
 
@@ -36,6 +37,7 @@ async function site() {
   if (!s.follow || !s.account) return;
   const r = await fetch("https://claude.ai/api/account", { credentials: "include" });
   const who = r.ok ? (await r.json()).email_address : null;
+  if (s.free.includes(who)) return s.stop ? null : write({ ...s, signed: false, stop: { kind: "free" } });
   if (who === s.account && s.signed) return;
   if (!who) return write({ ...s, signed: false, stop: { kind: "signed_out" } });
   if (!s.known.includes(who)) return write({ ...s, signed: false, stop: { kind: "new_account", email: who } });
@@ -55,7 +57,7 @@ async function signIn() {
 chrome.runtime.onMessage.addListener((m) => {
   if (m.type === "site") one(site);
   if (m.type === "sign_in") one(signIn);
-  if (m.type === "log_out") one(async () => { const s = await read(); return write({ ...NONE, follow: s.follow, known: s.known, away: s.away, outs: s.outs + 1 }); });
+  if (m.type === "log_out") one(async () => { const s = await read(); return write({ ...NONE, follow: s.follow, known: s.known, free: s.free, away: s.away, outs: s.outs + 1 }); });
 });
 chrome.runtime.onMessageExternal.addListener((m, sender, reply) => {
   if (sender.origin !== "https://claude.ai" || m.type !== "oauth_redirect") return false;

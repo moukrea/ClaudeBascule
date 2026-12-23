@@ -37,8 +37,11 @@ CHAT = """<!doctype html><meta charset="utf-8"><title>Claude</title><p>%s</p><te
 
 class Web(base.Web):
     def __init__(self, lab):
-        # What Claude in Chrome is on, each time that changed; accounts claude.ai wants signed in again for it.
-        self.cics, self.others, self.profiles, self.cic_again = [], [], False, set()
+        # What Claude in Chrome is on, each time that changed; accounts claude.ai wants signed in again for it, and those
+        # whose consent page is another one than we know.
+        self.cics, self.others, self.profiles, self.cic_again, self.cic_changed = [], [], False, set(), set()
+        # The account claude.ai answers with an error page for, and how long it takes to say whose session it has.
+        self.flaky, self.slow = None, 0
         super().__init__(lab)
 
     @property
@@ -52,6 +55,13 @@ class Web(base.Web):
             # That of their other profile, where claude.ai is on zed.
             (self.others if self.profiles and who == "zed" else self.cics).append(json.loads(q["state"]))
             page.send(200, "")
+        elif path.startswith("/api/") and who and who == self.flaky:
+            page.send(503, "<h1>Service Unavailable</h1>")
+        elif path == "/api/account" and self.slow:
+            time.sleep(self.slow)
+            return False
+        elif path == "/oauth/authorize" and q.get("client_id") == CIC_CLIENT and who in self.cic_changed:
+            page.send(200, f"<title>Authorize | Claude</title><p>Logged in as {who}@example.com</p><button>Go on</button>")
         elif path == "/oauth/authorize" and q.get("client_id") == CIC_CLIENT and who and who not in self.cic_again:
             page.send(200, CONSENT % {"email": who + "@example.com", "who": who, "cic": CIC, "real": "true" if self.real_press else "false"})
         elif path in ("/one", "/two", "/three", "/chat"):
@@ -169,6 +179,52 @@ class Lab(base.Lab):
         return self.calls("notify-send")
 
 
+# A page the service opens for a move.
+OURS = f"chrome-extension://{CIC}/options.html?claude-bascule="
+
+
+def windows(l, secs):
+    """How long each window of a move was there, in the next `secs`; None: it is still there."""
+    end, there, gone = time.time() + secs, {}, []
+    while time.time() < end:
+        now_ = {p for p in l.pages() if p.startswith(OURS)}
+        for p in now_ - set(there):
+            there[p] = time.time()
+        gone += [round(time.time() - there.pop(p), 1) for p in set(there) - now_]
+        time.sleep(0.3)
+    return gone + [None] * len(there)
+
+
+def another_profile(l, theirs, first=(EXT, CIC)):
+    """Their browser has a second profile, with the extensions `theirs`; the first one keeps `first`."""
+    l.web.profiles = True
+    default = l.profiles + "/Default/Preferences"
+    v = json.load(open(default))
+    every = v["extensions"]["settings"]
+    v["extensions"]["settings"] = {i: every[i] for i in theirs}
+    l.write(l.profiles + "/Profile 1/Preferences", json.dumps({"extensions": v["extensions"], "session": {"restore_on_startup": 5}}))
+    v["extensions"]["settings"] = {i: e for i, e in every.items() if i in first or i not in (EXT, CIC)}
+    l.write(default, json.dumps(v))
+
+
+def open_it(l):
+    """They open that profile too, on claude.ai, where zed is signed in."""
+    second = [CHROME, *l.flags, "--user-data-dir=" + l.profiles, "--profile-directory=Profile 1", "https://claude.ai/three"]
+    subprocess.run(second, env={**l.env, "HOME": l.dir + "/elsewhere"}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    l.wait("it is open there too", lambda: "https://claude.ai/three" in l.pages(), 30, l.pages)
+    theirs = [t for t in l.cdp("Target.getTargets")["targetInfos"] if t["url"] == "https://claude.ai/three"][0]
+    l.cdp("Storage.setCookies", browserContextId=theirs["browserContextId"], cookies=[{"name": c["name"], "value": c["value"], "domain": c["domain"], "path": "/", "secure": True, "httpOnly": c["httpOnly"], "expires": c["expirationDate"]} for c in l.cookies("zed")])
+    l.run_in("https://claude.ai/three", "location.reload()")
+    time.sleep(3)
+
+
+def that_one_alone(l):
+    """The Claude in Chrome of that profile was not touched, and no page of ours is left in either."""
+    seen = {json.dumps([s["account"], s["outs"]]) for s in l.web.others}
+    check(len(seen) <= 1, f"the other profile's Claude in Chrome was not touched {seen}")
+    l.wait("no page of ours is left", lambda: l.pages() == sorted([*PAGES, "https://claude.ai/three"]), 30, l.pages)
+
+
 def journal(l):
     base.journal(l, "switch", *{e["kind"] for e in l.events() if e["kind"].split(".")[0] in ("cic", "web")})
 
@@ -237,31 +293,54 @@ def scenario_move_minimized(l):
 def scenario_move_profile(l):
     """Their browser is open in another profile too, used last, with a Claude in Chrome of its own: only the Connector's moves."""
     l.computer("a", "b", on="a", cic={})
-    l.web.profiles = True
     l.idle(30)
-    default, other = l.profiles + "/Default/Preferences", l.profiles + "/Profile 1/Preferences"
-    v = json.load(open(default))
-    del v["extensions"]["settings"][EXT]
-    v["extensions"]["settings"] = {CIC: v["extensions"]["settings"][CIC]}
-    v["session"] = {"restore_on_startup": 5}
-    l.write(other, json.dumps({k: v[k] for k in ("extensions", "session")}))
+    another_profile(l, (CIC,))
     l.go()
-    second = [CHROME, *l.flags, "--user-data-dir=" + l.profiles, "--profile-directory=Profile 1", "https://claude.ai/three"]
-    subprocess.run(second, env={**l.env, "HOME": l.dir + "/elsewhere"}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-    l.wait("it is open there too", lambda: "https://claude.ai/three" in l.pages(), 30, l.pages)
-    theirs = [t for t in l.cdp("Target.getTargets")["targetInfos"] if t["url"] == "https://claude.ai/three"][0]
-    l.cdp("Storage.setCookies", browserContextId=theirs["browserContextId"], cookies=[{"name": c["name"], "value": c["value"], "domain": c["domain"], "path": "/", "secure": True, "httpOnly": c["httpOnly"], "expires": c["expirationDate"]} for c in l.cookies("zed")])
-    l.run_in("https://claude.ai/three", "location.reload()")
-    time.sleep(3)
+    open_it(l)
     l.switch("b")
     l.cic_on("b")
     time.sleep(3)
     journal(l)
-    seen = {json.dumps([s["account"], s["outs"]]) for s in l.web.others}
-    check(len(seen) <= 1, f"the other profile's Claude in Chrome was not touched {seen}")
     one = l.run_in("https://claude.ai/one", "fetch('/api/account').then((r) => r.json()).then((a) => a.email_address)")
     check(one == "a@example.com", f"claude.ai is back on a there ({one})")
-    check(l.pages() == sorted([*PAGES, "https://claude.ai/three"]), "no page of ours is left")
+    that_one_alone(l)
+
+
+def scenario_two_connectors(l):
+    """Both extensions are in two profiles, and the one used last is not the Connector's at work: only this one's Claude in Chrome moves."""
+    l.computer("a", "b", on="a", cic={})
+    l.kept(account="a", used_ms=now())
+    l.idle(30)
+    another_profile(l, (EXT, CIC))
+    l.go()
+    open_it(l)
+    last = lambda: json.load(open(l.profiles + "/Local State")).get("profile", {}).get("last_used")
+    l.wait("the other Connector is there", lambda: l.state()["web"]["elsewhere"] == 1, 60, l.where)
+    l.wait("the other profile is the one used last", lambda: last() == "Profile 1", 60, last)
+    l.switch("b")
+    stays = windows(l, 40)
+    journal(l)
+    print("   windows of ours seen, in seconds:", stays)
+    l.cic_on("b")
+    check(len(base.opened(l)) == 2 and sum(s is None or s > 5 for s in stays) == 1, "the one in the other profile closed at once")
+    that_one_alone(l)
+
+
+def scenario_cic_elsewhere(l):
+    """The Connector is in two profiles, Claude in Chrome in the other one only: it is said, and one window opens to know it."""
+    l.computer("a", "b", on="a", cic={})
+    l.idle(30)
+    another_profile(l, (EXT, CIC), first=(EXT,))
+    l.open_browser(access="1")
+    l.start()
+    base.connected(l)
+    open_it(l)
+    l.wait("the other Connector is there", lambda: l.state()["web"]["elsewhere"] == 1, 60, l.where)
+    l.switch("b")
+    l.holds("Claude in Chrome", "not_installed")
+    check(windows(l, 90) == [] and len(base.opened(l)) == 1, "one window, and none since")
+    journal(l)
+    that_one_alone(l)
 
 
 def scenario_move_no_session(l):
@@ -475,6 +554,7 @@ def scenario_stops_following(l):
 def scenario_follows_slowly(l):
     """It follows claude.ai and takes twelve seconds, no page of claude.ai's being open: what is saved in it stays."""
     l.computer("a", "b", on="a", cic={"follow": True, "known": ["a", "b"], "slow": 12000})
+    l.kept(account="a", used_ms=now())
     l.idle(30)
     l.go()
     l.cdp("Target.createTarget", url="https://platform.claude.com/docs")
@@ -555,8 +635,200 @@ def scenario_not_there(l):
     l.tidy()
 
 
+def scenario_guided(l):
+    """The accessibility cannot work here: they press Claude in Chrome's buttons themselves, and claude.ai is on their own account again."""
+    l.computer("a", "b", on="a", cic={}, claude_ai="zed")
+    l.write(l.bin + "/no-bindings", '#!/bin/sh\nexec /usr/bin/python3 -S "$@"\n', 0o755)
+    l.env["BASCULE_TEST_PYTHON"] = l.bin + "/no-bindings"
+    l.idle(0)
+    l.open_browser(access="1")
+    l.start()
+    l.wait("the service sees it", lambda: l.state()["web"].get("unknown_email") == "zed@example.com", 60)
+    l.wait("the accessibility cannot work", lambda: l.state()["web"].get("a11y") == "no_gi", 90, l.where)
+    r = l.ask("web.cic_begin", to="b")
+    check(r["ok"] and r["result"]["mode"] == "guided", "they press the buttons themselves")
+    l.wait("its page is there", lambda: any(p.startswith(OURS) for p in l.pages()), 60, l.pages)
+    time.sleep(15)
+    check(any(p.startswith(OURS) for p in l.pages()), "it stays for as long as they need")
+    for say, there in (("log_out", lambda: l.web.cic["outs"] == 1), ("sign_in", lambda: l.web.cic["account"] == "b@example.com")):
+        l.run_in(OURS, "chrome.runtime.sendMessage({ type: '%s' }).then(() => 1)" % say)
+        l.wait(say, there, 60, lambda: json.dumps(l.web.cic))
+    l.cic_on("b")
+    l.back("S-zed")
+    journal(l)
+    l.tidy()
+
+
+def scenario_consent_refused(l):
+    """Anthropic wants a more recent sign-in of b: Claude in Chrome is signed in again on a, and they hear what it lost."""
+    l.computer("a", "b", on="a", cic={}, notify=True)
+    l.web.cic_again, l.web.person = {"b"}, lambda email: None
+    l.kept(account="a", used_ms=now())
+    l.idle(30)
+    l.go()
+    l.switch("b")
+    l.wait("it failed", lambda: l.events("cic.failed"), 240, l.where)
+    l.back("S-a")
+    l.holds("Claude in Chrome", "sign_in")
+    journal(l)
+    s = l.web.cic
+    check(s["signed"] and s["account"] == "a@example.com" and s["outs"] == 1, f"it is signed in again where it was {json.dumps(s)}")
+    told = l.told()
+    check([sum(w in t for t in told) for w in ("scheduled tasks", "Sign b@example.com in")] == [1, 1], f"each is said once {told}")
+    l.tidy()
+
+
+def scenario_consent_changed(l):
+    """claude.ai's consent for b is a page nobody knows: Claude in Chrome is signed in again on a, once, until they ask."""
+    l.computer("a", "b", on="a", cic={})
+    l.web.cic_changed = {"b"}
+    l.kept(account="a", used_ms=now())
+    l.idle(30)
+    l.go()
+    l.switch("b")
+    l.wait("it failed", lambda: l.events("cic.failed"), 300, l.where)
+    l.holds("Claude in Chrome", "tried")
+    l.back("S-a")
+    l.tidy()
+    check(windows(l, 75) == [], "nothing is tried when a failed move would be")
+    s = l.web.cic
+    check(s["signed"] and s["account"] == "a@example.com" and s["outs"] == 1, f"it is signed in again where it was {json.dumps(s)}")
+    l.web.cic_changed = set()
+    l.ask("web.cic_begin", to="b")
+    l.cic_on("b")
+    journal(l)
+    l.back("S-a")
+
+
+def scenario_no_plan(l):
+    """claude.ai is on an account whose plan does not have Claude in Chrome, which follows it and says so: at a switch it goes to the account."""
+    l.computer("a", "b", on="a", cic={"follow": True, "known": ["a", "b"], "free": ["a@example.com"], "signed": False, "stop": {"kind": "free"}})
+    l.idle(30)
+    l.go()
+    l.switch("b")
+    l.cic_on("b", 90)
+    journal(l)
+    l.untouched("b")
+    l.back("S-b")
+
+
+def scenario_asked_then_signed_in(l):
+    """They ask for Claude in Chrome on b with the browser closed, then sign c in: the browser opened for that ends as it began."""
+    l.computer("a", "b", "c", on="a", cic={})
+    l.account("c", l.slot("c"))
+    l.idle(0)
+    l.start()
+    base.answers(l)
+    l.ask("web.cic_begin", to="b")
+    base.said(base.renew(l, "c"))
+    l.wait("the browser ends by itself", lambda: not l.chromes(), 60, l.where)
+    time.sleep(8)
+    journal(l)
+    check(len(base.opened(l)) == 1 and not l.chromes(), "it was opened once")
+    l.holds("Claude in Chrome", "browser")
+    l.stop()
+    key, pages = l.browser_after()
+    check((key, pages) == ("S-a", PAGES), f"claude.ai and their pages are as they were ({key} {pages})")
+
+
+def scenario_unlisted_slowly(l):
+    """claude.ai is on their account outside the list and says so slowly as the service starts: where Claude in Chrome follows it, both stay."""
+    l.computer("a", "b", on="b", cic={"account": "a", "follow": True, "known": ["a", "b"]}, claude_ai="zed")
+    l.kept(follows_site=True, other=True, used_ms=now())
+    l.idle(30)
+    l.web.slow = 4
+    l.open_browser(access="1")
+    l.start()
+    l.wait("the service sees it", lambda: l.state()["web"].get("unknown_email") == "zed@example.com", 90)
+    l.holds("Claude in Chrome", "theirs")
+    time.sleep(20)
+    journal(l)
+    check(l.session() == "S-zed", "claude.ai is on their account")
+    l.tidy()
+
+
+def scenario_web_asked(l):
+    """claude.ai no longer takes the session of the account it has to follow to: they sign in in the window opened for that, and it follows."""
+    l.computer("a", "b", on="a", cic={}, cic_follow=False, web_follow=True)
+    l.web.bound["S-b"] = "gone"
+    l.idle(30)
+    l.go()
+    l.switch("b")
+    l.wait("they are asked", l.told, 90, l.where)
+    l.holds("claude.ai", "sign_in")
+    l.back("S-a")
+    l.idle(0)
+    l.ask("renew.start", account="b", only=True, by="notification")
+    l.wait("the window is over", lambda: l.events("sitting.end"), 120)
+    # Their page of claude.ai is in front: it waits for them to leave.
+    l.holds("claude.ai", "in_use")
+    l.idle(30)
+    l.wait("claude.ai has followed", lambda: (l.session() or "").startswith("F-b") and not l.state()["web"]["web_pending"], 90, l.where)
+    time.sleep(10)
+    journal(l)
+    check((l.session() or "").startswith("F-b"), "and stays there")
+
+
+def scenario_web_and_renewal(l):
+    """The browser comes back with two things owed: claude.ai follows a switch, and the sign-in of the account it is on is renewed."""
+    l.computer("a", "b", on="a", cic={}, cic_follow=False, web_follow=True, auto_renew=True)
+    l.account("a", l.dir + "/main", days=2)
+    l.web.slow = 0.6
+    l.idle(30)
+    l.start()
+    base.answers(l)
+    l.switch("b")
+    time.sleep(8)
+    l.open_browser(access="1", forget=False)
+    l.wait("the renewal was tried", lambda: l.events("renew.again", "renew.failed", "renew.done"), 150, l.where)
+    time.sleep(20)
+    journal(l)
+    check(l.session() == "S-b", f"claude.ai is on b ({l.session()})")
+
+
+def last(l, page):
+    """The account a page of theirs was last loaded with."""
+    return next((who for url, who in reversed(l.web.seen) if "https://" + url == page), None)
+
+
+def scenario_web_frozen(l):
+    """Chrome froze one of their pages of claude.ai: it follows all the same, and the others are loaded with the account."""
+    l.computer("a", "b", on="a", cic={}, cic_follow=False, web_follow=True)
+    l.idle(30)
+    l.go()
+    for p in PAGES[:1]:
+        s = l.attach(p)[1]
+        l.cdp("Page.enable", session=s)
+        l.cdp("Page.setWebLifecycleState", session=s, state="frozen")
+    l.switch("b")
+    l.wait("it is said", lambda: l.events("web.switched", "web.switch_failed"), 40, l.where)
+    l.wait("the other page is loaded with it", lambda: last(l, PAGES[1]) == "b", 20, lambda: str(l.web.seen[-6:]))
+    journal(l)
+    check(not l.events("web.switch_failed"), "nothing failed")
+
+
+def scenario_web_unsaid(l):
+    """They have just signed in again, and claude.ai answers with an error page for a moment: claude.ai does not leave that session before it is saved."""
+    l.computer("a", "b", on="a", cic={}, cic_follow=False, web_follow=True)
+    l.idle(30)
+    l.go()
+    saved = lambda: next(c["value"] for c in json.load(open(l.slot("a") + "/web-session.json"))["cookies"] if c["name"] == "sessionKey")
+    l.web.flaky = "a"
+    page = l.tab("/session?as=a&from=/new")
+    l.wait("they signed in again", lambda: (l.session() or "").startswith("F-a"), 20, l.session)
+    new = l.session()
+    l.cdp("Target.closeTarget", targetId=page)
+    time.sleep(4)
+    l.switch("b")
+    time.sleep(20)
+    check(l.session() == new and saved() != new, "claude.ai is still on it")
+    l.web.flaky = None
+    l.wait("it is saved", lambda: saved() == new, 90, saved)
+    journal(l)
+
+
 SCENARIOS = {k[len("scenario_"):].replace("_", "-"): f for k, f in list(globals().items()) if k.startswith("scenario_")}
 
 if __name__ == "__main__":
-    # A window is minimized for good in a compositor only.
-    base.main(SCENARIOS, Lab, "--moves", wayland=("move-minimized",))
+    # A window is minimized for good in a compositor only, and only there does Chrome know which profile was used last.
+    base.main(SCENARIOS, Lab, "--moves", wayland=("move-minimized", "two-connectors"))

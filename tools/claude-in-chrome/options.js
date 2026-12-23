@@ -44,6 +44,7 @@ function signedOut(s) {
   const kind = s.stop && s.stop.kind;
   const [title, body, button, press] = kind === "new_account" ? [`Continue as ${s.stop.email}?`, "Continue only if this account is yours.", "Continue", () => say("sign_in")]
     : kind === "signed_out" ? ["Sign in to Claude", "The side panel uses your claude.ai session.", "Sign in on claude.ai", () => chrome.tabs.create({ url: "https://claude.ai/login" })]
+    : kind === "free" ? ["Claude in Chrome requires a paid plan", "On claude.ai, you’re using a Free plan.", "Open claude.ai", () => chrome.tabs.create({ url: "https://claude.ai/" })]
       : ["Log in", "Claude in Chrome is available to all paid plan subscribers", "Log in", () => say("sign_in")];
   return h("main", {}, h("h1", {}, title), h("p", {}, body), h("button", { onclick: press }, button));
 }
