@@ -104,10 +104,11 @@ pub(crate) fn param<'a>(u: &'a str, key: &str) -> Option<&'a str> {
         .map(|(_, v)| v)
 }
 
-/// The address of Claude in Chrome's options page for the move `id`: the page of another window, or of
-/// another profile, is not taken for it.
-pub fn cic_options(id: i64) -> String {
-    format!("{}?claude-bascule={id}", Pages::default().options)
+/// The address of Claude in Chrome's options page for the move `id`, in the `n`th place it is opened in: the page of
+/// another window, or of another profile, is not taken for it. The end is there for its first letters to be nobody
+/// else's address.
+pub fn cic_options(id: i64, n: usize) -> String {
+    format!("{}?claude-bascule={id}-{n}.", Pages::default().options)
 }
 
 impl Default for Pages {
@@ -1290,11 +1291,18 @@ mod tests {
         ));
         // A move's own page has its mark.
         let ours = Pages {
-            options: cic_options(7),
+            options: cic_options(7, 1),
             ..Pages::default()
         };
-        assert!(ours.is_options(&(cic_options(7) + "#permissions")));
-        assert!(!ours.is_options(&p.options) && !ours.is_options(&cic_options(8)));
+        assert!(ours.is_options(&(cic_options(7, 1) + "#permissions")));
+        for other in [
+            p.options.clone(),
+            cic_options(8, 1),
+            cic_options(7, 0),
+            cic_options(7, 11),
+        ] {
+            assert!(!ours.is_options(&other), "{other}");
+        }
         assert!(p.is_consent(&format!("{CONSENT}&response_type=code")));
         for other in [
             // Claude Code's with a code to paste, another client's that names it, another site's.

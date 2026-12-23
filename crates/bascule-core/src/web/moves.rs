@@ -2,8 +2,8 @@
 //! known to be there, and whatever happens it is not left signed out when that can be helped:
 //!
 //! 1. Claude in Chrome's options page opens in the profile of the Connector in charge, in a window of its own,
-//!    with a mark in its address; the Connector says that it is there, and the page says whom Claude in Chrome is
-//!    signed in with. On the account already: done.
+//!    with a mark in its address, one for each place it is tried in; the Connector says that it is there, and the
+//!    page says whom Claude in Chrome is signed in with. On the account already: done.
 //! 2. The Connector puts claude.ai on the account, without loading the user's pages again, and claude.ai says
 //!    that it takes that session. Else claude.ai goes back, and Claude in Chrome was not touched.
 //! 3. Claude in Chrome follows by itself, or is signed out and in (`a11y_flow.rs`), when the user asked or a session
@@ -111,12 +111,15 @@ impl Default for Hands {
 pub(crate) struct Ask {
     pub web: Arc<Mutex<WebHub>>,
     pub paths: Paths,
-    /// Its address, with the move's mark.
-    pub page: String,
+    /// The move's id.
+    pub id: i64,
 }
 
 /// Claude in Chrome's options page, opened, read and pressed.
 pub(crate) trait Options {
+    /// Its address. Each place has its own: the profiles of one browser are read together, and a page that opened in
+    /// another one is not the one to press.
+    fn page(&self) -> String;
     /// Ask the browser for it. It comes a moment later.
     fn ask(&mut self) -> Result<()>;
     /// Wait until it is in view. Nothing is pressed.
@@ -295,11 +298,28 @@ impl Job {
                 return waits(Wait::InUse);
             }
         }
-        let page = cic_options(self.id);
+        let mut page = self.opened()?;
+        if let Err(e) = page.show() {
+            let why = cause(&format!("{e:#}"));
+            return if why == Cause::Permission {
+                Err(e)
+            } else {
+                waits(Wait::Hidden)
+            };
+        }
+        if self.steps(&mut *page)? {
+            self.web.lock().unwrap().stays(&self.plan.to.name);
+        }
+        Ok(())
+    }
+
+    /// Claude in Chrome's options page, opened where the Connector in charge is. It sees its own profile only: the
+    /// page opens in each place until it says that it has it.
+    fn opened(&self) -> Result<Box<dyn Options>> {
         let all = (self.plan.hands.open)(&Ask {
             web: self.web.clone(),
             paths: self.paths.clone(),
-            page: page.clone(),
+            id: self.id,
         })?;
         for mut o in all {
             self.still()?;
@@ -310,26 +330,13 @@ impl Job {
                 hub.cic_hold = None;
             }
             o.ask()?;
-            // The page of another profile is not touched.
-            if self.command(json!({"type": "move_page", "page": page}), 15)?["ok"] != true {
-                continue;
+            let look = json!({"type": "move_page", "page": o.page()});
+            if self.command(look, 15)?["ok"] == true {
+                if let Some(p) = o.place() {
+                    self.note(|k| k.place = Some(p));
+                }
+                return Ok(o);
             }
-            if let Err(e) = o.show() {
-                let why = cause(&format!("{e:#}"));
-                return if why == Cause::Permission {
-                    Err(e)
-                } else {
-                    waits(Wait::Hidden)
-                };
-            }
-            if let Some(p) = o.place() {
-                self.note(|k| k.place = Some(p));
-            }
-            let r = self.steps(&mut *o);
-            if matches!(r, Ok(true)) {
-                self.web.lock().unwrap().stays(&self.plan.to.name);
-            }
-            return r.map(|_| ());
         }
         bail!("Claude in Chrome's options did not open where the Connector is (timed out)")
     }
@@ -466,16 +473,9 @@ impl Job {
     /// The accessibility cannot work here and the user asked: they press Log out and Log in, the Connector the rest.
     fn guided(&self) -> Result<()> {
         let to = &self.plan.to;
-        let page = cic_options(self.id);
-        let last = self.web.lock().unwrap().cic.place.clone();
         self.puts(to, false)?;
+        self.opened()?;
         let id = self.consent(to, 600);
-        let there = places(&self.paths, last.as_deref()).into_iter();
-        let Some(place) = there.into_iter().find(|p| p.has(CIC_ID)) else {
-            return waits(Wait::NotInstalled);
-        };
-        place.show(&page)?;
-        let _ = self.command(json!({"type": "move_page", "page": page}), 15);
         let end = std::time::Instant::now() + Duration::from_secs(610);
         while std::time::Instant::now() < end {
             self.still()?;
@@ -520,10 +520,6 @@ fn refused(a: &Value, to: &Account) -> anyhow::Error {
 // ---- its page ------------------------------------------------------------------------------------
 
 fn options(a: &Ask) -> Result<Vec<Box<dyn Options>>> {
-    let pages = Pages {
-        options: a.page.clone(),
-        ..Pages::default()
-    };
     let last = a.web.lock().unwrap().cic.place.clone();
     let there = places(&a.paths, last.as_deref());
     if there.is_empty() {
@@ -532,10 +528,14 @@ fn options(a: &Ask) -> Result<Vec<Box<dyn Options>>> {
     let with: Vec<Box<dyn Options>> = there
         .into_iter()
         .filter(|p| p.has(CIC_ID))
-        .map(|place| -> Box<dyn Options> {
+        .enumerate()
+        .map(|(n, place)| -> Box<dyn Options> {
             Box::new(ByAccess {
                 place,
-                pages: pages.clone(),
+                pages: Pages {
+                    options: cic_options(a.id, n),
+                    ..Pages::default()
+                },
                 hand: None,
             })
         })
@@ -561,6 +561,9 @@ impl ByAccess {
 }
 
 impl Options for ByAccess {
+    fn page(&self) -> String {
+        self.pages.options.clone()
+    }
     fn ask(&mut self) -> Result<()> {
         self.place.show(&self.pages.options)
     }

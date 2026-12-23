@@ -14,8 +14,9 @@ struct Room {
     cic: Option<String>,
     /// Claude in Chrome follows claude.ai by itself.
     follows: bool,
-    /// The options page: in another profile, out of view, or a bug in what reads it.
-    elsewhere: bool,
+    /// The Connector's place among those the options page is opened in, the first one being 0.
+    place: usize,
+    /// That page: out of view, or a bug in what reads it.
     hidden: bool,
     panics: bool,
     /// How claude.ai answers.
@@ -26,8 +27,9 @@ struct Room {
     consent_fails: Option<(String, Value)>,
     /// Another switch comes as it is about to be signed out.
     overtaken: bool,
-    /// The consent the Connector was asked to press.
+    /// The consent the Connector was asked to press. The person signs in themselves.
     consent: Option<i64>,
+    by_hand: bool,
     did: Vec<String>,
 }
 
@@ -115,7 +117,11 @@ fn connector(room: &mut Room, c: &Value) -> Option<Value> {
     let to = c["to"].as_str().unwrap_or("").to_string();
     match c["type"].as_str().unwrap() {
         "move_look" => Some(json!({"ok": true, "in_use": room.in_use})),
-        "move_page" => Some(json!({"ok": !room.elsewhere})),
+        // It sees the pages of its own profile.
+        "move_page" => {
+            let here = format!("-{}.", room.place);
+            Some(json!({"ok": c["page"].as_str().unwrap().ends_with(&here)}))
+        }
         "renew_put" => {
             if c["calm"] == true && room.in_use {
                 return Some(json!({"ok": false, "in_use": true}));
@@ -130,6 +136,10 @@ fn connector(room: &mut Room, c: &Value) -> Option<Value> {
             room.claude = Some(to);
             Some(json!({"ok": true, "checked": true}))
         }
+        "move_consent" if room.by_hand => {
+            room.did.push(format!("signed in by hand on {to}"));
+            Some(json!({"ok": true}))
+        }
         "move_consent" => {
             room.consent = c["id"].as_i64();
             None
@@ -141,11 +151,25 @@ fn connector(room: &mut Room, c: &Value) -> Option<Value> {
 struct Page {
     web: Arc<Mutex<WebHub>>,
     room: Arc<Mutex<Room>>,
+    id: i64,
+    n: usize,
+}
+
+impl Page {
+    /// Its page in the `n`th place.
+    fn new(a: &Ask, room: &Arc<Mutex<Room>>, n: usize) -> Page {
+        let (web, room, id) = (a.web.clone(), room.clone(), a.id);
+        Page { web, room, id, n }
+    }
 }
 
 impl Options for Page {
+    fn page(&self) -> String {
+        cic_options(self.id, self.n)
+    }
     fn ask(&mut self) -> Result<()> {
-        self.room.lock().unwrap().did.push("page".into());
+        let page = ["page", "page 1", "page 2"][self.n];
+        self.room.lock().unwrap().did.push(page.into());
         Ok(())
     }
     fn show(&mut self) -> Result<()> {
@@ -215,7 +239,7 @@ impl Options for Page {
         Ok(How::SignedIn)
     }
     fn place(&self) -> Option<String> {
-        Some("chrome/Default".into())
+        Some(format!("chrome/{}", self.n))
     }
 }
 
@@ -232,15 +256,21 @@ impl Test {
             calm: true,
             late: false,
             hands: Hands {
-                open: Arc::new(move |a: &Ask| {
-                    Ok(vec![Box::new(Page {
-                        web: a.web.clone(),
-                        room: room.clone(),
-                    }) as Box<dyn Options>])
-                }),
+                open: Arc::new(move |a: &Ask| Ok(vec![Box::new(Page::new(a, &room, 0)) as _])),
                 look: Arc::new(Presence::default),
             },
         }
+    }
+
+    /// The same, `n` places having both extensions.
+    fn among(&self, to: &str, n: usize) -> Plan {
+        let mut plan = self.plan(to);
+        let room = self.room.clone();
+        plan.hands.open = Arc::new(move |a: &Ask| {
+            let all = (0..n).map(|i| Box::new(Page::new(a, &room, i)) as Box<dyn Options>);
+            Ok(all.collect())
+        });
+        plan
     }
 
     /// Run a move to its end.
@@ -307,7 +337,7 @@ fn a_move_reads_first_and_touches_in_order() {
         (k.account.as_deref(), k.out, k.follows_site),
         (Some("b"), false, false)
     );
-    assert_eq!(k.place.as_deref(), Some("chrome/Default"));
+    assert_eq!(k.place.as_deref(), Some("chrome/0"));
     // As it is on the disk.
     assert_eq!(Kept::load(&t.paths), k);
     let hub = t.web.lock().unwrap();
@@ -436,10 +466,35 @@ fn a_window_does_not_open_under_their_fingers_nor_behind_a_locked_screen() {
     assert_eq!(with("locked", locked, true), (false, Some(Wait::Locked)));
 }
 
+/// Several profiles have both extensions, and the likeliest one is not the Connector's.
+#[test]
+fn the_page_is_looked_for_in_each_place() {
+    let t = test("places");
+    t.room.lock().unwrap().place = 1;
+    t.moves(t.among("b", 3));
+    let done = ["page", "page 1", "claude.ai on b", "signed out"];
+    assert_eq!(t.did()[..4], done);
+    assert_eq!(t.cic().place.as_deref(), Some("chrome/1"));
+    // The same when they press its buttons themselves.
+    let t = test("places-guided");
+    {
+        let mut room = t.room.lock().unwrap();
+        (room.place, room.by_hand) = (1, true);
+    }
+    t.moves(Plan {
+        guided: true,
+        by_user: true,
+        ..t.among("b", 3)
+    });
+    let done = ["claude.ai on b", "page", "page 1", "signed in by hand on b"];
+    assert_eq!(t.did(), done);
+    assert_eq!(t.cic().account.as_deref(), Some("b"));
+}
+
 #[test]
 fn a_page_in_another_profile_is_not_pressed() {
     let t = test("profile");
-    t.room.lock().unwrap().elsewhere = true;
+    t.room.lock().unwrap().place = 9;
     t.moves(t.plan("b"));
     t.untouched();
     let p = t.owes();
@@ -542,12 +597,11 @@ fn a_service_that_stops_in_the_middle_knows_it_is_signed_out() {
     let seen: Arc<Mutex<Option<Kept>>> = Default::default();
     let on_disk = seen.clone();
     plan.hands.open = Arc::new(move |a: &Ask| {
-        let (web, room) = (a.web.clone(), room.clone());
         Ok(vec![Box::new(Stops {
-            page: Page { web, room },
+            page: Page::new(a, &room, 0),
             paths: paths.clone(),
             seen: on_disk.clone(),
-        }) as Box<dyn Options>])
+        }) as _])
     });
     t.moves(plan);
     let k = seen.lock().unwrap().clone().unwrap();
@@ -562,6 +616,9 @@ struct Stops {
 }
 
 impl Options for Stops {
+    fn page(&self) -> String {
+        self.page.page()
+    }
     fn ask(&mut self) -> Result<()> {
         self.page.ask()
     }
