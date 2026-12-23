@@ -75,13 +75,15 @@ fn used_folders(
     usual: (PathBuf, PathBuf),
     exists: impl Fn(&Path) -> bool,
 ) -> (PathBuf, PathBuf) {
-    // A shell may move one of the two only: a list both pairs share says nothing of either.
-    let shared = named.1 == usual.1;
+    // A shell may move one of the two only: what is in a folder both pairs share says nothing of either.
+    let (states, configs) = (named.0 != usual.0, named.1 != usual.1);
     let used = |(state, config): &(PathBuf, PathBuf)| {
-        (!shared && exists(&config.join("accounts.toml")))
-            || ["service.lock", "bascule.sock"]
+        let service = || {
+            ["service.lock", "bascule.sock"]
                 .iter()
                 .any(|f| exists(&state.join(f)))
+        };
+        (configs && exists(&config.join("accounts.toml"))) || (states && service())
     };
     if named != usual && !used(&named) && used(&usual) {
         usual
@@ -177,6 +179,17 @@ mod tests {
             ]),
             named
         );
+        // The settings' folder alone: the service is in the one both share.
+        let one = (usual.0.clone(), named.1.clone());
+        let go = |there: &[&str]| {
+            used_folders(one.clone(), usual.clone(), |f| {
+                there.iter().any(|t| Path::new(t) == f)
+            })
+        };
+        let lock = "/h/.local/state/bascule/service.lock";
+        assert_eq!(go(&[lock, "/h/.config/bascule/accounts.toml"]), usual);
+        assert_eq!(go(&[lock, "/x/config/bascule/accounts.toml"]), one);
+        assert_eq!(go(&[lock]), one);
         // The state's folder alone: the list is in the one both share.
         let named = (named.0, usual.1.clone());
         let go = |there: &[&str]| {

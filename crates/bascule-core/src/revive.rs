@@ -154,7 +154,7 @@ fn start(paths: &Paths) -> Result<&'static str> {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     fn config() -> PathBuf {
@@ -172,7 +172,8 @@ mod linux {
                 .map(|c| c.join(f))
                 .find(|p| p.is_file())
         };
-        if there("systemd/user/claude-bascule.service").is_some() {
+        let unit = there("systemd/user/claude-bascule.service").is_some();
+        if unit && systemd_runs(Path::new("/run")) {
             bail!("systemd looks after it, and it was stopped there");
         }
         // No systemd session when it was installed: the desktop's entry says how to start it.
@@ -188,6 +189,12 @@ mod linux {
         };
         crate::platform::start_apart(Command::new(program).args(args))?;
         Ok("autostart")
+    }
+
+    /// Whether this system runs systemd (`sd_booted`). A WSL whose systemd was turned off after an
+    /// install keeps the unit, which nothing reads any more.
+    pub fn systemd_runs(run: &Path) -> bool {
+        run.join("systemd/system").is_dir()
     }
 
     /// Whether the desktop leaves this entry out: the person took it off its startup programs.
@@ -380,6 +387,17 @@ mod tests {
         assert!(!disabled(&shown("020000000000000000000000")));
         assert!(!disabled(&shown("060000000000000000000000")));
         assert!(!disabled("") && !disabled(&shown("")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_unit_counts_only_where_systemd_runs() {
+        let run = std::env::temp_dir().join(format!("bascule-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&run);
+        assert!(!linux::systemd_runs(&run));
+        std::fs::create_dir_all(run.join("systemd/system")).unwrap();
+        assert!(linux::systemd_runs(&run));
+        let _ = std::fs::remove_dir_all(&run);
     }
 
     #[cfg(target_os = "linux")]

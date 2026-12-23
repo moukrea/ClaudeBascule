@@ -1328,17 +1328,19 @@ fn a_service_that_is_gone_is_started_again() {
     .unwrap();
     assert!(!ask(&w));
     assert_eq!(w.events("daemon.start").len(), 2);
-    // A unit is systemd's: one that is stopped was stopped by somebody.
+    // A unit is systemd's, where systemd runs: one that is stopped was stopped by somebody.
     std::fs::write(&entry, entry_text).unwrap();
     let unit = w
         .paths
         .home
         .join(".config/systemd/user/claude-bascule.service");
     std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
-    std::fs::write(&unit, "[Service]\n").unwrap();
-    assert!(!ask(&w));
-    assert_eq!(w.events("daemon.start").len(), 2);
-    std::fs::remove_file(&unit).unwrap();
+    if Path::new("/run/systemd/system").is_dir() {
+        std::fs::write(&unit, "[Service]\n").unwrap();
+        assert!(!ask(&w));
+        assert_eq!(w.events("daemon.start").len(), 2);
+        std::fs::remove_file(&unit).unwrap();
+    }
     assert!(ask(&w), "nothing holds it back any more");
     stop(&w);
     // The browser's host alone (the session is closed), for as long as the browser has the extension:
@@ -1630,9 +1632,14 @@ fn the_first_account_back_is_taken() {
         "nothing is sent while no account is there"
     );
     w.wait("back on the first account", 15, |s| s["active"] == "perso");
-    let last = w.events("switch").pop().unwrap();
-    assert_eq!(last["reason"], "return after reset");
     assert!(now() >= back);
+    // At the time it had, or by the read of the other one's quota that comes in the same second.
+    let last = w.events("switch").pop().unwrap();
+    let why = last["reason"].as_str().unwrap();
+    assert!(
+        ["return after reset", "wall: five_hour"].contains(&why),
+        "{last}"
+    );
     link.recv_timeout(at_most(10)).expect("the resume message");
     assert_eq!(w.custody(&["perso", "pro"]), "perso");
 }
