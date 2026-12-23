@@ -5,7 +5,7 @@ use crate::resume::{DAY_MS, OWN_CONTINUE_WAIT_MS};
 
 const HOUR: i64 = 3_600_000;
 
-fn dismiss(d: &mut Daemon, id: &str) -> Value {
+pub(super) fn dismiss(d: &mut Daemon, id: &str) -> Value {
     let (tx, rx) = std::sync::mpsc::channel();
     d.handle(Cmd::Dismiss {
         sessions: vec![id.into()],
@@ -14,7 +14,7 @@ fn dismiss(d: &mut Daemon, id: &str) -> Value {
     rx.recv().unwrap().unwrap()
 }
 
-fn send(d: &mut Daemon, id: &str, text: Option<&str>) -> Value {
+pub(super) fn send(d: &mut Daemon, id: &str, text: Option<&str>) -> Value {
     let (tx, rx) = std::sync::mpsc::channel();
     let texts = text.map(|t| (id.to_string(), t.to_string()));
     d.handle(Cmd::Send {
@@ -26,19 +26,26 @@ fn send(d: &mut Daemon, id: &str, text: Option<&str>) -> Value {
 }
 
 /// The mod says what became of a request.
-fn answers(d: &mut Daemon, id: &str, request: &Value, outcome: &str, note: Option<&str>) {
+pub(super) fn answers(
+    d: &mut Daemon,
+    id: &str,
+    request: &Value,
+    outcome: &str,
+    note: Option<&str>,
+) {
     let request = json!({"id": request, "outcome": outcome, "note": note});
     stands(d, id, json!({"request": request}));
     d.mod_tick();
 }
 
 /// The delay before the conversation goes, from now.
-fn wait(d: &mut Daemon, id: &str) -> i64 {
+pub(super) fn wait(d: &mut Daemon, id: &str) -> i64 {
     listed(d, id).ready_at_ms - now_ms()
 }
 
 /// The time comes for the next try.
-fn due(d: &mut Daemon, id: &str) {
+pub(super) fn due(d: &mut Daemon, id: &str) {
+    d.cuts.next_ms = 0;
     listed(d, id).ready_at_ms = 0;
     d.process_resume();
 }
@@ -53,13 +60,13 @@ fn back(d: &mut Daemon) {
 }
 
 /// The transcript is read at the next turn.
-fn look_again(d: &mut Daemon) {
+pub(super) fn look_again(d: &mut Daemon) {
     d.resume.values_mut().for_each(|e| e.looked_ms = 0);
     turn(d);
 }
 
 /// The sessions the window shows on the list.
-fn shown(d: &Daemon) -> Vec<String> {
+pub(super) fn shown(d: &Daemon) -> Vec<String> {
     d.publish();
     let v = d.shared.lock().unwrap().clone();
     let all = v["resume"].as_array().unwrap().iter();
@@ -68,7 +75,7 @@ fn shown(d: &Daemon) -> Vec<String> {
 }
 
 /// What the session's mod was asked, all of it.
-fn requests(d: &Daemon, id: &str) -> usize {
+pub(super) fn requests(d: &Daemon, id: &str) -> usize {
     let all = std::iter::from_fn(|| next(d, id));
     all.filter(|c| c["type"] == "resume").count()
 }
@@ -99,381 +106,10 @@ fn opens(d: &Daemon, id: &str, conversation: &str, more: Value) {
     stands(d, id, hello);
 }
 
-fn closes(d: &Daemon, id: &str) {
+pub(super) fn closes(d: &Daemon, id: &str) {
     let mut hub = d.mods.lock().unwrap();
     hub.sessions.remove(id);
     hub.queue.remove(id);
-}
-
-// ---- a turn the API failed ----------------------------------------------------------------------
-
-/// The turn of s1 ends on this row, after minutes of Claude Code's own tries.
-fn cut_by(d: &mut Daemon, end: Value) {
-    let began = now_ms() - 200_000;
-    writes(d, "abc", &[prompt("human", began - 10), end]);
-    let its = json!({"conversation": "abc", "turn_at_ms": began, "turn_end": "error"});
-    stands(d, "s1", its);
-    turn(d);
-}
-
-fn failure(name: &str, status: Option<u16>) -> Value {
-    let mut row = api_error(now_ms(), name);
-    row["apiErrorStatus"] = json!(status);
-    row
-}
-
-/// A cut session with room on both accounts.
-fn cut(tag: &str, end: Value) -> (Daemon, Tmp) {
-    let (mut d, t) = daemon(tag, true);
-    numbers(&mut d, "perso", &[("five_hour", 40.0), ("seven_day", 20.0)]);
-    cut_by(&mut d, end);
-    (d, t)
-}
-
-/// The message went, and the turn it started ends on this row.
-fn fails_again(d: &mut Daemon, end: Value) {
-    due(d, "s1");
-    let id = asked(d, "s1")["id"].clone();
-    answers(d, "s1", &id, "sent", None);
-    let at = later();
-    let mut end = end;
-    end["timestamp"] = row("x", at + 1, json!({}))["timestamp"].clone();
-    writes(d, "abc", &[prompt("plugin", at), end]);
-    std::thread::sleep(Duration::from_millis(3));
-    let its = json!({"conversation": "abc", "turn_at_ms": at, "turn_end": "error"});
-    stands(d, "s1", its);
-    turn(d);
-}
-
-/// Seen in the lab: the network goes for longer than Claude Code's own tries, or the API, and the session
-/// stays at « Send a message to try again » for ever.
-#[test]
-fn a_session_an_outage_cut_goes_on_by_itself() {
-    for (tag, name, status) in [
-        ("overloaded", "server_error", Some(529)),
-        ("network", "server_error", None),
-        ("portal", "unknown", None),
-        ("gateway", "unknown", Some(502)),
-    ] {
-        let (mut d, _t) = cut(&format!("cut-{tag}"), failure(name, status));
-        assert_eq!(state(&mut d, "s1"), EntryState::Pending, "{tag}");
-        assert!((10_000..=15_000).contains(&wait(&mut d, "s1")), "{tag}");
-        due(&mut d, "s1");
-        let c = asked(&d, "s1");
-        // No limit cut it: its message says what did.
-        let text = c["text"].as_str().unwrap();
-        assert!(text.contains("an API error cut you off"), "{tag}: {text}");
-        answers(&mut d, "s1", &c["id"], "sent", None);
-        let at = later();
-        writes(&d, "abc", &[prompt("plugin", at), answer(at + 2)]);
-        stands(
-            &d,
-            "s1",
-            json!({"conversation": "abc", "turn_at_ms": at, "turn_end": null}),
-        );
-        look_again(&mut d);
-        assert_eq!(state(&mut d, "s1"), EntryState::Resumed, "{tag}");
-        assert_eq!(events_of(&d, "resume.cut").len(), 1, "{tag}");
-        assert!(told(&d).is_empty(), "{tag}");
-    }
-}
-
-/// Only what Claude Code itself says was cut: never a turn the person stopped, a session that had
-/// finished, one with nobody at its prompt, or a request that would be refused again.
-#[test]
-fn what_no_outage_cut_is_left_alone() {
-    let ago = |ms: i64| api_error(now_ms() - ms, "server_error");
-    let bare = json!({});
-    for (tag, end, more) in [
-        (
-            "escape",
-            row(
-                "user",
-                now_ms(),
-                json!({"rowSource": "harness", "message": {"content": "[Request interrupted by user]"}}),
-            ),
-            json!({"turn_end": "aborted"}),
-        ),
-        ("finished", answer(now_ms()), json!({"turn_end": "answer"})),
-        (
-            "runs",
-            failure("server_error", None),
-            json!({"turn_end": null}),
-        ),
-        (
-            "headless",
-            failure("server_error", None),
-            json!({"interactive": false}),
-        ),
-        (
-            "too-long",
-            failure("invalid_request", Some(400)),
-            bare.clone(),
-        ),
-        ("bad-request", failure("unknown", Some(400)), bare.clone()),
-        (
-            "no-credit",
-            failure("billing_error", Some(400)),
-            bare.clone(),
-        ),
-        (
-            "long-ago",
-            ago(2 * HOUR),
-            json!({"turn_at_ms": now_ms() - 3 * HOUR}),
-        ),
-        ("before-this-turn", ago(300_000), bare.clone()),
-        (
-            "older-mod",
-            failure("server_error", None),
-            json!({"kind": "hello", "protocol": 1}),
-        ),
-        ("nothing-said", answer(now_ms() - 300_000), bare),
-    ] {
-        let (mut d, _t) = daemon(&format!("not-cut-{tag}"), true);
-        numbers(&mut d, "perso", &[("five_hour", 40.0)]);
-        let began = now_ms() - 200_000;
-        writes(&d, "abc", &[prompt("human", began - 10), end]);
-        let mut its = json!({"conversation": "abc", "turn_at_ms": began, "turn_end": "error"});
-        for (k, v) in more.as_object().unwrap() {
-            its[k] = v.clone();
-        }
-        for _ in 0..3 {
-            stands(&d, "s1", its.clone());
-            turn(&mut d);
-        }
-        assert!(d.resume.is_empty(), "{tag}: {:?}", d.resume);
-    }
-    // Claude Code works with an API key: no sign-in made here changes anything. An outage is one all the same.
-    for (name, taken) in [("authentication_failed", false), ("server_error", true)] {
-        let (mut d, _t) = daemon(&format!("not-cut-key-{taken}"), true);
-        *d.auth.other.lock().unwrap() = Some("an API key".into());
-        numbers(&mut d, "perso", &[("five_hour", 40.0)]);
-        cut_by(&mut d, failure(name, Some(401 + 100 * u16::from(taken))));
-        assert_eq!(d.resume.len(), usize::from(taken), "{name}");
-    }
-    // The person typed since: their prompt is what counts.
-    let (mut d, _t) = daemon("not-cut-typed", true);
-    writes(
-        &d,
-        "abc",
-        &[failure("server_error", None), prompt("human", now_ms() + 5)],
-    );
-    let its = json!({"conversation": "abc", "turn_at_ms": now_ms() - 9_000, "turn_end": "error"});
-    stands(&d, "s1", its);
-    turn(&mut d);
-    assert!(d.resume.is_empty());
-}
-
-/// An outage can last a night: tried each hour then, and the person is told at the end, a day later.
-#[test]
-fn an_outage_is_tried_for_a_day_and_its_end_is_told() {
-    let (mut d, _t) = cut("cut-long", failure("server_error", Some(529)));
-    assert_eq!(events_of(&d, "resume.cut").len(), 1);
-    d.events.clear();
-    let mut waits = vec![(wait(&mut d, "s1") + 500) / 1000];
-    while waits.len() < 24 {
-        fails_again(&mut d, failure("server_error", None));
-        assert_eq!(state(&mut d, "s1"), EntryState::Pending, "{waits:?}");
-        waits.push((wait(&mut d, "s1") + 500) / 1000);
-    }
-    assert_eq!(waits[..6], [15, 60, 300, 900, 1_800, 3_600]);
-    assert!(waits[6..].iter().all(|w| *w == 3_600), "{waits:?}");
-    assert!(told(&d).is_empty());
-    fails_again(&mut d, failure("server_error", None));
-    assert_eq!(state(&mut d, "s1"), EntryState::Failed);
-    assert_eq!(told(&d).len(), 1);
-    assert_eq!(events_of(&d, "resume.cut").len(), 0, "one cut, all along");
-}
-
-/// It works for a moment, and is cut again at the same place, for ever: later each time, or a night of that
-/// takes a week's quota.
-#[test]
-fn a_cut_that_comes_back_each_time_waits_longer_each_time() {
-    let (mut d, _t) = cut("cut-again", failure("server_error", Some(500)));
-    let mut waits = vec![(wait(&mut d, "s1") + 500) / 1000];
-    for _ in 0..3 {
-        due(&mut d, "s1");
-        let id = asked(&d, "s1")["id"].clone();
-        answers(&mut d, "s1", &id, "sent", None);
-        let at = later();
-        let its = |end: Value| json!({"conversation": "abc", "turn_at_ms": at, "turn_end": end});
-        writes(&d, "abc", &[prompt("plugin", at), answer(at + 1)]);
-        stands(&d, "s1", its(Value::Null));
-        look_again(&mut d);
-        assert_eq!(state(&mut d, "s1"), EntryState::Resumed);
-        std::thread::sleep(Duration::from_millis(5));
-        writes(&d, "abc", &[failure("server_error", Some(500))]);
-        stands(&d, "s1", its(json!("error")));
-        turn(&mut d);
-        assert_eq!(state(&mut d, "s1"), EntryState::Pending);
-        waits.push((wait(&mut d, "s1") + 500) / 1000);
-    }
-    assert_eq!(waits, [15, 60, 300, 900]);
-    // A turn that ends well: the next cut is a new one.
-    d.resume.clear();
-    stands(
-        &d,
-        "s1",
-        json!({"conversation": "abc", "turn_end": "answer"}),
-    );
-    turn(&mut d);
-    cut_by(&mut d, failure("server_error", None));
-    assert_eq!((wait(&mut d, "s1") + 500) / 1000, 15);
-}
-
-/// A night without a network: nobody would answer, and each message would stay in the conversation with its
-/// error. The service's own reads say when it is back.
-#[test]
-fn without_a_network_nothing_is_sent_until_it_is_back() {
-    let (mut d, _t) = cut("cut-offline", failure("server_error", None));
-    assert!(!d.read_at.contains_key("perso"), "looked at now");
-    d.backoff.clear();
-    d.read_account("perso");
-    assert!(d.offline("perso"));
-    for _ in 0..3 {
-        due(&mut d, "s1");
-        assert_eq!(requests(&d, "s1"), 0);
-        assert!((200_000..=300_000).contains(&wait(&mut d, "s1")));
-        let e = listed(&mut d, "s1");
-        assert_eq!((e.state.clone(), e.tries), (EntryState::Pending, 1));
-        assert!(e.note.as_ref().unwrap().contains("next try: "));
-    }
-    // The next read is not five minutes away, however long that lasted.
-    d.failures.insert("perso".into(), 20);
-    d.read_at.clear();
-    d.read_account("perso");
-    let next = d.retry_at["perso"] - Instant::now();
-    assert!(next <= Duration::from_secs(60), "{next:?}");
-    let u = usage(&[("five_hour", 40.0)]);
-    d.reader.source.fetch = Arc::new(move |_, _| Ok(u.clone()));
-    d.read_account("perso");
-    assert!(wait(&mut d, "s1") <= 5_000);
-    due(&mut d, "s1");
-    asked(&d, "s1");
-}
-
-/// Where the service is no judge of it, the tries go on: Anthropic answers it with an error, it could not read
-/// the account before either (a proxy only Claude Code knows), or a session was answered since.
-#[test]
-fn what_the_service_cannot_reach_claude_code_may() {
-    for tag in ["server", "never-read", "answered"] {
-        let (mut d, _t) = cut(&format!("cut-reach-{tag}"), failure("server_error", None));
-        d.backoff.clear();
-        match tag {
-            "server" => {
-                let down = |_: &str, _| anyhow::bail!("usage: HTTP 529");
-                d.reader.source.fetch = Arc::new(down);
-            }
-            "never-read" => {
-                let old = now_ms() - 2 * HOUR;
-                let u = d.accounts.get_mut("perso").unwrap();
-                u.usage.as_mut().unwrap().fetched_at = old;
-            }
-            _ => {}
-        }
-        d.read_account("perso");
-        if tag == "answered" {
-            assert!(d.offline("perso"));
-            let its = json!({"conversation": "abd", "turn_at_ms": later(), "turn_end": "answer"});
-            stands(&d, "s2", its);
-            d.mod_tick();
-        }
-        assert!(!d.offline("perso"), "{tag}");
-        due(&mut d, "s1");
-        asked(&d, "s1");
-    }
-}
-
-/// The service reads the accounts again: the next try is not an hour away.
-#[test]
-fn when_the_accounts_can_be_read_again_a_cut_session_does_not_wait_its_hour() {
-    let (mut d, _t) = cut("cut-back", failure("server_error", Some(529)));
-    d.backoff.clear();
-    d.reader.source.fetch = Arc::new(|_, _| anyhow::bail!("usage: HTTP 529"));
-    d.read_account("perso");
-    listed(&mut d, "s1").ready_at_ms = now_ms() + HOUR;
-    let u = usage(&[("five_hour", 40.0)]);
-    d.reader.source.fetch = Arc::new(move |_, _| Ok(u.clone()));
-    d.read_account("perso");
-    assert!(wait(&mut d, "s1") <= 5_000, "{}", wait(&mut d, "s1"));
-}
-
-/// The account's sign-in ends in the middle of a turn: the service sees it at once, not at its next read.
-#[test]
-fn a_session_a_sign_in_that_ended_cut_goes_on_with_another_account() {
-    let (mut d, _t) = daemon("cut-login", true);
-    numbers(&mut d, "perso", &[("five_hour", 40.0), ("seven_day", 20.0)]);
-    d.paths.main.set_oauth(Some(&ended())).unwrap();
-    d.switched_at = None;
-    cut_by(&mut d, failure("authentication_failed", None));
-    d.accounts_tick();
-    assert_eq!(d.active().as_deref(), Some("pro"));
-    turn(&mut d);
-    let text = asked(&d, "s1")["text"].clone();
-    assert!(text.as_str().unwrap().contains("an API error cut you off"));
-}
-
-/// Nobody else has room: it waits for a sign-in, without a try, and goes on once there is one.
-#[test]
-fn a_session_a_sign_in_that_ended_cut_waits_for_the_next_one() {
-    let (mut d, _t) = daemon("cut-login-none", true);
-    all_out(&mut d);
-    numbers(&mut d, "perso", &[("five_hour", 40.0), ("seven_day", 20.0)]);
-    d.settings.auto_switch = false;
-    d.paths.main.set_oauth(Some(&ended())).unwrap();
-    d.switched_at = None;
-    cut_by(&mut d, failure("authentication_failed", None));
-    for _ in 0..3 {
-        d.accounts_tick();
-        due(&mut d, "s1");
-        assert_eq!(state(&mut d, "s1"), EntryState::Waiting);
-    }
-    assert_eq!(requests(&d, "s1"), 0);
-    d.paths
-        .main
-        .set_oauth(Some(&oauth("RT-perso-again")))
-        .unwrap();
-    d.handle(Cmd::Restate);
-    turn(&mut d);
-    turn(&mut d);
-    asked(&d, "s1");
-    assert_eq!(listed(&mut d, "s1").tries, 0);
-}
-
-/// One stop, one entry, whatever starts again: what the person dismissed, or what was given up, stays so.
-#[test]
-fn a_cut_is_taken_once() {
-    let (mut d, _t) = cut("cut-once", failure("server_error", None));
-    listed(&mut d, "s1").tries = 3;
-    d.save_resume();
-    let again = json!({"kind": "hello", "conversation": "abc", "turn_at_ms": now_ms() - 200_000, "turn_end": "error"});
-    let mut d = restarted(d);
-    stands(&d, "s1", again.clone());
-    turn(&mut d);
-    assert_eq!((d.resume.len(), listed(&mut d, "s1").tries), (1, 3));
-    dismiss(&mut d, "s1");
-    for _ in 0..2 {
-        d = restarted(d);
-        stands(&d, "s1", again.clone());
-        turn(&mut d);
-        assert!(shown(&d).is_empty());
-        assert_eq!(requests(&d, "s1"), 0);
-    }
-}
-
-/// « Resume without asking » off: offered, as after a limit.
-#[test]
-fn without_auto_send_a_cut_session_is_offered() {
-    let (mut d, _t) = daemon("cut-ask", false);
-    numbers(&mut d, "perso", &[("five_hour", 40.0)]);
-    cut_by(&mut d, failure("server_error", None));
-    due(&mut d, "s1");
-    assert_eq!(state(&mut d, "s1"), EntryState::Ready);
-    assert_eq!(requests(&d, "s1"), 0);
-    d.publish();
-    let v = d.shared.lock().unwrap().clone();
-    let usual = v["resume"][0]["usual"].as_str().unwrap_or_default();
-    assert!(usual.contains("an API error cut you off"), "{usual}");
 }
 
 // ---- what ends a stop -----------------------------------------------------------------------
@@ -1182,6 +818,24 @@ fn a_closed_conversation_goes_on_where_it_is_opened_again() {
     assert_eq!(requests(&d, "s3"), 0);
 }
 
+/// `/resume` in a session that worked in another conversation since the limit: that turn is no answer to this
+/// one, and the conversation goes on there.
+#[test]
+fn a_stopped_conversation_goes_on_in_a_session_that_had_turns_of_its_own() {
+    let (mut d, _t, _) = waits("inside");
+    closes(&d, "s1");
+    d.resume.clear();
+    let worked = json!({"conversation": "c-s2", "turn_at_ms": later(), "turn_end": "answer"});
+    stands(&d, "s2", worked.clone());
+    turn(&mut d);
+    std::thread::sleep(Duration::from_millis(5));
+    let its = json!({"turn_at_ms": worked["turn_at_ms"], "turn_end": "answer"});
+    opens(&d, "s2", "c-s1", its);
+    turn(&mut d);
+    turn(&mut d);
+    assert_eq!(state(&mut d, "s2"), EntryState::Waiting);
+}
+
 /// The same conversation in two terminals: one message, to the first one that says the stop.
 #[test]
 fn one_conversation_gets_one_message_however_many_sessions_show_it() {
@@ -1434,6 +1088,7 @@ fn a_session_given_up_on_refusals_goes_on_once_that_can_help() {
             // Only the transcript says when a model's week starts again.
             if way == "a-models-reset" {
                 (stop["claim"], stop["resets_at_ms"]) = (Value::Null, Value::Null);
+                stop["message"] = json!("You've hit your Fable limit · resets Dec 26");
                 writes(d, "abc", &[refusal(at)]);
             }
             stands(d, "s1", json!({"conversation": "abc", "stop": stop}));

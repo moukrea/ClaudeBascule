@@ -748,16 +748,158 @@ def not_cut(w):
         raise Failed(f"the list says {on_the_list(w)}")
 
 
+def cut(w, s=None):
+    """A session at work that an outage cuts."""
+    quick_to_give_up()
+    s = s or w.ready()
+    w.api.trouble = "overloaded"
+    s.type("Do the next step.")
+    gives_up(w, s)
+    return s
+
+
 @scenario("Escape twice takes a conversation back to before the prompt an outage cut: nothing is sent into it")
 def rewound_after_a_cut(w):
+    s = cut(w)
+    w.api.trouble = None
+    takes_back(s, "API Error")
+    nothing_goes(w, 45)
+
+
+@scenario("A session an outage cut is closed, then opened again with --resume: it goes on there")
+def cut_opened_again(w):
+    s = cut(w)
+    s.close()
+    s = w.open(resume=s)
+    s.rests()
+    w.api.trouble = None
+    s.goes_on("one", 60)
+
+
+@scenario("A conversation an outage cut is opened with /resume in a session that worked on something else: it goes on there")
+def cut_opened_inside(w):
     quick_to_give_up()
+    s, other = w.ready(), w.open()
+    other.ask("Another task.", "one")
+    cut(w, s)
+    s.close()
+    other.type("/resume " + s.id)
+    w.wait("it shows the conversation", lambda: other.shows("Do the next step."), 20)
+    other.rests()
+    w.api.trouble = None
+    other.goes_on("one", 60)
+
+
+@scenario("A session an outage cut is moved to the background (the agents view): it goes on there")
+def cut_to_the_background(w):
+    s = cut(w)
+    s.key("Left")
+    w.wait("the other process has it", lambda: [e for e in w.state()["resume"] if not e["session"].startswith(s.id)], 40)
+    w.api.trouble = None
+    w.wait("it goes on", lambda: w.api.prompts(RESUME, "one", ok=True), 90)
+
+
+@scenario("Dismissed while Claude Code still tries by itself: nothing more is sent, though that try fails after", long=True)
+def dismissed_in_an_outage(w):
+    write(f"{HOME}/.claude/settings.json", {"env": {"CLAUDE_CODE_MAX_RETRIES": "5"}})
     s = w.ready()
     w.api.trouble = "overloaded"
     s.type("Do the next step.")
     gives_up(w, s)
+    w.wait("the message goes", lambda: w.api.prompts(RESUME), 40)
+    time.sleep(3)
+    w.call("resume.dismiss", {"sessions": [s.info()["session"]]})
+    w.say("lab", "the person dismisses it")
+    gives_up(w, s)
+    time.sleep(30)
+    one_message(s)
+    if on_the_list(w):
+        raise Failed(f"the list says {on_the_list(w)}")
+
+
+@scenario("Claude's answer is refused in the middle (the output filter): it would be again, and nothing is sent")
+def filtered(w):
+    s = w.ready()
+    w.api.trouble = "filtered"
+    s.type("Do the next step.")
+    gives_up(w, s)
+    nothing_goes(w)
+    if on_the_list(w):
+        raise Failed(f"the list says {on_the_list(w)}")
+
+
+@scenario("An outage cuts the turn, and the API then refuses the conversation for good (400): one message, and the person is told")
+def refused_behind_an_outage(w):
+    s = cut(w)
+    w.api.trouble = "refused"
+    w.wait("it is given up", lambda: [state for _, state in on_the_list(w)] == ["failed"], 60)
+    time.sleep(20)
+    one_message(s)
+
+
+@scenario("The person stops a command, then one in the background ends while the API is down: the session is left to them", long=True)
+def stopped_in_an_outage(w):
+    write(f"{HOME}/.claude/settings.json",
+          {"permissions": {"allow": ["Bash"], "defaultMode": "default"}, "env": {"CLAUDE_CODE_MAX_RETRIES": "1"}})
+    s = w.ready()
+    w.api.acts = {"Start the server.": ("Bash", {"command": "sleep 25", "run_in_background": True}),
+                  "Delete the old files.": ("Bash", {"command": "tail -f /dev/null"})}
+    s.type("Start the server.")
+    w.wait("it runs", lambda: w.api.prompts("Start the server.", "one", ok=True), 30)
+    s.rests()
+    s.type("Delete the old files.")
+    w.wait("the command runs", lambda: w.api.prompts("Delete the old files.", "one", ok=True), 30)
+    time.sleep(2)
+    s.escape()
+    s.rests()
+    w.api.trouble = "overloaded"
+    w.wait("a turn of Claude Code's own fails", lambda: s.shows("API Error"), 60)
     w.api.trouble = None
-    takes_back(s, "API Error")
-    nothing_goes(w, 45)
+    w.wait("the service took it for a cut", lambda: any(k == "resume.cut" for _, k, _ in w.journal()), 20)
+    w.wait("it is off the list", lambda: not on_the_list(w), 60)
+    nothing_goes(w, 10)
+
+
+@scenario("A key of its shell's is refused in a session: no account has to do with it, and nothing is sent")
+def own_key(w):
+    quick_to_give_up()
+    w.ready()
+    key = "sk-lab-0123456789-0123456789-0123456789"
+    config = json.load(open(f"{HOME}/.claude.json"))
+    config["customApiKeyResponses"] = {"approved": [key[-20:]], "rejected": []}
+    write(f"{HOME}/.claude.json", config)
+    w.tmux("set-environment", "-g", "ANTHROPIC_API_KEY", key)
+    s = w.open()
+    s.type("Do the next step.")
+    w.wait("the key is refused", lambda: s.shows("401"), 30)
+    nothing_goes(w)
+    if on_the_list(w):
+        raise Failed(f"the list says {on_the_list(w)}")
+
+
+@scenario("Four sessions the network left: once it is back they go on one after the other, with one message each", long=True)
+def many_sessions_back(w):
+    quick_to_give_up()
+    w.set(active_poll_seconds=30)
+    all = [w.ready()]
+    for n in range(3):
+        all.append(w.open())
+        all[-1].ask(f"Task {n}.", "one")
+    w.api.trouble = "cut"
+    for s in all:
+        s.type("Do the next step.")
+    w.wait("every one is cut", lambda: len(on_the_list(w)) == 4, 60)
+    time.sleep(25)
+    if w.api.prompts(RESUME):
+        raise Failed("a message went out while nobody could answer")
+    w.api.trouble = None
+    w.wait("they go on", lambda: len(w.api.prompts(RESUME, "one", ok=True)) == 4, 90)
+    at = sorted(c["at"] for c in w.api.prompts(RESUME))
+    if len(at) != 4 or min(b - a for a, b in zip(at, at[1:])) < 0.8:
+        raise Failed(f"they went {[round(t - at[0], 1) for t in at]} s after the first")
+    for s in all:
+        s.rests()
+        one_message(s)
 
 
 @scenario("The person opens the usage-limit menu by hand while the session waits: it opens, and the session goes on once it is closed")

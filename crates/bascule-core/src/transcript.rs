@@ -138,19 +138,39 @@ fn id_of(row: &Value) -> String {
 
 fn failure(row: &Value, at_ms: i64) -> Failure {
     let name = row["error"].as_str().unwrap_or("api error");
-    let status = row["apiErrorStatus"].as_u64();
     Failure {
         id: id_of(row),
         at_ms,
         name: name.to_string(),
-        cut: match name {
-            "authentication_failed" => Some(Cut::SignIn),
-            // The connection, or a 5xx.
-            "server_error" => Some(Cut::Outage),
-            // No answer of Anthropic's (a portal, a proxy); with a 4xx, it refuses the request itself.
-            "unknown" if status.is_none_or(|s| s >= 500) => Some(Cut::Outage),
-            _ => None,
-        },
+        cut: what_cut(
+            name,
+            row["apiErrorStatus"].as_u64(),
+            row["apiErrorType"].as_str(),
+        ),
+    }
+}
+
+/// `status`: the answer's, when there was one; `kind`: the error's own, in Anthropic's words (one that comes in
+/// the middle of an answer has no status of its own).
+fn what_cut(name: &str, status: Option<u64>, kind: Option<&str>) -> Option<Cut> {
+    match (name, status, kind) {
+        // A page of the network's (a filter, a VPN exit), as for a read of the quotas (`usage::refusal`).
+        ("authentication_failed", Some(_), k)
+            if !matches!(k, Some("authentication_error" | "permission_error")) =>
+        {
+            Some(Cut::Network)
+        }
+        ("authentication_failed", ..) => Some(Cut::SignIn),
+        ("server_error" | "overloaded", Some(_), _) => Some(Cut::Outage),
+        ("server_error" | "overloaded", None, None) => Some(Cut::Network),
+        ("server_error" | "overloaded", None, _) => Some(Cut::Outage),
+        ("unknown", Some(s), _) if s >= 500 => Some(Cut::Outage),
+        ("unknown", None, None) => Some(Cut::Network),
+        ("unknown", None, Some("api_error" | "overloaded_error" | "timeout_error")) => {
+            Some(Cut::Outage)
+        }
+        // The request itself is refused, and would be again.
+        _ => None,
     }
 }
 
@@ -314,19 +334,28 @@ mod tests {
     fn a_failure_says_what_cut_the_turn() {
         for (row, cut) in [
             ("overloaded", Some(Cut::Outage)),
-            ("no_network", Some(Cut::Outage)),
-            ("portal", Some(Cut::Outage)),
+            ("no_network", Some(Cut::Network)),
+            ("portal", Some(Cut::Network)),
+            ("forbidden_page", Some(Cut::Network)),
+            ("forbidden_here", Some(Cut::Network)),
             ("login_over", Some(Cut::SignIn)),
             ("login_refused", Some(Cut::SignIn)),
             ("too_long", None),
             ("bad_request", None),
             ("no_credit", None),
+            ("filtered", None),
+            ("no_model", None),
         ] {
             let e = of(&format!("answer prompt call result {row}"));
             let failure = e.error.unwrap();
             assert_eq!(failure.cut, cut, "{row}");
             assert!(failure.id.starts_with("00000000-"), "{row}");
         }
+        // In the middle of an answer, the server's own errors have their kind and no status.
+        for kind in ["api_error", "overloaded_error", "timeout_error"] {
+            assert_eq!(what_cut("unknown", None, Some(kind)), Some(Cut::Outage));
+        }
+        assert_eq!(what_cut("overloaded", None, Some("x")), Some(Cut::Outage));
         // A limit is no failure; and one the person or Claude went past is not the end.
         assert_eq!(of("prompt week").error, None);
         assert_eq!(of("prompt no_network prompt answer").error, None);

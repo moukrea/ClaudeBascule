@@ -43,10 +43,19 @@ pub enum EntryState {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Cut {
-    /// The connection, or Anthropic's servers.
+    /// Nobody of Anthropic's answered: no connection, or a page of the network's in its place.
+    Network,
+    /// Anthropic's servers failed.
     Outage,
     /// The sign-in ended, or was refused.
     SignIn,
+}
+
+impl Cut {
+    /// It ends by itself.
+    pub fn is_outage(self) -> bool {
+        self != Cut::SignIn
+    }
 }
 
 /// One stopped conversation.
@@ -66,8 +75,9 @@ pub struct Entry {
     pub resets_at_ms: Option<i64>,
     pub message: Option<String>,
     pub account: Option<String>,
-    /// What last failed it, when that is no limit.
+    /// What last failed it, when that is no limit, and since when such failures follow one another.
     pub cut: Option<Cut>,
+    pub cut_ms: Option<i64>,
     /// Claude Code does not continue it by itself (its usage-limit menu ran).
     pub menu: bool,
     pub state: EntryState,
@@ -95,8 +105,10 @@ pub struct Entry {
     /// comes after it counts.
     pub tries: u32,
     pub failed_ms: Option<i64>,
-    /// Given up on a refusal (of a limit, of the sign-in), not on a fault of the session's: another
-    /// account, or the reset its limit named, takes it up again.
+    /// The number of the try that was brought forward last (`Daemon::works_again`).
+    pub hurried: Option<u32>,
+    /// Given up on what can change (a limit, an outage, a sign-in), not on a fault of the session's:
+    /// another account, the reset its limit named, or what failed once it works, takes it up again.
     pub refused: bool,
     /// The person was told that it is ready, held or given up.
     pub told: bool,
@@ -135,6 +147,26 @@ impl Entry {
         self.request.is_some() && matches!(self.state, EntryState::Sending | EntryState::NeedsYou)
     }
 
+    /// The tries before say nothing of the next one: another account, a sign-in, what failed works again.
+    pub fn starts_over(&mut self) {
+        self.tries = 0;
+        self.hurried = None;
+        self.cut_ms = None;
+        self.note = None;
+    }
+
+    /// An outage has lasted for as long as it is waited for.
+    pub fn outlasted(&self, now: i64) -> bool {
+        self.cut_ms.is_some_and(|t| now - t >= DAY_MS)
+    }
+
+    /// Whether Claude Code named the limit that stopped it (« You've hit your weekly limit »); it does not
+    /// when the server refuses for a moment (« not your usage limit »).
+    pub fn names_a_limit(&self) -> bool {
+        let words = self.message.as_deref().unwrap_or_default();
+        self.limit_kind.is_some() || words.starts_with("You've hit your ")
+    }
+
     /// A turn or a failure after this is news.
     pub fn since_ms(&self) -> i64 {
         self.blocked_at_ms.max(self.failed_ms.unwrap_or(0))
@@ -170,8 +202,9 @@ pub struct Look {
     pub answered: bool,
     pub touched: bool,
     pub error: Option<String>,
-    /// What that error was, when another try can get over it.
+    /// What that error was, when another try can get over it; the transcript says that none can.
     pub cut: Option<Cut>,
+    pub hopeless: bool,
     /// The person cancelled Claude Code's own continue.
     pub cancelled: bool,
     /// Nothing says what became of it: an older mod, and a transcript that cannot be read.
@@ -182,7 +215,7 @@ pub struct Look {
     pub out: bool,
     /// The reset its limit named has passed.
     pub reset: bool,
-    /// An outage cut it, and nothing of this computer's reaches Anthropic now.
+    /// Nobody of Anthropic's answered its last try, nor answers the service now.
     pub offline: bool,
     /// The account in use is the one the session stopped on.
     pub same_account: bool,
@@ -240,12 +273,12 @@ const CLOSED_MS: i64 = 120_000;
 
 /// The delay before the next try, after `tries` that came to nothing one after the other; None
 /// when it is time to give up (two hours) and tell the person. An `outage` ends by itself, sometimes after a
-/// night: it is tried again each hour, for a day.
+/// night: it is tried each hour then, and given up by the time it lasts (`Entry::outlasted`).
 pub fn retry_in(tries: u32, outage: bool) -> Option<i64> {
     let seconds = [15, 60, 300, 900, 1800, 3600];
     let i = tries.saturating_sub(1) as usize;
-    let all = if outage { 24 } else { seconds.len() };
-    (i < all).then(|| seconds[i.min(seconds.len() - 1)] * 1000)
+    let last = outage.then_some(3600);
+    seconds.get(i).copied().or(last).map(|s| s * 1000)
 }
 
 /// Why a stop found in a conversation that opens is only shown: the person said no to its going on,
@@ -284,8 +317,7 @@ pub fn next<'a>(e: &Entry, l: &'a Look) -> Step<'a> {
     }
     if l.went_on || e.state == Sent {
         return match l.error.as_deref() {
-            // No other try can cure it.
-            Some(why @ ("invalid_request" | "billing_error")) => Step::GivesUp(why),
+            Some(why) if l.hopeless => Step::GivesUp(why),
             Some(why) => Step::Failed(why),
             // Claude Code tries a failing request again by itself, for minutes.
             None if e.state != Sent => Step::WentOn,
@@ -306,7 +338,8 @@ pub fn next<'a>(e: &Entry, l: &'a Look) -> Step<'a> {
     };
     let by_itself = l.auto_send && e.shown.is_none();
     // It waits for an account; or it was given up on a limit that is over.
-    let back = e.state == Waiting || (e.state == Failed && e.refused && l.reset);
+    let limit = e.refused && e.cut.is_none();
+    let back = e.state == Waiting || (e.state == Failed && limit && l.reset);
     match e.state {
         _ if back && !l.out => {
             // Before the time its limit was said to end (an offered reset was used), Claude Code
@@ -592,8 +625,12 @@ mod tests {
             };
             let l = failed("server_error");
             assert_eq!(next(&e, &l), Step::Failed("server_error"));
-            for name in ["invalid_request", "billing_error"] {
-                assert_eq!(next(&e, &failed(name)), Step::GivesUp(name));
+            for name in ["invalid_request", "unknown"] {
+                let refused = Look {
+                    hopeless: true,
+                    ..failed(name)
+                };
+                assert_eq!(next(&e, &refused), Step::GivesUp(name));
             }
         }
         assert_eq!(next(&entry(Resumed), &look(69_000)), Step::Stay);
@@ -640,11 +677,10 @@ mod tests {
         assert_eq!(all[0], Some(15_000));
         assert!(all[..6].windows(2).all(|w| w[0] < w[1]));
         assert_eq!(all[6], None);
-        // An outage goes on for longer than two hours: each hour, for a day.
-        let outage: Vec<_> = (1..=25).map(|n| retry_in(n, true)).collect();
+        // An outage goes on for longer than two hours: each hour then.
+        let outage: Vec<_> = (1..=60).map(|n| retry_in(n, true)).collect();
         assert_eq!(outage[..6], all[..6]);
-        assert!(outage[6..24].iter().all(|d| *d == Some(3_600_000)));
-        assert_eq!(outage[24], None);
+        assert!(outage[6..].iter().all(|d| *d == Some(3_600_000)));
     }
 
     #[test]
