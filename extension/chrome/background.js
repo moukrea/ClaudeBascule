@@ -253,7 +253,9 @@ function hasDraft() {
 async function reloadClaudeTabs() {
   for (const t of await claudeTabs()) {
     if (t.discarded || !OWN_PAGE.test(t.url || "")) continue;
-    const typed = await chrome.scripting.executeScript({ target: { tabId: t.id }, func: hasDraft }).then((x) => x[0].result, () => false);
+    // One the browser froze, or that shows a dialog, does not answer: the others are not to wait for it.
+    const look = chrome.scripting.executeScript({ target: { tabId: t.id }, func: hasDraft }).then((x) => x[0].result, () => false);
+    const typed = await Promise.race([look, sleep(1500).then(() => false)]);
     if (!typed) chrome.tabs.reload(t.id).catch(() => {});
   }
 }
