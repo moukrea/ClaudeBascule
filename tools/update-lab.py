@@ -1118,12 +1118,13 @@ esac
             by_service = {"CLAUDE_BASCULE_RELAUNCH": "1", "CLAUDE_BASCULE_VERSION": self.next}
             before = look()
             p = m.start_install(self.next_dir, by_service)
-            m.wait("the installer's first change", 120, lambda: (m.state / "update-trial/trial.json").exists() or p.poll() is not None)
             if i % 2:
-                while look() in (None, before) and p.poll() is None:
+                end = time.time() + 120
+                while look() in (None, before) and p.poll() is None and time.time() < end:
                     time.sleep(0.001)
-                delay = random.random() * 0.1
+                delay = random.random() * (0.2 if WIN else 0.04)
             else:
+                m.wait("the installer's first change", 120, lambda: (m.state / "update-trial/trial.json").exists() or p.poll() is not None)
                 delay = random.random() * (2.5 if WIN else 0.8)
             time.sleep(delay)
             m.end_install(p)
