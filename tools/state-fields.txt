@@ -3,6 +3,7 @@
 # The service's test the_state_has_every_field_the_window_reads publishes each of them.
 # « ? » before a field: the window does without it (a service older than the field, or nothing to say).
 # Not listed: `settings` (config.rs gives the names) and what an event's `data` holds.
+?accounts[].credential_manager
 accounts[].email
 accounts[].ended
 accounts[].exhausted.until_ms

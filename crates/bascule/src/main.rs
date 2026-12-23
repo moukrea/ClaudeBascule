@@ -327,6 +327,18 @@ fn renew_notes(paths: &Paths) -> std::collections::HashMap<String, String> {
         .collect()
 }
 
+/// What a status line says of an account's sign-in when no number or date can: it cannot be read just
+/// now, it ended (and what is `next`), or Claude Code keeps it where only Claude Code reads it.
+fn sign_in_note(s: &vault::AccountState, next: Option<&str>) -> Option<String> {
+    let apart = "its sign-in is in Windows' Credential Manager, where only Claude Code reads it";
+    if let Some(e) = &s.error {
+        return Some(format!("its sign-in cannot be read just now: {e}"));
+    }
+    let ended = s.ended.as_ref();
+    let ended = ended.map(|why| ended_note(&s.name, why, next));
+    ended.or_else(|| s.credential_manager.map(|_| apart.to_string()))
+}
+
 /// The service's answer to what can be done without it too, started first when it is gone. None when
 /// nobody answers here: there is none, or one that has its place and is out of reach (said).
 fn by_the_service(
@@ -378,12 +390,9 @@ fn run() -> Result<()> {
                         Where::Resting => "resting",
                         Where::SignedOut => "signed out",
                     };
-                    let detail = match (&v.usage, &v.usage_error, &v.state.ended) {
-                        (_, _, Some(why)) => ended_note(
-                            &v.state.name,
-                            why,
-                            next.get(&v.state.name).map(String::as_str),
-                        ),
+                    let next = next.get(&v.state.name).map(String::as_str);
+                    let detail = match (&v.usage, &v.usage_error, sign_in_note(&v.state, next)) {
+                        (_, _, Some(note)) => note,
                         (Some(u), _, _) => windows(u),
                         (None, Some(e), _) => e.clone(),
                         _ => String::new(),
@@ -406,14 +415,10 @@ fn run() -> Result<()> {
                         Where::Resting => "resting",
                         Where::SignedOut => "signed out",
                     };
-                    match &s.ended {
-                        Some(why) => println!(
-                            "{:<8} {:<10} {:<24} {}",
-                            s.name,
-                            place,
-                            s.email,
-                            ended_note(&s.name, why, next.get(&s.name).map(String::as_str))
-                        ),
+                    match sign_in_note(&s, next.get(&s.name).map(String::as_str)) {
+                        Some(note) => {
+                            println!("{:<8} {:<10} {:<24} {note}", s.name, place, s.email)
+                        }
                         None => println!(
                             "{:<8} {:<10} {:<24} token until {}  refresh until {}{}",
                             s.name,
@@ -1161,6 +1166,30 @@ fn usage_view(state: &serde_json::Value, now_ms: i64) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_status_line_asks_for_a_sign_in_only_when_one_ended() {
+        let mut s = vault::AccountState {
+            name: "a".into(),
+            email: "a@example.com".into(),
+            place: Where::Resting,
+            token: None,
+            ended: None,
+            credential_manager: None,
+            error: None,
+        };
+        assert_eq!(sign_in_note(&s, None), None);
+        s.error = Some("the login keychain is locked".into());
+        let unread = sign_in_note(&s, None).unwrap();
+        s.error = None;
+        s.credential_manager = Some(bascule_core::credman::Credman::Anthropic);
+        let apart = sign_in_note(&s, None).unwrap();
+        assert!(unread.contains("keychain is locked") && apart.contains("Credential Manager"));
+        assert!(!unread.contains("bascule login") && !apart.contains("bascule login"));
+        s.credential_manager = None;
+        s.ended = Some("time_limit".into());
+        assert!(sign_in_note(&s, None).unwrap().ends_with("bascule login a"));
+    }
 
     #[test]
     fn what_happens_next_to_a_sign_in_is_said_in_words() {

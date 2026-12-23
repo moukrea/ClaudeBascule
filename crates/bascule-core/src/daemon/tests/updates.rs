@@ -209,6 +209,8 @@ fn a_restart_forgets_nothing_that_was_said_once() {
     d.waiting_return = Some(("perso".into(), later));
     d.sign_in_asked.insert("pro".into());
     d.permission_asked = Some("0.0.0".into());
+    let person = Some(crate::credman::Credman::Person);
+    d.look_at_credman(person);
     d.remember();
     let again = |d: &Daemon| {
         let (_tx, rx) = std::sync::mpsc::channel();
@@ -223,7 +225,9 @@ fn a_restart_forgets_nothing_that_was_said_once() {
         n.recall();
         n
     };
-    let n = again(&d);
+    let mut n = again(&d);
+    n.look_at_credman(person);
+    assert_eq!(told(&n), [""; 0], "said already");
     assert_eq!(n.exhausted.keys().collect::<Vec<_>>(), ["perso"]);
     assert_eq!(n.waiting_return, Some(("perso".into(), later)));
     assert!(n.sign_in_asked.contains("pro"));

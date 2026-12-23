@@ -10,6 +10,7 @@
 use super::whose::{self, by_ids, mark, named_right, owner, usable, Mark};
 use crate::claude_locks::{busy, free_left, Guards, Held};
 use crate::config::{Account, AccountList};
+use crate::credman;
 use crate::paths::Paths;
 use crate::store::{atomic_write, pause, sign_in_ended, sweep, unreadable, Ready, Slot, TokenInfo};
 use anyhow::{bail, Context, Result};
@@ -354,6 +355,7 @@ struct Plan {
 
 /// What a switch to `target` would move, or why it cannot be done.
 fn plan(paths: &Paths, list: &AccountList, target: &Account) -> Result<Plan> {
+    credman::refuse_write(&paths.main)?;
     let to = &target.name;
     let outgoing = held(&paths.main)?;
     let from = owner(paths, list, outgoing.as_ref().map(Mark::of).as_ref()).map(|a| a.name.clone());
@@ -623,8 +625,11 @@ pub fn place(
 
 /// The active account when a new sign-in of its own waits in its vault entry (`bascule login`, a
 /// service stopped before it moved it): it ends later than the one Claude Code has, or that one
-/// ended.
+/// ended. None while it cannot go there (`credman.rs`).
 pub fn waiting(paths: &Paths, list: &AccountList) -> Option<String> {
+    if credman::took(&paths.main).is_some() {
+        return None;
+    }
     let there = held(&paths.main).ok()?;
     let active = owner(paths, list, there.as_ref().map(Mark::of).as_ref())?;
     let entry = paths.account_slot(&active.name);

@@ -117,6 +117,8 @@ fn error_kind(e: &str) -> &'static str {
     let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
     if e.starts_with("refresh:") {
         "refresh"
+    } else if e.starts_with("states:") {
+        "unread"
     } else if has(&["429"]) {
         "rate_limited"
     } else if has(&["refused (HTTP", "HTTP 401", "no token"]) {
@@ -186,6 +188,7 @@ pub fn view(state: &Value) -> Value {
                 "place": a["place"],
                 // Its Claude Code sign-in ended (why), or must be renewed by then (ms).
                 "ended": a["ended"],
+                "credential_manager": a["credential_manager"],
                 "renew_by": a["renew_by"],
                 // The user has to sign it in again; or it is being signed in now.
                 "asks": a["renew"]["asks"] == true,

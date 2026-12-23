@@ -35,6 +35,8 @@ impl Daemon {
                     // Its sign-in ended (why), or must be renewed by this time (ms): the card offers
                     // a new sign-in.
                     "ended": v.and_then(|v| v.state.ended.clone()),
+                    // Windows' Credential Manager keeps it, out of our reach: who turned that on.
+                    "credential_manager": v.and_then(|v| v.state.credential_manager),
                     "renew_by": v.and_then(|v| vault::renew_by(&v.state, now_ms(), self.settings.refresh_days_before)),
                     // Where its next sign-in stands (`renew_view`).
                     "renew": renewals.get(&a.name),

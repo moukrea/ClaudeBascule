@@ -265,17 +265,33 @@ pub fn mask_value(v: &mut serde_json::Value) {
     }
 }
 
-/// The system language from the usual locale variables (`fr_FR.UTF-8` → `fr`).
+/// The person's language (`fr`): from the usual locale variables (`fr_FR.UTF-8`), else from the system
+/// itself (Windows and macOS give the service none of them), else English.
 pub fn system_language() -> String {
-    for key in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
-        if let Ok(v) = std::env::var(key) {
-            let lang: String = v.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-            if !lang.is_empty() && lang != "C" && lang != "POSIX" {
-                return lang.to_lowercase();
-            }
-        }
-    }
-    "en".into()
+    static SYSTEM: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let set = ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"].map(|k| std::env::var(k).ok());
+    language_of(
+        set.into_iter().flatten(),
+        SYSTEM.get_or_init(crate::platform::languages),
+    )
+}
+
+/// The first of the variables that names a language; else, of the languages the person chose in the
+/// system, the first this program speaks.
+fn language_of(variables: impl Iterator<Item = String>, chosen: &[String]) -> String {
+    let code = |v: &str| {
+        let lang: String = v.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+        let none = lang.is_empty() || lang == "C" || lang == "POSIX";
+        (!none).then(|| lang.to_lowercase())
+    };
+    let mut set = variables.filter_map(|v| code(&v));
+    let mut known = chosen
+        .iter()
+        .filter_map(|l| code(l))
+        .filter(|l| LANGUAGES.contains(&l.as_str()));
+    set.next()
+        .or_else(|| known.next())
+        .unwrap_or_else(|| "en".into())
 }
 
 /// What a stopped session is told, as if its user had typed it: true after a switch and after a
@@ -338,7 +354,7 @@ impl AccountList {
     /// `some-one-2`...). Returns the id; an email already listed returns the existing id.
     pub fn add(&mut self, email: &str) -> Result<String> {
         let email = email.trim();
-        if !email.contains('@') || email.contains(char::is_whitespace) {
+        if !email.contains('@') || email.contains(|c: char| c.is_whitespace() || c.is_control()) {
             anyhow::bail!("not an email address: {email}");
         }
         if let Some(a) = self.by_email(email) {
@@ -473,6 +489,22 @@ mod tests {
     }
 
     #[test]
+    fn the_language_comes_from_the_variables_then_from_the_system() {
+        let of = |vars: &[&str], chosen: &[&str]| {
+            let chosen: Vec<String> = chosen.iter().map(|s| s.to_string()).collect();
+            language_of(vars.iter().map(|s| s.to_string()), &chosen)
+        };
+        assert_eq!(of(&["fr_FR.UTF-8", "en_US"], &["de-DE"]), "fr");
+        // What launchd and Windows give the service: nothing.
+        assert_eq!(of(&[], &["fr-FR", "en-US"]), "fr");
+        assert_eq!(of(&["C.UTF-8", ""], &["pt-BR"]), "pt");
+        // Catalan, then Spanish: the one this program speaks.
+        assert_eq!(of(&[], &["ca-ES", "es-ES", "en-US"]), "es");
+        assert_eq!(of(&[], &["ja-JP"]), "en");
+        assert_eq!(of(&[], &[]), "en");
+    }
+
+    #[test]
     fn labels_and_masking() {
         let mut s = Settings::default();
         assert_eq!(s.label_for("a", "someone@gmail.com"), "someone@gmail.com");
@@ -490,6 +522,7 @@ mod tests {
         assert_eq!(l.add("some.one@other.org").unwrap(), "some-one-2");
         assert_eq!(l.add("Some.One@example.com").unwrap(), "some-one");
         assert!(l.add("not an email").is_err());
+        assert!(l.add("a\u{1b}[2J@example.com").is_err());
         assert!(l.remove("some-one"));
         assert_eq!(l.accounts.len(), 1);
     }

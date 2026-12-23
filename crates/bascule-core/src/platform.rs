@@ -1,6 +1,11 @@
 //! Everything that differs between Linux, macOS and Windows: local IPC, notifications, starting
-//! the mini-app, the macOS keychain, finding `claude` and `bascule`, detached processes.
+//! the mini-app, finding `claude` and `bascule`, detached processes, the person's language (the macOS
+//! keychain is in `keychain.rs`).
 
+pub use crate::keychain::{
+    keychain_account, keychain_delete, keychain_locked, keychain_read, keychain_service,
+    keychain_stamp, keychain_write, KeychainLocked,
+};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -173,8 +178,13 @@ pub fn detach(cmd: &mut Command) -> &mut Command {
 /// session, which sign-in, which folders. The service is of none.
 fn of_a_session(variable: &std::ffi::OsStr) -> bool {
     let name = variable.to_string_lossy().to_ascii_uppercase();
-    // Where Git Bash is on Windows (Claude Code needs it wherever it runs), and the tests' server.
-    let not = ["CLAUDE_CODE_GIT_BASH_PATH", "BASCULE_TEST_"];
+    // The computer's: where Git Bash is on Windows (Claude Code needs it wherever it runs), and where
+    // Claude Code keeps every sign-in there (`credman.rs`). And the tests' server.
+    let not = [
+        "CLAUDE_CODE_GIT_BASH_PATH",
+        "CLAUDE_CODE_FORCE_WINDOWS_CREDMAN",
+        "BASCULE_TEST_",
+    ];
     ["CLAUDE", "ANTHROPIC_", "BASCULE_", "AI_AGENT"]
         .iter()
         .any(|p| name.starts_with(p))
@@ -270,35 +280,25 @@ pub fn quiet(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-/// `claude`, found on PATH (on Windows also `claude.cmd` through cmd), else where Claude Code is
-/// usually installed: the service keeps the PATH it was started with, which an install run from ssh,
-/// or made before Claude Code's, leaves without it. It is told of the proxy the service found.
+/// `claude`, found on PATH (on Windows also npm's `claude.cmd`), else where Claude Code is usually
+/// installed: the service keeps the PATH it was started with, which an install run from ssh, or made
+/// before Claude Code's, leaves without it. It is told of the proxy the service found.
 pub fn claude() -> Command {
     let names: &[&str] = if cfg!(windows) {
         &["claude.exe", "claude.cmd"]
     } else {
         &["claude"]
     };
-    let elsewhere = if names.iter().any(|n| which(n).is_some()) {
-        None
-    } else {
-        claude_folders()
+    let there = names.iter().find_map(|n| which(n));
+    let elsewhere = match there {
+        Some(_) => None,
+        None => claude_folders()
             .into_iter()
-            .find_map(|d| find_in(&d, names))
+            .find_map(|d| find_in(&d, names)),
     };
-    let script = |p: &Path| p.extension().is_some_and(|e| e == "cmd");
-    let by_cmd = cfg!(windows)
-        && match &elsewhere {
-            Some(p) => script(p),
-            None => which("claude.exe").is_none() && which("claude.cmd").is_some(),
-        };
-    let mut c = if by_cmd {
-        let mut c = Command::new("cmd");
-        c.args(["/D", "/C", "claude"]);
-        c
-    } else {
-        Command::new("claude")
-    };
+    let script = there.as_ref().or(elsewhere.as_ref());
+    let script = script.filter(|p| p.extension().is_some_and(|e| e == "cmd"));
+    let mut c = script.map_or_else(|| Command::new("claude"), |s| npm_command(s));
     quiet(&mut c);
     // Its folder also holds the `node` some installs of it need.
     if let Some(dir) = elsewhere.as_deref().and_then(Path::parent) {
@@ -310,6 +310,34 @@ pub fn claude() -> Command {
     }
     c.envs(crate::proxy::for_claude());
     c
+}
+
+/// A command npm installed as a script (`claude.cmd`): the program the script starts, started
+/// directly. Started through `cmd`, giving up on it would end `cmd` alone, with Claude Code going on
+/// behind. A script that starts something else is run by its full path: each argument is then
+/// escaped for it (never `cmd /C claude …`, where an address with `&` in it runs a command).
+fn npm_command(script: &Path) -> Command {
+    let program = std::fs::read_to_string(script)
+        .ok()
+        .and_then(|text| npm_program(&text, script.parent()?))
+        .filter(|p| p.is_file());
+    Command::new(program.as_deref().unwrap_or(script))
+}
+
+/// The program the script of an npm command starts, `dir` being the script's folder: its last line is
+/// `"%dp0%\node_modules\…\claude.exe"   %*`. None when it starts it through another one (`node`).
+fn npm_program(script: &str, dir: &Path) -> Option<PathBuf> {
+    let line = script.lines().rev().find(|l| l.contains("%*"))?;
+    let named = line.split('"').nth(1)?;
+    let inside = named
+        .strip_prefix("%dp0%")
+        .or_else(|| named.strip_prefix("%~dp0"))?;
+    inside.ends_with(".exe").then(|| {
+        inside
+            .split('\\')
+            .filter(|part| !part.is_empty())
+            .fold(dir.to_path_buf(), |path, part| path.join(part))
+    })
 }
 
 /// Whether Claude Code is on this computer, as far as the service can tell.
@@ -404,6 +432,18 @@ pub fn ask_to_end(pid: u32) {
         c
     };
     let _ = detach(&mut c).status();
+}
+
+/// End a program this one started, and on Windows those it started in turn: behind a script (`claude.cmd`),
+/// the program itself would go on.
+pub fn end(child: &mut std::process::Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    #[cfg(windows)]
+    ask_to_end(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Where Claude Code's installers put it, and the folders npm, nvm, Volta, Bun and Homebrew use.
@@ -566,24 +606,35 @@ impl std::error::Error for TooLong {}
 /// Run `cmd` and return what it printed. One that does not end within `limit` is stopped, and is
 /// an error: a command that waits for the network, a keychain or an answer holds nothing for ever.
 pub fn output_within(cmd: &mut Command, limit: Duration) -> Result<std::process::Output> {
-    let mut child = cmd
+    let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    answer_within(child, limit)
+}
+
+/// `output_within`, for a program already started, with its outputs piped.
+pub(crate) fn answer_within(
+    mut child: std::process::Child,
+    limit: Duration,
+) -> Result<std::process::Output> {
     let out = child.stdout.take().map(collect);
     let err = child.stderr.take().map(collect);
-    let until = std::time::Instant::now() + limit;
+    let since = std::time::Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if std::time::Instant::now() >= until {
+        let waited = since.elapsed();
+        if waited >= limit {
             let _ = child.kill();
             let _ = child.wait();
             return Err(TooLong(limit).into());
         }
-        std::thread::sleep(Duration::from_millis(50));
+        // Most answer in a few hundredths of a second.
+        let soon = waited < Duration::from_millis(200);
+        std::thread::sleep(Duration::from_millis(if soon { 5 } else { 50 }));
     };
     // A program it left behind may keep the pipes open: what was printed is there all the same.
     let text = |r: Option<Printed>| {
@@ -897,6 +948,52 @@ $id = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.
     }
 }
 
+/// The languages the person chose for this computer (`fr-FR`), the preferred one first, as the system
+/// itself knows them: Windows and launchd give a program none of the variables Linux does. They are
+/// those a window's own `navigator.language` comes from. Empty on Linux.
+pub fn languages() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        use core_foundation::array::{CFArray, CFArrayRef};
+        use core_foundation::base::TCFType;
+        use core_foundation::string::CFString;
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFLocaleCopyPreferredLanguages() -> CFArrayRef;
+        }
+        let all = unsafe { CFLocaleCopyPreferredLanguages() };
+        if all.is_null() {
+            return vec![];
+        }
+        let all: CFArray<CFString> = unsafe { CFArray::wrap_under_create_rule(all) };
+        all.iter().map(|l| l.to_string()).collect()
+    }
+    #[cfg(windows)]
+    {
+        use windows::core::PWSTR;
+        use windows::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
+        // A first call gives the length, a second the names, each ended by a zero.
+        let (mut count, mut len) = (0u32, 0u32);
+        let mut buf = vec![];
+        for _ in 0..2 {
+            buf.resize(len as usize, 0u16);
+            let to = (len > 0).then_some(PWSTR(buf.as_mut_ptr()));
+            let r =
+                unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, to, &mut len) };
+            if r.is_err() {
+                return vec![];
+            }
+        }
+        String::from_utf16_lossy(&buf)
+            .split('\0')
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    vec![]
+}
+
 /// `program`, in a process that has nothing to do with this one's life. The service's systemd unit, and
 /// the window's, end with everything they started: a browser opened from there would close with
 /// all its tabs at the next update. In a scope of its own it stays (not a unit: that one would end
@@ -1037,120 +1134,6 @@ pub fn open_url(url: &str) -> Result<()> {
         .spawn()
         .map(|_| ())
         .context("open the browser")
-}
-
-// ---- macOS keychain (where Claude Code keeps its credentials on a Mac) ----
-
-/// Claude Code's keychain service for a config dir: `Claude Code-credentials`, plus
-/// `-<first 8 hex of sha256(dir)>` when `CLAUDE_CONFIG_DIR` is set (read in its bundle).
-pub fn keychain_service(config_dir: Option<&Path>) -> String {
-    use sha2::{Digest, Sha256};
-    match config_dir {
-        None => "Claude Code-credentials".into(),
-        Some(d) => {
-            let h = Sha256::digest(d.to_string_lossy().as_bytes());
-            let hex: String = h.iter().take(4).map(|b| format!("{b:02x}")).collect();
-            format!("Claude Code-credentials-{hex}")
-        }
-    }
-}
-
-pub fn keychain_account() -> String {
-    std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| "claude".into())
-}
-
-/// macOS's keychain waits for its password (it locks itself after some time, or when the computer
-/// sleeps): nothing was read nor written, and the same thing can be tried again later.
-#[derive(Clone, Copy, Debug)]
-pub struct KeychainLocked;
-
-impl std::fmt::Display for KeychainLocked {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the keychain is locked")
-    }
-}
-
-impl std::error::Error for KeychainLocked {}
-
-static LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether the keychain was locked at its last use.
-pub fn keychain_locked() -> bool {
-    LOCKED.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// Run macOS's keychain program. On a locked keychain it asks for the password on the screen and
-/// waits for whoever is there: it is ended after `limit` (Claude Code gives it two seconds). That
-/// is `KeychainLocked`, as when it says that nobody may be asked (code 36).
-fn keychain_tool(args: &[&str], limit: Duration) -> Result<std::process::Output> {
-    let out = output_within(Command::new("security").args(args), limit);
-    let locked = match &out {
-        Ok(o) => o.status.code() == Some(36),
-        Err(e) => e.is::<TooLong>(),
-    };
-    LOCKED.store(locked, std::sync::atomic::Ordering::SeqCst);
-    if locked {
-        return Err(KeychainLocked.into());
-    }
-    out.context("run security")
-}
-
-/// The keychain item's text, None when there is none.
-pub fn keychain_read(service: &str, account: &str) -> Result<Option<String>> {
-    let out = keychain_tool(
-        &["find-generic-password", "-a", account, "-s", service, "-w"],
-        Duration::from_secs(5),
-    )?;
-    if out.status.code() == Some(44) {
-        return Ok(None);
-    }
-    if !out.status.success() {
-        bail!("security find-generic-password failed ({})", out.status);
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    Ok(Some(from_hex(text.trim_end_matches('\n'))))
-}
-
-/// An item that holds a character outside plain ASCII is printed in hexadecimal by `security`.
-fn from_hex(text: &str) -> String {
-    let bytes: Option<Vec<u8>> = (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
-        .collect();
-    match bytes.map(String::from_utf8) {
-        Some(Ok(t)) if t.starts_with('{') => t,
-        _ => text.to_string(),
-    }
-}
-
-pub fn keychain_write(service: &str, account: &str, text: &str) -> Result<()> {
-    let hex: String = text.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
-    let out = keychain_tool(
-        &[
-            "add-generic-password",
-            "-U",
-            "-a",
-            account,
-            "-s",
-            service,
-            "-X",
-            &hex,
-        ],
-        Duration::from_secs(15),
-    )?;
-    if !out.status.success() {
-        bail!("security add-generic-password failed ({})", out.status);
-    }
-    Ok(())
-}
-
-pub fn keychain_delete(service: &str, account: &str) {
-    let _ = keychain_tool(
-        &["delete-generic-password", "-a", account, "-s", service],
-        Duration::from_secs(5),
-    );
 }
 
 /// A JSON line with the endpoint's key added (Windows).
@@ -1619,6 +1602,116 @@ mod tests {
     }
 
     #[test]
+    fn the_program_behind_an_npm_script() {
+        let dir = Path::new("npm");
+        // As npm 11 writes it for Claude Code 2.1.352, whose package holds a program.
+        let exe = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*\r\n";
+        let inside = [
+            "node_modules",
+            "@anthropic-ai",
+            "claude-code",
+            "bin",
+            "claude.exe",
+        ];
+        let want = inside.iter().fold(dir.to_path_buf(), |p, d| p.join(d));
+        assert_eq!(npm_program(exe, dir), Some(want.clone()));
+        assert_eq!(
+            npm_program(&exe.replace("\"%dp0%\\", "\"%~dp0\\"), dir),
+            Some(want)
+        );
+        // Older packages held a script for Node.js.
+        let js = "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n";
+        assert_eq!(npm_program(js, dir), None);
+        assert_eq!(npm_program("@echo off\r\nrem nothing\r\n", dir), None);
+    }
+
+    /// npm's folder, in a user's folder with an accent, with this `claude.cmd`.
+    #[cfg(windows)]
+    fn npm(tag: &str, script: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "bascule-npm-{tag}-Ren\u{e9}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("inside")).unwrap();
+        std::fs::write(d.join("claude.cmd"), script).unwrap();
+        d
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_address_given_to_claude_cmd_is_no_command() {
+        // A script whose program is not found: it runs itself.
+        let d = npm("args", "@echo off\r\necho %*>\"%~dp0got.txt\"\r\n");
+        let address = "a&echo x>pwned.txt&b^c%PATH%@x.io";
+        let st = npm_command(&d.join("claude.cmd"))
+            .args(["auth", "login", "--email", address])
+            .current_dir(&d)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(!d.join("pwned.txt").exists());
+        let got = std::fs::read_to_string(d.join("got.txt")).unwrap();
+        assert!(got.contains(address), "{got}");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn giving_up_on_claude_cmd_leaves_nothing_behind() {
+        let ping = Path::new(&std::env::var("SystemRoot").unwrap())
+            .join("System32")
+            .join("ping.exe");
+        // The program npm's script names is started without the script.
+        let d = npm("end", "@\"%~dp0\\inside\\claude.exe\"   %*\r\n");
+        std::fs::copy(&ping, d.join("inside").join("claude.exe")).unwrap();
+        let c = npm_command(&d.join("claude.cmd"));
+        assert_eq!(
+            Path::new(c.get_program()),
+            d.join("inside").join("claude.exe")
+        );
+        // Behind a script whose program cannot be told, that program ends with it.
+        let script = "@set P=%~dp0inside\\claude.exe\r\n@\"%P%\" %*\r\n";
+        std::fs::write(d.join("claude.cmd"), script).unwrap();
+        let mut child = npm_command(&d.join("claude.cmd"))
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let theirs = || {
+            let mut c = Command::new("powershell");
+            c.args([
+                "-NoProfile",
+                "-Command",
+                "(Get-Process claude -ErrorAction SilentlyContinue).Path",
+            ]);
+            let out = String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned();
+            out.contains("bascule-npm-end-")
+        };
+        assert!((0..40).any(|_| theirs()), "its program started");
+        end(&mut child);
+        assert!((0..10).any(|_| !theirs()), "its program ended with it");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn the_system_names_the_persons_languages() {
+        let all = languages();
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(!all.is_empty());
+        }
+        for l in &all {
+            let code = l.split('-').next().unwrap();
+            assert!(
+                (2..=3).contains(&code.len()) && code.chars().all(|c| c.is_ascii_lowercase()),
+                "{all:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_room_a_disk_has() {
         let linux = "Filesystem     1024-blocks      Used Available Capacity Mounted on\n\
                      /dev/nvme0n1p3   498426880 301234567 195432100      61% /home\n";
@@ -1655,14 +1748,6 @@ mod tests {
             xdg_download_dir("XDG_DOWNLOAD_DIR=\"/data/dl\"", home),
             Some(PathBuf::from("/data/dl"))
         );
-    }
-
-    #[test]
-    fn an_item_printed_in_hexadecimal_is_read_as_the_text_it_is() {
-        assert_eq!(from_hex("7b22c3a9223a317d"), "{\"é\":1}");
-        for text in ["{}", "{\"a\":1}", "", "abc", "7b2", "+1", "deadbeef"] {
-            assert_eq!(from_hex(text), text);
-        }
     }
 
     /// What the user browses in does not end with the service, nor with the window.

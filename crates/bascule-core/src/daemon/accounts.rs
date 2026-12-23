@@ -3,6 +3,7 @@
 use super::strings::{hhmm, tr};
 use super::{Daemon, SwitchInfo, Wanted};
 use crate::claude_locks::{Busy, Guards};
+use crate::credman::Credman;
 use crate::engine::{self, Candidate, Exhausted};
 use crate::observe::now_ms;
 use crate::usage::Usage;
@@ -137,6 +138,7 @@ impl Daemon {
 
     /// After each read of the active account: global walls, anticipation.
     pub(super) fn after_active_read(&mut self, active: &str) {
+        self.look_at_credman(crate::credman::took(&self.paths.main));
         // Its sign-in ended in Claude Code's place (Claude Code's 30 days): Claude Code is signed
         // out, so the automatic switch moves it to another account.
         let ended = self
@@ -239,6 +241,24 @@ impl Daemon {
                 "anticipate.no_room",
                 json!({"active": active, "over": reason}),
             );
+        }
+    }
+
+    /// Claude Code for Windows may move its sign-in where Claude Bascule cannot change it: said once, not
+    /// again after each restart, and nothing is switched until it is over.
+    pub(super) fn look_at_credman(&mut self, how: Option<Credman>) {
+        if self.credman == how {
+            return;
+        }
+        let was = std::mem::replace(&mut self.credman, how);
+        self.event("credential_manager", json!({"in_use": how}));
+        if let (Some(how), None) = (how, was) {
+            let lang = self.lang();
+            let mut body = tr(&lang, "credman_body");
+            if how == Credman::Person {
+                body = format!("{body} {}", tr(&lang, "credman_chosen"));
+            }
+            self.notify_you(&tr(&lang, "credman_title"), &body, true);
         }
     }
 

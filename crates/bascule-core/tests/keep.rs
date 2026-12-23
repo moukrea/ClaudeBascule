@@ -106,7 +106,8 @@ fn one_keeper_at_a_time() {
 fn lasts() {
     // Written whole: who waits for it reads it at once.
     let of_claude = |k: &String| k.starts_with("CLAUDE") || k.starts_with("ANTHROPIC");
-    let kept: Vec<String> = std::env::vars().map(|v| v.0).filter(of_claude).collect();
+    let mut kept: Vec<String> = std::env::vars().map(|v| v.0).filter(of_claude).collect();
+    kept.sort();
     std::fs::write(state().join("runs.tmp"), kept.join(" ")).unwrap();
     std::fs::rename(state().join("runs.tmp"), state().join("runs")).unwrap();
     let end = Instant::now() + Duration::from_secs(60);
@@ -130,6 +131,7 @@ fn a_service_started_by_a_command_holds_nothing_of_it() {
         .env("CLAUDE_CODE_SIMPLE", "1")
         .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
         .env("CLAUDE_CODE_GIT_BASH_PATH", "bash")
+        .env("CLAUDE_CODE_FORCE_WINDOWS_CREDMAN", "1")
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -142,9 +144,12 @@ fn a_service_started_by_a_command_holds_nothing_of_it() {
     }
     std::fs::write(p.state.join("end"), "").unwrap();
     assert!(held < Duration::from_secs(30), "held for {held:?}");
-    // Nor is it of the session that command ran in.
+    // Nor is it of the session that command ran in: what is left is the computer's.
     let kept = std::fs::read_to_string(runs).unwrap();
-    assert_eq!(kept, "CLAUDE_CODE_GIT_BASH_PATH");
+    assert_eq!(
+        kept,
+        "CLAUDE_CODE_FORCE_WINDOWS_CREDMAN CLAUDE_CODE_GIT_BASH_PATH"
+    );
 }
 
 #[test]

@@ -148,8 +148,7 @@ pub struct Login {
 
 impl Drop for Login {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        crate::platform::end(&mut self.child);
     }
 }
 
@@ -164,6 +163,7 @@ impl Login {
         turn: Option<Turn>,
         program: &Program,
     ) -> Result<Self> {
+        refuse_out_of_reach(paths, account)?;
         let mut cmd = program.command(handover.is_none())?;
         let slot = paths.signin_slot(&account.name);
         private_dir(&paths.vault)?;
@@ -231,6 +231,20 @@ impl Login {
         line.split_whitespace()
             .find(|w| w.starts_with("https://"))
             .map(str::to_string)
+    }
+}
+
+/// Refuse a sign-in nobody could use: made where Claude Code would put it out of reach (Windows'
+/// Credential Manager), or for the active account once Claude Code reads its own there.
+fn refuse_out_of_reach(paths: &Paths, account: &Account) -> Result<()> {
+    crate::credman::refuse_run(&paths.signin_slot(&account.name))?;
+    if crate::credman::took(&paths.main).is_none() {
+        return Ok(());
+    }
+    let list = AccountList::load(&paths.accounts_file())?;
+    match crate::vault::active_account(paths, &list) {
+        Some(a) if a.name == account.name => crate::credman::refuse_write(&paths.main),
+        _ => Ok(()),
     }
 }
 
@@ -495,6 +509,30 @@ mod tests {
     }
     use serde_json::json;
     use std::path::PathBuf;
+
+    /// Claude Code moved its sign-in to Windows' Credential Manager: it would not read the active account's
+    /// new one.
+    #[test]
+    fn a_sign_in_that_would_reach_nobody_is_refused_before_it_starts() {
+        use crate::credman::tests::turned_on_in;
+        let mut l = lab("apart");
+        l.paths.config_dir = l.root.join("config");
+        l.list.save(&l.paths.accounts_file()).unwrap();
+        let p = &l.paths;
+        let refused = |n: &str| refuse_out_of_reach(p, l.list.by_name(n).unwrap()).is_err();
+        assert!(!refused("a") && !refused("b"));
+        turned_on_in(&p.main, || {
+            // Not moved yet: a's would go in the file, which is read.
+            assert!(!refused("a"));
+            std::fs::remove_file(&p.main.creds).unwrap();
+            // b's is kept for when a switch is possible again.
+            assert!(refused("a") && !refused("b"));
+        });
+        // The folder it would be made in.
+        let b = p.signin_slot("b");
+        private_dir(&b.dir).unwrap();
+        turned_on_in(&b, || assert!(refused("b")));
+    }
 
     #[test]
     fn the_sign_in_address_is_taken_from_what_claude_code_hands_over() {

@@ -296,7 +296,10 @@ fn relay(ws: &Mutex<(WebSocket<TcpStream>, u64)>, req: Value) -> Result<Value> {
     }
 }
 
-/// Start the keeper on its own (outside the service, so it outlives its restarts).
+/// Start the keeper on its own: it outlives the service's restarts and updates. Linux: a systemd
+/// unit of its own (the service's stops all its processes). macOS, and Linux without systemd: a
+/// process group of its own (launchd stops the service's group). Windows: nothing more, the installer
+/// leaves the `bascule.exe` that run alone (it renames their file).
 fn spawn_keeper() {
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -310,14 +313,14 @@ fn spawn_keeper() {
     let bin = if cli.is_file() { cli } else { exe };
     #[cfg(target_os = "linux")]
     {
+        // The time too: the unit of an earlier keeper may still be there.
+        let unit = format!(
+            "claude-bascule-cdp-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_millis()
+        );
         let ok = std::process::Command::new("systemd-run")
-            .args([
-                "--user",
-                "--collect",
-                "--quiet",
-                "--unit",
-                &format!("claude-bascule-cdp-{}", std::process::id()),
-            ])
+            .args(["--user", "--collect", "--quiet", "--unit", &unit])
             .arg(&bin)
             .arg("cdp-keeper")
             .stdin(std::process::Stdio::null())
@@ -330,9 +333,15 @@ fn spawn_keeper() {
             return;
         }
     }
-    let mut c = std::process::Command::new(&bin);
-    c.arg("cdp-keeper");
-    let _ = crate::platform::detach(&mut c).spawn();
+    let _ = keeper_command(&bin).spawn();
+}
+
+fn keeper_command(bin: &std::path::Path) -> std::process::Command {
+    let mut c = std::process::Command::new(bin);
+    crate::platform::detach(c.arg("cdp-keeper"));
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    c
 }
 
 pub struct Cdp {
@@ -1085,6 +1094,24 @@ pub fn from_extension(c: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// launchd stops the process group of a service that restarts: the keeper is not in it.
+    #[cfg(unix)]
+    #[test]
+    fn the_keeper_has_a_process_group_of_its_own() {
+        // `yes cdp-keeper`: it lasts until it is stopped.
+        let mut child = keeper_command(std::path::Path::new("/usr/bin/yes"))
+            .spawn()
+            .unwrap();
+        let pid = child.id().to_string();
+        let out = std::process::Command::new("ps")
+            .args(["-o", "pgid=", "-p", &pid])
+            .output()
+            .unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), pid);
+    }
 
     #[test]
     fn extension_cookie_to_cdp() {

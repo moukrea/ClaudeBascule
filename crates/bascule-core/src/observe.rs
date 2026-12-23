@@ -149,6 +149,7 @@ pub fn read_accounts(
     for st in vault::states(paths, list)? {
         let (usage, usage_error) = match st.place {
             Where::SignedOut => (None, Some("signed out".to_string())),
+            _ if st.credential_manager.is_some() => (None, None),
             ref place => {
                 let (slot, is_main) = if *place == Where::Active {
                     (paths.main.clone(), true)
@@ -165,10 +166,7 @@ pub fn read_accounts(
             }
         };
         // Token info may have changed with a refresh: read it again.
-        let state = vault::states(paths, list)?
-            .into_iter()
-            .find(|s| s.name == st.name)
-            .unwrap_or(st);
+        let state = vault::state_of(paths, list, &st.name)?.unwrap_or(st);
         out.push(AccountView {
             state,
             usage,

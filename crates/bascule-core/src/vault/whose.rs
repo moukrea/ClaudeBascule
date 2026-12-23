@@ -7,6 +7,7 @@
 use super::moves;
 use crate::config::{Account, AccountList};
 use crate::paths::Paths;
+use crate::platform::KeychainLocked;
 use crate::store::{email_of, fp, sign_in_ended, Slot, TokenInfo};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -228,24 +229,64 @@ pub fn active_account<'a>(paths: &Paths, list: &'a AccountList) -> Option<&'a Ac
     owner(paths, list, main_mark(&paths.main).as_ref())
 }
 
-type Seen = (String, Instant, Option<Mark>);
+/// The keychain item in Claude Code's place, as last read.
+struct Seen {
+    service: String,
+    at: Instant,
+    /// When it was written, and whether it was read long enough after that second: it may have been
+    /// written twice in it.
+    stamp: Option<String>,
+    sure: bool,
+    mark: Option<Mark>,
+}
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
-/// The sign-in in Claude Code's place. This is asked at each turn of the service: in the keychain,
-/// which another program reads (`security`), what it said counts for a few seconds.
-fn main_mark(main: &Slot) -> Option<Mark> {
-    let Some((service, _)) = &main.keychain else {
-        return mark(main).ok().flatten();
-    };
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((s, at, m)) = seen.as_ref() {
-        if s == service && at.elapsed() < Duration::from_secs(10) {
-            return m.clone();
+impl Seen {
+    /// What was just read of the item, written at `stamp`; `before`: a time a little before now. One
+    /// that could not be read is read again in a moment, written since or not.
+    fn new(service: &str, stamp: Option<String>, read: Result<Option<Mark>>, before: &str) -> Seen {
+        Seen {
+            service: service.to_string(),
+            at: Instant::now(),
+            sure: read.is_ok() && stamp.as_ref().is_some_and(|s| s.as_str() < before),
+            stamp,
+            mark: read.ok().flatten(),
         }
     }
-    let m = mark(main).ok().flatten();
-    *seen = Some((service.clone(), Instant::now(), m.clone()));
-    m
+
+    /// Whether the item is still as it was read, now that macOS says it was written at `stamp`. Where it
+    /// says nothing, what was read counts for a few seconds.
+    fn holds(&self, service: &str, stamp: Option<&str>) -> bool {
+        self.service == service
+            && self.stamp.as_deref() == stamp
+            && (self.sure || self.at.elapsed() < Duration::from_secs(10))
+    }
+}
+
+/// The sign-in in Claude Code's place. This is asked at each turn of the service: in the keychain,
+/// which another program reads (`security`), it is read again once it was written.
+fn main_mark(main: &Slot) -> Option<Mark> {
+    let Some((service, account)) = &main.keychain else {
+        return mark(main).ok().flatten();
+    };
+    let stamp = crate::platform::keychain_stamp(service, account);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = seen.as_ref().filter(|s| s.holds(service, stamp.as_deref())) {
+        return s.mark.clone();
+    }
+    let before = chrono::Utc::now() - chrono::Duration::seconds(2);
+    let before = before.format("%Y%m%d%H%M%SZ").to_string();
+    let read = mark(main);
+    // Asked again at the next turn: a locked keychain costs nothing and nobody's time, and what it
+    // holds has not changed when it opens.
+    if read.as_ref().is_err_and(|e| e.is::<KeychainLocked>()) {
+        *seen = None;
+        return None;
+    }
+    let now = Seen::new(service, stamp, read, &before);
+    let mark = now.mark.clone();
+    *seen = Some(now);
+    mark
 }
 
 /// Claude Code's place was just changed here.
@@ -336,4 +377,42 @@ pub fn not_theirs(paths: &Paths, account: &Account, slot: &Slot) -> Option<Strin
             account.email
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_keychain_item_is_read_again_once_it_was_written() {
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(60));
+        let (then, later) = (Some("20261222184416Z"), Some("20261222184419Z"));
+        let seen = |stamp: Option<&str>, sure, at: Option<Instant>| Seen {
+            service: "s".into(),
+            at: at.unwrap_or_else(Instant::now),
+            stamp: stamp.map(str::to_string),
+            sure,
+            mark: None,
+        };
+        // Not written since: nothing to read, however long ago that was.
+        assert!(seen(then, true, long_ago).holds("s", then));
+        assert!(!seen(then, true, None).holds("s", later));
+        assert!(!seen(then, true, None).holds("another", then));
+        assert!(!seen(then, true, None).holds("s", None), "it is gone");
+        // Read within the second it was written in: it may have been written again since.
+        assert!(seen(then, false, None).holds("s", then));
+        if long_ago.is_some() {
+            assert!(!seen(then, false, long_ago).holds("s", then));
+            // No item (Claude Code signed out, or in its file).
+            assert!(!seen(None, false, long_ago).holds("s", None));
+        }
+        assert!(seen(None, false, None).holds("s", None));
+        // Not read at all, or in the second it was written: that is not all of it.
+        let read = |r: Result<Option<Mark>>, stamp: &str| {
+            Seen::new("s", Some(stamp.into()), r, "20261222184417Z").sure
+        };
+        assert!(read(Ok(None), "20261222184416Z"));
+        assert!(!read(Ok(None), "20261222184417Z"));
+        assert!(!read(Err(anyhow::anyhow!("no answer")), "20261222184416Z"));
+    }
 }

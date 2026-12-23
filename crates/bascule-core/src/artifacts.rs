@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -496,7 +496,6 @@ pub fn republish(jobs: &[Job], stage: &Path, timeout: Duration) -> Result<Vec<Do
     let mut child = crate::platform::claude()
         .args([
             "-p",
-            &prompt,
             "--model",
             "sonnet",
             "--setting-sources",
@@ -512,11 +511,15 @@ pub fn republish(jobs: &[Job], stage: &Path, timeout: Duration) -> Result<Vec<Do
         .env("DISABLE_AUTOUPDATER", "1")
         .env_remove("CLAUDE_CONFIG_DIR")
         .current_dir(stage)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .context("run Claude Code")?;
+    // On its standard input: its quotes and line breaks do not pass through npm's `claude.cmd`.
+    if let Some(mut to) = child.stdin.take() {
+        let _ = to.write_all(prompt.as_bytes());
+    }
     let mut stdout = child.stdout.take().context("no output")?;
     let reader = std::thread::spawn(move || {
         let mut s = String::new();
@@ -529,8 +532,7 @@ pub fn republish(jobs: &[Job], stage: &Path, timeout: Duration) -> Result<Vec<Do
             break Some(st);
         }
         if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::platform::end(&mut child);
             break None;
         }
         std::thread::sleep(Duration::from_millis(500));

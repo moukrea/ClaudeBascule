@@ -700,7 +700,10 @@ function renderAccounts(root) {
     // Where each Claude is (Claude Code, claude.ai, Claude in Chrome) shows as icons, top right.
     // A Claude Code sign-in lasts about 30 days: one that ended (a.ended, Claude Code's reason) is
     // signed out; one that ends within a few days (a.renew_by) is made again from the card.
-    const badges = a.place === "signed_out" ? [el("span", { class: "badge" + (a.ended ? " warn" : ""), text: tr(a.ended ? "signin_ended" : "signed_out") })] : [];
+    // On Windows, Claude Code may keep it where Claude Bascule does not reach it (a.credential_manager: who
+    // turned that on): in use, and nothing to do with it here.
+    const badges = a.credential_manager ? [el("span", { class: "badge warn", text: tr("credman_short") })]
+      : a.place === "signed_out" ? [el("span", { class: "badge" + (a.ended ? " warn" : ""), text: tr(a.ended ? "signin_ended" : "signed_out") })] : [];
     if (plan(a)) badges.push(el("span", { text: plan(a) }));
     if (a.exhausted && a.exhausted.until_ms > Date.now()) badges.push(el("span", { class: "badge warn", text: tr("until", { t: fmtWhen(a.exhausted.until_ms) }) }));
     if (!rot.includes(a.name)) badges.push(el("span", { text: tr("out_rot") }));
@@ -713,7 +716,7 @@ function renderAccounts(root) {
       { icon: "download", label: tr("export_account"), onClick: () => exportAccounts([a.name]) },
       webCan(a) ? { icon: "globe", label: tr("web_switch"), onClick: () => switchWeb(a) } : null,
       cicCan(a) ? { icon: "puzzle", label: tr("cic_switch"), onClick: () => startCic(a) } : null,
-      { icon: "key", label: a.place === "signed_out" && !a.ended ? tr("sign_in") : tr("sign_in_again"), disabled: runs("signin"), onClick: () => signIn(a, { by: "card" }) },
+      a.credential_manager ? null : { icon: "key", label: a.place === "signed_out" && !a.ended ? tr("sign_in") : tr("sign_in_again"), disabled: runs("signin"), onClick: () => signIn(a, { by: "card" }) },
       "sep",
       { icon: "rotate", label: inRot ? tr("from_rot") : tr("to_rot"), onClick: () => {
         let next = inRot ? rotationOf(S.settings).filter((n) => n !== a.name) : [...rotationOf(S.settings), a.name];
@@ -727,9 +730,10 @@ function renderAccounts(root) {
       avatar(a),
       el("div", { class: "c-id" }, el("div", { class: "c-name ellipsis", text: a.label, "data-tip": a.label, "data-tip-sub": tipSub || null, ondblclick: () => openRename(a) }), el("div", { class: "c-state" }, badges)),
       el("div", { class: "c-top" }, whereIcons(a), more));
+    const unread = tr(a.credential_manager ? "unknown" : "not_read");
     const body = el("div", { class: "c-body" },
-      meter(tr("w_five_hour"), find("five_hour"), thresholdFor("five_hour"), is20x ? tr("na") : a.usage ? tr("not_running") : tr("not_read")),
-      meter(tr("w_seven_day"), find("seven_day"), thresholdFor("seven_day"), a.usage ? tr("not_running") : tr("not_read")),
+      meter(tr("w_five_hour"), find("five_hour"), thresholdFor("five_hour"), is20x ? tr("na") : a.usage ? tr("not_running") : unread),
+      meter(tr("w_seven_day"), find("seven_day"), thresholdFor("seven_day"), a.usage ? tr("not_running") : unread),
       wins.filter((w) => !["five_hour", "seven_day"].includes(w.name)).map((w) => meter(winName(w.name), w, thresholdFor(w.name))));
     const rs = a.usage && a.usage.resets;
     const left = (rs ? (rs.grants || []) : []).reduce((n, g) => n + g.resets_left, 0);
@@ -745,7 +749,8 @@ function renderAccounts(root) {
     const rn = a.renew, going = rn && (rn.running || rn.hold === "check");
     const line = !rn ? null : rn.running ? el("span", { class: "renew-state" }, el("span", { class: "spinner" }), tr(rn.sitting ? "renew_sitting" : "renew_running"))
       : el("span", { class: "renew-state", text: rn.hold === "check" ? tr("renew_hold_check") : rn.hold === "later" ? tr("renew_hold_later", { t: rn.next_ms ? fmtWhen(rn.next_ms) : "…" }) : tr("renew_minute"), "data-tip": rn.error || null });
-    const notice = a.ended ? el("div", { class: "notice" }, el("span", { text: tr("signin_over") }), line)
+    const notice = a.credential_manager ? el("div", { class: "notice" }, el("span", { text: tr("credman_note") + (a.credential_manager === "person" ? " " + tr("credman_chosen") : "") }))
+      : a.ended ? el("div", { class: "notice" }, el("span", { text: tr("signin_over") }), line)
       : a.renew_by && a.place !== "signed_out" ? el("div", { class: "notice" }, el("span", { text: tr("renew_ends", { d: fmtDeadline(a.renew_by) }) }), line,
         going ? null : signInButton(a, "btn", "sign_in_again"))
       : going ? el("div", { class: "notice" }, line) : null;
@@ -1391,7 +1396,7 @@ let filter = "all";
 const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.retry": "warn", "claude_mod.broken": "lim", "resume.needs_you": "lim", all_exhausted: "lim",
   "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "cic.switched": "sw", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn",
   "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim", "update.error": "lim", "update.waits": "warn", "update.repaired": "ok", "update.went_back": "lim", "update.check_failed": "warn", "claude.missing": "lim", "renew.done": "ok", "renew.failed": "lim", "renew.again": "warn", "renew.ask": "warn", "sitting.end": "ok", "login.failed": "lim",
-  "notify.failed": "warn", "file.unreadable": "warn", "accounts.rebuilt": "warn", "service.revived": "warn", keychain: "warn", "step.failing": "lim", error: "lim" };
+  "notify.failed": "warn", "file.unreadable": "warn", "accounts.rebuilt": "warn", "service.revived": "warn", keychain: "warn", credential_manager: "warn", "step.failing": "lim", error: "lim" };
 const group = (k) => (k.startsWith("switch") ? "switch" : k.includes("limit") || k === "all_exhausted" || k.startsWith("anticipate.") ? "limit" : k.startsWith("resume") ? "resume" : "system");
 // The pages an event names (artifacts published again), as links opened in the browser.
 function evLinks(e) {
@@ -1447,6 +1452,7 @@ function evText(e) {
     case "web.session_expired": return tr("ev_web_session_expired", { a: lab(d.account) });
     case "cic.sign_in": return tr("ev_cic_sign_in", { a: lab(d.account) });
     case "cic.prepared": return tr(d.error ? "ev_cic_not_prepared" : "ev_cic_prepared");
+    case "credential_manager": return tr(d.in_use ? "ev_credman" : "ev_credman_off");
     case "usage.rate_limited": return tr("ev_rate_limited", { a: lab(d.account), m: Math.max(1, Math.round((d.retry_after_s || 600) / 60)) });
     case "update.installing": return tr("ev_update_installing", { v: d.to });
     case "update.installed": return tr("ev_update_installed", { v: d.to });

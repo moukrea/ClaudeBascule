@@ -128,7 +128,12 @@ class Folders:
 
     def again(self, program):
         """Whether the window started itself again: in the same process, with the reason in its environment."""
-        return any(b"CLAUDE_BASCULE_WINDOW_AGAIN=" in Path(f"/proc/{p}/environ").read_bytes() for p in self.windows(program))
+        def marked(p):
+            try:
+                return b"CLAUDE_BASCULE_WINDOW_AGAIN=" in Path(f"/proc/{p}/environ").read_bytes()
+            except OSError:  # it has just ended, or is about to become the program it starts
+                return False
+        return any(marked(p) for p in self.windows(program))
 
     def web(self):
         """The page's own processes."""

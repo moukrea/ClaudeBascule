@@ -44,6 +44,14 @@
   On Windows and macOS (`a11y_win.rs`, `a11y_mac.rs`) too, only the browser's windows are walked,
   down to the pages they show, never into the tab strip. Never change a macOS privacy setting:
   only the user grants the Accessibility permission.
+- **Only `security` writes Claude Code's keychain items** (`keychain.rs`), their text on its standard
+  input: written by any other program, Claude Code can no longer read them.
+- **Windows' Credential Manager** (`credman.rs`): once Claude Code keeps its sign-in there, none is written
+  to its file (`refuse_write`, asked by `Slot::ready_oauth` for every writer), and no Claude Code is run
+  where it would move one there (`refuse_run`, asked by `renew` and `Login::start`). That account is in use and out of reach: never
+  show it as signed out.
+- **On Windows, Claude Code is started by `platform::claude`, never through `cmd`**: an argument would
+  run as a command, and giving up on it would leave Claude Code running behind.
 - **Run the Linux end-to-end tests only through `tools/cic-e2e-linux.sh`** (`--renew` for the
   sign-ins): it gives them a
   runtime folder, D-Bus session and accessibility bus of its own. `at-spi-bus-launcher` binds

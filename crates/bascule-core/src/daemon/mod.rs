@@ -299,6 +299,9 @@ pub struct Daemon {
     was_connected: bool,
     /// The last time claude.ai, found signed out, was put on the active account's saved session.
     web_tried: Option<(String, i64)>,
+    /// Windows: Claude Code keeps its sign-in in the Credential Manager, as last looked at: nothing
+    /// is switched any more (`credman.rs`).
+    credman: Option<crate::credman::Credman>,
     /// What the renewals keep in the state folder (`renew::Kept`), and as it was last written.
     kept: crate::renew::Kept,
     kept_written: crate::renew::Kept,
@@ -484,6 +487,7 @@ impl Daemon {
             access_prepared: false,
             was_connected: false,
             web_tried: None,
+            credman: None,
             #[cfg(test)]
             told: Default::default(),
             updates: Arc::new(Mutex::new(crate::update::UpdateState {
@@ -602,7 +606,7 @@ impl Daemon {
     }
 
     fn can_auto(&self) -> bool {
-        !self.observe_only && self.settings.auto_switch
+        !self.observe_only && self.settings.auto_switch && self.credman.is_none()
     }
 
     // ---- commands, state ------------------------------------------------------------------
@@ -762,7 +766,7 @@ impl Daemon {
                 let name = st.name.clone();
                 match self.accounts.get_mut(&name) {
                     Some(v) => {
-                        if st.place == Where::SignedOut {
+                        if st.place == Where::SignedOut || st.credential_manager.is_some() {
                             v.usage = None;
                         }
                         v.state = st;

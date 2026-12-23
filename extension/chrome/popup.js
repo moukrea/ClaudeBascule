@@ -276,7 +276,8 @@ function card(a) {
   if (active && S.sessions) sub.push(el("span", { text: trn("active", S.sessions) }));
   // A Claude Code sign-in ended (a.ended), or ends by a.renew_by; it is being made again (a.renewing), or
   // the user has to (a.asks), from the banner.
-  if (a.place === "signed_out") sub.push(el("span", { class: "warn", text: tr(a.ended ? "signin_ended" : "signed_out") }));
+  if (a.credential_manager) sub.push(el("span", { class: "warn", text: tr("credman_short"), "data-tip": tr("credman_note") }));
+  else if (a.place === "signed_out") sub.push(el("span", { class: "warn", text: tr(a.ended ? "signin_ended" : "signed_out") }));
   if (a.renewing) sub.push(el("span", { text: tr("renew_running") }));
   else if (a.renew_by && a.place !== "signed_out") sub.push(el("span", { class: "warn", text: tr("renew_short", { d: fmtWhen(a.renew_by) }) }));
   if (a.exhausted_until && a.exhausted_until > Date.now()) sub.push(el("span", { class: "warn", text: tr("until", { t: fmtWhen(a.exhausted_until) }) }));
@@ -297,9 +298,10 @@ function card(a) {
       el("div", { class: "c-name" }, el("span", { class: "ellipsis", text: a.label || a.name, "data-tip": a.label || a.name }), web),
       sub.length ? el("div", { class: "c-sub" }, sub) : null),
     action);
+  const unread = tr(a.credential_manager ? "unknown" : "not_read");
   const meters = el("div", { class: "meters" },
-    meter(tr("w_five_hour"), find("five_hour"), is20x ? tr("na") : read ? tr("not_running") : tr("not_read")),
-    meter(tr("w_seven_day"), find("seven_day"), read ? tr("not_running") : tr("not_read")),
+    meter(tr("w_five_hour"), find("five_hour"), is20x ? tr("na") : read ? tr("not_running") : unread),
+    meter(tr("w_seven_day"), find("seven_day"), read ? tr("not_running") : unread),
     wins.filter((w) => !["five_hour", "seven_day"].includes(w.name)).map((w) => meter(winName(w.name), w)));
   const err = a.error ? el("div", { class: "err", text: usageError(a) }) : null;
   const ask = confirming === a.name && a.place === "resting" ? el("div", { class: "confirm" },

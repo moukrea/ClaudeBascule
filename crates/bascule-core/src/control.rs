@@ -1182,10 +1182,11 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             let name = crate::web::cdp_capture(cdp, &ctx.paths, now_ms())?;
             Ok(json!({"account": name}))
         }
-        // Turn Chrome's accessibility on for unattended Claude in Chrome moves (Linux; macOS:
-        // shows the system's prompt). The service also does it by itself (Daemon::a11y_tick).
+        // Turn Chrome's accessibility on for unattended Claude in Chrome moves (Linux; macOS: the
+        // system asks, and its settings open). The service also does it by itself (Daemon::a11y_tick).
         "a11y.prepare" => {
             let n = crate::a11y::prepare()?;
+            crate::a11y::open_settings()?;
             ctx.web.lock().unwrap().a11y_state = crate::a11y::state();
             Ok(json!({"launchers": n}))
         }
@@ -1273,7 +1274,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
         }
         "login.cancel" => {
             if let Some(l) = ctx.child.lock().unwrap().as_mut() {
-                let _ = l.child.kill();
+                platform::end(&mut l.child);
             }
             login_now(ctx, |s| s.status = "cancelled".into());
             Ok(json!({"ok": true}))
