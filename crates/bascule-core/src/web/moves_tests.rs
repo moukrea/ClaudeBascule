@@ -1,0 +1,622 @@
+//! Moves against a stand-in for the browser: its Connector answers the service's commands as background.js
+//! does, and Claude in Chrome's options page is played.
+
+use super::*;
+use crate::cic::Kept;
+use crate::observe::now_ms;
+use std::path::PathBuf;
+
+/// The browser, and what happened in it, in order.
+#[derive(Default)]
+struct Room {
+    /// The accounts claude.ai and Claude in Chrome are on (None: signed out).
+    claude: Option<String>,
+    cic: Option<String>,
+    /// Claude in Chrome follows claude.ai by itself.
+    follows: bool,
+    /// The options page: in another profile, out of view, or a bug in what reads it.
+    elsewhere: bool,
+    hidden: bool,
+    panics: bool,
+    /// How claude.ai answers.
+    refuses: Vec<String>,
+    offline: bool,
+    in_use: bool,
+    /// Its consent page is not accepted for this account.
+    consent_fails: Option<(String, Value)>,
+    /// Another switch comes as it is about to be signed out.
+    overtaken: bool,
+    /// The consent the Connector was asked to press.
+    consent: Option<i64>,
+    did: Vec<String>,
+}
+
+struct Test {
+    web: Arc<Mutex<WebHub>>,
+    paths: Paths,
+    room: Arc<Mutex<Room>>,
+    root: PathBuf,
+    over: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Test {
+    fn drop(&mut self) {
+        self.over.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn account(name: &str) -> Account {
+    Account {
+        name: name.into(),
+        email: format!("{name}@x.io"),
+    }
+}
+
+/// claude.ai and Claude in Chrome on a, a session saved for a and b, everything there.
+fn test(tag: &str) -> Test {
+    let root = std::env::temp_dir().join(format!("bascule-moves-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut paths = Paths::from_env();
+    paths.state = root.join("state");
+    paths.vault = root.join("state/accounts");
+    paths.config_dir = root.join("config");
+    std::fs::create_dir_all(&paths.state).unwrap();
+    let mut list = crate::config::AccountList::default();
+    for n in ["a", "b"] {
+        list.add(&account(n).email).unwrap();
+        let key = vec![json!({"name": "sessionKey", "value": n, "session": true})];
+        super::super::keep(&paths, n, account(n).email, key, None, false, 1).unwrap();
+    }
+    list.save(&paths.accounts_file()).unwrap();
+    let web: Arc<Mutex<WebHub>> = Default::default();
+    {
+        let mut hub = web.lock().unwrap();
+        hub.seen_ms = now_ms();
+        hub.abilities = vec![MOVE.into()];
+        hub.account = Some("a".into());
+        hub.cic = Kept {
+            account: Some("a".into()),
+            // A session uses it.
+            used_ms: Some(now_ms()),
+            ..Kept::default()
+        };
+    }
+    let room = Arc::new(Mutex::new(Room {
+        claude: Some("a".into()),
+        cic: Some("a".into()),
+        ..Room::default()
+    }));
+    let over: Arc<std::sync::atomic::AtomicBool> = Default::default();
+    let (w, r, o) = (web.clone(), room.clone(), over.clone());
+    std::thread::spawn(move || {
+        while !o.load(std::sync::atomic::Ordering::SeqCst) {
+            let next = w.lock().unwrap().queue.pop_front();
+            if let Some(c) = next {
+                let answer = connector(&mut r.lock().unwrap(), &c);
+                if let Some(a) = answer {
+                    w.lock().unwrap().answered(c["id"].as_i64().unwrap(), a);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    Test {
+        web,
+        paths,
+        room,
+        root,
+        over,
+    }
+}
+
+/// What the Connector does and answers; None: later.
+fn connector(room: &mut Room, c: &Value) -> Option<Value> {
+    let to = c["to"].as_str().unwrap_or("").to_string();
+    match c["type"].as_str().unwrap() {
+        "move_look" => Some(json!({"ok": true, "in_use": room.in_use})),
+        "move_page" => Some(json!({"ok": !room.elsewhere})),
+        "renew_put" => {
+            if c["calm"] == true && room.in_use {
+                return Some(json!({"ok": false, "in_use": true}));
+            }
+            if room.offline {
+                return Some(json!({"ok": false, "offline": true}));
+            }
+            if room.refuses.contains(&to) {
+                return Some(json!({"ok": false, "refused": true}));
+            }
+            room.did.push(format!("claude.ai on {to}"));
+            room.claude = Some(to);
+            Some(json!({"ok": true, "checked": true}))
+        }
+        "move_consent" => {
+            room.consent = c["id"].as_i64();
+            None
+        }
+        other => panic!("not known: {other}"),
+    }
+}
+
+struct Page {
+    web: Arc<Mutex<WebHub>>,
+    room: Arc<Mutex<Room>>,
+}
+
+impl Options for Page {
+    fn ask(&mut self) -> Result<()> {
+        self.room.lock().unwrap().did.push("page".into());
+        Ok(())
+    }
+    fn show(&mut self) -> Result<()> {
+        if self.room.lock().unwrap().hidden {
+            bail!("Claude in Chrome's options are not visible");
+        }
+        Ok(())
+    }
+    fn look(&mut self, email: &str) -> Result<Who> {
+        let room = self.room.lock().unwrap();
+        Ok(match &room.cic {
+            None => Who::Out,
+            Some(n) if account(n).email == email => Who::Target,
+            Some(_) => Who::Other,
+        })
+    }
+    fn resign(
+        &mut self,
+        _: &str,
+        may: &dyn Fn() -> bool,
+        stage: &mut dyn FnMut(&str),
+    ) -> Result<How> {
+        if self.room.lock().unwrap().panics {
+            panic!("a bug");
+        }
+        if self.room.lock().unwrap().overtaken {
+            let next = crate::cic::Pending::new("a", now_ms());
+            self.web.lock().unwrap().cic_pending = Some(next);
+        }
+        let follows = self.room.lock().unwrap().follows;
+        if !follows && self.room.lock().unwrap().cic.is_some() {
+            if !may() {
+                bail!(LEFT);
+            }
+            stage(SIGNING_OUT);
+        }
+        {
+            let mut room = self.room.lock().unwrap();
+            if room.follows {
+                room.cic = room.claude.clone();
+                return Ok(How::Followed);
+            }
+            if room.cic.take().is_some() {
+                room.did.push("signed out".into());
+            }
+        }
+        stage(SIGNED_OUT);
+        // The Connector presses the consent; the page then names the account claude.ai is on.
+        let id = (0..400).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(5));
+            self.room.lock().unwrap().consent.take()
+        });
+        let id = id.context("the Connector was not asked")?;
+        let mut room = self.room.lock().unwrap();
+        let fails = room
+            .consent_fails
+            .clone()
+            .filter(|(n, _)| room.claude.as_ref() == Some(n));
+        let answer = fails.map_or(json!({"ok": true}), |(_, a)| a);
+        self.web.lock().unwrap().answered(id, answer.clone());
+        if answer["ok"] != true {
+            bail!("claude.ai's sign-in page did not open");
+        }
+        room.cic = room.claude.clone();
+        let on = format!("signed in on {}", room.cic.as_deref().unwrap_or("nothing"));
+        room.did.push(on);
+        Ok(How::SignedIn)
+    }
+    fn place(&self) -> Option<String> {
+        Some("chrome/Default".into())
+    }
+}
+
+impl Test {
+    fn plan(&self, to: &str) -> Plan {
+        let room = self.room.clone();
+        Plan {
+            to: account(to),
+            guided: false,
+            by_user: false,
+            pressing: false,
+            stay: false,
+            theirs: false,
+            calm: true,
+            late: false,
+            hands: Hands {
+                open: Arc::new(move |a: &Ask| {
+                    Ok(vec![Box::new(Page {
+                        web: a.web.clone(),
+                        room: room.clone(),
+                    }) as Box<dyn Options>])
+                }),
+                look: Arc::new(Presence::default),
+            },
+        }
+    }
+
+    /// Run a move to its end.
+    fn moves(&self, plan: Plan) {
+        {
+            let mut hub = self.web.lock().unwrap();
+            let owed = hub.cic_pending.take().filter(|p| p.to == plan.to.name);
+            let new = || crate::cic::Pending::new(&plan.to.name, now_ms());
+            hub.cic_pending = Some(owed.unwrap_or_else(new));
+        }
+        start(&self.web, &self.paths, plan, now_ms()).unwrap();
+        for _ in 0..1000 {
+            std::thread::sleep(Duration::from_millis(10));
+            if !self
+                .web
+                .lock()
+                .unwrap()
+                .cic_flow
+                .as_ref()
+                .is_some_and(moving)
+            {
+                return;
+            }
+        }
+        panic!("the move never ends");
+    }
+
+    fn did(&self) -> Vec<String> {
+        std::mem::take(&mut self.room.lock().unwrap().did)
+    }
+
+    fn cic(&self) -> Kept {
+        self.web.lock().unwrap().cic.clone()
+    }
+
+    fn owes(&self) -> crate::cic::Pending {
+        self.web.lock().unwrap().cic_pending.clone().unwrap()
+    }
+
+    /// Neither claude.ai nor Claude in Chrome was touched, and it is known.
+    fn untouched(&self) {
+        let mut did = self.did();
+        did.retain(|d| d != "page");
+        assert_eq!(did, Vec::<String>::new());
+        assert_eq!(self.cic().account.as_deref(), Some("a"));
+    }
+
+    fn noted(&self) -> Vec<String> {
+        let hub = self.web.lock().unwrap();
+        hub.notes.iter().map(|(k, _)| k.clone()).collect()
+    }
+}
+
+#[test]
+fn a_move_reads_first_and_touches_in_order() {
+    let t = test("order");
+    t.moves(t.plan("b"));
+    assert_eq!(
+        t.did(),
+        ["page", "claude.ai on b", "signed out", "signed in on b"]
+    );
+    let k = t.cic();
+    assert_eq!(
+        (k.account.as_deref(), k.out, k.follows_site),
+        (Some("b"), false, false)
+    );
+    assert_eq!(k.place.as_deref(), Some("chrome/Default"));
+    // As it is on the disk.
+    assert_eq!(Kept::load(&t.paths), k);
+    let hub = t.web.lock().unwrap();
+    assert!(hub.cic_pending.is_none());
+    // claude.ai goes back to where it was.
+    let back = hub.renew_back.clone().unwrap();
+    assert_eq!((back.account.as_deref(), back.moved), (Some("a"), false));
+    drop(hub);
+    // What signing it out removed is said.
+    assert_eq!(t.noted(), ["cic.signed_out", "cic.switched"]);
+}
+
+#[test]
+fn it_is_not_signed_out_for_nothing() {
+    // No session uses it any more: it does not follow claude.ai, and is left as it is.
+    let t = test("unused");
+    t.web.lock().unwrap().cic.used_ms = None;
+    t.web.lock().unwrap().cic.follows_site = true;
+    t.moves(t.plan("b"));
+    assert_eq!(t.did(), ["page", "claude.ai on b"]);
+    let k = t.cic();
+    assert_eq!((k.account.as_deref(), k.follows_site), (Some("a"), false));
+    assert_eq!(t.owes().wait, Some(Wait::Unused));
+    // The user asked: they were told what it costs.
+    let t = test("wanted");
+    t.web.lock().unwrap().cic.used_ms = None;
+    t.moves(Plan {
+        by_user: true,
+        ..t.plan("b")
+    });
+    assert_eq!(t.cic().account.as_deref(), Some("b"));
+    // Another switch comes at the last moment.
+    let t = test("overtaken");
+    t.room.lock().unwrap().overtaken = true;
+    t.moves(t.plan("b"));
+    assert_eq!(t.did(), ["page", "claude.ai on b"]);
+    assert_eq!((t.owes().to.as_str(), t.owes().failures), ("a", 0));
+    assert!(t.noted().is_empty());
+}
+
+#[test]
+fn on_the_account_already_nothing_is_touched() {
+    let t = test("there");
+    t.room.lock().unwrap().cic = Some("b".into());
+    t.moves(t.plan("b"));
+    assert_eq!(t.did(), ["page"]);
+    assert_eq!(t.cic().account.as_deref(), Some("b"));
+}
+
+#[test]
+fn what_is_missing_is_seen_before_anything_is_touched() {
+    type Change = fn(&mut Room);
+    let cases: [(&str, Change, Wait); 3] = [
+        ("hidden", |r| r.hidden = true, Wait::Hidden),
+        ("used", |r| r.in_use = true, Wait::InUse),
+        ("offline", |r| r.offline = true, Wait::Offline),
+    ];
+    for (tag, change, why) in cases {
+        let t = test(tag);
+        change(&mut t.room.lock().unwrap());
+        t.moves(t.plan("b"));
+        t.untouched();
+        let p = t.owes();
+        assert_eq!((p.wait, p.failures), (Some(why), 0), "{tag}");
+        // Nothing went wrong: the journal says what it waits for, once however often it is tried.
+        assert_eq!(t.noted(), ["cic.hold"]);
+        t.moves(t.plan("b"));
+        assert_eq!(t.noted(), ["cic.hold"]);
+        assert!(t.web.lock().unwrap().cic_flow.is_none());
+        // Nor is anything opened, or to be put back, to find out that claude.ai is in use.
+        assert_eq!(t.web.lock().unwrap().untouched, why == Wait::InUse);
+    }
+    // No session of the account is saved in this browser.
+    let t = test("session");
+    crate::web::forget(&t.paths, "b");
+    t.moves(t.plan("b"));
+    t.untouched();
+    assert_eq!(t.owes().wait, Some(Wait::SignIn));
+    // Asked by the user, it does not wait for them to leave claude.ai.
+    let t = test("asked");
+    t.room.lock().unwrap().in_use = true;
+    t.moves(Plan {
+        by_user: true,
+        calm: false,
+        ..t.plan("b")
+    });
+    assert_eq!(t.cic().account.as_deref(), Some("b"));
+}
+
+#[test]
+fn a_window_does_not_open_under_their_fingers_nor_behind_a_locked_screen() {
+    let with = |tag: &str, p: Presence, late: bool| {
+        let t = test(tag);
+        let mut plan = t.plan("b");
+        (plan.hands.look, plan.late) = (Arc::new(move || p), late);
+        plan.pressing = tag == "pressing";
+        t.moves(plan);
+        let opened = t.did().contains(&"page".to_string());
+        let wait = t
+            .web
+            .lock()
+            .unwrap()
+            .cic_pending
+            .as_ref()
+            .and_then(|p| p.wait);
+        (opened, wait)
+    };
+    let typing = Presence {
+        idle_ms: Some(500),
+        locked: false,
+    };
+    assert_eq!(with("typing", typing, false), (false, Some(Wait::InUse)));
+    assert_eq!(with("late", typing, true), (true, None));
+    // A session waits: a short pause is enough.
+    let pause = Presence {
+        idle_ms: Some(2_000),
+        locked: false,
+    };
+    assert_eq!(with("pause", pause, false), (false, Some(Wait::InUse)));
+    assert_eq!(with("pressing", pause, false), (true, None));
+    let locked = Presence {
+        idle_ms: None,
+        locked: true,
+    };
+    assert_eq!(with("locked", locked, true), (false, Some(Wait::Locked)));
+}
+
+#[test]
+fn a_page_in_another_profile_is_not_pressed() {
+    let t = test("profile");
+    t.room.lock().unwrap().elsewhere = true;
+    t.moves(t.plan("b"));
+    t.untouched();
+    let p = t.owes();
+    assert_eq!((p.cause, p.next_ms.is_some()), (Some(Cause::Slow), true));
+}
+
+#[test]
+fn a_session_claude_ai_refuses_leaves_claude_in_chrome_alone() {
+    let t = test("refused");
+    t.room.lock().unwrap().refuses.push("b".into());
+    t.moves(t.plan("b"));
+    t.untouched();
+    let p = t.owes();
+    assert_eq!((p.cause, p.next_ms), (Some(Cause::SignIn), None));
+}
+
+#[test]
+fn a_browser_that_closes_is_no_expired_session() {
+    let t = test("closed");
+    t.over.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(50));
+    let web = t.web.clone();
+    let closes = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        web.lock().unwrap().left();
+    });
+    t.moves(t.plan("b"));
+    closes.join().unwrap();
+    t.untouched();
+    let p = t.owes();
+    assert_eq!(p.cause, Some(Cause::Slow), "{:?}", p.error);
+    assert!(p.next_ms.is_some());
+}
+
+#[test]
+fn where_it_follows_claude_ai_claude_ai_stays() {
+    let t = test("follows");
+    t.room.lock().unwrap().follows = true;
+    t.moves(t.plan("b"));
+    assert_eq!(t.did(), ["page", "claude.ai on b"]);
+    let k = t.cic();
+    assert_eq!((k.account.as_deref(), k.follows_site), (Some("b"), true));
+    let back = t.web.lock().unwrap().renew_back.clone().unwrap();
+    assert_eq!((back.account.as_deref(), back.moved), (Some("b"), true));
+    // Unless claude.ai is on an account of theirs outside the list: that one is never taken away, and
+    // Claude in Chrome goes back with it.
+    let t = test("theirs");
+    t.room.lock().unwrap().follows = true;
+    t.web.lock().unwrap().account = None;
+    t.moves(Plan {
+        theirs: true,
+        ..t.plan("b")
+    });
+    let k = t.cic();
+    assert_eq!((k.account, k.other, k.follows_site), (None, true, true));
+    assert_eq!(t.owes().wait, Some(Wait::Theirs));
+    assert_eq!(
+        t.web.lock().unwrap().renew_back.clone().unwrap().account,
+        None
+    );
+}
+
+#[test]
+fn signed_out_for_nothing_it_is_signed_in_again_where_it_was() {
+    for (tag, answer, why) in [
+        ("back", json!({"ok": false, "error": "x"}), Cause::Other),
+        (
+            "again",
+            json!({"ok": false, "again": true, "reauth": true}),
+            Cause::Reauth,
+        ),
+        ("other", json!({"ok": false, "other": true}), Cause::SignIn),
+    ] {
+        let t = test(tag);
+        t.room.lock().unwrap().consent_fails = Some(("b".into(), answer));
+        t.moves(t.plan("b"));
+        assert_eq!(
+            t.did(),
+            [
+                "page",
+                "claude.ai on b",
+                "signed out",
+                "claude.ai on a",
+                "signed in on a"
+            ]
+        );
+        let k = t.cic();
+        assert_eq!((k.account.as_deref(), k.out), (Some("a"), false), "{tag}");
+        assert_eq!(t.owes().cause, Some(why), "{tag}");
+        assert_eq!(t.noted(), ["cic.failed"]);
+    }
+}
+
+#[test]
+fn a_service_that_stops_in_the_middle_knows_it_is_signed_out() {
+    let t = test("stops");
+    // Neither account gets through: it is left signed out, and that is what is written.
+    let mut plan = t.plan("b");
+    let (room, paths) = (t.room.clone(), t.paths.clone());
+    let seen: Arc<Mutex<Option<Kept>>> = Default::default();
+    let on_disk = seen.clone();
+    plan.hands.open = Arc::new(move |a: &Ask| {
+        let (web, room) = (a.web.clone(), room.clone());
+        Ok(vec![Box::new(Stops {
+            page: Page { web, room },
+            paths: paths.clone(),
+            seen: on_disk.clone(),
+        }) as Box<dyn Options>])
+    });
+    t.moves(plan);
+    let k = seen.lock().unwrap().clone().unwrap();
+    assert_eq!((k.account, k.out), (None, true));
+}
+
+/// Its page, looked at on the disk just after Claude in Chrome was signed out.
+struct Stops {
+    page: Page,
+    paths: Paths,
+    seen: Arc<Mutex<Option<Kept>>>,
+}
+
+impl Options for Stops {
+    fn ask(&mut self) -> Result<()> {
+        self.page.ask()
+    }
+    fn show(&mut self) -> Result<()> {
+        self.page.show()
+    }
+    fn look(&mut self, email: &str) -> Result<Who> {
+        self.page.look(email)
+    }
+    fn resign(
+        &mut self,
+        _: &str,
+        _: &dyn Fn() -> bool,
+        stage: &mut dyn FnMut(&str),
+    ) -> Result<How> {
+        // Already before Log out is pressed, it is shown on no account.
+        stage(SIGNING_OUT);
+        let k = Kept::load(&self.paths);
+        assert_eq!((k.account, k.out, k.other), (None, false, true));
+        stage(SIGNED_OUT);
+        *self.seen.lock().unwrap() = Some(Kept::load(&self.paths));
+        bail!("the sign-in did not finish")
+    }
+}
+
+#[test]
+fn another_switch_ends_it_before_anything_is_touched() {
+    let t = test("over");
+    let mut plan = t.plan("b");
+    let (open, web) = (plan.hands.open.clone(), t.web.clone());
+    // Claude Code goes back to a while the page opens.
+    plan.hands.open = Arc::new(move |a: &Ask| {
+        web.lock().unwrap().cic_pending = Some(crate::cic::Pending::new("a", now_ms()));
+        open(a)
+    });
+    start(&t.web, &t.paths, plan, now_ms()).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    t.untouched();
+    assert!(
+        t.web.lock().unwrap().cic_flow.is_none(),
+        "the next one may start"
+    );
+    assert!(t.noted().is_empty());
+}
+
+#[test]
+fn a_bug_in_a_move_does_not_leave_it_running() {
+    let t = test("panics");
+    t.room.lock().unwrap().panics = true;
+    t.moves(t.plan("b"));
+    let p = t.owes();
+    assert_eq!(
+        (p.cause, p.error.as_deref()),
+        (
+            Some(Cause::Other),
+            Some("the move stopped on an error of its own (service.panic in the journal)")
+        )
+    );
+}

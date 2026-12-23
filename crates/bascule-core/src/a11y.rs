@@ -13,10 +13,11 @@
 //! - macOS (Accessibility API, `a11y_mac.rs`): the user allows Claude Bascule in System Settings
 //!   → Privacy & Security → Accessibility.
 //!
-//! Windows and macOS take the steps of `a11y_flow.rs`; the Linux helper takes the same ones.
+//! The steps are those of `a11y_flow.rs` everywhere (`Hand`).
 
-// Compiled everywhere so its tests run on every system; Linux runs the Python helper instead.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[cfg(target_os = "linux")]
+#[path = "a11y_bus.rs"]
+mod bus;
 #[path = "a11y_flow.rs"]
 mod flow;
 #[cfg(target_os = "macos")]
@@ -26,8 +27,10 @@ mod mac;
 #[path = "a11y_win.rs"]
 mod win;
 
-pub(crate) use flow::{names, Named, CHANGES, FOLLOW, LEFT, NOBODY, UNNAMED};
-pub use flow::{Moved, Pages, Who};
+#[cfg(test)]
+pub(crate) use flow::UNNAMED;
+pub use flow::{cic_options, How, Pages, Plan, Who, SIGNED_OUT, SIGNING_OUT};
+pub(crate) use flow::{Flow, LEFT};
 
 #[cfg(target_os = "linux")]
 use anyhow::Context;
@@ -63,9 +66,6 @@ const ENTRIES: &[&str] = &[
     "com.microsoft.Edge.desktop",
     "com.vivaldi.Vivaldi.desktop",
 ];
-
-/// How long the user has to sign in to claude.ai when Claude in Chrome's sign-in needs it.
-pub const LOGIN_SECS: u64 = 600;
 
 /// Run the AT-SPI helper with a deadline: a desktop accessibility bus that stops answering must
 /// not leave helpers piling up. Its progress lines (`{"stage": ...}`) go to `on_stage` as they
@@ -528,272 +528,94 @@ pub(crate) fn with_access(line: &str, app_id: &str) -> String {
 /// The browser a move works in.
 #[derive(Clone, Debug, Default)]
 pub struct Browser {
-    /// Its program, which also reopens Claude in Chrome's options (on Linux a Flatpak browser's
-    /// command, not the program its process runs). None: any Chromium-based browser.
+    /// Its program (Windows, macOS). None: any Chromium-based browser.
     pub exe: Option<std::path::PathBuf>,
-    /// Arguments given before the page's address when reopening it (tests: their own profile).
-    pub args: Vec<String>,
-    /// Only these processes (tests); empty: every process of `exe`.
+    /// Its main process; empty: not known, every browser of `exe`.
     pub pids: Vec<u32>,
 }
 
-/// Whom Claude in Chrome is signed in with. Its options page must be open, and nothing in it is signed out.
-pub fn look_cic(email: &str, launcher: Option<&std::path::Path>) -> Result<Who> {
-    let browser = Browser {
-        exe: launcher.map(std::path::Path::to_path_buf),
-        ..Browser::default()
-    };
-    look_with(&Pages::default(), &browser, email)
-}
-
-/// `look_cic` on given pages and browser.
-pub fn look_with(pages: &Pages, browser: &Browser, email: &str) -> Result<Who> {
-    #[cfg(target_os = "linux")]
-    {
-        let deadline = std::time::Duration::from_secs(75);
-        let v = run(
-            &["look", email],
-            &helper_env(pages, browser),
-            deadline,
-            |_| None,
-        )?;
-        Ok(match v["who"].as_str() {
-            Some("mine") => Who::Target,
-            Some("other") => Who::Other,
-            Some("unnamed") => Who::Unnamed,
-            Some("out") => Who::Out,
-            _ => anyhow::bail!(
-                "{}",
-                v["error"]
-                    .as_str()
-                    .unwrap_or("Claude in Chrome was not read")
-            ),
-        })
-    }
-    #[cfg(any(windows, target_os = "macos"))]
-    return steps_on(pages, browser, &mut |_| {}, |f| f.look(email));
-    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-    {
-        let _ = (pages, browser, email);
-        anyhow::bail!("not on this system")
-    }
-}
-
-/// The steps of `a11y_flow.rs` on this system's reader.
-#[cfg(any(windows, target_os = "macos"))]
-fn steps_on<T>(
-    pages: &Pages,
-    browser: &Browser,
-    on_stage: &mut dyn FnMut(&str),
-    steps: impl FnOnce(&mut flow::Flow<Reader>) -> std::result::Result<T, String>,
-) -> Result<T> {
-    #[cfg(target_os = "macos")]
-    if !mac::trusted() {
-        anyhow::bail!("Claude Bascule is not allowed to use the accessibility (System Settings, Privacy & Security, Accessibility)");
-    }
-    #[cfg(windows)]
-    let mut desktop = win::Uia::new(browser)?;
-    #[cfg(target_os = "macos")]
-    let mut desktop = mac::Ax::new(browser);
-    let r = steps(&mut flow::Flow {
-        d: &mut desktop,
-        pages,
-        open_options: &mut || open_page(browser, &pages.options),
-        on_stage,
-    });
-    r.map_err(|e| anyhow::anyhow!(e))
-}
-
-#[cfg(windows)]
-type Reader = win::Uia;
+#[cfg(target_os = "linux")]
+type Reader = bus::Bus;
 #[cfg(target_os = "macos")]
 type Reader = mac::Ax;
+#[cfg(windows)]
+type Reader = win::Uia;
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+type Reader = flow::Nothing;
 
-/// What the Linux helper is told of the pages and the browser.
-#[cfg(target_os = "linux")]
-fn helper_env(pages: &Pages, browser: &Browser) -> Vec<(&'static str, String)> {
-    let mut env = vec![
-        ("BASCULE_A11Y_OPTIONS", pages.options.clone()),
-        ("BASCULE_A11Y_CLAUDE", pages.claude.clone()),
-    ];
-    if let Some(exe) = &browser.exe {
-        env.push(("BASCULE_BROWSER", exe.display().to_string()));
-    }
-    if !browser.args.is_empty() {
-        env.push(("BASCULE_BROWSER_ARGS", browser.args.join("\n")));
-    }
-    if !browser.pids.is_empty() {
-        let pids: Vec<String> = browser.pids.iter().map(u32::to_string).collect();
-        env.push(("BASCULE_A11Y_PIDS", pids.join(",")));
-    }
-    env
+/// The browser's pages through the system's accessibility, for one move or one consent.
+pub struct Hand {
+    reader: Reader,
+    pages: Pages,
 }
 
-/// claude.ai is on the account: Claude in Chrome goes there by itself, else it is signed out and in again with
-/// claude.ai's current session, approving the consent only when the page names `email`. Its options page must
-/// be open. When claude.ai turns out to be
-/// signed out, `on_stage("sign_in")` is called and the user has `LOGIN_SECS` to sign in there;
-/// `on_stage("approving")` follows once they did.
-/// `launcher` is the browser's command, used to reopen Claude in Chrome's options. `sign_out` says whether it may
-/// be signed out, and is asked right before too: another switch may have come. Else it only follows by itself.
-pub fn resign_cic(
-    email: &str,
-    launcher: Option<&std::path::Path>,
-    sign_out: &dyn Fn() -> bool,
-    on_stage: impl FnMut(&str),
-) -> Result<Moved> {
-    let browser = Browser {
-        exe: launcher.map(std::path::Path::to_path_buf),
-        ..Browser::default()
-    };
-    let pages = Pages::default();
-    resign_with(&pages, &browser, email, LOGIN_SECS, sign_out, on_stage)
-}
-
-/// `resign_cic` on given pages and browser (tests point them at fixture pages and their own
-/// browser).
-pub fn resign_with(
-    pages: &Pages,
-    browser: &Browser,
-    email: &str,
-    login_secs: u64,
-    sign_out: &dyn Fn() -> bool,
-    mut on_stage: impl FnMut(&str),
-) -> Result<Moved> {
-    #[cfg(target_os = "linux")]
-    {
-        let login = login_secs.to_string();
-        let mut left = false;
-        let r = run(
-            &[
-                "resign",
-                email,
-                &login,
-                if sign_out() { "out" } else { "stay" },
-            ],
-            &helper_env(pages, browser),
-            std::time::Duration::from_secs(150),
-            |stage| {
-                if stage == "log_out" {
-                    // It waits half a second before the press.
-                    left = !sign_out();
-                    return left.then_some(std::time::Duration::ZERO);
-                }
-                on_stage(stage);
-                (stage == "sign_in").then(|| std::time::Duration::from_secs(login_secs + 90))
-            },
-        );
-        if left {
-            anyhow::bail!("{LEFT}");
-        }
-        let v = r?;
-        if v["ok"].as_bool() == Some(true) {
-            return Ok(if v["followed"] == true {
-                Moved::Followed
-            } else {
-                Moved::SignedIn
-            });
-        }
-        anyhow::bail!(
-            "{}",
-            v["error"]
-                .as_str()
-                .unwrap_or("Claude in Chrome was not moved")
-        );
-    }
-    #[cfg(any(windows, target_os = "macos"))]
-    return steps_on(pages, browser, &mut on_stage, |f| {
-        f.resign(email, login_secs as f64, sign_out)
-    });
-    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-    {
-        let _ = (pages, browser, email, login_secs, sign_out, &mut on_stage);
-        anyhow::bail!("not on this system")
-    }
-}
-
-/// Press Authorize on Claude Code's consent page for `email` (a sign-in renewal, `renew.rs`):
-/// the page is already open, on the account's claude.ai session.
-pub fn authorize_code(email: &str, url: &str, launcher: Option<&std::path::Path>) -> Result<()> {
-    let browser = Browser {
-        exe: launcher.map(std::path::Path::to_path_buf),
-        ..Browser::default()
-    };
-    let pages = Pages {
-        state: flow::param(url, "state").map(str::to_string),
-        ..Pages::default()
-    };
-    authorize_with(&pages, &browser, email)
-}
-
-/// `authorize_code` on given pages and browser (tests point them at fixture pages and their own
-/// browser).
-pub fn authorize_with(pages: &Pages, browser: &Browser, email: &str) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut env = vec![("BASCULE_A11Y_CLAUDE", pages.claude.clone())];
-        if !browser.pids.is_empty() {
-            let pids: Vec<String> = browser.pids.iter().map(u32::to_string).collect();
-            env.push(("BASCULE_A11Y_PIDS", pids.join(",")));
-        }
-        if let Some(state) = &pages.state {
-            env.push(("BASCULE_A11Y_STATE", state.clone()));
-        }
-        let v = run(
-            &["authorize", email],
-            &env,
-            std::time::Duration::from_secs(120),
-            |_| None,
-        )?;
-        if v["ok"].as_bool() == Some(true) {
-            return Ok(());
-        }
-        anyhow::bail!(
-            "{}",
-            v["error"]
-                .as_str()
-                .unwrap_or("Claude Code's sign-in was not authorized")
-        );
-    }
-    #[cfg(any(windows, target_os = "macos"))]
-    {
+impl Hand {
+    pub fn new(pages: Pages, browser: &Browser) -> Result<Hand> {
         #[cfg(target_os = "macos")]
         if !mac::trusted() {
             anyhow::bail!("Claude Bascule is not allowed to use the accessibility (System Settings, Privacy & Security, Accessibility)");
         }
-        #[cfg(windows)]
-        let mut desktop = win::Uia::new(browser)?;
         #[cfg(target_os = "macos")]
-        let mut desktop = mac::Ax::new(browser);
-        let mut open = || false;
-        let mut stage = |_: &str| {};
-        let r = flow::Flow {
-            d: &mut desktop,
-            pages,
-            open_options: &mut open,
-            on_stage: &mut stage,
-        }
-        .authorize(email);
-        r.map_err(|e| anyhow::anyhow!(e))
+        let reader = mac::Ax::new(browser);
+        #[cfg(any(target_os = "linux", windows))]
+        let reader = Reader::new(browser)?;
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+        let reader = {
+            let _ = browser;
+            anyhow::bail!("not on this system")
+        };
+        Ok(Hand { reader, pages })
     }
-    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-    {
-        let _ = (pages, browser, email);
-        anyhow::bail!("not on this system")
+
+    fn flow<T>(
+        &mut self,
+        open: &mut dyn FnMut() -> bool,
+        on_stage: &mut dyn FnMut(&str),
+        run: impl FnOnce(&mut Flow<Reader>) -> std::result::Result<T, String>,
+    ) -> Result<T> {
+        run(&mut Flow {
+            d: &mut self.reader,
+            pages: &self.pages,
+            open,
+            on_stage,
+        })
+        .map_err(|e| anyhow::anyhow!(e))
+    }
+
+    /// Wait for Claude in Chrome's options page, which was just opened: nothing is pressed.
+    pub fn show(&mut self) -> Result<()> {
+        self.flow(&mut || false, &mut |_| {}, |f| f.shown())
+    }
+
+    /// Whom Claude in Chrome is signed in with, from its options page.
+    pub fn look(&mut self, email: &str) -> Result<Who> {
+        self.flow(&mut || false, &mut |_| {}, |f| f.look(email))
+    }
+
+    /// Claude in Chrome goes to the account claude.ai has just gone to; `SIGNING_OUT` is said before its
+    /// Log out is pressed, if it `may`, and `SIGNED_OUT` once it is out.
+    /// `open` opens its options page again, when another page stays in front of it.
+    pub fn resign(
+        &mut self,
+        email: &str,
+        plan: &Plan,
+        may: &dyn Fn() -> bool,
+        mut open: impl FnMut() -> bool,
+        mut on_stage: impl FnMut(&str),
+    ) -> Result<How> {
+        self.flow(&mut open, &mut on_stage, |f| f.resign(email, plan, may))
+    }
+
+    /// Press Authorize on Claude Code's consent page, open already, only when it names `email`.
+    pub fn authorize(&mut self, email: &str) -> Result<()> {
+        self.flow(&mut || false, &mut |_| {}, |f| f.authorize(email))
     }
 }
 
-/// Open a page in a new tab of the running browser.
-#[cfg(any(windows, target_os = "macos"))]
-fn open_page(browser: &Browser, url: &str) -> bool {
-    match &browser.exe {
-        Some(exe) => {
-            let mut c = std::process::Command::new(exe);
-            c.args(&browser.args).arg(url);
-            crate::platform::detach(&mut c).spawn().is_ok()
-        }
-        None => crate::platform::open_in_browser("chrome", url).is_ok(),
-    }
+/// Press Authorize on Claude Code's consent page for `email` (a sign-in renewal, `renew.rs`): the page
+/// at `url` is already open in `browser`, on the account's claude.ai session.
+pub fn authorize_code(email: &str, url: &str, browser: &Browser) -> Result<()> {
+    Hand::new(Pages::for_sign_in(url), browser)?.authorize(email)
 }
 
 #[cfg(all(test, target_os = "linux"))]

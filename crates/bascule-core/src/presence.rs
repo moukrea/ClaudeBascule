@@ -4,10 +4,10 @@
 
 /// What the system says of the person.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Presence {
+pub struct Presence {
     /// Milliseconds since the last input; None when the system does not say.
-    idle_ms: Option<i64>,
-    locked: bool,
+    pub idle_ms: Option<i64>,
+    pub locked: bool,
 }
 
 /// Nobody is there after this long without a key press or a mouse move.
@@ -25,7 +25,7 @@ pub fn here() -> bool {
     look().here()
 }
 
-fn look() -> Presence {
+pub fn look() -> Presence {
     #[cfg(target_os = "linux")]
     return linux::look();
     #[cfg(windows)]

@@ -109,6 +109,13 @@ pub enum Cmd {
         by: String,
         reply: Reply,
     },
+    /// The user asked something of the browser: it is looked at now.
+    Follow,
+    /// The user asks for Claude in Chrome on an account.
+    MoveCic {
+        to: String,
+        reply: Reply,
+    },
     /// The user goes on without the account whose turn it is.
     SkipSignIn {
         reply: Reply,
@@ -142,6 +149,7 @@ impl Cmd {
             Cmd::Renew { .. } | Cmd::SkipSignIn { .. } => "sign-in",
             Cmd::Update { .. } => "update",
             Cmd::Restate => "accounts",
+            Cmd::Follow | Cmd::MoveCic { .. } => "browser",
             Cmd::Asked(cmd, _) => cmd.what(),
             Cmd::Wake => "wake",
         }
@@ -277,12 +285,9 @@ pub struct Daemon {
     /// The sign-in under way, shared with the control endpoint: no update stops it.
     pub login: Arc<Mutex<Option<crate::login::Login>>>,
     a11y_checked_ms: i64,
-    /// A background look at Chrome's accessibility and DevTools is running.
+    /// A background look at Chrome's accessibility is running.
     a11y_busy: Arc<std::sync::atomic::AtomicBool>,
     follow_override: Option<(bool, bool)>,
-    /// Accounts the user was asked to sign in to claude.ai for Claude in Chrome (once each), and
-    /// has not yet: a move needing it waits instead of asking again.
-    sign_in_asked: std::collections::HashSet<String>,
     /// macOS: the version the user was asked to give the Accessibility permission to (once each:
     /// macOS ties it to the program, and each version is another one).
     permission_asked: Option<String>,
@@ -290,8 +295,6 @@ pub struct Daemon {
     access_prepared: bool,
     /// The Connector was connected at the last look (a new connection is a chance to move).
     was_connected: bool,
-    /// The last time claude.ai, found signed out, was put on the active account's saved session.
-    web_tried: Option<(String, i64)>,
     /// Windows: Claude Code keeps its sign-in in the Credential Manager, as last looked at: nothing
     /// is switched any more (`credman.rs`).
     credman: Option<crate::credman::Credman>,
@@ -351,6 +354,8 @@ struct Hands {
     program: crate::login::Program,
     /// How what takes its time is run: beside the service's loop; in it, in tests.
     run: Arc<RunFn>,
+    /// What a move of Claude in Chrome asks of the browser.
+    moves: crate::web::moves::Hands,
 }
 
 impl Default for Hands {
@@ -363,6 +368,7 @@ impl Default for Hands {
             run: Arc::new(|work| {
                 let _ = alive::spawn("new sign-in", work);
             }),
+            moves: Default::default(),
         }
     }
 }
@@ -391,6 +397,7 @@ impl Daemon {
             hub.renew_back = kept.back.clone();
             hub.owed = kept.owed.clone();
             hub.restore_first = kept.back.is_some();
+            hub.cic = crate::cic::Kept::load(&paths);
         }
         Daemon {
             kept_written: kept.clone(),
@@ -477,11 +484,9 @@ impl Daemon {
             a11y_busy: Default::default(),
             follow_override: None,
             art: Arc::new(Mutex::new(ArtQueue::default())),
-            sign_in_asked: Default::default(),
             permission_asked: None,
             access_prepared: false,
             was_connected: false,
-            web_tried: None,
             credman: None,
             use_looked: None,
             #[cfg(test)]
@@ -642,6 +647,7 @@ impl Daemon {
             Cmd::Restate => {
                 // Settings may have changed too: the state shown next has them.
                 self.reload_settings();
+                self.sessions_restored();
                 self.restate();
                 self.publish();
             }
@@ -709,6 +715,11 @@ impl Daemon {
                 by,
                 reply,
             } => self.sit(account.as_deref(), only, &by, Some(reply), now_ms()),
+            Cmd::Follow => self.cic_reconcile(),
+            Cmd::MoveCic { to, reply } => {
+                let r = self.move_cic(&to);
+                let _ = reply.send(r.map_err(|e| format!("{e:#}")));
+            }
             Cmd::SkipSignIn { reply } => {
                 let skip = json!({"type": "renew_skip"});
                 self.web.lock().unwrap().queue.push_front(skip);

@@ -145,9 +145,10 @@ impl Lab {
         hub.seen(now);
         hub.hello_ms = hub.connected_ms.max(hub.hello_ms).max(1);
         hub.captured_ms = now;
-        hub.abilities = vec![renew::SIGN_IN.into()];
+        hub.abilities = vec![renew::SIGN_IN.into(), crate::web::MOVE.into()];
         hub.version = crate::web::folder_version();
         hub.account = Some(on.into());
+        hub.signed_in = true;
     }
 
     /// The Connector of the browser `client` comes, takes charge, and says what it sees.
@@ -670,15 +671,14 @@ fn what_shows_a_page_waits_until_nobody_is_there() {
     // They have just signed in: the Connector does it in a tab behind theirs, or nobody does.
     for (here, all) in [
         (true, json!(["connector"])),
-        (false, json!(["connector", "devtools", "access"])),
+        (false, json!(["connector", "access"])),
     ] {
         let mut l = lab(&format!("in-view-{here}"));
         l.out.lock().unwrap().here = here;
         let now = now_ms();
         l.connect(now, "pro");
         {
-            let mut hub = l.d.web.lock().unwrap();
-            (hub.a11y_state, hub.devtools) = ("ready".into(), true);
+            l.d.web.lock().unwrap().a11y_state = "ready".into();
         }
         l.signs_in_to_claude_ai("pro");
         l.turn(now);
@@ -1475,7 +1475,6 @@ fn a_renewal_that_never_ends_is_given_up() {
         started_ms,
         ended_ms: None,
         error: None,
-        follow: None,
     };
     l.d.web.lock().unwrap().renew_flow = Some(flow(now - 14 * MIN));
     l.turn(now);

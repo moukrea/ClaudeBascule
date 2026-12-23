@@ -1,57 +1,26 @@
-//! The steps of an unattended Claude in Chrome move, whatever reads the browser's accessibility
-//! tree: Windows UI Automation (`a11y_win.rs`) and the macOS Accessibility API (`a11y_mac.rs`).
-//! Linux runs `a11y_linux.py`, which takes the same steps with the same deadlines.
+//! The steps of a move of Claude in Chrome, and of a consent of Claude Code's, whatever reads and presses the
+//! browser's pages (`Desktop`): the desktop's accessibility on Linux (`a11y_linux.py`), Windows UI
+//! Automation (`a11y_win.rs`), or the macOS Accessibility API (`a11y_mac.rs`).
 //!
-//! 1. Wait for Claude in Chrome's options page (open it again if it went behind another tab), and read
-//!    whom it is signed in with (`look`), before claude.ai is touched: on the account, nothing is pressed.
-//! 2. claude.ai goes to the account (not here). Claude in Chrome has a moment to go there by itself, which it
-//!    does where Anthropic turned that on (1.0.121): its **Log out** also removes the shortcuts and scheduled
-//!    tasks the person has in it.
-//! 3. Else sign it out, whom it is on being read again right before: its **Log out** button (Claude in Chrome up to 1.0.109), or the **Log out** item
-//!    of the account menu at the bottom of its sidebar (1.0.110 and later).
-//! 4. Press **Log in** (or **Continue**, when it asks whether to go on as the account), which opens claude.ai's
-//!    consent page in a tab.
-//! 5. Press **Authorize** only when that page names the target's email. When claude.ai turns out
-//!    signed out, its sign-in page shows instead: `sign_in` is reported, the user has `login_secs`
-//!    to sign in, then `approving` follows.
+//! A move (`web/moves.rs` runs it, with the Connector's part) takes these steps on Claude in Chrome's options
+//! page, opened for it:
 //!
-//! A Claude Code sign-in renewal (`renew.rs`) takes step 5 alone (`Flow::authorize`), on Claude
-//! Code's consent page, which Claude Bascule opened; claude.ai's sign-in page there means its
-//! saved session for the account expired: nobody is waited for.
+//! 1. `shown`, then `look`: whom it is signed in with, before anything is touched. On the right account
+//!    already, there is nothing to do.
+//! 2. claude.ai goes to the account (not here). Claude in Chrome may go after it by itself (from its version
+//!    1.0.121 on, where Anthropic's servers turned that on): it is given a moment for that, since its **Log
+//!    out** also removes the shortcuts and scheduled tasks saved in it.
+//! 3. Else `resign` signs it out, when it may (`may`): its **Log out** button (up to 1.0.109), or the **Log out**
+//!    item of the account menu at the end of its sidebar, whom it is on being read again right before; then presses **Log in** (or **Continue**, when it asks whether to
+//!    go on as the account), which opens claude.ai's consent page in a tab.
+//! 4. The Connector presses that page, only when it names the account; these steps do it when it does not.
+//!    claude.ai's sign-in page in its place ends the move: only the person signs in there, and nobody is waited
+//!    for.
+//! 5. It is over once the options page names the account.
+//!
+//! A renewal of Claude Code's sign-in (`renew.rs`) takes one step (`authorize`), on Claude Code's consent page.
 
-use crate::cdp::{APPROVE, CC_CLIENT, CIC_CLIENT, CONTINUE, LOGOUT, SIGNIN, SITE_SIGNIN};
-
-/// Said when it did not, and may not be signed out for it.
-pub(crate) const LEFT: &str = "Claude in Chrome did not follow claude.ai by itself";
-/// Its page names nobody where it should (1.0.110 and later): it may be on the right account.
-pub(crate) const UNNAMED: &str = "Claude in Chrome's options do not say whom it is signed in with";
-/// How long Claude in Chrome has to go to claude.ai's account by itself, in seconds, and how long its page may
-/// show nobody meanwhile: its own silent sign-in has 30 seconds (1.0.121).
-pub(crate) const FOLLOW: f64 = 6.0;
-pub(crate) const CHANGES: f64 = 35.0;
-
-/// Whom Claude in Chrome is signed in with, as its options page says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Who {
-    /// The account it should be on.
-    Target,
-    Other,
-    /// Somebody the page does not name.
-    Unnamed,
-    /// It is signed out.
-    Out,
-}
-
-/// How Claude in Chrome came to be on the account.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Moved {
-    /// It was on it: nothing was pressed.
-    Already,
-    /// By itself, or once it had asked whether to: it follows claude.ai, with what is saved in it.
-    Followed,
-    /// Signed out, which removed what was saved in it, and in again.
-    SignedIn,
-}
+use crate::pages::{APPROVE, CC_CLIENT, CIC_CLIENT, CONTINUE, LOGOUT, SIGNIN, SITE_SIGNIN};
 
 /// The controls a move presses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,13 +76,17 @@ pub(crate) trait Desktop {
     fn sleep(&mut self, secs: f64) {
         std::thread::sleep(std::time::Duration::from_secs_f64(secs));
     }
+    /// Why it cannot go on (its helper ended, the browser closed): said instead of what was not found.
+    fn broken(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Where the move's pages are: Claude in Chrome's options and claude.ai (tests point them at
 /// fixture pages).
 #[derive(Clone, Debug)]
 pub struct Pages {
-    /// The address of Claude in Chrome's options page.
+    /// The address of Claude in Chrome's options page: a move's own one has a mark (`cic_options`).
     pub options: String,
     /// claude.ai's origin.
     pub claude: String,
@@ -131,10 +104,16 @@ pub(crate) fn param<'a>(u: &'a str, key: &str) -> Option<&'a str> {
         .map(|(_, v)| v)
 }
 
+/// The address of Claude in Chrome's options page for the move `id`: the page of another window, or of
+/// another profile, is not taken for it.
+pub fn cic_options(id: i64) -> String {
+    format!("{}?claude-bascule={id}", Pages::default().options)
+}
+
 impl Default for Pages {
     fn default() -> Self {
         Pages {
-            options: format!("chrome-extension://{}/options.html", crate::cdp::CIC_ID),
+            options: format!("chrome-extension://{}/options.html", crate::pages::CIC_ID),
             claude: "https://claude.ai".into(),
             state: None,
         }
@@ -142,14 +121,29 @@ impl Default for Pages {
 }
 
 impl Pages {
+    /// For the sign-in of Claude Code whose page is at `url`: that page only.
+    pub(crate) fn for_sign_in(url: &str) -> Pages {
+        Pages {
+            state: param(url, "state").map(str::to_string),
+            ..Pages::default()
+        }
+    }
+
     pub(crate) fn is_options(&self, u: &str) -> bool {
         u.starts_with(&self.options)
     }
 
-    /// Claude in Chrome's sign-in page on claude.ai (its client id is in the address).
+    /// claude.ai's consent page for the client `client`: the very page, asked by that client itself (another
+    /// one can name it elsewhere in its address).
+    fn consents(&self, u: &str, client: &str) -> bool {
+        let page = u.split(['?', '#']).next().unwrap_or("");
+        page.strip_prefix(self.claude.as_str()) == Some("/oauth/authorize")
+            && param(u, "client_id") == Some(client)
+    }
+
+    /// Claude in Chrome's sign-in page on claude.ai.
     pub(crate) fn is_consent(&self, u: &str) -> bool {
-        u.starts_with(&format!("{}/oauth/authorize", self.claude))
-            && (u.contains(CIC_CLIENT) || !u.contains("client_id"))
+        self.consents(u, CIC_CLIENT)
     }
 
     pub(crate) fn is_login(&self, u: &str) -> bool {
@@ -157,28 +151,68 @@ impl Pages {
             || u.starts_with(&format!("{}/magic-link", self.claude))
     }
 
-    /// claude.ai's sign-in page in Claude Code's place, for a session that works but comes from a
+    /// claude.ai's sign-in page in the consent's place, for a session that works but comes from a
     /// sign-in Anthropic finds too old (`/login?reauth=…&from=…&email=…`, seen on 2026-12-22).
     pub(crate) fn is_reauth(&self, u: &str) -> bool {
         self.is_login(u) && (u.contains("?reauth=") || u.contains("&reauth="))
     }
 
-    /// Claude Code's consent page on claude.ai, for the sign-in under way: the very page, asked by
-    /// Claude Code itself (another client can name it elsewhere in its address).
+    /// Claude Code's consent page on claude.ai, for the sign-in under way.
     pub(crate) fn is_code_consent(&self, u: &str) -> bool {
-        let page = u.split(['?', '#']).next().unwrap_or("");
-        page.strip_prefix(self.claude.as_str()) == Some("/oauth/authorize")
-            && param(u, "client_id") == Some(CC_CLIENT)
+        self.consents(u, CC_CLIENT)
             && (self.state.as_deref()).is_none_or(|s| param(u, "state") == Some(s))
     }
+
+    /// What claude.ai's sign-in page says when it shows in the place of the consent for `email`.
+    fn asks_to_sign_in(&self, u: &str, email: &str) -> String {
+        if self.is_reauth(u) {
+            return crate::renew::REAUTH.into();
+        }
+        format!("claude.ai is signed out in this browser: {email}'s saved session has expired")
+    }
+}
+
+/// Whom Claude in Chrome is signed in with, as its options page says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    /// The account it should be on.
+    Target,
+    Other,
+    /// Somebody the page does not name.
+    Unnamed,
+    /// It is signed out.
+    Out,
+}
+
+/// How Claude in Chrome came to the account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    /// By itself, or once it had asked whether to go on as that account: it follows claude.ai.
+    Followed,
+    /// Signed out if it was in, and in again.
+    SignedIn,
+}
+
+/// The time a move leaves to others, in seconds.
+#[derive(Clone, Copy, Debug)]
+pub struct Plan {
+    /// To Claude in Chrome, to follow claude.ai by itself before it is signed out.
+    pub follow: f64,
+    /// To the Connector, to press the consent page once it names the account.
+    pub patience: f64,
 }
 
 /// What Claude in Chrome's options page offers.
 enum Options<N> {
-    SignedOut,
-    LogOut(N),
+    /// Signed in, with its Log out in view, whom the page names, and whether it should name somebody (since
+    /// 1.0.110: Log out is in the account's menu).
+    In(N, Named, bool),
     /// Signed in, Log out behind a menu: the page's menu buttons, in document order.
     Menus(Vec<N>),
+    /// Signed out: the button that signs in, and the account it asks about (« Continue as …? »).
+    Out(N, Option<Named>),
+    /// Signed out with claude.ai: it goes on once claude.ai is signed in.
+    Site,
 }
 
 fn named<N: Clone>(p: &Page<N>, kinds: &[Kind], labels: &[&str]) -> Option<N> {
@@ -191,10 +225,20 @@ fn named<N: Clone>(p: &Page<N>, kinds: &[Kind], labels: &[&str]) -> Option<N> {
 pub(crate) struct Flow<'a, D: Desktop> {
     pub d: &'a mut D,
     pub pages: &'a Pages,
-    /// Opens Claude in Chrome's options in a new tab of the running browser.
-    pub open_options: &'a mut dyn FnMut() -> bool,
+    /// Opens Claude in Chrome's options page once more, in the running browser.
+    pub open: &'a mut dyn FnMut() -> bool,
     pub on_stage: &'a mut dyn FnMut(&str),
 }
+
+/// Said when it did not follow claude.ai, and may not be signed out for it.
+pub(crate) const LEFT: &str = "Claude in Chrome did not follow claude.ai by itself";
+/// Its page names nobody where it should: it may be on the right account.
+pub(crate) const UNNAMED: &str = "Claude in Chrome's options do not say whom it is signed in with";
+
+/// Said right before Log out is pressed: from here on, only its page says where Claude in Chrome is.
+pub const SIGNING_OUT: &str = "signing_out";
+/// Said once Claude in Chrome is signed out, by these steps or by itself.
+pub const SIGNED_OUT: &str = "signed_out";
 
 impl<D: Desktop> Flow<'_, D> {
     fn wait<T>(&mut self, secs: f64, mut f: impl FnMut(&mut Self) -> Option<T>) -> Option<T> {
@@ -203,7 +247,7 @@ impl<D: Desktop> Flow<'_, D> {
             if let Some(v) = f(self) {
                 return Some(v);
             }
-            if self.d.now() >= end {
+            if self.d.now() >= end || self.d.broken().is_some() {
                 return None;
             }
             self.d.sleep(0.5);
@@ -220,35 +264,34 @@ impl<D: Desktop> Flow<'_, D> {
             .collect()
     }
 
-    /// A control among `labels` in a page matching `pred`; with `email`, only in a page that
-    /// names it.
+    /// A control among `labels` in a page matching `pred`.
     fn find(
         &mut self,
         pred: fn(&Pages, &str) -> bool,
         kinds: &[Kind],
         labels: &[&str],
-        email: Option<&str>,
     ) -> Option<D::Node> {
         for doc in self.docs(pred) {
-            let p = self.d.page(&doc);
-            if email.is_some_and(|e| !p.text.contains(e)) {
-                continue;
-            }
-            if let Some(n) = named(&p, kinds, labels) {
+            if let Some(n) = named(&self.d.page(&doc), kinds, labels) {
                 return Some(n);
             }
         }
         None
     }
 
-    fn options(&mut self) -> Option<Options<D::Node>> {
+    /// None: not loaded, or on its way from an account to another.
+    fn options(&mut self, email: &str) -> Option<Options<D::Node>> {
         for doc in self.docs(Pages::is_options) {
             let p = self.d.page(&doc);
-            if named(&p, &[Kind::Button], SIGNIN).is_some() {
-                return Some(Options::SignedOut);
+            if let Some(b) = named(&p, &[Kind::Button], SIGNIN) {
+                return Some(Options::Out(b, None));
             }
-            if let Some(b) = named(&p, &[Kind::Button, Kind::MenuItem], LOGOUT) {
-                return Some(Options::LogOut(b));
+            let who = names(&p.text, email);
+            if let Some(b) = named(&p, &[Kind::Button], LOGOUT) {
+                return Some(Options::In(b, who, false));
+            }
+            if let Some(b) = named(&p, &[Kind::MenuItem], LOGOUT) {
+                return Some(Options::In(b, who, true));
             }
             let menus: Vec<_> = p
                 .controls
@@ -259,246 +302,294 @@ impl<D: Desktop> Flow<'_, D> {
             if !menus.is_empty() {
                 return Some(Options::Menus(menus));
             }
-            // « Continue as …? », or signed out along with claude.ai.
-            let out = |names| named(&p, &[Kind::Button], names).is_some();
-            if out(CONTINUE) || out(SITE_SIGNIN) {
-                return Some(Options::SignedOut);
+            if named(&p, &[Kind::Button], SITE_SIGNIN).is_some() {
+                return Some(Options::Site);
+            }
+            if let Some(b) = named(&p, &[Kind::Button], CONTINUE) {
+                return Some(Options::Out(b, Some(who)));
             }
         }
         None
     }
 
-    /// Whom it is signed in with; None: its page has not loaded. The address shows in the account's menu only,
-    /// which is opened for that and stays open.
+    /// Whom it is signed in with. The address shows in the account's menu only: it is opened for that, and
+    /// stays open. It ends the sidebar, before the settings: the first menu that shows a Log out item. None
+    /// too when no menu opens, or names nobody: nothing can be read there, nor pressed.
     fn who(&mut self, email: &str) -> Option<Who> {
-        let menus = match self.options()? {
-            Options::SignedOut => return Some(Who::Out),
-            Options::LogOut(_) => vec![],
+        let menus = match self.options(email)? {
+            Options::Out(..) | Options::Site => return Some(Who::Out),
+            Options::In(..) => return self.named(email),
             Options::Menus(menus) => menus,
         };
-        // It ends the sidebar, before the settings: the first menu that shows a Log out item.
         for m in menus.iter().take(3) {
-            self.d.press(m);
-            let open = |f: &mut Self| matches!(f.options(), Some(Options::LogOut(_))).then_some(());
-            if self.wait(3.0, open).is_some() {
-                break;
+            for _ in 0..2 {
+                self.d.press(m);
+                let open =
+                    |f: &mut Self| matches!(f.options(email)?, Options::In(..)).then_some(());
+                if self.wait(2.5, open).is_some() {
+                    return self.named(email);
+                }
             }
         }
-        // The address may come a moment after the menu.
-        let named = self.wait(3.0, |f| {
-            let docs = f.docs(Pages::is_options);
-            docs.iter()
-                .find_map(|d| match names(&f.d.page(d).text, email) {
-                    Named::Mine => Some(Who::Target),
-                    Named::Other => Some(Who::Other),
-                    Named::Nobody => None,
-                })
+        None
+    }
+
+    /// Whom the page names beside its Log out: the address may come a moment after it.
+    fn named(&mut self, email: &str) -> Option<Who> {
+        let mut last = None;
+        let named = self.wait(4.0, |f| {
+            last = Some(match f.options(email)? {
+                Options::In(_, Named::Nobody, false) => Who::Unnamed,
+                Options::In(_, Named::Nobody, true) => return None,
+                Options::In(_, n, _) => return Some(n.into()),
+                // It moved on.
+                Options::Out(..) | Options::Site => return Some(Who::Out),
+                Options::Menus(_) => return None,
+            });
+            None
         });
-        Some(named.unwrap_or(Who::Unnamed))
+        named.or(last)
     }
 
-    fn signed_out(&mut self) -> Option<()> {
-        matches!(self.options(), Some(Options::SignedOut)).then_some(())
+    /// What was not found is not what went wrong when the browser or its helper is gone.
+    fn said(&self, r: Result<How, String>) -> Result<How, String> {
+        r.map_err(|e| self.d.broken().unwrap_or(e))
     }
 
-    /// Signs it out (false), unless it is on the account after all (true). Whom it is on is read right before
-    /// each press: it may have followed more slowly than `FOLLOW`. Its button (up to 1.0.109, whose page names
-    /// nobody), or the item of its account menu.
-    fn sign_out(&mut self, email: &str, may: &dyn Fn() -> bool) -> Result<bool, String> {
-        for _ in 0..2 {
-            let who = self.wait(CHANGES, |f| f.who(email));
-            let button = self.find(Pages::is_options, &[Kind::Button], LOGOUT, None);
-            match who {
-                None => return Err("Claude in Chrome's options did not load".into()),
-                Some(Who::Target) => return Ok(true),
-                Some(Who::Out) => return Ok(false),
-                Some(_) if !may() => return Err(LEFT.into()),
-                Some(Who::Unnamed) if button.is_none() => return Err(UNNAMED.into()),
-                Some(_) => {}
-            }
-            let item = self.find(Pages::is_options, &[Kind::MenuItem], LOGOUT, None);
-            if let Some(b) = button.or(item) {
-                self.d.press(&b);
-            }
-            if self.wait(8.0, |f| f.signed_out()).is_some() {
-                return Ok(false);
-            }
-        }
-        Err("Claude in Chrome did not sign out".into())
-    }
-
-    /// Claude in Chrome's options page, opened by Claude Bascule, is in view.
-    fn shown(&mut self) -> Result<(), String> {
+    /// Wait until Claude in Chrome's options page, opened for the move, is in view. Nothing is pressed.
+    pub(crate) fn shown(&mut self) -> Result<(), String> {
         // A browser just started takes a moment to show its windows.
         if self.wait(15.0, |f| f.d.browsers().then_some(())).is_none() {
-            return Err("no Chrome window is on the accessibility tree".into());
+            return Err(self.d.broken().unwrap_or_else(|| NO_WINDOW.into()));
         }
         let shown = |f: &mut Self| (!f.docs(Pages::is_options).is_empty()).then_some(());
-        if self.wait(8.0, shown).is_none()
-            && !((self.open_options)() && self.wait(15.0, shown).is_some())
-        {
-            return Err("Claude in Chrome's options are not visible".into());
-        }
-        Ok(())
+        self.wait(20.0, shown).ok_or_else(|| {
+            let e = "Claude in Chrome's options are not visible";
+            self.d.broken().unwrap_or_else(|| e.into())
+        })
     }
 
-    /// Whom Claude in Chrome is signed in with, before anything changes.
+    /// Whom Claude in Chrome is signed in with, before anything is touched.
     pub(crate) fn look(&mut self, email: &str) -> Result<Who, String> {
-        self.shown()?;
         let email = email.to_lowercase();
-        self.wait(15.0, |f| f.who(&email))
-            .ok_or_else(|| "Claude in Chrome's options did not load".into())
+        self.wait(15.0, |f| f.who(&email)).ok_or_else(|| {
+            let e = "Claude in Chrome's options did not load";
+            self.d.broken().unwrap_or_else(|| e.into())
+        })
     }
 
-    /// claude.ai has just gone to the account: Claude in Chrome goes there too. `sign_out`: whether it may be signed
-    /// out for that, asked right before.
+    /// claude.ai has just gone to the account: Claude in Chrome goes there too, by itself or signed out and
+    /// in again. `may`: whether it may be signed out, asked right before.
     pub(crate) fn resign(
         &mut self,
         email: &str,
-        login_secs: f64,
-        sign_out: &dyn Fn() -> bool,
-    ) -> Result<Moved, String> {
-        let email = email.to_lowercase();
-        self.shown()?;
-        let end = self.d.now() + FOLLOW;
-        while self.who(&email) != Some(Who::Target) {
-            if self.d.now() >= end {
-                return self.sign_in(&email, login_secs, sign_out);
+        plan: &Plan,
+        may: &dyn Fn() -> bool,
+    ) -> Result<How, String> {
+        let r = self.resigns(&email.to_lowercase(), plan, may);
+        self.said(r)
+    }
+
+    fn resigns(&mut self, email: &str, plan: &Plan, may: &dyn Fn() -> bool) -> Result<How, String> {
+        let start = self.d.now();
+        loop {
+            let still = match self.options(email) {
+                Some(Options::In(_, Named::Mine, _)) => return Ok(How::Followed),
+                Some(Options::In(..)) => true,
+                Some(Options::Menus(_)) => {
+                    if self.who(email) == Some(Who::Target) {
+                        return Ok(How::Followed);
+                    }
+                    true
+                }
+                // Signed out, or between two accounts: it moves.
+                _ => false,
+            };
+            if !still || self.d.now() - start >= plan.follow || self.d.broken().is_some() {
+                break;
             }
             self.d.sleep(0.5);
         }
-        Ok(Moved::Followed)
-    }
-
-    /// It did not follow in time: signed out if it is in, and in again.
-    fn sign_in(
-        &mut self,
-        email: &str,
-        login_secs: f64,
-        sign_out: &dyn Fn() -> bool,
-    ) -> Result<Moved, String> {
-        if self.sign_out(email, sign_out)? {
-            return Ok(Moved::Followed);
-        }
-        let Some((button, how)) = self.wait(15.0, |f| f.way_in(email)) else {
-            return Err("Claude in Chrome did not offer to sign in".into());
-        };
-        if let Some(b) = button {
-            self.d.press(&b);
-            self.approve(email, login_secs)?;
-        }
-        Ok(how)
-    }
-
-    /// What brings it in once it is out: **Log in**; **Continue**, when it asks whether to go on as this very
-    /// account, which says that it follows claude.ai; nothing when it came by itself.
-    fn way_in(&mut self, email: &str) -> Option<(Option<D::Node>, Moved)> {
-        let button = &[Kind::Button];
-        if let Some(b) = self.find(Pages::is_options, button, SIGNIN, None) {
-            return Some((Some(b), Moved::SignedIn));
-        }
-        for doc in self.docs(Pages::is_options) {
-            let p = self.d.page(&doc);
-            let mine = |_: &D::Node| names(&p.text, email) == Named::Mine;
-            if let Some(b) = named(&p, button, CONTINUE).filter(mine) {
-                return Some((Some(b), Moved::Followed));
-            }
-        }
-        (self.who(email) == Some(Who::Target)).then_some((None, Moved::Followed))
-    }
-
-    /// Claude in Chrome's sign-in opens claude.ai's consent page in a tab. When claude.ai is
-    /// signed out there, its sign-in page shows instead: the user signs in (for up to
-    /// `login_secs`), then the consent shows, or Claude in Chrome's sign-in is pressed again.
-    fn approve(&mut self, email: &str, login_secs: f64) -> Result<(), String> {
-        let mut end = self.d.now() + 35.0;
-        let mut asked_login = false;
-        let mut pressed_again: Option<f64> = None;
-        let mut wrong_since: Option<f64> = None;
-        loop {
-            let now = self.d.now();
-            if now >= end {
-                return Err(if asked_login {
-                    "claude.ai was not signed in to".into()
-                } else {
-                    "claude.ai's sign-in page did not open".into()
-                });
-            }
-            let docs = self.d.documents();
-            let consent = docs
-                .iter()
-                .find(|(_, u)| self.pages.is_consent(u))
-                .map(|(d, _)| d.clone());
-            if let Some(consent) = consent {
-                let p = self.d.page(&consent);
-                let button = named(&p, &[Kind::Button], APPROVE).is_some();
-                if button && p.text.contains(email) {
-                    break;
+        let end = self.d.now() + 60.0;
+        let (mut out, mut presses, mut nameless) = (false, 0, false);
+        let (sign_in, asked) = loop {
+            // Read again before each press: it may have followed more slowly than that, its page showing nobody
+            // meanwhile.
+            match self.options(email) {
+                Some(Options::In(_, Named::Mine, _)) => return Ok(How::Followed),
+                Some(Options::In(_, Named::Nobody, true)) => nameless = true,
+                Some(Options::In(b, ..)) if presses < 3 => {
+                    if !may() {
+                        return Err(LEFT.into());
+                    }
+                    if presses == 0 {
+                        (self.on_stage)(SIGNING_OUT);
+                    }
+                    presses += 1;
+                    self.d.press(&b);
+                    self.wait(8.0, |f| {
+                        let now = f.options(email);
+                        (!matches!(now, Some(Options::In(..) | Options::Menus(_)))).then_some(())
+                    });
+                    continue;
                 }
-                if button {
-                    // The page names the account a moment after its button shows.
-                    let since = *wrong_since.get_or_insert(now);
-                    if now - since > 10.0 {
-                        return Err(format!(
-                            "claude.ai is not signed in with {email} in this browser"
-                        ));
+                Some(Options::Menus(_)) if presses < 3 => {
+                    if self.who(email) == Some(Who::Target) {
+                        return Ok(How::Followed);
                     }
                 }
-            } else if docs.iter().any(|(_, u)| self.pages.is_login(u)) {
-                if !asked_login {
-                    asked_login = true;
-                    (self.on_stage)("sign_in");
-                    end = self.d.now() + login_secs;
+                Some(o @ (Options::Out(..) | Options::Site)) => {
+                    if !out {
+                        out = true;
+                        (self.on_stage)(SIGNED_OUT);
+                    }
+                    // « Continue as …? » is for the account itself: it may name the former one a moment longer.
+                    if let Options::Out(b, asks @ (None | Some(Named::Mine))) = o {
+                        break (b, asks.is_some());
+                    }
                 }
-            } else if pressed_again.is_none_or(|t| now - t > 20.0)
-                && (asked_login || now > end - 20.0)
-            {
-                // Signed in to claude.ai (or the first press was lost): sign Claude in Chrome
-                // in again.
-                pressed_again = Some(now);
-                let mut again = self.find(Pages::is_options, &[Kind::Button], SIGNIN, None);
-                if again.is_none() && (self.open_options)() {
-                    again = self.wait(10.0, |f| {
-                        f.find(Pages::is_options, &[Kind::Button], SIGNIN, None)
-                    });
+                _ => {}
+            }
+            if self.d.now() >= end || self.d.broken().is_some() {
+                return Err(if out {
+                    "Claude in Chrome did not offer to sign in"
+                } else if nameless && presses == 0 {
+                    UNNAMED
+                } else {
+                    "Claude in Chrome did not sign out"
                 }
-                if let Some(b) = again {
-                    self.d.press(&b);
+                .into());
+            }
+            self.d.sleep(0.5);
+        };
+        // A page left open before is not the one this opens.
+        let old: Vec<String> = (self.d.documents().into_iter().map(|(_, u)| u))
+            .filter(|u| self.pages.is_consent(u) || self.pages.is_login(u))
+            .collect();
+        self.d.press(&sign_in);
+        self.approve(email, &old, plan.patience)?;
+        Ok(if asked { How::Followed } else { How::SignedIn })
+    }
+
+    /// Its sign-in opens claude.ai's consent page in a tab, for the Connector to press; pressed here once
+    /// it has named the account for `patience`. Over when the options page names the account.
+    fn approve(&mut self, email: &str, old: &[String], patience: f64) -> Result<(), String> {
+        let start = self.d.now();
+        let (mut mine, mut wrong, mut pressed) = (None::<f64>, None::<f64>, None::<f64>);
+        let (mut seen, mut presses, mut again) = (start, 0, false);
+        let (mut opened, mut reopened) = (false, false);
+        // The Connector presses it behind the page in view: it may never be seen here.
+        let others = patience > 1.0;
+        let (lost, over) = if others { (25.0, 70.0) } else { (15.0, 40.0) };
+        loop {
+            let now = self.d.now();
+            let docs = self.d.documents();
+            let page = |pred: &dyn Fn(&str) -> bool| {
+                let new = |u: &String| !old.contains(u) && pred(u);
+                docs.iter().find(|(_, u)| new(u)).cloned()
+            };
+            let login =
+                |u: &str| self.pages.is_login(u) && (u.contains("oauth") || now - start > 8.0);
+            if let Some((doc, _)) = page(&|u| self.pages.is_consent(u)) {
+                (opened, seen) = (true, now);
+                let p = self.d.page(&doc);
+                // The page names the account a moment after its button shows.
+                match named(&p, &[Kind::Button], APPROVE).map(|b| (b, names(&p.text, email))) {
+                    Some((b, Named::Mine)) => {
+                        // It settles before it takes a press, and the first one may only focus the button.
+                        let ready = now - *mine.get_or_insert(now) >= patience.max(1.0);
+                        if ready && pressed.is_none_or(|t| now - t >= 5.0) {
+                            if presses == 6 {
+                                return Err("claude.ai's consent was not accepted".into());
+                            }
+                            presses += 1;
+                            pressed = Some(now);
+                            self.d.press(&b);
+                        }
+                    }
+                    Some((_, who)) => {
+                        let since = now - *wrong.get_or_insert(now);
+                        if who == Named::Other && since > 10.0 {
+                            return Err(format!(
+                                "claude.ai is not signed in with {email} in this browser"
+                            ));
+                        }
+                        if since > 25.0 {
+                            return Err(NOBODY.into());
+                        }
+                    }
+                    None => {}
                 }
+            } else if let Some((_, u)) = page(&login) {
+                return Err(self.pages.asks_to_sign_in(&u, email));
+            } else {
+                match self.who(email) {
+                    Some(Who::Target | Who::Unnamed) => return Ok(()),
+                    // Its menu does not open any more, and it is signed in.
+                    None if matches!(
+                        self.options(email),
+                        Some(Options::Menus(_) | Options::In(..))
+                    ) =>
+                    {
+                        return Ok(())
+                    }
+                    // Signed out for the consent: this is the account it has just signed in with.
+                    Some(Who::Other) => {
+                        return Err("Claude in Chrome was signed in with another account".into())
+                    }
+                    Some(Who::Out) if !opened && !again && now - start > lost => {
+                        // The first press was lost.
+                        again = true;
+                        let labels = [SIGNIN, CONTINUE].concat();
+                        if let Some(b) = self.find(Pages::is_options, &[Kind::Button], &labels) {
+                            self.d.press(&b);
+                        }
+                    }
+                    // The page that follows the consent pressed here is in front of its own, and nobody closed
+                    // it.
+                    None if pressed.is_some_and(|t| now - t > 6.0)
+                        && !reopened
+                        && !docs.iter().any(|(_, u)| self.pages.is_options(u)) =>
+                    {
+                        reopened = true;
+                        (self.open)();
+                    }
+                    _ => {}
+                }
+            }
+            if now - seen > over || now - start > 120.0 || self.d.broken().is_some() {
+                return Err(if opened {
+                    "the sign-in did not finish"
+                } else {
+                    "claude.ai's sign-in page did not open"
+                }
+                .into());
             }
             self.d.sleep(0.5);
         }
-        if asked_login {
-            (self.on_stage)("approving");
-        }
-        // The page settles before it accepts the press. The first press may only focus the
-        // button: press again until the page goes. Only a consent page that names the account is
-        // pressed.
-        self.d.sleep(1.0);
-        for _ in 0..6 {
-            let Some(b) = self.find(Pages::is_consent, &[Kind::Button], APPROVE, Some(email))
-            else {
-                if self
-                    .find(Pages::is_consent, &[Kind::Button], APPROVE, None)
-                    .is_some()
-                {
-                    return Err(format!(
-                        "claude.ai is not signed in with {email} in this browser"
-                    ));
-                }
-                return Ok(());
-            };
-            self.d.press(&b);
-            let gone = |f: &mut Self| {
-                f.find(Pages::is_consent, &[Kind::Button], APPROVE, None)
-                    .is_none()
-                    .then_some(())
-            };
-            if self.wait(5.0, gone).is_some() {
-                return Ok(());
-            }
-        }
-        Err("claude.ai's consent was not accepted".into())
+    }
+}
+
+const NO_WINDOW: &str = "no Chrome window is on the accessibility tree";
+
+/// A system whose accessibility is not read here.
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+pub(crate) enum Nothing {}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+impl Desktop for Nothing {
+    type Node = ();
+    fn browsers(&mut self) -> bool {
+        false
+    }
+    fn documents(&mut self) -> Vec<((), String)> {
+        vec![]
+    }
+    fn page(&mut self, _: &()) -> Page<()> {
+        Page::default()
+    }
+    fn press(&mut self, _: &()) -> bool {
+        false
     }
 }
 
@@ -510,6 +601,16 @@ pub(crate) enum Named {
     /// No address: the page is not there yet, or is not kept up to date while its window is out of
     /// view. That says nothing of the account.
     Nobody,
+}
+
+impl From<Named> for Who {
+    fn from(n: Named) -> Who {
+        match n {
+            Named::Mine => Who::Target,
+            Named::Other => Who::Other,
+            Named::Nobody => Who::Unnamed,
+        }
+    }
 }
 
 pub(crate) fn names(text: &str, email: &str) -> Named {
@@ -545,14 +646,15 @@ impl<D: Desktop> Flow<'_, D> {
     pub(crate) fn authorize(&mut self, email: &str) -> Result<(), String> {
         let email = email.to_lowercase();
         if self.wait(15.0, |f| f.d.browsers().then_some(())).is_none() {
-            return Err("no Chrome window is on the accessibility tree".into());
+            return Err(self.d.broken().unwrap_or_else(|| NO_WINDOW.into()));
         }
         let start = self.d.now();
         let mut wrong_since: Option<f64> = None;
         loop {
             let now = self.d.now();
-            if now - start >= 40.0 {
-                return Err("Claude Code's sign-in page did not open".into());
+            if now - start >= 40.0 || self.d.broken().is_some() {
+                let e = "Claude Code's sign-in page did not open";
+                return Err(self.d.broken().unwrap_or_else(|| e.into()));
             }
             let docs = self.d.documents();
             let consent = docs
@@ -576,15 +678,11 @@ impl<D: Desktop> Flow<'_, D> {
                         return Err(NOBODY.into());
                     }
                 }
-            } else if docs.iter().any(|(_, u)| self.pages.is_reauth(u)) {
-                return Err(crate::renew::REAUTH.into());
-            } else if docs
-                .iter()
-                .any(|(_, u)| self.pages.is_login(u) && (u.contains("oauth") || now - start > 8.0))
-            {
-                return Err(format!(
-                    "claude.ai is signed out in this browser: {email}'s saved session has expired"
-                ));
+            } else if let Some((_, u)) = docs.iter().find(|(_, u)| {
+                self.pages.is_reauth(u)
+                    || self.pages.is_login(u) && (u.contains("oauth") || now - start > 8.0)
+            }) {
+                return Err(self.pages.asks_to_sign_in(u, &email));
             }
             self.d.sleep(0.5);
         }
@@ -607,7 +705,7 @@ impl<D: Desktop> Flow<'_, D> {
             }
             self.d.press(&b);
             let gone = |f: &mut Self| {
-                f.find(Pages::is_code_consent, &[Kind::Button], APPROVE, None)
+                f.find(Pages::is_code_consent, &[Kind::Button], APPROVE)
                     .is_none()
                     .then_some(())
             };
@@ -622,81 +720,107 @@ impl<D: Desktop> Flow<'_, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cic::{cause, Cause};
 
     /// A browser with Claude in Chrome and claude.ai, as a state machine on a virtual clock.
     #[derive(Default)]
     struct Fake {
         t: f64,
-        /// Claude in Chrome's account (None: signed out); its options use a menu (1.0.110).
+        /// Claude in Chrome's account (None: signed out), and how its options page shows it: behind the
+        /// account's menu (`menu`, since 1.0.110), with its address (unless `nameless`).
         cic: Option<String>,
         menu: bool,
         menu_open: bool,
+        nameless: bool,
         /// claude.ai's account in this browser (None: signed out).
         claude: Option<String>,
-        options_tab: bool,
-        consent_tab: bool,
-        /// When the consent page names its account (it shows a moment after the button).
-        consent_at: f64,
-        /// The user signs in to claude.ai at this time (after the sign-in page showed).
-        user_signs_in: Option<(f64, String)>,
-        login_tab: bool,
-        /// Claude Code's consent page, opened for a renewal (claude.ai signed out: its sign-in
-        /// page instead), and the accounts Claude Code was authorized for.
-        code_tab: bool,
-        /// The account's sign-in is too old for Claude Code.
+        /// Claude in Chrome follows claude.ai by itself: the accounts it was on before. Then: when it is
+        /// there, or the account it asks about.
+        follows: Option<Vec<&'static str>>,
+        arrives: Option<f64>,
+        asks: Option<String>,
+        /// The options page is open. Its window is out of view: its address shows, nothing in it does. No
+        /// press opens its menus, or it takes a second one.
+        options: bool,
+        blank: bool,
+        shut: bool,
+        stiff: bool,
+        /// It does not open. The page that follows the consent stays in front of it, until it is opened again.
+        stuck: bool,
+        stays: bool,
+        behind: bool,
+        /// The consent page Log in opened, when its account shows, and what is shown in its place.
+        consent: Option<f64>,
         too_old: bool,
-        code_approved: Vec<String>,
-        /// Claude in Chrome follows claude.ai by itself, a moment later; or it asks whether to go on as claude.ai's
-        /// account.
-        follows: bool,
-        asks: bool,
-        /// It takes until then to change account, its page showing nobody from the sixth second on.
-        slow: f64,
-        /// It was signed out along with claude.ai (« Sign in on claude.ai »).
-        site_out: bool,
-        /// The account's menu names nobody.
-        nameless: bool,
-        /// Times Claude Bascule opened the options page again.
-        reopened: std::rc::Rc<std::cell::Cell<u32>>,
+        silent: bool,
+        /// Pages left open before, each in a window of its own.
+        old: Vec<String>,
+        /// Every page is seen, each in a window of its own, or only the one in front.
+        all: bool,
+        /// The Connector presses the consent this long after the page named the account.
+        connector: Option<f64>,
+        /// The first press of Log in is lost.
+        lost: bool,
+        /// The helper ends at this time.
+        ends: Option<f64>,
+        /// Claude Code's consent page, opened for a renewal; its account shows from `consent_at` on.
+        code_tab: bool,
+        consent_at: f64,
+        opened: std::rc::Rc<std::cell::Cell<u32>>,
         approved: Vec<String>,
+        code_approved: Vec<String>,
         presses: Vec<String>,
+    }
+
+    /// Claude in Chrome (1.0.110 and later) on alice, claude.ai on bob, the Connector there.
+    fn alice() -> Fake {
+        Fake {
+            cic: Some("alice@x.io".into()),
+            menu: true,
+            claude: Some("bob@x.io".into()),
+            connector: Some(1.0),
+            ..Fake::default()
+        }
+    }
+
+    const CONSENT: &str =
+        "https://claude.ai/oauth/authorize?client_id=dae2cad8-15c5-43d2-9046-fcaecc135fa4";
+
+    impl Fake {
+        fn approve(&mut self) {
+            self.approved.extend(self.claude.clone());
+            self.cic = self.claude.clone();
+            (self.consent, self.asks) = (None, None);
+        }
     }
 
     impl Desktop for Fake {
         type Node = String;
         fn browsers(&mut self) -> bool {
-            true
+            self.broken().is_none()
         }
         fn documents(&mut self) -> Vec<(String, String)> {
-            let mut out = vec![];
-            if self.options_tab || self.reopened.get() > 0 {
-                out.push(("options".into(), Pages::default().options));
-            }
-            if self.consent_tab {
-                out.push((
-                    "consent".into(),
-                    format!("https://claude.ai/oauth/authorize?client_id={CIC_CLIENT}&x=1"),
+            let page = |n: &str, u: String| (n.to_string(), u);
+            let mut out: Vec<_> = (self.old.iter().enumerate())
+                .map(|(i, u)| page(&format!("old{i}"), u.clone()))
+                .collect();
+            let options = self.options && !(self.behind && self.opened.get() == 0);
+            if options && (self.all || self.consent.is_none()) {
+                out.push(page(
+                    "options",
+                    Pages::default().options + "?claude-bascule=1",
                 ));
             }
-            if self.login_tab {
-                out.push(("login".into(), "https://claude.ai/login?r=1".into()));
+            if self.consent.is_some() {
+                out.push(match (&self.claude, self.too_old) {
+                    (Some(_), false) => page("consent", format!("{CONSENT}&state=new")),
+                    (_, old) => page("login", format!("https://claude.ai/login?{}returnTo=%2Foauth%2Fauthorize%3Fclient_id%3D{CIC_CLIENT}", if old { "reauth=1&" } else { "" })),
+                });
             }
-            if self.code_tab && self.too_old {
-                out.push((
-                    "login".into(),
-                    "https://claude.ai/login?reauth=1&from=%2Foauth%2Fauthorize&email=b%40x.io"
-                        .into(),
-                ));
-            } else if self.code_tab {
-                out.push(match self.claude {
-                    Some(_) => (
-                        "code".into(),
-                        format!("https://claude.ai/oauth/authorize?code=true&client_id={CC_CLIENT}&state=s"),
-                    ),
-                    None => (
-                        "login".into(),
-                        "https://claude.ai/login?returnTo=%2Foauth%2Fauthorize".into(),
-                    ),
+            if self.code_tab {
+                out.push(match (&self.claude, self.too_old) {
+                    (Some(_), false) => page("code", format!("https://claude.ai/oauth/authorize?code=true&client_id={CC_CLIENT}&state=s")),
+                    (_, old) => page("login", format!("https://claude.ai/login?{}returnTo=%2Foauth%2Fauthorize", if old { "reauth=1&" } else { "" })),
                 });
             }
             out
@@ -707,62 +831,52 @@ mod tests {
                 kind,
                 name: name.to_string(),
             };
+            let show = |controls, text: &str| Page {
+                controls,
+                text: text.to_lowercase(),
+            };
+            let button = |n: &str, name: &str| vec![c(n, Kind::Button, name)];
+            let who = |from: f64| {
+                let named = self
+                    .claude
+                    .clone()
+                    .filter(|_| self.t >= from && !self.silent);
+                format!("Logged in as {}", named.unwrap_or_default())
+            };
             match doc.as_str() {
-                "options" if self.asks => Page {
-                    controls: vec![c("continue", Kind::Button, "Continue")],
-                    text: format!("continue as {}?", self.claude.clone().unwrap_or_default()),
-                },
-                "options" if self.t <= self.slow && self.t > 5.0 => Page::default(),
-                "options" => match (&self.cic, self.menu) {
-                    (None, _) if self.site_out => Page {
-                        controls: vec![c("site", Kind::Button, "Sign in on claude.ai")],
-                        text: String::new(),
-                    },
-                    (None, _) => Page {
-                        controls: vec![c("login", Kind::Button, "Log in")],
-                        text: "log in".into(),
-                    },
-                    (Some(_), false) => Page {
-                        controls: vec![c("logout", Kind::Button, "Log out")],
-                        text: String::new(),
-                    },
-                    (Some(e), true) => {
+                "options" if self.blank || self.arrives.is_some() => Page::default(),
+                "options" => match (&self.asks, &self.cic) {
+                    (Some(a), _) => {
+                        show(button("continue", "Continue"), &format!("Continue as {a}?"))
+                    }
+                    (_, None) => show(button("login", "Log in"), "Log in"),
+                    (_, Some(e)) if !self.menu => {
+                        let text = if self.nameless { "" } else { e };
+                        show(button("logout", "Log out"), text)
+                    }
+                    (_, Some(e)) => {
                         let mut controls = vec![
                             c("nav", Kind::Button, "Permissions"),
-                            c("account", Kind::MenuButton, "Alice Personal"),
+                            c("account", Kind::MenuButton, "Sam Example"),
                             c("site-menu", Kind::MenuButton, "More"),
                         ];
+                        let mut text = "Sam Example".to_string();
                         if self.menu_open {
                             controls.push(c("logout-item", Kind::MenuItem, "Log out"));
+                            if !self.nameless {
+                                text = format!("{text}\n{e}");
+                            }
                         }
-                        Page {
-                            controls,
-                            text: if self.nameless {
-                                String::new()
-                            } else {
-                                e.clone()
-                            },
-                        }
+                        show(controls, &text)
                     }
                 },
-                "consent" | "code" => {
-                    let who = self.claude.clone().unwrap_or_default();
-                    Page {
-                        controls: vec![c(
-                            if doc == "code" {
-                                "code-authorize"
-                            } else {
-                                "authorize"
-                            },
-                            Kind::Button,
-                            "Authorize",
-                        )],
-                        text: if self.t >= self.consent_at {
-                            who
-                        } else {
-                            String::new()
-                        },
-                    }
+                "consent" => show(
+                    button("authorize", "Authorize"),
+                    &who(self.consent.unwrap_or(0.0)),
+                ),
+                "code" => show(button("code-authorize", "Authorize"), &who(self.consent_at)),
+                d if d.starts_with("old") => {
+                    show(button(d, "Authorize"), "Logged in as carol@x.io")
                 }
                 _ => Page::default(),
             }
@@ -770,27 +884,18 @@ mod tests {
         fn press(&mut self, node: &String) -> bool {
             self.presses.push(node.clone());
             match node.as_str() {
-                "logout" | "logout-item" => {
-                    self.cic = None;
-                    self.menu_open = false;
-                }
-                "account" => self.menu_open = true,
-                "login" | "continue" => {
-                    if self.claude.is_some() {
-                        self.consent_tab = true;
-                        self.consent_at = self.t + 1.0;
-                    } else {
-                        self.login_tab = true;
-                    }
+                "logout" | "logout-item" => (self.cic, self.menu_open) = (None, false),
+                "account" if self.shut || std::mem::take(&mut self.stiff) => {}
+                "account" => self.menu_open = !self.menu_open,
+                "login" if std::mem::take(&mut self.lost) => {}
+                "login" | "continue" => self.consent = Some(self.t + 1.0),
+                "authorize" => {
+                    self.approve();
+                    self.behind = self.stays;
                 }
                 "code-authorize" => {
                     self.code_approved.extend(self.claude.clone());
                     self.code_tab = false;
-                }
-                "authorize" => {
-                    self.approved.extend(self.claude.clone());
-                    self.cic = self.claude.clone();
-                    (self.consent_tab, self.asks) = (false, false);
                 }
                 _ => {}
             }
@@ -801,234 +906,310 @@ mod tests {
         }
         fn sleep(&mut self, secs: f64) {
             self.t += secs;
-            if self.follows && self.t > self.slow.max(2.0) && self.cic != self.claude {
-                (self.cic, self.menu_open) = (self.claude.clone(), false);
+            if self.arrives.is_some_and(|at| self.t >= at) {
+                (self.arrives, self.cic) = (None, self.claude.clone());
             }
-            if let Some((at, who)) = self.user_signs_in.clone() {
-                if self.login_tab && self.t >= at {
-                    // claude.ai goes on to the consent page once signed in.
-                    self.claude = Some(who);
-                    self.login_tab = false;
-                    self.consent_tab = true;
-                    self.consent_at = self.t + 1.0;
-                    self.user_signs_in = None;
+            if let (Some(known), true) = (&self.follows, self.cic != self.claude && self.t > 1.0) {
+                let who = self.claude.clone().unwrap_or_default();
+                if self.arrives.is_none() && self.asks.is_none() {
+                    self.menu_open = false;
+                    if known.contains(&who.as_str()) {
+                        self.arrives = Some(self.t + 2.0);
+                    } else {
+                        self.asks = Some(who);
+                    }
+                }
+            }
+            if let (Some(shown), Some(after)) = (self.consent, self.connector) {
+                let right = self.claude.as_deref() == Some("bob@x.io") && !self.too_old;
+                if self.t >= shown + after && right && !self.silent {
+                    self.approve();
                 }
             }
         }
+        fn broken(&self) -> Option<String> {
+            let gone = self.ends.is_some_and(|t| self.t >= t);
+            gone.then(|| "no answer from the accessibility helper".into())
+        }
     }
 
-    fn run(f: &mut Fake, email: &str) -> (Result<Moved, String>, Vec<String>) {
-        run_as(f, email, true)
-    }
+    const PLAN: Plan = Plan {
+        follow: 6.0,
+        patience: 8.0,
+    };
 
-    fn run_as(f: &mut Fake, email: &str, out: bool) -> (Result<Moved, String>, Vec<String>) {
-        let pages = Pages::default();
-        let mut stages = vec![];
-        let reopened = f.reopened.clone();
-        let mut open = || {
-            reopened.set(reopened.get() + 1);
-            true
+    /// The steps of a flow on `f`, and the stages it said.
+    fn steps<T>(f: &mut Fake, run: impl FnOnce(&mut Flow<Fake>) -> T) -> (T, Vec<String>) {
+        let pages = Pages {
+            options: Pages::default().options + "?claude-bascule=1",
+            ..Pages::default()
         };
-        let mut stage = |s: &str| stages.push(s.to_string());
-        let r = Flow {
+        let mut stages = vec![];
+        let opened = f.opened.clone();
+        f.options |= !f.stuck;
+        let r = run(&mut Flow {
             d: f,
             pages: &pages,
-            open_options: &mut open,
-            on_stage: &mut stage,
-        }
-        .resign(email, 600.0, &|| out);
+            open: &mut || {
+                opened.set(opened.get() + 1);
+                true
+            },
+            on_stage: &mut |s: &str| stages.push(s.to_string()),
+        });
         (r, stages)
+    }
+
+    fn moved(f: &mut Fake) -> (Result<How, String>, Vec<String>) {
+        steps(f, |s| s.resign("Bob@x.io", &PLAN, &|| true))
+    }
+
+    fn look(f: &mut Fake) -> Result<Who, String> {
+        steps(f, |s| s.shown().and_then(|_| s.look("bob@x.io"))).0
     }
 
     #[test]
     fn moves_through_the_account_menu() {
+        let mut f = alice();
+        assert_eq!(look(&mut f), Ok(Who::Other));
+        let said = vec![SIGNING_OUT.into(), SIGNED_OUT.into()];
+        assert_eq!(moved(&mut f), (Ok(How::SignedIn), said));
+        assert_eq!(f.cic.as_deref(), Some("bob@x.io"));
+        assert_eq!(f.approved, ["bob@x.io"]);
+        // The account's menu and not the other one; the consent was the Connector's to press.
+        assert_eq!(f.presses, ["account", "logout-item", "login", "account"]);
+    }
+
+    #[test]
+    fn moves_with_a_log_out_button_and_presses_the_consent_nobody_else_does() {
         let mut f = Fake {
-            cic: Some("a@x.io".into()),
-            menu: true,
-            claude: Some("b@x.io".into()),
-            options_tab: true,
-            ..Default::default()
+            menu: false,
+            connector: None,
+            ..alice()
         };
-        let (r, stages) = run(&mut f, "B@x.io");
-        assert_eq!(r, Ok(Moved::SignedIn));
-        assert!(stages.is_empty());
-        assert_eq!(f.cic.as_deref(), Some("b@x.io"));
-        assert_eq!(f.approved, vec!["b@x.io"]);
-        // The account menu, not the other one, and nothing pressed twice.
-        assert_eq!(
-            f.presses,
-            vec!["account", "logout-item", "login", "authorize"]
+        assert_eq!(look(&mut f), Ok(Who::Other));
+        assert_eq!(moved(&mut f).0, Ok(How::SignedIn));
+        assert_eq!(f.presses, ["logout", "login", "authorize"]);
+        assert!(
+            f.t > PLAN.follow + PLAN.patience,
+            "it was left to the Connector first"
         );
     }
 
     #[test]
-    fn moves_with_a_log_out_button() {
-        let mut f = Fake {
-            cic: Some("a@x.io".into()),
-            claude: Some("b@x.io".into()),
-            options_tab: true,
-            ..Default::default()
-        };
-        assert_eq!(run(&mut f, "b@x.io").0, Ok(Moved::SignedIn));
-        assert_eq!(f.presses, vec!["logout", "login", "authorize"]);
-    }
-
-    #[test]
-    fn whom_it_is_signed_in_with_is_read_first() {
+    fn whom_it_is_signed_in_with_is_read_and_not_guessed() {
         let on = |cic: Option<&str>, menu: bool| {
             let mut f = Fake {
                 cic: cic.map(str::to_string),
                 menu,
-                claude: Some("b@x.io".into()),
-                options_tab: true,
-                ..Default::default()
+                ..alice()
             };
-            let who = Flow {
-                d: &mut f,
-                pages: &Pages::default(),
-                open_options: &mut || true,
-                on_stage: &mut |_: &str| {},
-            }
-            .look("B@x.io");
-            // At most the account's menu was opened.
-            assert!(f.presses.iter().all(|p| p == "account"), "{:?}", f.presses);
+            let who = look(&mut f);
+            assert!(
+                !f.presses.iter().any(|p| p.starts_with("log")),
+                "{:?}",
+                f.presses
+            );
             who
         };
-        assert_eq!(on(Some("b@x.io"), true), Ok(Who::Target));
-        assert_eq!(on(Some("a@x.io"), true), Ok(Who::Other));
-        // An address that ends like it is another account.
-        assert_eq!(on(Some("ab@x.io"), true), Ok(Who::Other));
+        for menu in [true, false] {
+            assert_eq!(on(Some("bob@x.io"), menu), Ok(Who::Target));
+            assert_eq!(on(Some("alice@x.io"), menu), Ok(Who::Other));
+            // An address that ends like it is another account.
+            assert_eq!(on(Some("anne-bob@x.io"), menu), Ok(Who::Other));
+        }
         assert_eq!(on(None, true), Ok(Who::Out));
-        // Up to 1.0.109, the page names nobody.
-        assert_eq!(on(Some("a@x.io"), false), Ok(Who::Unnamed));
+        // Up to 1.0.109 its page names nobody, which is no reason to leave it. Since, one that names nobody may be
+        // on the right account: nothing is pressed.
+        let nameless = |menu: bool| Fake {
+            nameless: true,
+            menu,
+            ..alice()
+        };
+        assert_eq!(look(&mut nameless(false)), Ok(Who::Unnamed));
+        assert_eq!(moved(&mut nameless(false)).0, Ok(How::SignedIn));
+        assert!(look(&mut nameless(true)).is_err());
+        let mut f = nameless(true);
+        assert_eq!(moved(&mut f).0, Err(UNNAMED.into()));
+        assert!(!f.presses.iter().any(|p| p.starts_with("log")));
+        // Its menu needs a second press; one that never opens says nothing, and lets nothing be pressed.
+        let mut f = Fake {
+            stiff: true,
+            ..alice()
+        };
+        assert_eq!(look(&mut f), Ok(Who::Other));
+        let mut f = Fake {
+            shut: true,
+            ..alice()
+        };
+        let e = look(&mut f).unwrap_err();
+        assert_eq!(e, "Claude in Chrome's options did not load");
     }
 
     #[test]
-    fn it_follows_claude_ai_by_itself_and_loses_nothing() {
-        let alice = || Fake {
-            cic: Some("a@x.io".into()),
-            menu: true,
-            claude: Some("b@x.io".into()),
-            options_tab: true,
-            ..Default::default()
-        };
-        for out in [true, false] {
-            let mut f = Fake {
-                follows: true,
-                ..alice()
-            };
-            assert_eq!(run_as(&mut f, "b@x.io", out).0, Ok(Moved::Followed));
-            assert!(f.presses.iter().all(|p| p == "account"), "{:?}", f.presses);
-            // It asks first when it was never on that account.
-            let mut f = Fake {
-                asks: true,
-                ..alice()
-            };
-            assert_eq!(run_as(&mut f, "b@x.io", out).0, Ok(Moved::Followed));
-            assert_eq!(f.presses, ["continue", "authorize"]);
-        }
-        // It takes longer than it is given, its page showing nobody meanwhile, or it was out along with claude.ai.
-        for slow in [8.0, 30.0] {
-            for cic in [Some("a@x.io".to_string()), None] {
-                let mut f = Fake {
-                    follows: true,
-                    slow,
-                    site_out: cic.is_none(),
-                    cic,
-                    ..alice()
-                };
-                assert_eq!(run(&mut f, "b@x.io").0, Ok(Moved::Followed));
-                assert!(f.presses.iter().all(|p| p == "account"), "{:?}", f.presses);
-            }
-        }
-        // The page does not say whom it is on where it should: it may be the right account.
+    fn it_follows_claude_ai_by_itself_and_is_not_signed_out() {
         let mut f = Fake {
-            nameless: true,
+            follows: Some(vec!["alice@x.io", "bob@x.io"]),
             ..alice()
         };
-        assert_eq!(run(&mut f, "b@x.io").0, Err(UNNAMED.into()));
-        assert_eq!(f.presses, ["account"]);
-        // It does not follow, and no session needs it: it is left as it is.
-        let mut f = alice();
-        assert_eq!(run_as(&mut f, "b@x.io", false).0, Err(LEFT.into()));
-        assert_eq!(f.cic.as_deref(), Some("a@x.io"));
-        assert_eq!(f.presses, ["account"]);
+        assert_eq!(moved(&mut f), (Ok(How::Followed), vec![]));
+        assert_eq!(f.cic.as_deref(), Some("bob@x.io"));
+        assert!(
+            !f.presses.contains(&"logout-item".into()),
+            "{:?}",
+            f.presses
+        );
+        assert!(f.approved.is_empty());
+    }
+
+    #[test]
+    fn it_asks_whether_to_go_on_as_an_account_it_was_never_on() {
+        let mut f = Fake {
+            follows: Some(vec!["alice@x.io"]),
+            ..alice()
+        };
+        let (r, stages) = moved(&mut f);
+        assert_eq!((r, stages), (Ok(How::Followed), vec![SIGNED_OUT.into()]));
+        assert!(
+            f.presses.contains(&"continue".into()) && !f.presses.contains(&"logout-item".into())
+        );
         // It asks about another account: that is not ours to answer.
         let mut f = Fake {
-            asks: true,
-            claude: Some("c@x.io".into()),
+            asks: Some("carol@x.io".into()),
             ..alice()
         };
-        let e = run(&mut f, "b@x.io").0.unwrap_err();
+        let e = moved(&mut f).0.unwrap_err();
         assert_eq!(e, "Claude in Chrome did not offer to sign in");
         assert!(f.presses.is_empty() && f.approved.is_empty());
     }
 
     #[test]
-    fn never_approves_another_account() {
-        let mut f = Fake {
-            cic: Some("a@x.io".into()),
-            menu: true,
-            claude: Some("c@x.io".into()),
-            options_tab: true,
-            ..Default::default()
-        };
-        let (r, _) = run(&mut f, "b@x.io");
-        assert!(r.unwrap_err().contains("not signed in with b@x.io"));
-        assert!(f.approved.is_empty());
-        assert!(!f.presses.contains(&"authorize".to_string()));
+    fn another_account_is_never_approved() {
+        // The page names carol, or an address that ends like the target's.
+        for who in ["carol@x.io", "anne-bob@x.io"] {
+            for connector in [None, Some(1.0)] {
+                let mut f = Fake {
+                    claude: Some(who.into()),
+                    connector,
+                    ..alice()
+                };
+                let e = moved(&mut f).0.unwrap_err();
+                assert!(e.contains("not signed in with bob@x.io"), "{e}");
+                assert!(f.approved.is_empty() && !f.presses.contains(&"authorize".into()));
+            }
+        }
     }
 
     #[test]
-    fn waits_for_the_user_to_sign_in_to_claude_ai() {
+    fn a_consent_that_names_nobody_does_not_ask_the_user_to_sign_in() {
+        // Its window is out of view: the button shows, the address never does.
         let mut f = Fake {
-            cic: Some("a@x.io".into()),
-            menu: true,
-            claude: None,
-            options_tab: true,
-            user_signs_in: Some((120.0, "b@x.io".into())),
-            ..Default::default()
+            silent: true,
+            ..alice()
         };
-        let (r, stages) = run(&mut f, "b@x.io");
-        assert_eq!(r, Ok(Moved::SignedIn));
-        assert_eq!(stages, vec!["sign_in", "approving"]);
-        assert_eq!(f.cic.as_deref(), Some("b@x.io"));
+        let e = moved(&mut f).0.unwrap_err();
+        assert_eq!(e, NOBODY);
+        assert!(!cause(&e).needs_user());
+        let mut f = Fake {
+            silent: true,
+            code_tab: true,
+            ..alice()
+        };
+        let e = authorize(&mut f, "bob@x.io").unwrap_err();
+        assert_eq!(e, NOBODY);
+        assert!(f.presses.is_empty());
     }
 
     #[test]
-    fn gives_up_when_nobody_signs_in() {
-        let mut f = Fake {
-            cic: None,
-            claude: None,
-            options_tab: true,
-            ..Default::default()
-        };
-        let (r, stages) = run(&mut f, "b@x.io");
-        assert_eq!(r, Err("claude.ai was not signed in to".into()));
-        assert_eq!(stages, vec!["sign_in"]);
-        assert!(f.t < 600.0 + 60.0);
+    fn a_page_left_open_before_is_not_the_one_of_this_move() {
+        for all in [true, false] {
+            let mut f = Fake {
+                old: vec![
+                    format!("{CONSENT}&state=old"),
+                    "https://claude.ai/login?returnTo=%2Foauth%2Fauthorize".into(),
+                ],
+                all,
+                ..alice()
+            };
+            assert_eq!(moved(&mut f).0, Ok(How::SignedIn));
+            assert_eq!(f.approved, ["bob@x.io"]);
+            assert!(!f.presses.iter().any(|p| p.starts_with("old")));
+        }
     }
 
     #[test]
-    fn reopens_the_options_page() {
+    fn claude_ai_s_sign_in_page_ends_it_at_once() {
+        for (claude, too_old, why) in [
+            (None, false, Cause::SignIn),
+            (Some("bob@x.io".to_string()), true, Cause::Reauth),
+        ] {
+            let mut f = Fake {
+                claude,
+                too_old,
+                ..alice()
+            };
+            let (r, stages) = moved(&mut f);
+            let e = r.unwrap_err();
+            assert_eq!(cause(&e), why, "{e}");
+            assert_eq!(stages, [SIGNING_OUT, SIGNED_OUT]);
+            assert!(f.t < 20.0, "nobody is waited for");
+        }
+    }
+
+    #[test]
+    fn nothing_is_pressed_in_a_page_that_cannot_be_read() {
+        // The options page did not open, or its window is out of view.
+        for (stuck, blank, e) in [
+            (true, false, "Claude in Chrome's options are not visible"),
+            (false, true, "Claude in Chrome's options did not load"),
+        ] {
+            let mut f = Fake {
+                stuck,
+                blank,
+                ..alice()
+            };
+            assert_eq!(look(&mut f), Err(e.into()));
+            assert!(f.presses.is_empty() && f.cic.is_some());
+        }
+    }
+
+    #[test]
+    fn a_lost_press_is_made_again_and_a_lost_helper_is_said() {
         let mut f = Fake {
-            cic: None,
-            claude: Some("b@x.io".into()),
-            ..Default::default()
+            lost: true,
+            ..alice()
         };
-        assert_eq!(run(&mut f, "b@x.io").0, Ok(Moved::SignedIn));
-        assert_eq!(f.reopened.get(), 1);
+        assert_eq!(moved(&mut f).0, Ok(How::SignedIn));
+        assert_eq!(f.presses.iter().filter(|p| *p == "login").count(), 2);
+        let mut f = Fake {
+            ends: Some(9.0),
+            connector: None,
+            ..alice()
+        };
+        let e = moved(&mut f).0.unwrap_err();
+        assert_eq!(e, "no answer from the accessibility helper");
+        assert!(f.t < 12.0);
+    }
+
+    #[test]
+    fn its_page_is_opened_again_only_when_another_one_stays_in_front_of_it() {
+        for stays in [false, true] {
+            let mut f = Fake {
+                connector: None,
+                stays,
+                ..alice()
+            };
+            assert_eq!(moved(&mut f).0, Ok(How::SignedIn));
+            assert_eq!(f.opened.get(), u32::from(stays));
+        }
     }
 
     fn authorize(f: &mut Fake, email: &str) -> Result<(), String> {
         let pages = Pages::default();
-        let mut open = || true;
-        let mut stage = |_: &str| {};
         Flow {
             d: f,
             pages: &pages,
-            open_options: &mut open,
-            on_stage: &mut stage,
+            open: &mut || true,
+            on_stage: &mut |_: &str| {},
         }
         .authorize(email)
     }
@@ -1057,72 +1238,48 @@ mod tests {
     }
 
     #[test]
-    fn a_consent_that_names_nobody_does_not_ask_the_user_to_sign_in() {
-        // Its window is out of view: the button shows, the address never does.
-        let mut f = Fake {
-            claude: Some(String::new()),
-            code_tab: true,
-            consent_at: 1.0,
-            ..Default::default()
-        };
-        let e = authorize(&mut f, "b@x.io").unwrap_err();
-        assert_eq!(e, NOBODY);
-        assert!(!crate::cic::cause(&e).needs_user());
-        assert!(f.presses.is_empty());
-    }
-
-    #[test]
     fn a_renewal_authorizes_claude_code_for_the_account_only() {
         let mut f = Fake {
-            claude: Some("b@x.io".into()),
             code_tab: true,
             consent_at: 1.0,
-            ..Default::default()
+            ..alice()
         };
-        assert_eq!(authorize(&mut f, "B@x.io"), Ok(()));
-        assert_eq!(f.code_approved, vec!["b@x.io"]);
-        assert_eq!(f.presses, vec!["code-authorize"]);
+        assert_eq!(authorize(&mut f, "BOB@x.io"), Ok(()));
+        assert_eq!(f.code_approved, ["bob@x.io"]);
+        assert_eq!(f.presses, ["code-authorize"]);
         // Claude in Chrome is left alone.
-        assert!(f.approved.is_empty() && f.cic.is_none());
+        assert!(f.approved.is_empty() && f.cic.as_deref() == Some("alice@x.io"));
         // claude.ai on another account: nothing is pressed.
         let mut f = Fake {
-            claude: Some("c@x.io".into()),
+            claude: Some("carol@x.io".into()),
             code_tab: true,
-            ..Default::default()
+            ..alice()
         };
-        let e = authorize(&mut f, "b@x.io").unwrap_err();
-        assert!(e.contains("not signed in with b@x.io"), "{e}");
+        let e = authorize(&mut f, "bob@x.io").unwrap_err();
+        assert!(e.contains("not signed in with bob@x.io"), "{e}");
         assert!(f.presses.is_empty());
     }
 
     #[test]
-    fn a_renewal_meeting_claude_ai_signed_out_needs_the_user() {
-        let mut f = Fake {
-            claude: None,
-            code_tab: true,
-            ..Default::default()
-        };
-        let e = authorize(&mut f, "b@x.io").unwrap_err();
-        assert_eq!(crate::cic::cause(&e), crate::cic::Cause::SignIn, "{e}");
-        // At once: nobody is waited for.
-        assert!(f.t < 5.0);
+    fn a_renewal_meeting_claude_ai_s_sign_in_page_says_which_one() {
+        for (claude, too_old, why) in [
+            (None, false, Cause::SignIn),
+            (Some("bob@x.io".to_string()), true, Cause::Reauth),
+        ] {
+            let mut f = Fake {
+                claude,
+                too_old,
+                code_tab: true,
+                ..alice()
+            };
+            let e = authorize(&mut f, "bob@x.io").unwrap_err();
+            assert_eq!(cause(&e), why, "{e}");
+            // At once: nobody is waited for.
+            assert!(f.t < 5.0 && f.presses.is_empty());
+        }
         // No page at all.
-        let mut f = Fake::default();
-        let e = authorize(&mut f, "b@x.io").unwrap_err();
+        let e = authorize(&mut alice(), "bob@x.io").unwrap_err();
         assert_eq!(e, "Claude Code's sign-in page did not open");
-    }
-
-    #[test]
-    fn a_sign_in_too_old_for_claude_code_is_told_from_a_session_that_expired() {
-        let mut f = Fake {
-            claude: Some("b@x.io".into()),
-            code_tab: true,
-            too_old: true,
-            ..Default::default()
-        };
-        let e = authorize(&mut f, "b@x.io").unwrap_err();
-        assert_eq!(crate::cic::cause(&e), crate::cic::Cause::Reauth, "{e}");
-        assert!(f.t < 5.0 && f.presses.is_empty());
     }
 
     #[test]
@@ -1131,16 +1288,27 @@ mod tests {
         assert!(p.is_options(
             "chrome-extension://fcoeoabgfenejglbffodgkkbkcdhcgfn/options.html#permissions"
         ));
-        assert!(p.is_consent(&format!(
-            "https://claude.ai/oauth/authorize?client_id={CIC_CLIENT}&response_type=code"
-        )));
-        assert!(!p.is_consent("https://claude.ai/oauth/authorize?client_id=other"));
+        // A move's own page has its mark.
+        let ours = Pages {
+            options: cic_options(7),
+            ..Pages::default()
+        };
+        assert!(ours.is_options(&(cic_options(7) + "#permissions")));
+        assert!(!ours.is_options(&p.options) && !ours.is_options(&cic_options(8)));
+        assert!(p.is_consent(&format!("{CONSENT}&response_type=code")));
+        for other in [
+            // Claude Code's with a code to paste, another client's that names it, another site's.
+            "https://claude.ai/oauth/authorize?z-1&login_hint=bob%40x.io".to_string(),
+            format!("https://claude.ai/oauth/authorize?client_id=other&state={CIC_CLIENT}"),
+            format!("https://claude.ai.evil.example/oauth/authorize?client_id={CIC_CLIENT}"),
+            format!("https://evil.example/oauth/authorize?client_id={CIC_CLIENT}"),
+            format!("https://claude.ai/oauth/authorize/x?client_id={CIC_CLIENT}"),
+        ] {
+            assert!(!p.is_consent(&other), "{other}");
+        }
         let code = format!("https://claude.ai/oauth/authorize?code=true&client_id={CC_CLIENT}");
-        assert!(p.is_code_consent(&code));
-        assert!(!p.is_consent(&code));
-        assert!(!p.is_code_consent(&format!(
-            "https://claude.ai/oauth/authorize?client_id={CIC_CLIENT}"
-        )));
+        assert!(p.is_code_consent(&code) && !p.is_consent(&code));
+        assert!(!p.is_code_consent(CONSENT));
         assert!(p.is_login("https://claude.ai/login?returnTo=x"));
         assert!(!p.is_login("https://claude.ai.evil.example/login"));
     }
@@ -1209,7 +1377,7 @@ mod tests {
             let r = Flow {
                 d: &mut d,
                 pages: &p,
-                open_options: &mut || true,
+                open: &mut || true,
                 on_stage: &mut |_: &str| {},
             }
             .authorize("bob@x.io");

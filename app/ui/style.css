@@ -314,6 +314,8 @@ main { flex: 1; overflow: auto; }
 .row.stack:hover { background: none; }
 .row.stack .rc { grid-row: auto; grid-column: 1; margin-top: 10px; }
 .row.disabled { opacity: .4; pointer-events: none; }
+/* What a row's setting is doing now, under it. */
+.row-note { padding: 0 16px 8px; margin-top: -8px; }
 .field-num { display: inline-flex; align-items: center; background: var(--soft); border-radius: 12px; overflow: hidden; padding-right: 12px; }
 .field-num input { width: 72px; border: 0; background: none; padding: 8px 4px 8px 12px; font: 500 14px var(--sans); color: var(--ink); text-align: right; }
 .field-num input:focus { outline: none; }
@@ -567,8 +569,8 @@ input.bad { box-shadow: 0 0 0 2px var(--stop) !important; }
 .ok-line svg { width: 18px; height: 18px; stroke-width: 2.4; }
 .sn.done { background: var(--go-soft); color: var(--go); display: grid; place-items: center; }
 .sn.done svg { width: 14px; height: 14px; stroke-width: 2.6; }
-.about.cdp { margin-top: 10px; align-items: start; }
-.about.cdp .small { margin-top: 6px; max-width: 520px; }
+.about.way { margin-top: 10px; align-items: start; }
+.about.way .small { margin-top: 6px; max-width: 520px; }
 @container pane (max-width: 480px) {
   .row:has(> .rc .select-btn, > .rc .slider, > .rc .seg2) { grid-template-columns: minmax(0, 1fr); }
   .row:has(> .rc .select-btn, > .rc .slider, > .rc .seg2) .rc { grid-row: auto; grid-column: 1; margin-top: 10px; }

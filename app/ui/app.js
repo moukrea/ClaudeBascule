@@ -652,9 +652,14 @@ function switchWeb(a) {
   const since = Date.now() - 1000;
   act(async () => {
     await call("web.switch", { to: a.name });
-    const end = await until((st) => (st.web || {}).account === a.name || (st.events || []).find((e) => e.kind === "web.switch_failed" && e.at >= since), 45000);
+    const end = await until((st) => {
+      const w = st.web || {}, waits = w.web_hold && (w.web_pending || {}).to === a.name && w.web_hold;
+      return w.account === a.name || waits || (st.events || []).find((e) => e.kind === "web.switch_failed" && e.at >= since);
+    }, 45000);
+    if (typeof end === "string") return end;
     if (end !== true) throw new Error((end && end.data && end.data.error) || "timeout");
-  }, tr("ev_web_switched", { a: a.label }), { key: "web:" + a.name, doing: tr("web_switch_sent"), account: a.name });
+    return null;
+  }, (hold) => (hold ? owed("web", { to: a.name }, hold) : tr("ev_web_switched", { a: a.label })), { key: "web:" + a.name, doing: tr("web_switch_sent"), account: a.name });
 }
 const signInButton = (a, cls, text) => el("button", { class: cls, type: "button", disabled: runs("signin"), onclick: () => signIn(a, { by: "card" }) }, runs("signin:" + a.name) ? el("span", { class: "spinner" }) : icon("key"), tr(text));
 function renderAccounts(root) {
@@ -884,17 +889,23 @@ function openIconPicker(a) {
 }
 // claude.ai in the browser (the Connector extension)
 const webHas = (name) => ((S.web && S.web.sessions) || []).includes(name);
-// The browser is reachable through the extension or through Chrome control (remote debugging).
-const webOn = () => !!(S.web && (S.web.connected || S.web.cdp === "connected" || S.web.cdp === "available"));
+// The browser is reachable through the extension.
+const webOn = () => !!(S.web && S.web.connected);
 const webCan = (a) => !!(webOn() && webHas(a.name) && S.web.account !== a.name);
-const cicMoving = (f) => !!f && ["waiting", "working", "sign_in"].includes(f.stage);
+const cicMoving = (f) => !!f && ["waiting", "working"].includes(f.stage);
 const cicCan = (a) => !!(webOn() && webHas(a.name) && S.web.cic_account !== a.name && !cicMoving(S.web.cic_flow));
+// What claude.ai (« web ») or Claude in Chrome (« cic ») still owes, and what it waits for: it goes on by itself.
+function owed(what, p, hold) {
+  const vars = { a: lab(p.to), b: browserName(S.web || {}), t: p.next_ms ? fmtWhen(p.next_ms) : "…" };
+  const text = what === "web" ? known("web_hold_", hold, vars) : known("cic_hold_", hold, vars);
+  return text + (p.error && hold === "later" ? ` ${sayError(p.error, p.to)}` : "");
+}
 // Where the browser stands: "on" (reachable now), "silent" (open, and its extension does not answer),
 // "closed" (the Connector was there before: the browser is closed, or its extension is off), "new" (one
 // that never had it), "none" (no browser that could have it).
 function browserState() {
   const w = S.web || {};
-  if (w.connected || w.cdp === "connected") return "on";
+  if (w.connected) return "on";
   if (w.silent) return "silent";
   if (w.known ?? !!(w.version || (w.sessions || []).length)) return "closed";
   return BROWSERS && !BROWSERS.some((b) => b.works !== false) ? "none" : "new";
@@ -943,7 +954,6 @@ async function openBrowserGuide() {
     list.length ? null : el("p", { text: tr("guide_none") }),
     shut.map((b) => el("p", { class: "muted small", text: tr("guide_shut", { b: b.name }) })),
     list.length ? steps : null,
-    list.length ? el("p", { class: "muted small" }, tr("guide_alt"), " ", el("a", { href: "#", onclick: (e) => { e.preventDefault(); if (guideModal) guideModal.close(); openSettings("browser", ["cic_follow"]); } }, tr("cdp_title"))) : null,
     guideStatus);
   guideModal = modal({ title: tr("guide_title"), body, wide: true, actions: [{ label: tr("close"), onClick: (m) => m.close() }], onClose: () => { guideModal = null; guideStatus = null; } });
   paintGuideStatus();
@@ -967,20 +977,18 @@ async function copyText(text, said) {
   toast(tr(said || "guide_copied"));
 }
 
-// Moving Claude in Chrome: Claude Bascule signs the extension out and in again by itself. The window
-// shows a move the user asked for, or one that needs them (claude.ai's sign-in); the guided steps
-// (the user signs it out and in) only when they asked and nothing could do it unattended.
-let cicModal = null, cicShown = 0, cicSignShown = 0;
+// Moving Claude in Chrome: Claude Bascule does it by itself. The window shows a move the user asked for; the
+// guided steps (the user signs it out and in) only when they asked and nothing could do it unattended.
+let cicModal = null, cicShown = 0;
 function startCic(a) {
-  act(() => call("web.cic_begin", { to: a.name }), null, { key: "cic", doing: tr("cic_auto", { a: a.label }), account: a.name });
+  const says = (r) => (r && r.mode === "waits" ? owed("cic", { to: a.name }, r.why) : null);
+  act(() => call("web.cic_begin", { to: a.name }), says, { key: "cic", doing: tr("cic_auto", { a: a.label }), account: a.name });
 }
 // Claude in Chrome's own buttons, in the person's language, and in English in case it is not the browser's.
 const cicButton = (k) => (tr(k) === I18N.en[k] ? tr(k) : `${tr(k)} (${I18N.en[k]})`);
 function cicView(f) {
   if (f.stage === "done") return el("div", { class: "ok-line" }, icon("check"), tr("cic_ok", { a: lab(f.to) }));
   if (f.stage === "failed") return el("div", { class: "form" }, el("p", { text: tr("cic_fail") }), el("p", { class: "muted", text: sayError(f.error || "?", f.to), "data-tip": f.error || null }));
-  if (f.stage === "sign_in") return el("div", { class: "upd" }, el("p", { text: tr("cic_sign_in", { a: lab(f.to) }) }),
-    el("div", { class: "wait" }, el("span", { class: "spinner" }), tr("cic_wait")));
   if (f.mode === "auto") return el("div", { class: "upd" }, el("div", { class: "wait" }, el("span", { class: "spinner" }), tr("cic_auto", { a: lab(f.to) })),
     el("div", { class: "progress indeterminate" }, el("span")), el("p", { class: "muted small", text: tr("cic_auto_note") }));
   // The first step is Claude Bascule's: done once claude.ai says so itself.
@@ -990,28 +998,24 @@ function cicView(f) {
       el("div", { class: "st", text: tr(there ? "cic_s1" : "cic_s1_wait", { a: lab(f.to) }) })),
     el("div", { class: "step", "data-k": "out" }, el("span", { class: "sn", text: "1" }), el("div", { class: "st", text: tr("cic_s2", { out: cicButton("cic_out") }) })),
     el("div", { class: "step", "data-k": "in" }, el("span", { class: "sn", text: "2" }), el("div", { class: "st", text: tr("cic_s3", { in: cicButton("cic_in"), ok: cicButton("cic_allow") }) })),
-    f.restore ? el("div", { class: "step" }, el("span", { class: "sn", text: "3" }), el("div", { class: "st", text: tr("cic_s4", { b: lab(f.restore) }) })) : null,
     el("div", { class: "wait" }, el("span", { class: "spinner" }), tr("cic_wait")));
 }
 function syncCic() {
   const f = S.web && S.web.cic_flow;
   // The service forgets a move 30 s after its end; one that failed stays here until it was read.
   if (!f) { if (cicModal && cicModal.stage !== "failed") cicModal.close(); return; }
-  // Shown when a move the user asked for starts, and when a move needs them to sign in to
-  // claude.ai; a move Claude Bascule makes on its own stays out of the way.
-  const shows = f.by_user || f.mode !== "auto" || f.stage === "sign_in";
-  if (!cicModal && cicMoving(f) && shows && (cicShown !== f.id || (f.stage === "sign_in" && cicSignShown !== f.id))) {
+  // Shown when a move the user asked for starts; one Claude Bascule makes on its own stays out of the way.
+  if (!cicModal && cicMoving(f) && (f.by_user || f.mode !== "auto") && cicShown !== f.id) {
     cicShown = f.id;
-    if (f.stage === "sign_in") cicSignShown = f.id;
     cicModal = modal({ title: tr("cic_title", { a: lab(f.to) }), body: cicView(f), actions: [], onClose: () => { cicModal = null; } });
     raise();
   }
   if (!cicModal) return;
   cicModal.stage = f.stage;
   cicModal.setBody(cicView(f));
-  cicModal.setActions(f.stage === "waiting"
-    ? [{ label: tr("cancel"), onClick: () => act(() => call("web.cic_cancel")) }, { label: tr("cic_done_btn"), primary: true, onClick: () => act(() => call("web.cic_done", { id: f.id, ok: true })) }]
-    : f.stage === "working" || f.stage === "sign_in" ? [{ label: tr("close"), onClick: (m) => m.close() }]
+  // The guided steps end by themselves, once claude.ai let Claude in Chrome in.
+  cicModal.setActions(f.stage === "waiting" ? [{ label: tr("cancel"), onClick: () => act(() => call("web.cic_cancel")) }]
+    : f.stage === "working" ? [{ label: tr("close"), onClick: (m) => m.close() }]
     : f.stage === "failed" ? [{ label: tr("close"), onClick: (m) => m.close() }, { label: tr("cic_retry"), primary: true, onClick: (m) => { m.close(); startCic(acct(f.to) || { name: f.to, label: f.to }); } }]
     : [{ label: tr("close"), primary: true, onClick: (m) => m.close() }]);
   // A move Claude Bascule did on its own closes by itself once done.
@@ -1402,7 +1406,7 @@ function renderSessions(root) {
 // ---------- journal ----------
 let filter = "all";
 const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.retry": "warn", "claude_mod.broken": "lim", "resume.needs_you": "lim", all_exhausted: "lim", "all_exhausted.over": "ok",
-  "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "usage.unreadable": "warn", "usage.readable": "ok", "claude.signed_out": "warn", "claude.unlisted": "warn", "cic.switched": "sw", "cic.signed_out": "warn", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn",
+  "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "usage.unreadable": "warn", "usage.readable": "ok", "claude.signed_out": "warn", "claude.unlisted": "warn", "cic.switched": "sw", "cic.signed_out": "warn", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn", "web.ask": "warn",
   "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim", "update.error": "lim", "update.waits": "warn", "update.repaired": "ok", "update.went_back": "lim", "update.check_failed": "warn", "claude.missing": "lim", "renew.done": "ok", "renew.failed": "lim", "renew.again": "warn", "renew.ask": "warn", "sitting.end": "ok", "login.failed": "lim",
   "notify.failed": "warn", "file.unreadable": "warn", "accounts.rebuilt": "warn", "service.revived": "warn", keychain: "warn", credential_manager: "warn", "step.failing": "lim", error: "lim" };
 const group = (k) => (k.startsWith("switch") ? "switch" : k.includes("limit") || k.startsWith("all_exhausted") || k.startsWith("anticipate.") ? "limit" : k.startsWith("resume") ? "resume" : "system");
@@ -1464,7 +1468,7 @@ function evText(e) {
     case "artifacts.republished": return trn("ev_art_republished", (d.items || []).length, { a: lab(d.to) });
     case "artifacts.failed": return tr("ev_art_failed", { a: lab(d.to) });
     case "web.session_expired": return tr("ev_web_session_expired", { a: lab(d.account) });
-    case "cic.sign_in": return tr("ev_cic_sign_in", { a: lab(d.account) });
+    case "cic.sign_in": case "web.ask": return tr("ev_cic_sign_in", { a: lab(d.account) });
     case "cic.prepared": return tr(d.error ? "ev_cic_not_prepared" : "ev_cic_prepared");
     case "credential_manager": return tr(d.in_use ? "ev_credman" : "ev_credman_off");
     case "usage.rate_limited": return tr("ev_rate_limited", { a: lab(d.account), m: Math.max(1, Math.round((d.retry_after_s || 600) / 60)) });
@@ -1656,45 +1660,31 @@ function openSettings(startTab = "switch", focusKeys = []) {
       const all = (BROWSERS || []).filter((b) => b.works !== false);
       const mine = all.find((b) => b.id === d.browser) || all.find((b) => d.browser && b.id.split("-")[0] === d.browser.split("-")[0]) || all[0];
       if (all.length > 1) out.push(row("browser", select({ value: mine.id, options: all.map((b) => ({ value: b.id, label: b.name })), onChange: (v) => put("browser", v) })));
-      out.push(tg("auto_renew"), tg("web_follow"), tg("cic_follow"));
+      const waits = (what) => {
+        const p = w[what + "_pending"], hold = w[what + "_hold"];
+        if (!p || !hold) return;
+        out.push(el("p", { class: "muted small row-note", "data-k": what + "-waits", text: owed(what, p, hold), "data-tip": p.error || null }));
+        // For them to choose, since it can cost what is saved in it.
+        if (hold === "unused") out.push(el("div", { class: "btn-row row-note" },
+          el("button", { class: "btn", type: "button", disabled: runs("cic"), onclick: () => elsewhere(() => startCic(acct(p.to) || { name: p.to, label: lab(p.to) })) }, icon("puzzle"), tr("cic_move_now")),
+          w.cic_follows_site ? null : el("span", { class: "muted small", text: tr("cic_move_cost") })));
+      };
+      out.push(tg("auto_renew"), tg("web_follow"));
+      waits("web");
+      out.push(tg("cic_follow"));
+      if (w.cic_follows_site) out.push(el("p", { class: "muted small row-note", text: tr("cic_with_site") }));
+      waits("cic");
       // Unattended moves through the system's accessibility: the recommended way.
       const ax = w.a11y || "unsupported";
       if (ax !== "unsupported") {
         const axText = ax === "ready" ? tr("ax_ready") : ax === "restart" ? tr("ax_restart") : ax === "permission" ? tr("ax_permission") : tr("ax_off");
-        out.push(el("div", { class: "about cdp" },
+        out.push(el("div", { class: "about way" },
           el("div", { class: "web-ico" + (ax === "ready" ? " on" : "") }, icon("puzzle")),
           el("div", {}, el("div", { class: "about-name", text: tr("ax_title") }), el("div", { class: "about-st" + (ax === "ready" ? " hot" : ""), text: axText }),
             el("div", { class: "muted small", text: tr("ax_help") })),
           el("div", { class: "about-act" }, ax === "off" ? el("button", { class: "btn ink", type: "button", disabled: runs("ax"), onclick: () => act(() => call("a11y.prepare"), tr("ax_prepared"), { key: "ax" }) }, icon("check"), tr("ax_prepare"))
             : ax === "permission" ? el("button", { class: "btn ink", type: "button", disabled: runs("ax"), onclick: () => act(() => call("a11y.prepare"), tr("ax_asked"), { key: "ax" }) }, icon("check"), tr("ax_allow")) : null)));
       }
-      const cs = w.cdp || "off";
-      const csText = cs === "off" ? tr("cdp_off") : cs === "available" ? tr("cdp_available") : cs === "connecting" ? tr("cdp_connecting") : cs === "connected" ? tr("cdp_connected") : sayError(cs);
-      out.push(el("div", { class: "about cdp" },
-        el("div", { class: "web-ico" + (cs === "connected" ? " on" : "") }, icon("puzzle")),
-        el("div", {}, el("div", { class: "about-name", text: tr("cdp_title") }), el("div", { class: "about-st" + (cs === "connected" ? " hot" : ""), text: csText, "data-tip": ["off", "available", "connecting", "connected"].includes(cs) ? null : cs }),
-          el("div", { class: "muted small", text: tr("cdp_help") })),
-        el("div", { class: "about-act" },
-          // Chrome opens an empty tab for a chrome:// address given on its command line: it is copied, to paste there.
-          cs === "off" ? el("button", { class: "btn ink", type: "button", onclick: () => { copyText("chrome://inspect/#remote-debugging", "guide_addr_copied"); invoke("open_remote_debugging", { id: mine ? mine.id : "chrome" }).catch(complain); } }, icon("globe"), tr("cdp_enable"))
-            : cs !== "connected" ? el("button", { class: "btn ink", type: "button", disabled: cs === "connecting", onclick: () => act(() => call("cdp.connect"), null, { key: "cdp" }) }, icon("link"), tr("cdp_connect")) : null)));
-      // A move Claude in Chrome still owes, and what it waits for (it runs by itself).
-      const pend = w.cic_pending, hold = w.cic_hold;
-      if (pend && hold) {
-        const a = lab(pend.to);
-        const text = hold === "chrome" ? tr("cic_hold_chrome", { a }) : hold === "permission" ? tr("cic_hold_permission", { a })
-          : hold === "sign_in" ? tr("cic_hold_sign_in", { a }) : hold === "browser" ? tr("cic_hold_browser", { a })
-          : hold === "unused" ? tr("cic_hold_unused", { a }) : hold === "absent" ? tr("cic_hold_absent")
-          : tr("cic_hold_later", { a, t: pend.next_ms ? fmtWhen(pend.next_ms) : "…" });
-        out.push(el("p", { class: "muted small", text: text + (pend.error && hold === "later" ? ` ${sayError(pend.error, pend.to)}` : ""), "data-tip": pend.error || null }));
-        // For them to choose, since it can cost what is saved in it.
-        if (hold === "unused") out.push(el("div", { class: "btn-row" },
-          el("button", { class: "btn", type: "button", disabled: runs("cic"), onclick: () => elsewhere(() => startCic(acct(pend.to) || { name: pend.to, label: a })) }, icon("puzzle"), tr("cic_move_now")),
-          w.cic_follows_site ? null : el("span", { class: "muted small", text: tr("cic_move_cost") })));
-      }
-      if (w.cic_follows_site) out.push(el("p", { class: "muted small", text: tr("cic_with_site") }));
-      out.push(row("cic_account", select({ value: w.cic_account || "", options: [{ value: "", label: tr("unknown") }, ...S.accounts.map((a) => ({ value: a.name, label: a.label }))],
-        onChange: (v) => { if (v) { w.cic_account = v; act(() => call("web.cic_set", { account: v })); } } })));
       const list = el("div", { class: "acct-list" });
       for (const a of orderedAccounts()) {
         const here = w.account === a.name, has = webHas(a.name);
