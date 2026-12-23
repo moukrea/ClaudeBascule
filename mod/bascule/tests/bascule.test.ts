@@ -916,6 +916,49 @@ test('the conversation a limit stopped is not resumed in another one', async ($,
   expect(last(s).stop).toBe(null)
 })
 
+/** What the conversation shows before a limit, and once it is refused. */
+const WORKED = [
+  { role: 'user', text: 'Do it' },
+  { role: 'assistant', text: 'Done.' },
+]
+const REFUSED = [...WORKED, { role: 'user', text: 'Go on' }, { role: 'assistant', text: "You've hit your weekly limit" }]
+
+/** A limit, what the conversation shows at that moment and later on, then the message to send. */
+async function asksLater($: any, on: any, atFirst: any[], later: any[]) {
+  let rows: any[] = WORKED
+  const s = stubs(on, { rows: () => rows, limits: WEEK, answer: TAKEN, later: [resumeLine('r1', { at_ms: 1001, conversation: 'conv-1' })] }, $)
+  await start($, s.clock)
+  rows = atFirst
+  await limited($, s.clock)
+  rows = later
+  await s.clock.advance(10000)
+  return s
+}
+
+for (const [where, later] of [
+  ['before the refused prompt', WORKED],
+  ['its very start', []],
+] as const) {
+  test(`nothing is sent into a conversation the person took back to ${where}`, async ($, on) => {
+    const s = await asksLater($, on, REFUSED, [...later])
+    expect(s.prompts).toEqual([])
+    expect(outcomes(s)).toEqual([['gone', null]])
+    expect(last(s).stop).toBe(null)
+  })
+}
+
+for (const [what, atFirst, later] of [
+  ['this Claude Code never shows its refusal there', WORKED, WORKED],
+  ['this Claude Code words its refusal another way there', [...WORKED, { role: 'assistant', text: 'Limit reached.' }], WORKED],
+  ['commands pushed the refusal out of sight', REFUSED, Array(5).fill({ role: 'user', text: '/usage' })],
+] as const) {
+  test(`the message goes when ${what}`, async ($, on) => {
+    const s = await asksLater($, on, [...atFirst], [...later])
+    expect(outcomes(s)).toEqual([['sent', null]])
+    expect(s.prompts).toHaveLength(1)
+  })
+}
+
 test('a conversation that moved to another process is not refused there', async ($, on) => {
   const moved = () => ({ drop: '$.prompt.submit is not available in this mode: no session is bound in this process' })
   const s = stubs(on, { link: [resumeLine('r1')], submits: [moved] })

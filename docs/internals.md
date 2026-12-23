@@ -378,12 +378,15 @@ and the mod drops that promise, with a toast in a stopped session.
 **The account.** A session's word marks no account as out (`limits.rs`): a refusal can pass (« Server
 is temporarily limiting requests (not your usage limit) »), be told late, or be another account's.
 The account's own numbers decide: those read since the refusal, or less than a minute before when they
-show the full window already, else new ones. It is out on the windows they show, until they say. When
-they cannot be had, it is left for ten minutes. When it has room, the session is tried again on it,
-later each time. A limit met before the last switch, or within two minutes after it with the window
-and the reset of the account just left, is that account's: a session goes on for a moment with the
-sign-in it had (30 seconds with macOS's keychain, 2.1.337: the message waits as long there), and a
-dozen agents' reports go one at a time.
+show the full window already, else new ones. It is out on the windows they show, until they say; a
+model's week counts for the model the refusal names (« You've hit your Fable limit », after a `/model`),
+else for the one of the session's last answer. When the numbers cannot be had, the account is left for
+ten minutes. When it has room, the session is tried again on it, later each time. A limit met before
+the last switch, or within two minutes after it with the window and the reset of the account just left,
+is that account's: a session goes on for a moment with the sign-in it had (30 seconds with macOS's
+keychain, 2.1.337: the message waits as long there), and a dozen agents' reports go one at a time. Two
+accounts can reset at the same minute: after the switch, it is the account in use's when its own
+numbers show that window full.
 
 **The transcript** (`transcript.rs`). Claude Code writes each row in
 `<claude dir>/projects/*/<conversation>.jsonl` as it happens, whatever mod the session runs. The end of
@@ -410,7 +413,10 @@ failing request again for about three minutes), nor `busy` (`/usage`, Claude Cod
 `/rate-limit-options`, background agents). It also ends by the person's hand, for good: a prompt of
 theirs, Escape on the turn that followed, « Dismiss » (kept in the list, unseen, for as long as Claude
 Code keeps a transcript). The transcript is read before anything is sent: the person may have gone on
-from another session.
+from another session. Only what is later than the stop counts: the mod tells a limit before Claude Code
+has written it, and the transcript then still ends on the prompt that was refused. A conversation the
+person took back to before that prompt (Escape twice) leaves no row: the mod sees that it ended on the
+refusal and does not any more. Where the refusal never showed, the message goes.
 
 - With an account free, the message goes as soon as Claude Code moved to it; with none, the session
   waits for the account in use to have room, whether by a switch, its reset or a change by hand.
@@ -431,7 +437,7 @@ from another session.
   the box stays there), and sends it 1.5 s after that is over. A background agent does not hold it.
 - Then: `sent`; `busy` (a turn started by itself, nothing sent); `refused` (Claude Code's reason,
   after three tries ten seconds apart); `gone` (« no session is bound in this process »: the
-  conversation went on in another one, whose mod says its stop).
+  conversation went on in another one, whose mod says its stop; or the person took it back).
 - A try that came to nothing (no word of the mod for a minute, a refusal, no turn within
   `confirm_seconds`, a turn the API failed, a refusal although the account has room) is made again
   after 15 seconds, then 1, 5, 15, 30 and 60 minutes. Tries made with no account left do not count.

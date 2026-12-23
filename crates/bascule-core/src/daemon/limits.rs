@@ -23,22 +23,37 @@ enum Out {
     Unknown,
 }
 
-/// The full windows that stop a session: the five hours, the week, else its model's (any model's
-/// when it is not known).
-fn walls(u: &Usage, model: Option<&str>) -> Out {
+/// What was refused, as far as it is known: the model of the session's last answer, and Claude Code's
+/// words, which name the model when the person took another since (« You've hit your Fable limit »).
+#[derive(Default)]
+struct Refused {
+    model: Option<String>,
+    words: Option<String>,
+}
+
+/// The full windows that stop a session: the five hours, the week, else the model's that the refusal
+/// names, else its own model's (any model's when it is not known).
+fn walls(u: &Usage, what: &Refused) -> Out {
     let full = engine::at_wall(u);
     let (global, models): (Vec<_>, Vec<_>) = full
         .into_iter()
         .partition(|(w, _)| engine::GLOBAL_WINDOWS.contains(&w.as_str()));
-    let used = model.map(|m| [m.to_string()]);
-    let its = models.into_iter().filter(|(w, _)| match &used {
-        Some(m) => engine::window_in_use(w, m),
-        None => true,
-    });
-    let full: Vec<_> = if global.is_empty() {
-        its.collect()
-    } else {
+    let of = |name: &Option<String>| -> Vec<_> {
+        let used = name.as_slice();
+        let its = models
+            .iter()
+            .filter(|(w, _)| engine::window_in_use(w, used));
+        its.cloned().collect()
+    };
+    let named = of(&what.words);
+    let full = if !global.is_empty() {
         global
+    } else if !named.is_empty() {
+        named
+    } else if what.model.is_some() {
+        of(&what.model)
+    } else {
+        models
     };
     if full.is_empty() {
         return Out::No;
@@ -126,7 +141,8 @@ impl Daemon {
             "limit ({source}): {}",
             claim.as_deref().unwrap_or("unknown")
         );
-        Ok(self.refused(&active, claim.as_deref(), now, None, &reason))
+        let what = Refused::default();
+        Ok(self.refused(&active, claim.as_deref(), now, &what, &reason))
     }
 
     /// A usage limit refused a request of the account in use, and its own numbers decide. A
@@ -137,10 +153,10 @@ impl Daemon {
         active: &str,
         claim: Option<&str>,
         at_ms: i64,
-        model: Option<String>,
+        what: &Refused,
         reason: &str,
     ) -> Value {
-        let (windows, until) = match self.is_out(active, at_ms, model) {
+        let (windows, until) = match self.is_out(active, at_ms, what) {
             Out::Until(windows, until) => (windows, until),
             Out::No => return json!({"switched": false, "reason": "room", "active": active}),
             Out::Unknown => (
@@ -153,10 +169,10 @@ impl Daemon {
 
     /// Whether the account is out, as it says itself: by the numbers read since that moment, or a
     /// minute before when they show it already, else by new ones.
-    fn is_out(&mut self, account: &str, since_ms: i64, model: Option<String>) -> Out {
+    fn is_out(&mut self, account: &str, since_ms: i64, what: &Refused) -> Out {
         let known = self.usage_of(account).cloned();
         if let Some(u) = known.filter(|u| u.fetched_at > since_ms - FRESH_MS) {
-            match walls(&u, model.as_deref()) {
+            match walls(&u, what) {
                 Out::No if u.fetched_at < since_ms => {}
                 says => return says,
             }
@@ -172,7 +188,7 @@ impl Daemon {
         }
         self.read_account(account);
         match self.usage_of(account).filter(|u| u.fetched_at >= now) {
-            Some(u) => walls(u, model.as_deref()),
+            Some(u) => walls(u, what),
             None => Out::Unknown,
         }
     }
@@ -281,7 +297,7 @@ impl Daemon {
         let now = now_ms();
         let by = &s.last_turn;
         let active = self.active();
-        let of_left = self.is_the_one_left(by);
+        let mut of_left = self.is_the_one_left(by);
         let left = self.last_switch.as_ref().and_then(|ls| ls.from.clone());
         let stopped_on = if of_left { left } else { active.clone() };
         if !s.interactive || self.list_stop(s, stopped_on) {
@@ -294,6 +310,24 @@ impl Daemon {
         let Some(active) = active else {
             return json!({"switched": false, "reason": "no_account"});
         };
+        let at = by.ended_at_ms.unwrap_or(now);
+        let what = Refused {
+            model: self.session_model(s.conversation()),
+            words: by.message.clone(),
+        };
+        // Met since the switch, on an account whose window resets at the same minute as the last one's:
+        // the account in use says whether it is out itself.
+        if of_left && self.last_switch.as_ref().is_some_and(|ls| at > ls.at_ms) {
+            if let (Out::Until(full, _), Some(kind)) =
+                (self.is_out(&active, at, &what), &by.limit_kind)
+            {
+                of_left = !full.contains(kind);
+            }
+            let e = self.resume.get_mut(s.conversation());
+            if let Some(e) = e.filter(|_| !of_left) {
+                e.account = Some(active.clone());
+            }
+        }
         let mut answer = if of_left {
             json!({"switched": false, "reason": "already_switched", "active": active})
         } else if by.resets_at_ms.is_some_and(|t| t <= now) {
@@ -306,9 +340,8 @@ impl Daemon {
             json!({"switched": false, "reason": "reset", "active": active})
         } else {
             let kind = by.limit_kind.as_deref();
-            let model = self.session_model(s.conversation());
             let reason = format!("limit: {}", kind.unwrap_or("unknown"));
-            self.refused(&active, kind, by.ended_at_ms.unwrap_or(now), model, &reason)
+            self.refused(&active, kind, at, &what, &reason)
         };
         // Refused with room, or once more with the previous sign-in: tried again, later each time.
         let listed = self.resume.get(s.conversation()).filter(|_| s.interactive);

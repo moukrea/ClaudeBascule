@@ -142,6 +142,33 @@ def weekly_limit(w):
     each_in_its_place(w, w.two)
 
 
+@scenario("The person takes another model, and its week is over here: the session goes on where that model has room")
+def model_changed(w):
+    s = w.ready()
+    w.one.limit_model("fable", 3 * DAY)
+    s.write("/model fable", enter=True)
+    time.sleep(3)
+    if s.info()["status"] != "idle":
+        s.key("Enter")  # Claude Code asks first, in a conversation under way
+    s.rests()
+    s.refused("Do the next step.", "one")
+    s.goes_on("two")
+
+
+@scenario("Two accounts whose week resets at the same minute, the second one out just after the switch: it goes on on the third")
+def same_reset(w):
+    s = w.ready()
+    w.one.limit("seven_day", 3 * DAY)
+    w.two.resets["seven_day"] = w.one.resets["seven_day"]
+    s.refused("Do the next step.", "one")
+    s.goes_on("two")
+    w.two.used["seven_day"] = 100
+    s.refused("And the one after.", "two")
+    w.wait("it goes on on the third account", lambda: w.api.prompts(RESUME, "three", ok=True), 40)
+    if w.api.prompts(RESUME, "two", ok=False):
+        raise Failed("the message went to the account that is out first")
+
+
 @scenario("No account left, then one comes back: the session goes on by itself")
 def no_account_left(w):
     s = w.ready()
@@ -312,6 +339,27 @@ def interrupted(w):
     time.sleep(25)
     if len(w.api.prompts(RESUME)) != 1:
         raise Failed("the message went out again")
+
+
+@scenario("Escape twice takes a waiting conversation back to before the refused prompt: nothing is sent into it")
+def rewound(w):
+    s = waits(w)
+    s.key("Escape")
+    time.sleep(0.3)
+    s.key("Escape")
+    time.sleep(2)
+    s.key("Up")
+    time.sleep(0.5)
+    s.key("Enter")
+    time.sleep(2)
+    if s.info()["status"] != "idle":
+        s.key("Enter")  # what to restore: the conversation
+    s.rests()
+    if s.shows("hit your weekly limit"):
+        raise Failed("the conversation was not taken back")
+    two_is_back(w)
+    # The prompt is back in the box: nobody types for 20 s, then the message would go.
+    nothing_goes(w, 45)
 
 
 @scenario("Escape on « set to continue automatically »: shown as ready, and sent nothing when the account is back")

@@ -154,6 +154,84 @@ fn resets(d: &mut Daemon, name: &str, window: &str, at_ms: i64) {
     w.resets_at = Some(at.to_rfc3339());
 }
 
+/// The API refuses at once: the mod's « sent » is told after the refusal. It is a try all the same, or
+/// the message would go every 15 seconds without end.
+#[test]
+fn a_refusal_told_before_sent_is_a_try_too() {
+    let (mut d, _t) = daemon("fast-refusal", true);
+    numbers(&mut d, "perso", &[("five_hour", 40.0), ("seven_day", 20.0)]);
+    let mut waits = vec![];
+    for n in 0..6 {
+        stopped(&d, "s1", now_ms() + n, None, None, json!({}));
+        turn(&mut d);
+        waits.push((listed(&mut d, "s1").ready_at_ms - now_ms() + 500) / 1000);
+        listed(&mut d, "s1").ready_at_ms = 0;
+        d.process_resume();
+        asked(&d, "s1");
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(waits, [15, 60, 300, 900, 1_800, 3_600]);
+    // Then the person is told.
+    told(&d);
+    stopped(&d, "s1", now_ms() + 9, None, None, json!({}));
+    turn(&mut d);
+    assert_eq!(state(&mut d, "s1"), EntryState::Failed);
+    assert_eq!(told(&d).len(), 1);
+}
+
+/// The person took another model (/model) since the last answer: the refusal names it.
+#[test]
+fn the_refusals_own_words_name_the_model() {
+    for (tag, words, moves) in [
+        ("fable", "You've hit your Fable limit · resets Dec 26", true),
+        ("opus", "You've hit your Opus limit · resets Dec 26", false),
+        ("none", "Server is temporarily limiting requests", false),
+    ] {
+        let (mut d, _t) = daemon(&format!("named-{tag}"), true);
+        let fable = |used| [("five_hour", 10.0), ("model:Fable", used)];
+        numbers(&mut d, "perso", &fable(100.0));
+        numbers(&mut d, "pro", &fable(5.0));
+        let at = now_ms();
+        let opus = answer(at - 5_000);
+        assert!(opus["message"]["model"].as_str().unwrap().contains("opus"));
+        writes(&d, "abc", &[opus]);
+        let mut stop = week(at);
+        (stop["claim"], stop["resets_at_ms"]) = (Value::Null, Value::Null);
+        stop["message"] = json!(words);
+        let its = json!({"conversation": "abc", "turn_at_ms": at - 100, "stop": stop});
+        stands(&d, "s1", its);
+        turn(&mut d);
+        let to = if moves { "pro" } else { "perso" };
+        assert_eq!(d.active().as_deref(), Some(to), "{tag}: {:?}", d.exhausted);
+        assert_eq!(d.exhausted.is_empty(), !moves, "{tag}");
+    }
+}
+
+/// Two accounts whose week resets at the same minute: the second one is out just after the switch.
+/// Its own numbers say whose limit it is.
+#[cfg(unix)]
+#[test]
+fn two_accounts_that_reset_at_the_same_minute_are_told_apart() {
+    let days = now_ms() + 3 * 86_400_000;
+    for (tag, used, to) in [("its-own", 100.0, "third"), ("the-left-ones", 20.0, "pro")] {
+        let (mut d, _t) = daemon(&format!("same-reset-{tag}"), true);
+        with_a_third(&mut d);
+        for (name, week) in [("perso", 100.0), ("pro", used)] {
+            numbers(&mut d, name, &[("five_hour", 10.0), ("seven_day", week)]);
+            resets(&mut d, name, "seven_day", days);
+        }
+        d.do_switch("pro", "limit: seven_day", false).unwrap();
+        let at = d.last_switch.as_ref().unwrap().at_ms + 5_000;
+        stopped(&d, "s1", at, Some("seven_day"), Some(days), json!({}));
+        turn(&mut d);
+        assert_eq!(d.active().as_deref(), Some(to), "{tag}: {:?}", d.exhausted);
+        let own = tag == "its-own";
+        assert_eq!(d.exhausted.contains_key("pro"), own, "{tag}");
+        let on = if own { "pro" } else { "perso" };
+        assert_eq!(listed(&mut d, "s1").account.as_deref(), Some(on), "{tag}");
+    }
+}
+
 /// « Server is temporarily limiting requests (not your usage limit) »; the full window of another
 /// account, told late; anything a session says: only the account's own numbers mark it.
 #[test]

@@ -40,6 +40,8 @@ const START_AGAIN_MS = 10000
 const START_WAIT_MS = 3000
 /** The command Claude Code runs by itself after a usage limit to open its menu. */
 const LIMIT_MENU = 'rate-limit-options'
+/** How Claude Code's words for a limit start. */
+const REFUSAL = "You've hit your "
 /** How long the usage-limit menu waits for the service's answer to the limit before it opens. */
 const MENU_WAIT_MS = 8000
 /** A stop the service did not hear (it restarts) is told again after this, for as long. */
@@ -69,6 +71,8 @@ let started = null
 const ready = new Promise((resolve) => (started = resolve))
 /** The usage limit that stopped the last main-loop turn, until a turn starts. */
 let stop = null
+/** The stops the conversation showed as its last answer (`takenBack`). */
+const ended = new WeakSet()
 /** The last resume request and what became of it, as every report says it. */
 let request = null
 /**
@@ -270,11 +274,20 @@ async function start($) {
  * so. The service reads what came after it. Claude Code does not continue it by itself any more.
  */
 async function stoppedBefore($, at) {
-  const rows = await maybe(() => $.session.messages({ last: 5 }), [])
-  const answers = (Array.isArray(rows) ? rows : []).filter((m) => m && m.role === 'assistant' && m.text !== 'No response requested.')
-  const text = String((answers.length && answers[answers.length - 1].text) || '')
-  if (!text.startsWith("You've hit your ")) return null
-  return { at_ms: at, how: 'start', claim: null, resets_at_ms: null, message: text.slice(0, 200), menu: true }
+  const text = (await lastAnswer($)) || ''
+  if (!text.startsWith(REFUSAL)) return null
+  const before = { at_ms: at, how: 'start', claim: null, resets_at_ms: null, message: text.slice(0, 200), menu: true }
+  ended.add(before)
+  return before
+}
+
+/** The conversation's last answer: '' when it is empty, null when that does not show. */
+async function lastAnswer($) {
+  const rows = await maybe(() => $.session.messages({ last: 5 }), null)
+  if (!Array.isArray(rows)) return null
+  const answers = rows.filter((m) => m && m.role === 'assistant' && m.text !== 'No response requested.')
+  if (!answers.length) return rows.length ? null : ''
+  return String(answers[answers.length - 1].text || '')
 }
 
 async function stateChanged($, e) {
@@ -286,6 +299,7 @@ async function stateChanged($, e) {
   if (e.status === 'idle') running = false
   await follow($)
   void report($, { kind: 'state', at_ms: at })
+  if (e.status === 'idle') void takenBack($)
   // The dialog a held resume waited for is closed.
   if (e.status === 'idle') wake()
 }
@@ -410,6 +424,7 @@ async function tellStop($, t) {
   }
   await tell()
   if (!t.answer) t.again = tellAgain($, t, tell).catch(() => {})
+  void takenBack($)
 }
 
 /** The service restarts: it is told again, for as long as a menu can wait for what it does. */
@@ -537,8 +552,13 @@ async function deliver($, req) {
     await follow($)
     if (req.conversation && req.conversation !== me.conversation) return answer($, req, 'gone', null)
     if (wentOn(req)) return answer($, req, 'busy', null)
+    const back = await takenBack($)
     const held = await holds($, req)
     if (current !== req) return
+    if (back) {
+      stop = null
+      return answer($, req, 'gone', null)
+    }
     if (held) {
       // A command makes the session busy for a moment: not worth a word.
       if (held.note !== 'busy' || !steady) await say($, req, held.outcome, held.note)
@@ -567,6 +587,20 @@ async function deliver($, req) {
     if (tries >= SUBMIT_TRIES) return answer($, req, 'refused', drop)
     await $.clock.sleep(RETRY_MS)
   }
+}
+
+/**
+ * Whether the person took the conversation back to before the refusal (Escape twice): it ended on it, and
+ * ends on something else now. Where it never showed the refusal, it says nothing of the kind: Claude Code
+ * may show it another way one day, and the session has to go on.
+ */
+async function takenBack($) {
+  const it = stop
+  const last = it && (await lastAnswer($))
+  if (!it || last === null) return false
+  if (!last.startsWith(it.message ? it.message.slice(0, 60) : REFUSAL)) return ended.has(it)
+  ended.add(it)
+  return false
 }
 
 /** The session went on by itself since the stop the request is for. */

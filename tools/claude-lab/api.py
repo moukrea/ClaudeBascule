@@ -28,6 +28,7 @@ class Account:
         self.uuid = f"{digit * 8}-{digit * 4}-4{digit * 3}-8{digit * 3}-{digit * 12}"
         self.org = f"{digit * 8}-{digit * 4}-4{digit * 3}-9{digit * 3}-{digit * 12}"
         self.used = {"five_hour": used, "seven_day": used}
+        self.models = {}  # when the week of a model resets, by a word of its name: it is over until then
         self.resets = {"five_hour": time.time() + 3 * HOUR, "seven_day": time.time() + 4 * DAY}
 
     def access(self):
@@ -39,6 +40,13 @@ class Account:
     def limit(self, window, resets_in):
         """The account reached this window's limit; the window resets in so many seconds."""
         self.used[window], self.resets[window] = 100, time.time() + resets_in
+
+    def limit_model(self, model, resets_in):
+        """The week of one model is over on this account: its other models go on."""
+        self.models[model] = time.time() + resets_in
+
+    def model_out(self, model):
+        return next((m for m, at in self.models.items() if m in (model or "") and at > time.time()), None)
 
     def comes_back(self):
         """Its windows reset now: it has room again."""
@@ -63,10 +71,19 @@ class Account:
                   f"{p}{short}-status": "rejected" if self.used[w] >= 100 else "allowed"}
         return h
 
+    def model_headers(self, model):
+        at, p = int(self.models[model]), "anthropic-ratelimit-unified-"
+        return self.headers() | {p + "status": "rejected", p + "representative-claim": "seven_day_overage_included",
+                                 p + "reset": at, p + "7d_oi-utilization": 1.0, p + "7d_oi-reset": at,
+                                 p + "7d_oi-status": "rejected"}
+
     def usage(self):
         self.full()
-        return {w: {"utilization": float(self.used[w]),
-                    "resets_at": datetime.fromtimestamp(self.resets[w], timezone.utc).isoformat()} for w in self.used}
+        iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
+        weeks = [{"kind": "weekly_scoped", "group": "weekly", "percent": 100, "severity": "critical", "is_active": True,
+                  "resets_at": iso(at), "scope": {"model": {"id": None, "display_name": m.capitalize()}, "surface": None}}
+                 for m, at in self.models.items() if at > time.time()]
+        return {w: {"utilization": float(self.used[w]), "resets_at": iso(self.resets[w])} for w in self.used} | {"limits": weeks}
 
     def profile(self):
         return {"account": {"uuid": self.uuid, "email": self.email, "display_name": self.name, "full_name": self.name,
@@ -187,6 +204,12 @@ class Api:
             refusal = error("rate_limit_error", "This request would exceed your account's rate limit.")
             return self.send(h, call, 429, refusal,
                              {**account.headers(), "retry-after": 3600, "x-should-retry": "false"})
+        out = account.model_out(body.get("model"))
+        if out:
+            say(f"429, the week of {out} is over on {account.name}")
+            refusal = error("rate_limit_error", "This request would exceed your account's rate limit.")
+            return self.send(h, call, 429, refusal,
+                             {**account.model_headers(out), "retry-after": 3600, "x-should-retry": "false"})
         starts, self.agents = (self.agents, 0) if call["kind"] == "prompt" else (0, self.agents)
         say(f"answered on {account.name}" + (f", with {starts} agents" if starts else ""))
         text = call["answer"] = f"Answer {len(self.calls)}, on account {account.name}."

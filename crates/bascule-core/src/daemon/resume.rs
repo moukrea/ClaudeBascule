@@ -260,7 +260,9 @@ impl Daemon {
         let again = open.filter(|b| b.same_limit(&e));
         if let Some(b) = again {
             e.menu |= b.menu;
-            e.tries = b.tries + u32::from(b.taken);
+            // The API can refuse it before the mod says that it went.
+            let went = b.state == EntryState::Sending && b.request.is_some() && !b.held;
+            e.tries = b.tries + u32::from(b.taken || went);
         }
         let news = again.is_none();
         self.resume.insert(c, e);
