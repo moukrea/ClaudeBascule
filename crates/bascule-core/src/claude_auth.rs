@@ -24,10 +24,7 @@ pub fn ask(paths: &Paths) -> Option<String> {
     cmd.args(["auth", "status"])
         .env("DISABLE_AUTOUPDATER", "1")
         .stdin(Stdio::null());
-    match &paths.claude_config {
-        Some(dir) => cmd.env("CLAUDE_CONFIG_DIR", dir),
-        None => cmd.env_remove("CLAUDE_CONFIG_DIR"),
-    };
+    paths.tell_claude(&mut cmd);
     let out = crate::platform::output_within(&mut cmd, Duration::from_secs(20)).ok()?;
     other_in(&serde_json::from_slice(&out.stdout).ok()?)
 }

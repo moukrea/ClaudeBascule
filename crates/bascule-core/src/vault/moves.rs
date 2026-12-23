@@ -9,7 +9,7 @@
 
 use super::whose::{self, by_ids, mark, named_right, owner, usable, Mark};
 use crate::claude_locks::{busy, free_left, Guards, Held};
-use crate::config::{Account, AccountList};
+use crate::config::{is_email, Account, AccountList};
 use crate::credman;
 use crate::paths::Paths;
 use crate::store::{atomic_write, pause, sign_in_ended, sweep, unreadable, Ready, Slot, TokenInfo};
@@ -62,6 +62,11 @@ struct Last {
 
 fn file(paths: &Paths) -> PathBuf {
     paths.state.join("switch.json")
+}
+
+/// Whether a sign-in was ever seen in Claude Code's place.
+pub fn was_in_place(paths: &Paths) -> bool {
+    read(paths).last.is_some()
 }
 
 fn read(paths: &Paths) -> Book {
@@ -360,8 +365,15 @@ fn plan(paths: &Paths, list: &AccountList, target: &Account) -> Result<Plan> {
     let outgoing = held(&paths.main)?;
     let from = owner(paths, list, outgoing.as_ref().map(Mark::of).as_ref()).map(|a| a.name.clone());
     if from.is_none() && outgoing.as_ref().is_some_and(usable) {
-        // `.claude.json` may still name a listed account over the tokens of another one.
-        let email = paths.main.email().filter(|e| list.by_email(e).is_none());
+        let email = paths.main.email();
+        // The address of a listed account, in another organization: to add it is of no use.
+        let named = email.as_deref().and_then(|e| list.by_email(e));
+        if let Some(a) = named.filter(|a| whose::not_theirs(paths, a, &paths.main).is_some()) {
+            bail!(
+                "Claude Code is signed in to another organization than the one {} uses here: run /login there and choose that one, or remove the account here and add it again",
+                a.email
+            );
+        }
         bail!(
             "the account signed in to Claude Code ({}) is not in accounts.toml: add it before switching, or its tokens would be lost",
             email.unwrap_or_else(|| "unknown".into())
@@ -522,6 +534,9 @@ pub struct Placed {
     pub active: bool,
     /// The fingerprint of its refresh token.
     pub now_live: String,
+    /// The account's address, when the list had another one: it changed at Anthropic (`readdress`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
 /// Put the new sign-in of `name` found in `from` (the vault folder it was made in) where that
@@ -563,9 +578,14 @@ pub fn place(
     let in_place = held(&paths.main)?;
     let active = owner(paths, list, in_place.as_ref().map(Mark::of).as_ref())
         .is_some_and(|a| a.name == name);
+    let named = |o: &Value| crate::store::email_of(o).filter(|e| is_email(e));
+    let object = from.account().ok().flatten().filter(|o| named(o).is_some());
+    let address = object.as_ref().and_then(named);
+    let address = address.filter(|e| !e.eq_ignore_ascii_case(&account.email));
     let done = |refresh: &str| Placed {
         active,
         now_live: refresh.to_string(),
+        address: address.clone(),
     };
     if !active && from.dir == entry.dir {
         return Ok(done(&incoming.refresh));
@@ -576,16 +596,25 @@ pub fn place(
     }
     let there = if active { in_place } else { held(&entry)? };
     let outgoing = there.as_ref().map(Mark::of);
-    if let Some(o) = &outgoing {
-        let other = o
-            .who
-            .as_ref()
+    let good = there.as_ref().is_some_and(usable);
+    let theirs = outgoing.as_ref().and_then(|o| o.who.as_ref());
+    if good
+        && theirs
             .zip(incoming.who.as_ref())
-            .is_some_and(|(a, b)| !a.same_person(b));
-        let good = there.as_ref().is_some_and(usable);
-        if other && good {
-            bail!("another account's sign-in is there: nothing was changed");
-        }
+            .is_some_and(|(a, b)| !a.same_person(b))
+    {
+        bail!("another account's sign-in is there: nothing was changed");
+    }
+    // Before the tokens: an entry under an address the list does not have is nobody's.
+    let listed = match (&address, &object) {
+        (Some(_), Some(object)) => Some(whose::readdress(paths, name, object)?),
+        _ => None,
+    };
+    let account = listed
+        .as_ref()
+        .and_then(|l| l.by_name(name))
+        .unwrap_or(account);
+    if let Some(o) = &outgoing {
         // A later sign-in was made there; or this very one, by a try that was cut short, and Claude
         // Code has used it since.
         let same = o.same_sign_in(&incoming) == Some(true);
@@ -597,7 +626,6 @@ pub fn place(
             return Ok(done(&o.refresh));
         }
     }
-    let object = from.account().ok().flatten();
     let object = object.or_else(|| Some(whose::account_object(paths, account, &new)));
     desk.carry(
         Move {

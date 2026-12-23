@@ -160,7 +160,11 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --all --check
       - name: Lint
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        # A time taken away from a clock that started later ends the program: on Windows, `Instant::now() - 60 s`
+        # in the minute after a start. The tests may.
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace -- -D warnings -D clippy::unchecked_time_subtraction
       - name: Test
         run: cargo test --workspace
       - name: Sign-ins in the login keychain (macOS)

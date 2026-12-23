@@ -253,6 +253,10 @@ impl Daemon {
         if let Moved::Refills(to) = &moved {
             return json!({"switched": false, "reason": "switching", "active": active, "to": to, "reset": true});
         }
+        let wished = self.settings.auto_switch && self.settings.switch_on_limit;
+        if let Some(o) = self.obstacle.as_ref().filter(|_| wished) {
+            return json!({"switched": false, "reason": "failed", "active": active, "error": o.to_string()});
+        }
         if !(self.can_auto() && self.settings.switch_on_limit) {
             return json!({"switched": false, "reason": "auto_off", "active": active});
         }
@@ -318,6 +322,9 @@ impl Daemon {
             Some("none_available") => Some(self.no_account_text(&lang, agent)),
             Some("room") if agent => Some(tr(&lang, "limit_agent_room")),
             Some("room") => Some(tr(&lang, "limit_with_room")),
+            Some("failed") if self.obstacle.is_some() => {
+                self.obstacle.as_ref().map(|o| self.obstacle_words(o))
+            }
             // An account has room and could not be taken.
             Some("failed") => {
                 let tried = answer["tried"].as_array().into_iter().flatten();

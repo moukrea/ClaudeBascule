@@ -1002,10 +1002,11 @@ class Lab:
         (slot / ".credentials.json").write_text(entry("before", now + 60_000))
         (slot / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "pro@example.com", "accountUuid": "p", "organizationUuid": "q"}}))
         (self.r.tmp / "after.json").write_text(entry("after", now + 8 * 3600_000))
-        # Between Anthropic's answer and the save: what it holds then exists nowhere else.
+        # Between Anthropic's answer and the save: what it holds then exists nowhere else. (Asked the
+        # way `vault/refresh.rs` does it first, or the older one.)
         claude.write_text(f"""#!/bin/sh
 case "$1 $2" in
-  "mcp list") echo answered > "$CLAUDE_CONFIG_DIR/answered"; sleep 45; cp {self.r.tmp}/after.json "$CLAUDE_CONFIG_DIR/.credentials.json" ;;
+  "mcp get"|"mcp list") echo answered > "$CLAUDE_CONFIG_DIR/answered"; sleep 45; cp {self.r.tmp}/after.json "$CLAUDE_CONFIG_DIR/.credentials.json" ;;
   "--version "*) echo "2.1.352 (Claude Code)" ;;
 esac
 """)

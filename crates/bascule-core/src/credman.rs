@@ -106,16 +106,21 @@ pub mod tests {
         AS_ON_WINDOWS.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Run `f` as on Windows, in a folder where a session learned that the servers turned it on.
+    /// Run `f` as on Windows, in a folder where a session learned that the servers turned it on; they turn
+    /// it off again afterwards.
     pub fn turned_on_in<T>(slot: &Slot, f: impl FnOnce() -> T) -> T {
-        let mut conf: Value = std::fs::read(&slot.conf)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_else(|| json!({}));
-        conf["cachedGrowthBookFeatures"] = json!({FLAG: true});
-        std::fs::write(&slot.conf, conf.to_string()).unwrap();
+        let turn = |on: bool| {
+            let mut conf: Value = std::fs::read(&slot.conf)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_else(|| json!({}));
+            conf["cachedGrowthBookFeatures"] = json!({FLAG: on});
+            std::fs::write(&slot.conf, conf.to_string()).unwrap();
+        };
+        turn(true);
         as_on_windows().insert(slot.dir.clone());
         let r = f();
+        turn(false);
         as_on_windows().remove(&slot.dir);
         r
     }
@@ -173,6 +178,11 @@ pub mod tests {
             ours.set_oauth(Some(&sign_in)).unwrap();
             std::fs::remove_file(&slot.creds).unwrap();
         });
+        // Nothing remembers it once it is off again.
+        assert_eq!(took(&slot), None);
+        assert!(refuse_run(&slot).is_ok() && refuse_write(&slot).is_ok());
+        let on = json!({"cachedGrowthBookFeatures": {FLAG: true}});
+        std::fs::write(&slot.conf, on.to_string()).unwrap();
         assert_eq!(took(&slot).is_some(), cfg!(windows));
         std::fs::remove_dir_all(d).unwrap();
     }

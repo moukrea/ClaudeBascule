@@ -72,6 +72,13 @@ starts with your session, and starts again by itself if it ever stops.
    Claude Code was signed in with none, it uses the first one you add.
 3. That's it: automatic switching is on (the lightning toggle at the top).
 
+If your Claude Code keeps its files elsewhere than in `~/.claude` (you set `CLAUDE_CONFIG_DIR`), run
+`bascule status` in a terminal where it is set, before you add an account: Claude Bascule switches that
+Claude Code from then on. Once it has switched the one in `~/.claude`, the command prints the line to put
+in its settings instead; the account in use in `~/.claude` stays signed in there, and you sign it in
+again. Claude Bascule switches one folder. If you had one per account, behind aliases, start plain
+`claude` from now on: a session started in another folder does not follow.
+
 A Claude Code sign-in lasts about 30 days, using it does not extend it, and Anthropic only gives a new
 one to somebody who signed in to claude.ai recently. So on each of your computers, each account needs
 one sign-in to claude.ai about once a month; with its Connector in your browser (below), Claude Bascule
@@ -133,6 +140,9 @@ once. In each Claude Code session of a terminal, the mod:
   typing; it is tried again until Claude answers, and Claude Bascule tells you if it gives up. A
   session you went on with, interrupted or dismissed is left alone. One you open again more than a
   day after its limit waits for your word;
+- does the same for a session an outage cut (no network, Anthropic's servers in trouble, a computer that
+  slept) or a sign-in that ended, once Claude Code has stopped trying by itself: it goes on as soon as the API
+  answers again, or with another account;
 - keeps Claude Code's usage-limit menu ("What do you want to do?") from holding the session when
   Claude Bascule takes the limit on: the session shows what happens instead. Typing
   `/rate-limit-options` yourself still opens the menu. A menu that is open waits for you: the session

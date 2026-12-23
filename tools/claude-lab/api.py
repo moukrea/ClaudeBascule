@@ -142,7 +142,7 @@ class Api:
         self.artifacts, self.acts = artifacts.Artifacts(say), {}
         self.calls, self.lock = [], threading.Lock()
         # What a scenario can have the Messages API do: fail (`overloaded`, `broken`: 500, `expired`: 401, `cut`: no
-        # network), refuse for a moment though no limit is
+        # network), refuse a conversation for good (`refused`: 400, `filtered`: in the middle of the answer), refuse for a moment though no limit is
         # reached (`throttled`), take its time (seconds), start so many agents in its next answer (on
         # another model than the session's: `agents_model`), or take the
         # account each session worked with 30 s ago for its own, as Claude Code does with macOS's keychain.
@@ -198,6 +198,9 @@ class Api:
             pass  # the program hung up
 
     def route(self, h, call, body, account):
+        if self.trouble == "cut" and call["path"] != "/v1/messages":  # no network, for the service's reads either
+            h.close_connection = True
+            return
         if given := self.artifacts.answer(call["method"], call["host"], call["path"], account, body):
             return self.send(h, call, *given)
         path = call["path"] if call["host"] in ("api.anthropic.com", "platform.claude.com") else None
@@ -264,6 +267,9 @@ class Api:
             return self.send(h, call, 500, error("api_error", "Internal server error"))
         if trouble == "expired":
             return self.send(h, call, 401, error("authentication_error", "OAuth token has expired."))
+        if trouble == "refused":
+            words = "messages.1.content.0: Invalid `signature` in `thinking` block"
+            return self.send(h, call, 400, error("invalid_request_error", words))
         if trouble == "cut":  # no network: the connection ends with no answer
             call["status"], h.close_connection = 0, True
             return
@@ -272,6 +278,10 @@ class Api:
                              {"x-should-retry": "false"})
         if call["kind"] == "prompt":
             time.sleep(self.slow)
+            if self.trouble == "cut":  # it went while this one was answered
+                say("cut in the middle")
+                h.close_connection = True
+                return
         full = account.full()
         if full:
             say(f"429, {account.name} is out ({full})")
@@ -310,15 +320,20 @@ class Api:
             ("content_block_delta", {"index": n, "delta": delta}),
             ("content_block_stop", {"index": n}))]
         why = {"stop_reason": "tool_use" if used else "end_turn", "stop_sequence": None}
-        for kind, data in [
+        events = [
             ("message_start", {"message": message}),
             *parts,
             ("message_delta", {"delta": why, "usage": {"output_tokens": 3}}),
             ("message_stop", {}),
-        ]:
+        ]
+        blocked = trouble == "filtered" and call["kind"] == "prompt"
+        if blocked:  # the answer has begun: the error has no status
+            words = "Output blocked by content filtering policy"
+            events[3:] = [("error", {"error": {"type": "invalid_request_error", "message": words}})]
+        for kind, data in events:
             h.wfile.write(f"event: {kind}\ndata: {json.dumps({**data, 'type': kind})}\n\n".encode())
         h.close_connection = True
-        call["status"] = 200
+        call["status"] = 400 if blocked else 200
 
     def claim(self, h, call, body, account):
         """An offered reset is used (Claude Code's `/limit-reset`, and Claude Bascule)."""

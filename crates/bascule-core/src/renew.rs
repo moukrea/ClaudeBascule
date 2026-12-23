@@ -29,7 +29,7 @@ use crate::web::{SignIn, WebHub};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -141,6 +141,8 @@ pub struct Kept {
     /// What the user was asked, by account (`Stage::key`): never twice.
     pub told: BTreeMap<String, Vec<String>>,
     pub done: BTreeMap<String, Done>,
+    /// The accounts whose sign-in a `/login` of another one replaced, until they have one again.
+    pub replaced: BTreeSet<String>,
     pub recent: Recent,
     /// The last question put to the user.
     pub asked: Option<Asked>,
@@ -206,7 +208,7 @@ pub struct Standing<'a> {
     pub days: u64,
     /// When the Claude Code sign-in ends, for a usable one.
     pub ends_ms: Option<i64>,
-    /// Why it ended (`store::sign_in_ended`).
+    /// Why it ended (`store::sign_in_ended`, or `REPLACED`).
     pub ended: Option<&'a str>,
     /// The claude.ai sign-in of the session saved for it; None without a usable session.
     pub web: Option<SignIn>,
@@ -264,12 +266,15 @@ pub fn stage(s: &Standing) -> Option<Stage> {
     }
 }
 
-/// Whether a sign-in that ended for `why` is renewed without a click: Claude Code's time limit, or
-/// a refresh token Anthropic no longer took. Signing out leaves no sign-in at all, and any other
-/// reason may be the user's doing.
+/// Whether a sign-in that ended for `why` is renewed without a click: Claude Code's time limit, a
+/// refresh token Anthropic no longer took, or a `/login` of another account in its place. Signing out
+/// leaves no sign-in at all, and any other reason may be the user's doing.
 fn ended_by_itself(why: &str) -> bool {
-    matches!(why, "time_limit" | "no_refresh_token")
+    matches!(why, "time_limit" | "no_refresh_token" | REPLACED)
 }
+
+/// Why a sign-in ended that a `/login` of another account replaced (`Kept::replaced`).
+pub const REPLACED: &str = "replaced";
 
 /// A renewal Claude Bascule starts by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1274,6 +1279,7 @@ mod tests {
         };
         assert_eq!(by_itself(&ended("time_limit")), Some(Try::Due));
         assert_eq!(by_itself(&ended("no_refresh_token")), Some(Try::Due));
+        assert_eq!(by_itself(&ended(REPLACED)), Some(Try::Due));
         assert_eq!(by_itself(&ended("revoked")), None, "maybe the user's doing");
         // It « worked » a moment ago and ended all the same: not in a loop.
         let again = Standing {

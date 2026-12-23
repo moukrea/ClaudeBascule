@@ -678,6 +678,7 @@ function renderAccounts(root) {
     root.append(el("div", { class: "empty" },
       el("div", { class: "empty-ico" }, icon("user")),
       el("h2", { text: tr("empty_title") }), el("p", { text: tr("empty_body") }),
+      S.claude_dir ? el("p", { class: "muted small", text: tr("empty_folder", { d: S.claude_dir }) }) : null,
       el("button", { class: "btn ink", type: "button", onclick: openAddAccount }, icon("plus"), tr("add_account"))));
     return;
   }
@@ -709,7 +710,7 @@ function renderAccounts(root) {
     // On Windows, Claude Code may keep it where Claude Bascule does not reach it (a.credential_manager: who
     // turned that on): in use, and nothing to do with it here.
     const badges = a.credential_manager ? [el("span", { class: "badge warn", text: tr("credman_short") })]
-      : a.place === "signed_out" ? [el("span", { class: "badge" + (a.ended ? " warn" : ""), text: tr(a.ended ? "signin_ended" : "signed_out") })] : [];
+      : a.place === "signed_out" ? [el("span", { class: "badge" + (a.ended ? " warn" : ""), text: tr(outOf(a)) })] : [];
     if (plan(a)) badges.push(el("span", { text: plan(a) }));
     if (a.exhausted && a.exhausted.until_ms > Date.now()) {
       // Out of some models only, it goes on with the others: which ones.
@@ -759,10 +760,10 @@ function renderAccounts(root) {
     // Its next sign-in (a.renew): under way, being checked, tried again later, or a minute of the user's
     // time. One renewed long before its end says nothing but that it runs.
     const rn = a.renew, going = rn && (rn.running || rn.hold === "check");
-    const line = !rn ? null : rn.running ? el("span", { class: "renew-state" }, el("span", { class: "spinner" }), tr(rn.sitting ? "renew_sitting" : "renew_running"))
+    const line = !rn || (a.ended === "replaced" && !rn.running && !rn.hold) ? null : rn.running ? el("span", { class: "renew-state" }, el("span", { class: "spinner" }), tr(rn.sitting ? "renew_sitting" : "renew_running"))
       : el("span", { class: "renew-state", text: rn.hold === "check" ? tr("renew_hold_check") : rn.hold === "later" ? tr("renew_hold_later", { t: rn.next_ms ? fmtWhen(rn.next_ms) : "…" }) : tr("renew_minute"), "data-tip": rn.error || null });
     const notice = a.credential_manager ? el("div", { class: "notice" }, el("span", { text: tr("credman_note") + (a.credential_manager === "person" ? " " + tr("credman_chosen") : "") }))
-      : a.ended ? el("div", { class: "notice" }, el("span", { text: tr("signin_over") }), line)
+      : a.ended ? el("div", { class: "notice" }, el("span", { text: tr(a.ended === "replaced" ? "signin_replaced" : "signin_over") }), line)
       : a.renew_by && a.place !== "signed_out" ? el("div", { class: "notice" }, el("span", { text: tr("renew_ends", { d: fmtDeadline(a.renew_by) }) }), line,
         going ? null : signInButton(a, "btn", "sign_in_again"))
       : going ? el("div", { class: "notice" }, line) : null;
@@ -798,13 +799,15 @@ function usageError(e, a) {
   const passes = a.refused === false && /refused \(HTTP/.test(e);
   return tr(passes ? "err_server" : (USAGE_ERRORS.find(([re]) => re.test(e)) || [])[1] || "err_other", { t });
 }
+// An account without a Claude Code sign-in: its own ended, or it was signed out (another one's took its place).
+const outOf = (a) => (a.ended && a.ended !== "replaced" ? "signin_ended" : "signed_out");
 // The three places an account can be in use, as icons in the card's top right corner: lit where
 // it is, grey elsewhere (a click moves that one there at once), absent where it cannot go.
 function whereIcons(a) {
   const w = S.web || {};
   const items = [
     { mark: icon("terminal"), on: a.place === "active", can: a.place === "resting",
-      onTip: tr("where_cli_on"), offTip: a.place === "signed_out" ? tr(a.ended ? "signin_ended" : "where_cli_signed_out") : tr("where_cli_off"),
+      onTip: tr("where_cli_on"), offTip: a.place === "signed_out" ? tr(a.ended ? outOf(a) : "where_cli_signed_out") : tr("where_cli_off"),
       go: () => switchTo(a, { web: false, cic: false }) },
     webOn() && (webHas(a.name) || w.account === a.name) ? { mark: brandIcon("claude"), on: w.account === a.name, can: webCan(a),
       onTip: tr("where_web_on"), offTip: tr("where_web_off"),
@@ -1435,6 +1438,8 @@ for (const k of Object.keys(drafts)) if (Date.now() - k.split("@").pop() > 14 * 
 const stopOf = (e) => e.session + "@" + e.blocked_at_ms;
 const draft = (e, text) => { if (text === undefined) delete drafts[stopOf(e)]; else drafts[stopOf(e)] = text; store.set("drafts", JSON.stringify(drafts)); };
 const canSend = (e) => ["ready", "needs_you", "failed"].includes(e.state);
+// Where it stands; for a try that is not for this minute, when it comes.
+const resumeState = (e) => (e.state === "pending" && e.ready_at_ms - Date.now() > 60000 ? fmtWhen(e.ready_at_ms) : known("st_", e.state));
 async function sendResume(entries, key) {
   // A field left blank is the usual message, as in the settings.
   const texts = Object.fromEntries(entries.filter((e) => (drafts[stopOf(e)] || "").trim()).map((e) => [e.session, drafts[stopOf(e)]]));
@@ -1463,11 +1468,11 @@ function renderSessions(root) {
       const key = "send:" + e.session, going = runs(key) || running.has("send");
       list.append(el("div", { class: "tile", "data-k": e.session },
         el("div", { style: "min-width:0;display:grid;gap:4px" },
-          el("div", { class: "t" }, el("span", { class: "ellipsis", text: e.title || e.session, "data-tip": e.title || e.session, "data-tip-sub": e.cwd || null }), el("span", { class: "state " + cls, text: known("st_", e.state) })),
+          el("div", { class: "t" }, el("span", { class: "ellipsis", text: e.title || e.session, "data-tip": e.title || e.session, "data-tip-sub": e.cwd || null }), el("span", { class: "state " + cls, text: resumeState(e) })),
           el("div", { class: "s ellipsis", text: [tr("blocked", { t: fmtSeen(e.blocked_at_ms) }), e.note].filter(Boolean).join(" · "), "data-tip": e.note || null })),
         more,
         canSend(e) ? el("div", { class: "composer" },
-          el("input", { type: "text", value: drafts[stopOf(e)] ?? e.text ?? S.default_message, "aria-label": tr("s_resume_message"),
+          el("input", { type: "text", value: drafts[stopOf(e)] ?? e.text ?? e.usual ?? S.default_message, "aria-label": tr("s_resume_message"),
             oninput: (ev) => draft(e, ev.currentTarget.value), onkeydown: (ev) => { if (ev.key === "Enter" && !going) sendResume([e], key); } }),
           el("button", { class: "btn ink", type: "button", disabled: going, onclick: () => sendResume([e], key) }, going ? el("span", { class: "spinner" }) : icon("send"), tr("send"))) : null));
     }
@@ -1499,10 +1504,10 @@ function renderSessions(root) {
 
 // ---------- journal ----------
 let filter = "all";
-const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.retry": "warn", "claude_mod.broken": "lim", "resume.needs_you": "lim", all_exhausted: "lim", "all_exhausted.over": "ok", "reset.used": "ok", "reset.failed": "warn", "reset.unclear": "warn",
-  "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "usage.unreadable": "warn", "usage.readable": "ok", "claude.signed_out": "warn", "claude.unlisted": "warn", "cic.switched": "sw", "cic.signed_out": "warn", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn", "web.ask": "warn",
+const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.cut": "warn", "resume.retry": "warn", "claude_mod.broken": "lim", "resume.needs_you": "lim", all_exhausted: "lim", "all_exhausted.over": "ok", "reset.used": "ok", "reset.failed": "warn", "reset.unclear": "warn",
+  "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "usage.unreadable": "warn", "usage.readable": "ok", "claude.signed_out": "warn", "claude.unlisted": "warn", "claude.replaced": "warn", "cic.switched": "sw", "cic.signed_out": "warn", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn", "web.ask": "warn",
   "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim", "update.error": "lim", "update.waits": "warn", "update.repaired": "ok", "update.went_back": "lim", "update.check_failed": "warn", "claude.missing": "lim", "renew.done": "ok", "renew.failed": "lim", "renew.again": "warn", "renew.ask": "warn", "sitting.end": "ok", "login.failed": "lim",
-  "notify.failed": "warn", "file.unreadable": "warn", "accounts.rebuilt": "warn", "service.revived": "warn", keychain: "warn", credential_manager: "warn", "step.failing": "lim", error: "lim" };
+  "notify.failed": "warn", "file.unreadable": "warn", "accounts.rebuilt": "warn", "service.revived": "warn", keychain: "warn", credential_manager: "warn", obstacle: "warn", "step.failing": "lim", error: "lim" };
 const group = (k) => (k.startsWith("switch") ? "switch" : k.includes("limit") || k.startsWith("all_exhausted") || k.startsWith("anticipate.") || k.startsWith("reset.") ? "limit" : k.startsWith("resume") ? "resume" : "system");
 // The pages an event names (artifacts published again), as links opened in the browser, and how many
 // could not follow.
@@ -1533,6 +1538,7 @@ function evText(e) {
     case "resume.sent": return tr("ev_resume_sent", { s });
     case "resume.resumed": return tr("ev_resume_resumed", { s });
     case "resume.failed": return tr("ev_resume_failed", { s });
+    case "resume.cut": return tr("ev_resume_cut", { s });
     case "resume.retry": return tr("ev_resume_retry", { s, t: fmtWhen(d.next_ms) });
     case "settings.auto_send": return tr("ev_auto_send");
     case "claude_mod.broken": return tr("mod_tip_broken", { e: d.error || "" });
@@ -1546,6 +1552,10 @@ function evText(e) {
     case "usage.readable": return tr("ev_readable", { a: lab(d.account) });
     case "claude.signed_out": return tr("ev_signed_out", { a: lab(d.account) });
     case "claude.unlisted": return tr("ev_unlisted", { a: lab(d.name) });
+    case "claude.replaced": return tr("ev_replaced", { a: lab(d.account) });
+    case "accounts.email_changed": return tr("ev_email_changed", { a: lab(d.account) });
+    case "obstacle": return tr(d.over ? "ev_obstacle_over" : "ev_obstacle");
+    case "claude.folder": return tr("ev_folder", { d: d.folder });
     case "anticipate.no_room": return tr("ev_no_room", { w: prettyWindows(d.over) });
     case "anticipate.model_idle": return tr("ev_model_idle", { w: prettyWindows(d.over) });
     case "login": return tr("ev_login", { a: lab(d.account || d.name) });
@@ -1932,6 +1942,8 @@ function showBanner() {
   else if (S.observe_only) say("", tr("b_observe"));
   else if (modState() === "no_claude") say("", tr("b_no_claude"));
   else if (S.claude_auth) say("", tr("b_other_auth"));
+  else if (S.obstacle) say("bad", S.obstacle.text);
+  else if (S.switching) say("calm", S.switching.text);
   else say(...nowhere());
 }
 // What to say when no account can take some sessions (`S.nowhere`), and in which colour.

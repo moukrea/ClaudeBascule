@@ -530,6 +530,18 @@ fn without_a_claude_ai_session_they_are_asked_once() {
     assert_eq!(l.told().len(), 1);
 }
 
+#[test]
+fn what_they_were_asked_leaves_the_screen_once_it_is_done() {
+    let mut l = lab("asked-gone", false, true);
+    crate::web::forget(&l.d.paths, "pro");
+    l.opens(Some("perso"));
+    l.switch("pro", None);
+    l.turn();
+    assert_eq!(on_screen(&mut l.d), 1);
+    l.signs_in("pro");
+    assert_eq!(on_screen(&mut l.d), 0);
+}
+
 /// Two browsers with the Connector: only the first one has a session of the account.
 #[test]
 fn what_they_were_asked_in_another_browser_does_not_hold_this_one() {

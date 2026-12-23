@@ -1,6 +1,7 @@
 //! What Claude Bascule put in the person's other programs, taken out before its own are removed (`bascule
 //! uninstall`, the README's « Uninstall »): their browsers' launchers and links, the desktop's accessibility
-//! when it had turned it on, the mod in Claude Code. The accounts and the settings stay in their folder.
+//! when it had turned it on, the mod in Claude Code, and the questions on their screen. The accounts and the
+//! settings stay in their folder.
 
 use crate::flatpak::HOST;
 use crate::paths::Paths;
@@ -55,12 +56,29 @@ fn flatpaks(home: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
+/// The questions on the screen: their button asks a service that is no more.
+fn questions(paths: &Paths) -> Vec<String> {
+    let all = crate::question::open(paths);
+    // One about to show is taken off a moment later.
+    let mut left: Vec<_> = all.iter().collect();
+    for _ in 0..20 {
+        left.retain(|q| !crate::question::close(q));
+        if left.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let n = all.len() - left.len();
+    (n > 0).then(|| n.to_string()).into_iter().collect()
+}
+
 /// Take everything out. The service is stopped (`revive::end`): it would put it back.
 pub fn run(paths: &Paths) -> Vec<Part> {
     let mut out = vec![];
     if crate::platform::not_in_a_test().is_err() {
         return out;
     }
+    out.push(part("questions on the screen", questions(paths)));
     #[cfg(target_os = "linux")]
     {
         let places = crate::launcher::Places::here();

@@ -159,6 +159,9 @@ impl Daemon {
             d.start_accounts();
             d.followed_so_far();
         });
+        self.step("questions", |d| {
+            super::questions::look(&d.paths, &d.questions)
+        });
         self.step("last sessions", |d| {
             if !d.resume.is_empty() {
                 let ids: Vec<String> = d.resume.keys().cloned().collect();

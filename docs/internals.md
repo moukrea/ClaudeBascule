@@ -12,6 +12,20 @@ observation (Claude Code 2.1.x, November 2026); they can change with any Claude 
 
 - With `CLAUDE_CONFIG_DIR=<dir>`, the files are `<dir>/.credentials.json` and `<dir>/.claude.json`;
   on macOS the keychain service becomes `Claude Code-credentials-<first 8 hex of sha256(dir)>`.
+- An older version's `<dir>/.config.json` is read before `.claude.json` when it is there and not empty,
+  with or without `CLAUDE_CONFIG_DIR` (2.1.337): it is the global config then (`Slot::with_its_config`).
+- Claude Bascule works in one of these folders: the setting `claude_config_dir`, else the default one. The
+  service does not see the terminals' variable. A command typed in a terminal compares the two
+  (`Paths::here`). It sets the setting where nobody was ever signed in to the default folder (signed out for
+  a moment, it is still the one: `switch.json`); otherwise it says that the terminal's Claude Code is
+  another one, and prints the line that would change it. `CLAUDE_CONFIG_DIR=~/.claude` is not the default
+  either: its config is `~/.claude/.claude.json`, and on macOS its keychain item another one; with the same
+  sign-in and a config of its own, that folder is taken. Claude Bascule's own folders, laid out the same
+  way, are never taken for Claude Code's.
+- When the setting changes, the service starts again there. The account in use in the former folder stays
+  signed in there, the only place its sign-in is: a notification names it (`claude.folder`), and the mod
+  leaves that Claude Code. With a settings file nobody can read, the service and the command line stay in the
+  folder of the last state.
 - `.credentials.json` holds other keys (MCP logins under `mcpOAuth`): only `claudeAiOauth` is ever
   written, every other key is kept.
 - A running Claude Code re-reads its credentials when the file's modification time changes, before
@@ -31,7 +45,16 @@ from an older copy: seen a few hundred milliseconds after a switch, the old acco
 over the new account's tokens. So the account in use is the one whose tokens are in place
 (`vault::active_account`): their own ids first, then what Claude Bascule itself put there last
 (`switch.json`, below), then `.claude.json`. Its name is put right 3 and 10 seconds after a switch, and
-whenever it stays wrong for five seconds (a `/login` writes the name first, the tokens a moment later).
+whenever it stays wrong for five seconds (a `/login` writes the tokens and the name one after the other:
+2.1.357 reads the account's profile first, then removes what was there and writes both within 50 ms).
+
+An account whose address changed at Anthropic is the same one, since its ids are: it goes by the new
+address from then on, in `accounts.toml` too (`accounts.email_changed` in the journal, one
+notification). The list is written first, then the account's vault entry, then the tokens of a new
+sign-in: cut short in between, the next try ends it. It does not go back to an address it left less than a
+day ago, which a session can write from an older copy, and a new address another account of the list has
+is refused. The same address in another organization is another account: another plan, and other
+people who may read what its sessions send.
 
 ### Claude Code's locks
 
@@ -50,15 +73,29 @@ that finds a refresh under way waits about 17 s, then its turn fails (« another
 refreshing it »): an abandoned lock blocks every session for a minute. Each program reads the file
 again once it holds the lock, changes it, writes a temporary file and renames it. The first folder a
 Claude Code makes gets a time in whole milliseconds at once; every other one keeps the time `mkdir` gave
-it until it is touched, some five seconds later.
+it until it is touched, some five seconds later. It holds the first two for as long as the server takes
+to answer, 30 s at most for each request (2.1.337).
+
+Who holds the first two is noted in `<dir>/.oauth_refresh.lock.owner` (2.1.332 to 2.1.357): the process
+(`pid`, and `procStart`, its start: the 22nd field of `/proc/<pid>/stat` on Linux), the computer and its
+view of the processes (`pidDomain`: `linux:<machine-id>:<link of /proc/self/ns/pid>`, `darwin` or
+`win32:<name>`; `pidSpace`: the computer's name, with `#` and the same link on Linux), and when each
+folder was made (`lockBirthtimeMs`, `legacyLockBirthtimeMs`). The note goes with the lock, and stays when
+the process is killed. Claude Code can take over a lock whose process is no more without waiting for its
+minute, by that note and behind a flag. Its rule: the folder has not moved for 7.5 s (a live holder touches
+it every five), the note is about this very folder, this computer and this view of its processes (16 of them
+at least on Linux), and no such process is left. A start noted in another way than by a plain number says
+nothing: the process is then taken for alive.
 
 Claude Bascule takes the same locks for each change it makes (`claude_locks.rs`), for the time of the
 move only, and never around a run of Claude Code or a request. Its own carry a mark in their time, from
 the first instant (made aside, then renamed to the lock's name if nobody has it): left by a program of
 ours that was killed, they are removed at the service's next start instead of blocking the sessions.
-Any other is Claude Code's, whatever its time, with Claude Code's own delays. A lock that looks abandoned
-is watched for up to six seconds before it is taken over: when a computer wakes up every lock looks old,
-and its holder goes on.
+Any other is Claude Code's, whatever its time, with Claude Code's own delays. The lock of a session that
+was killed in a renewal is taken over by Claude Code's rule above, once it has not moved for 7.5 s: a switch
+waited more than a minute for it.
+Any other that looks abandoned is watched for up to six seconds first: when a computer wakes up every
+lock looks old, and its holder goes on.
 
 Without these locks, a switch during a refresh lost the outgoing account's sign-in (the answer was
 dropped), and a credentials save under way put the old account back over the new one.
@@ -166,8 +203,13 @@ which account's sign-in left its entry (`moves::put_by_an_older_version`), befor
 `.claude.json`. `vault/older.rs` tries every state such a version can leave.
 
 When Claude Code holds a lock for more than three seconds (a slow refresh), nothing changes and the
-switch is tried again each second, for a minute and a half (`switch.waits` in the journal); the window
-and the command line get their answer once it is done.
+switch is tried again each second, for 100 seconds (`switch.waits` in the journal); the window and the
+command line say what it waits for (`switching` in the state), and get their answer once it is done. The
+sessions a limit stopped do not wait for one account when another can take them: every ten seconds, while
+it is the folder it goes to that is held, another one is looked for, on numbers of now and with room for
+their models, and taken. Until it is, the first one is not given up: it has room, so no offered reset is
+used and nobody hears that no account is left; a notification says what is waited for. After 100 seconds
+everything is looked at again; only a switch made before a limit leaves that account out for a minute.
 
 `vault/sim.rs` tries all this against a model of Claude Code: thousands of random orders of switches,
 refreshes, sign-ins and config writes, with kills and failing writes at any step.
@@ -191,9 +233,9 @@ less than five minutes are left (earlier it does nothing). What each command doe
   then never reads the sign-in, and the commands give the same answers.
 
 A refresh is not asked for when the result could not be saved (a full disk: Claude Code does not look
-first), nor a second time right after one that changed nothing; the service does not ask for one either
-while Anthropic does not answer. It is over once the new token is in place and its locks are given back,
-whatever the command goes on with. The process is in a group and a systemd scope of its own (one that a
+first; the error starts with `disk:`), nor a second time right after one that changed nothing; the service
+does not ask for one either while Anthropic does not answer. It is over once the new token is in place and
+its locks are given back, whatever the command goes on with. The process is in a group and a systemd scope of its own (one that a
 logout lets finish): neither a restart of the service nor a deadline ends it between the answer and the
 save.
 
@@ -201,6 +243,15 @@ Claude Bascule checks that the expiry moved and never reads quotas with an expir
 answers those with 429s (`Retry-After: 3600`) on every later try, which is how quota reads stalled for
 days in December 2026. Signing in runs `claude auth login --email <email>` in a folder of its own
 (« Where a new sign-in lands », below).
+
+### A disk that takes nothing more
+
+After a write that failed, and before a renewal, the service tries to write a small file in the folders of
+the sign-ins and of their trace (`vault/obstacle.rs`). When one refuses it (no room, a quota, the folder's
+rights, a disk mounted read-only), no account is at fault: none is left out for it, one notification says
+which folder it is, and the window, the popup and `bascule status` do for as long as it lasts (`obstacle` in
+the state, with its words). Nothing is switched, refreshed or signed in meanwhile: a token that is not sent
+stays good. It is looked at again every five seconds, and what failed is tried again once it is over.
 
 ### A sign-in lasts about 30 days
 
@@ -371,6 +422,16 @@ On Linux the notification has a button. A program of its own puts it and waits f
 (`question.rs`), in a systemd unit of its own: the service restarts at each update, and systemd ends all that
 runs in its unit; the button would be dead from then on. A desktop that is not there yet is tried again
 every minute, for an hour. Where no browser can do it, the click opens the window, which has the other way.
+
+GNOME keeps such a question on the screen until somebody answers. It leaves it by itself ten seconds after it
+stopped standing (`daemon/questions.rs`): its accounts are signed in again, or the one it asked for has its claude.ai
+session; its offered reset was used, was lost, or would help nobody any more since an account has room; the Chrome it
+would restart has closed, or can be reached. A newer one on the same subject takes its place at once. The
+file it was put with (`question-<ms>.json`) stays in the state folder meanwhile and says what it is about, so that
+the service an update starts looks after those of the one before; one of an older version, whose file did not stay,
+goes when there is nothing left to ask. `notify-send --wait` closes its own notification when it is interrupted
+(SIGINT; libnotify 0.8.0 and later, read in its sources, seen with 0.8.9), and Claude Bascule's program behind it ends as
+when the user closes it. One that would not is left alone: ended in any other way, it leaves a dead button there.
 
 The notification, the window's and the popup's banner, the account's card and `bascule renew` all do the
 same thing (`renew.start`): a **sitting**, unless an update is being installed.
@@ -638,11 +699,16 @@ a limit, a sign-in, a setting) and once a minute, and applies the answer.
 
 **Who is in use.** An account signed in from Claude Code itself (`/login`) joins the list
 (`accounts.adopted`; in a rotation the person made, it stays out of it and they are told), and one of
-the list takes the waiting sessions as a switch would. When nobody is signed in to Claude Code, the
+the list takes the waiting sessions as a switch would. Claude Code writes that sign-in over the one of the
+account that was in use, which was nowhere else: once a look at every place has not found it
+(`vault::heal`), the journal says so (`claude.replaced`), `renewals.json` keeps it, and the account is
+renewed or asked for like one that ended, with that reason on its card. The same is looked at when the
+service starts (`in_use` in `state.json`). When nobody is signed in to Claude Code, the
 first account signed in or imported in Claude Bascule takes the place. After a `/logout`, nobody
 takes it by itself: the person may have meant it, and is asked. Claude Code can also hold a sign-in
 that is of no listed account under the name of one (the same address in another organization, a name an
-older session wrote back): after a minute, that is said once.
+older session wrote back): after a minute, that is said once, with what ends it. A switch would lose that
+sign-in, and is refused.
 
 **Sessions nobody sees.** The transcripts written to in the last ten minutes that no connected
 session shows, or showed a quarter of an hour ago (`daemon/unseen.rs`, their dates every five minutes,
@@ -743,7 +809,7 @@ Code's and the mod's versions, `stop` (the limit that stopped it, until a turn s
 (what became of the last resume request), and `limits` with `limits_at_ms` (what its last answer said
 of the account's usage windows, and since when: "Quotas" above). `kind` says why it reports: `hello`
 (at `session.start`, and when the service asks: it restarted), `state`, `title`, `turn` (a turn the
-service waits for started or ended), `limit`, `resume`, `usage` (while a turn runs, looked at every
+service waits for started or ended, or one ended in an error), `limit`, `resume`, `usage` (while a turn runs, looked at every
 20 s: a point more of a window past `watch` percent, which the answers to its reports give), `browser`
 (it is about to use Claude in Chrome; sent apart from the others, which do not wait for its answer). A
 report the service does not hear is followed by a `hello` until it does. A report up to 0.18.1 says what
@@ -823,7 +889,8 @@ Code keeps a transcript). The transcript is read before anything is sent: the pe
 from another session. Only what is later than the stop counts: the mod tells a limit before Claude Code
 has written it, and the transcript then still ends on the prompt that was refused. A conversation the
 person took back to before that prompt (Escape twice) leaves no row: the mod sees that it ended on the
-refusal and does not any more. Where the refusal never showed, the message goes.
+refusal and does not any more. Where the refusal never showed, the message goes. Nor does a turn the
+session had in the conversation it showed before (`/resume`): `Session::shown_ms`.
 
 - With an account free, the message goes as soon as Claude Code moved to it; with none, the session
   waits for the account in use to have room, whether by a switch, its reset or a change by hand.
@@ -849,11 +916,67 @@ refusal and does not any more. Where the refusal never showed, the message goes.
 - A try that came to nothing (no word of the mod for a minute, a refusal, no turn within `confirm_seconds`,
   a turn the API failed, a refusal although the account has room) is made again after 15 seconds, then 1, 5,
   15, 30 and 60 minutes. Tries made with no account left do not count. Then the session is given up: the
-  card, the journal and one notification say why; at once when no try can help (`invalid_request`,
-  `billing_error`). Given up on refusals, it goes again after a switch, or once the reset its limit named
-  has passed on an account with room. A dialog that holds a session for 30 seconds is told too.
+  card, the journal and one notification say why; at once when the API refuses the conversation itself. Given up
+  on refusals, it goes again after a switch, or once the reset its limit named has passed on an account with
+  room. A dialog that holds a session for 30 seconds is told too.
 - Dismissing a session sends its mod `{"type": "cancel", "id", "at_ms"}`: it drops the message it
   may hold, and that stop.
+
+**A turn the API failed** (`Cut`, `daemon/cuts.rs`). Claude Code tries a failing request 11 times in about
+three minutes (2.1.357: 172 s for a 529, 181 s without a network), then ends the turn on a row of its own and
+waits for a message: « API Error: … », « Login reached its time limit · Please run /login ». No limit is
+involved, and such a session goes on like one a limit stopped, with a message that says what happened
+(`Settings::cut_text`; the person's own message serves for both). The report says that the turn ended in an
+error, with no `stop`; the row says which one (`transcript::Failure`):
+
+| the row's `error` | `apiErrorStatus`, `apiErrorType` | what it is |
+| --- | --- | --- |
+| `server_error`, `overloaded` | a status, or a type alone (in the middle of an answer) | an outage |
+| `server_error` | neither (`apiError: "connection_failed"`) | the network |
+| `unknown` | 5xx, or alone `api_error`, `overloaded_error`, `timeout_error` | an outage |
+| `unknown` | neither (`unexpected_response`: a portal, a proxy) | the network |
+| `authentication_failed` | a status without Anthropic's `authentication_error` or `permission_error` (a filter's page, a country) | the network |
+| `authentication_failed` | the others: 401, 403, none (`apiErrorParams.login_expired`) | the sign-in |
+| `unknown` | 4xx, or alone `invalid_request_error` (the output filter, in the middle of an answer) | the request itself |
+| `invalid_request`, `model_not_found`, `billing_error`, `max_output_tokens`… | | the request itself |
+
+What the request itself is refused for would be again: it is left to the person, and told at once when it comes
+behind an outage.
+
+A cut is taken only when the conversation ends on that row: never after Escape (`turn_end` is `aborted`, and
+there is no such row), a turn that answered, or a prompt that came since; not for a `claude -p` run, nor, in a
+session open since before the service, for a row older than an hour. The person who takes the conversation
+back to before that prompt (Escape twice) is respected as after a limit: the mod knows the words it ended on.
+« Dismiss » while Claude Code still tries holds for the row that comes after. A session the person stopped,
+whose own next turn (a command in the background that ended) fails, takes no message of a mod's: it leaves the
+list. A conversation that ends on such a row and is opened again (`--resume`, `/resume`, the agents view) goes
+on there, by the rules a limit has: the original rather than its copy, and shown only after a day.
+
+- **An outage, or no network**, is tried after the delays above, then each hour, and given up a day after the
+  cut, however many tries that made; the card, the journal and one notification say the end. A refusal that
+  names no limit (« not your usage limit ») is an outage too.
+- **What failed works again**: a good read of the account in use after failed ones, any answer of Anthropic's
+  after a silence, and for a sign-in a new one. The next try is then made at once, and what was given up goes on
+  too, as it does after a switch. A try brought forward so that fails all the same is followed by one that waits
+  its own time: in an incident, the reads come and go. Sessions that fall due together are asked two seconds
+  apart.
+- **Nobody answers** (`Daemon::offline`): the row says that nobody of Anthropic's did, and neither did the
+  service's reads since the last one that got an answer. Nothing is sent then: each message would stay in the
+  conversation with its error. An account is read as the session is cut (another one when Anthropic paused the
+  one in use), then every minute, never twice within 20 s. An error, a refusal or a 429 is an answer. The service
+  is no judge when it never read an account, or when a session was answered since; and one try is made at the end
+  of the day all the same.
+- **The sign-in**: the service looks at it at once. When it ended, Claude Code goes to another account, and the
+  session with it; with none, the session waits, without a try, for a sign-in. One that is refused though
+  nothing says that it ended is tried like any failure. Only for a session that works with the account in use:
+  its reports have usage windows, or that account is signed out here too. One on a key of its own, or of
+  Claude Code's settings, is left alone; an outage is one for it all the same, and no account holds it back.
+- A session that works for a moment and is cut again before the turn its message started ends goes on counting,
+  however long that turn ran: the same step that fails each time would otherwise cost a night of quota. A turn
+  that ends well, or that the person stops, starts over.
+
+`resume.cut` in the journal has Claude Code's name for the error (`why`), what it was (`cut`: `network`,
+`outage`, `sign_in`), and whether the session opened a conversation cut `before`.
 
 The list is in `<state>/resume.json` and in the mods: a restart, an update, a crash or a sleep loses
 nothing. A session whose mod is up to 0.18.1 told its stop once, to the service that was there: as it
@@ -1479,7 +1602,8 @@ What this rests on in Claude Code, checked with 2.1.347 and 2.1.352 against a st
 ## What it puts in other programs
 
 `bascule uninstall` takes all of it out (`leave.rs`), once it has stopped the service, which would put it back, and
-what starts it: systemd's unit, launchd's agent, the desktop's or Windows' startup entry (`revive::end`). The README's
+what starts it: systemd's unit, launchd's agent, the desktop's or Windows' startup entry (`revive::end`). The questions
+on the screen go too: their button would do nothing. The README's
 commands remove the programs after it, and only when it worked. The accounts and settings stay in their folder.
 
 | | Where | When |
@@ -1756,8 +1880,9 @@ answer (one JSON line):
 again), `auto_off` (automatic switching or `switch_on_limit` is off: the account is still marked
 exhausted until its reset), `none_available` (`back`: the first account to come back, and when),
 `switching` (`to`: Claude Code holds the switch up, which goes on by itself; with `"reset": true`, an
-offered reset of that account is being used, a few seconds) or `failed` (`tried`: the accounts that have room and could not be moved in, with the last
-`error`). After a switch, every Claude Code session uses the new account from its next request: the
+offered reset of that account is being used, a few seconds) or `failed` (`tried`: the accounts that have
+room and could not be moved in, with the last `error`; only the `error` when nothing can be saved on this
+computer). After a switch, every Claude Code session uses the new account from its next request: the
 proxy replays nothing and reads no credentials. A session that stopped on the limit is offered for
 resume as usual (the Claude Code mod).
 

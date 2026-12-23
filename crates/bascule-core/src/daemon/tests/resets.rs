@@ -695,6 +695,48 @@ fn the_notice_has_the_button_that_uses_the_reset() {
     assert_eq!(heard(&server).len(), 1);
 }
 
+/// The question about an offered reset is on the screen for as long as a click on it would help, and no
+/// longer; one that an older version put, whose subject is not known, too.
+#[test]
+fn a_question_about_a_reset_goes_with_its_reason() {
+    type Later = (&'static str, fn(&mut Daemon));
+    fn has(d: &mut Daemon, name: &str, u: Usage) {
+        d.accounts.get_mut(name).unwrap().usage = Some(u);
+    }
+    let over: &[Later] = &[
+        ("used by hand", |d| has(d, "pro", with_weekly(week(0.0), 0))),
+        ("the limit has passed", |d| {
+            has(d, "pro", with_weekly(week(0.0), 1))
+        }),
+        ("lost", |d| has(d, "pro", week(100.0))),
+        ("another has room", |d| has(d, "third", week(5.0))),
+        ("used by itself now", |d| {
+            d.settings.use_resets = "none_left".into()
+        }),
+    ];
+    for (i, percent) in [100.0, 97.0].into_iter().enumerate() {
+        for (j, (what, later)) in over.iter().enumerate() {
+            let pro = with_weekly(week(100.0), 1);
+            let all = [week(percent), pro, week(100.0)];
+            let (mut d, _t, _server) = world(&format!("goes-{i}-{j}"), "ask", all);
+            d.review();
+            assert_eq!(told(&d).len(), 1, "{what}, {percent} %");
+            let old = crate::question::Open {
+                file: d.paths.state.join("question-1.json"),
+                asks: None,
+            };
+            d.questions.lock().unwrap().push(old.into());
+            d.renew_drive_at(now_ms());
+            d.review();
+            assert_eq!(on_screen(&mut d), 2, "it stands: {what}, {percent} %");
+            later(&mut d);
+            // It may have moved the sessions: that is looked at again a moment later.
+            at_once(|| (d.review(), d.review()));
+            assert_eq!(on_screen(&mut d), 0, "{what}, {percent} %");
+        }
+    }
+}
+
 /// With a reset used by itself, the notice says so and has no button.
 #[test]
 fn a_notice_does_not_ask_for_what_is_done_by_itself() {
@@ -810,4 +852,78 @@ fn nothing_is_used_by_itself_unless_asked_for() {
     turns(&mut d);
     ends(&mut d);
     assert!(!heard(&server).is_empty());
+}
+
+/// The account a limit goes to is being renewed, and that lasts. It has room: another one whose numbers
+/// were old, that is out of the session's model, or that cannot be taken is no reason to give it up. No
+/// reset goes, nobody hears that no account is left, and the session goes on there once it can.
+#[test]
+fn nothing_is_given_up_while_the_account_waited_for_has_room() {
+    let model = |week: f64, fable: f64| {
+        let all = [("five_hour", 5.0, 3 * HOUR), ("seven_day", week, 3 * DAY)];
+        windows(&[&all[..], &[("model:Fable", fable, 3 * DAY)]].concat())
+    };
+    for (mode, case) in ["none_left", "ask", "never"]
+        .iter()
+        .flat_map(|m| ["old", "model", "refused"].map(|c| (*m, c)))
+    {
+        let third = if case == "model" { 100.0 } else { 5.0 };
+        let all = [
+            with_weekly(model(100.0, 20.0), 1),
+            model(5.0, 5.0),
+            model(50.0, third),
+        ];
+        let (mut d, _t, server) = world(&format!("waited-{mode}-{case}"), mode, all);
+        let said = json!({"message": {"model": "claude-fable-5-2", "content": []}});
+        writes(&d, "c-51", &[row("assistant", now_ms() - 5_000, said)]);
+        match case {
+            // Another computer used it up since it was read.
+            "old" => {
+                let u = d.accounts.get_mut("third").unwrap().usage.as_mut().unwrap();
+                u.fetched_at -= 9 * 60_000;
+                let mut s = server.lock().unwrap();
+                s.usage.insert("third".into(), model(100.0, 5.0));
+            }
+            "refused" => {
+                let object = json!({"emailAddress": "somebody@example.com"});
+                let slot = d.paths.account_slot("third");
+                slot.set_account(Some(&object)).unwrap();
+            }
+            _ => {}
+        }
+        let lock = renews(&d, "pro");
+        at_once(|| meets_the_limit(&mut d, "51"));
+        for secs in [11, 21, 101] {
+            waited(&mut d, secs);
+            turns(&mut d);
+            assert_eq!(d.switching_to(), Some("pro"), "{mode}, {case}, {secs}");
+            assert_eq!(d.active().as_deref(), Some("perso"));
+        }
+        std::fs::remove_dir(&lock).unwrap();
+        d.held_switch_tick();
+        assert_eq!(d.active().as_deref(), Some("pro"), "{mode}, {case}");
+        assert!(heard(&server).is_empty(), "{mode}, {case}");
+        let said = told(&d);
+        let left = |t: &&String| t.contains("no account left");
+        assert_eq!(said.iter().find(left), None, "{mode}, {case}");
+    }
+}
+
+/// The switch began before the limit, at the threshold: once a limit stopped a session, it waits as one
+/// for a limit does.
+#[test]
+fn a_switch_begun_before_the_limit_does_not_hold_the_sessions_it_stops() {
+    let all = [week(97.0), week(5.0), week(50.0)];
+    let (mut d, _t, server) = world("begun-before", "never", all);
+    renews(&d, "pro");
+    stands(&d, "51", json!({"status": "busy"}));
+    d.mod_tick();
+    at_once(|| d.review());
+    waited(&mut d, 11);
+    assert_eq!(d.switching_to(), Some("pro"), "nobody waits for it yet");
+    let perso = || "perso".to_string();
+    server.lock().unwrap().usage.insert(perso(), week(100.0));
+    assert_eq!(meets_the_limit(&mut d, "51")["reason"], "switching");
+    waited(&mut d, 11);
+    assert_eq!(d.active().as_deref(), Some("third"));
 }

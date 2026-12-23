@@ -10,6 +10,8 @@ not how the service or the mod go about it, so that a scenario outlives both.
 unseen.
 """
 
+import ctypes
+import glob
 import json
 import os
 import shutil
@@ -372,6 +374,14 @@ def interrupted(w):
 @scenario("Escape twice takes a waiting conversation back to before the refused prompt: nothing is sent into it")
 def rewound(w):
     s = waits(w)
+    takes_back(s, "hit your weekly limit")
+    two_is_back(w)
+    # The prompt is back in the box: nobody types for 20 s, then the message would go.
+    nothing_goes(w, 45)
+
+
+def takes_back(s, ends):
+    """The person takes the conversation back to before its last prompt, which ended on these words."""
     s.key("Escape")
     time.sleep(0.3)
     s.key("Escape")
@@ -383,11 +393,8 @@ def rewound(w):
     if s.info()["status"] != "idle":
         s.key("Enter")  # what to restore: the conversation
     s.rests()
-    if s.shows("hit your weekly limit"):
+    if s.shows(ends):
         raise Failed("the conversation was not taken back")
-    two_is_back(w)
-    # The prompt is back in the box: nobody types for 20 s, then the message would go.
-    nothing_goes(w, 45)
 
 
 @scenario("Escape on « set to continue automatically »: shown as ready, and sent nothing when the account is back")
@@ -618,6 +625,283 @@ def after_a_refused_sign_in(w):
     fails_there(w, "expired")
 
 
+# ---- a turn the API failed, with no limit -----------------------------------------------------------------
+
+
+def one_message(s):
+    """Claude Bascule sent one, however many requests Claude Code made of it."""
+    rows = []
+    for f in glob.glob(f"{HOME}/.claude/projects/*/{s.id}.jsonl"):
+        rows += [json.loads(line) for line in open(f) if line.strip()]
+    sent = [r for r in rows if (r.get("origin") or {}).get("name") == "bascule"]
+    if len(sent) != 1:
+        raise Failed(f"{len(sent)} messages went out")
+
+
+def gives_up(w, s):
+    """Claude Code tried again by itself, for about three minutes."""
+    w.wait("the turn fails for good", lambda: s.shows("API Error") and (s.info() or {}).get("status") == "idle", 240)
+
+
+def quick_to_give_up():
+    write(f"{HOME}/.claude/settings.json", {"env": {"CLAUDE_CODE_MAX_RETRIES": "1"}})
+
+
+@scenario("The API is overloaded for five minutes (529): the session goes on by itself, with one message", long=True)
+def a_storm(w):
+    s = w.ready()
+    w.api.trouble, began = "overloaded", time.time()
+    s.type("Do the next step.")
+    gives_up(w, s)
+    w.wait("the message goes", lambda: w.api.prompts(RESUME), 40)
+    time.sleep(max(0, began + 300 - time.time()))
+    w.api.trouble = None
+    w.wait("Claude answers", lambda: w.api.prompts(RESUME, "one", ok=True), 60)
+    s.rests()
+    one_message(s)
+    nobody_else_is_out(w)
+
+
+@scenario("The network goes in the middle of an answer, for longer than Claude Code tries by itself: the session goes on once it is back", long=True)
+def no_network(w):
+    w.set(active_poll_seconds=30)
+    s = w.ready()
+    w.api.slow = 4
+    s.type("Do the next step.")
+    time.sleep(2)
+    w.api.trouble = "cut"
+    gives_up(w, s)
+    time.sleep(40)
+    if w.api.prompts(RESUME):
+        raise Failed("a message went out while nobody could answer")
+    w.api.trouble, w.api.slow = None, 0
+    w.wait("Claude answers", lambda: w.api.prompts(RESUME, "one", ok=True), 90)
+    s.rests()
+    one_message(s)
+
+
+@scenario("The computer sleeps in the middle of an answer and wakes up with no network for a few seconds: the session goes on by itself", long=True)
+def asleep(w):
+    quick_to_give_up()  # by itself, it would try for longer than these seconds
+    s = w.ready()
+    w.api.slow = 5
+    s.type("Do the next step.")
+    time.sleep(2)
+    with s.stopped():
+        w.service.send_signal(signal.SIGSTOP)
+        w.api.trouble = "cut"
+        time.sleep(45)
+        w.service.send_signal(signal.SIGCONT)
+    gives_up(w, s)
+    w.api.trouble, w.api.slow = None, 0
+    s.goes_on("one", 60)
+
+
+def at_work(w, s):
+    """A turn that has begun to work: a command runs."""
+    w.api.acts = {"Do the next step.": ("Bash", {"command": "sleep 5"})}
+    s.type("Do the next step.")
+    w.wait("a command runs", lambda: w.api.prompts("Do the next step.", "one", ok=True), 30)
+
+
+@scenario("The sign-in ends in the middle of a turn, with another account free: Claude Code moves on, and the session goes on by itself")
+def sign_in_ends_at_work(w):
+    write(f"{HOME}/.claude/settings.json", {"permissions": {"allow": ["Bash"], "defaultMode": "default"}})
+    s = w.ready()
+    at_work(w, s)
+    w.sign_in_ends(w.one, f"{HOME}/.claude")
+    w.wait("the session says its sign-in is over", lambda: s.shows("/login"), 30)
+    s.goes_on("two")
+    each_in_its_place(w, w.two, but=[w.one])
+
+
+@scenario("The sign-in ends in the middle of a turn, with no other account: the session waits, and goes on once the person signed in again", long=True)
+def sign_in_ends_alone(w):
+    write(f"{HOME}/.claude/settings.json", {"permissions": {"allow": ["Bash"], "defaultMode": "default"}})
+    w.sign_in(w.one)
+    w.start_service()
+    w.install_mod()
+    s = w.open()
+    s.ask("Start the task.", "one")
+    at_work(w, s)
+    w.sign_in_ends(w.one, f"{HOME}/.claude")
+    w.wait("the session says its sign-in is over", lambda: s.shows("/login"), 30)
+    nothing_goes(w, 40)
+    if [state for _, state in on_the_list(w)] != ["waiting"]:
+        raise Failed(f"the list says {on_the_list(w)}")
+    w.sign_in(w.one)
+    s.goes_on("one", 90)
+
+
+@scenario("In an outage, a turn the person stopped and a session that had finished are left alone")
+def not_cut(w):
+    s, other = w.ready(), w.open()
+    other.ask("Another task.", "one")
+    w.api.trouble = "overloaded"
+    s.type("Do the next step.")
+    w.wait("Claude Code tries again", lambda: len(w.api.prompts("Do the next step.", ok=False)) >= 3, 30)
+    s.escape()
+    s.rests()
+    w.api.trouble = None
+    nothing_goes(w, 30)
+    if on_the_list(w):
+        raise Failed(f"the list says {on_the_list(w)}")
+
+
+def cut(w, s=None):
+    """A session at work that an outage cuts."""
+    quick_to_give_up()
+    s = s or w.ready()
+    w.api.trouble = "overloaded"
+    s.type("Do the next step.")
+    gives_up(w, s)
+    return s
+
+
+@scenario("Escape twice takes a conversation back to before the prompt an outage cut: nothing is sent into it")
+def rewound_after_a_cut(w):
+    s = cut(w)
+    w.api.trouble = None
+    takes_back(s, "API Error")
+    nothing_goes(w, 45)
+
+
+@scenario("A session an outage cut is closed, then opened again with --resume: it goes on there")
+def cut_opened_again(w):
+    s = cut(w)
+    s.close()
+    s = w.open(resume=s)
+    s.rests()
+    w.api.trouble = None
+    s.goes_on("one", 60)
+
+
+@scenario("A conversation an outage cut is opened with /resume in a session that worked on something else: it goes on there")
+def cut_opened_inside(w):
+    quick_to_give_up()
+    s, other = w.ready(), w.open()
+    other.ask("Another task.", "one")
+    cut(w, s)
+    s.close()
+    other.type("/resume " + s.id)
+    w.wait("it shows the conversation", lambda: other.shows("Do the next step."), 20)
+    other.rests()
+    w.api.trouble = None
+    other.goes_on("one", 60)
+
+
+@scenario("A session an outage cut is moved to the background (the agents view): it goes on there")
+def cut_to_the_background(w):
+    s = cut(w)
+    s.key("Left")
+    w.wait("the other process has it", lambda: [e for e in w.state()["resume"] if not e["session"].startswith(s.id)], 40)
+    w.api.trouble = None
+    w.wait("it goes on", lambda: w.api.prompts(RESUME, "one", ok=True), 90)
+
+
+@scenario("Dismissed while Claude Code still tries by itself: nothing more is sent, though that try fails after", long=True)
+def dismissed_in_an_outage(w):
+    write(f"{HOME}/.claude/settings.json", {"env": {"CLAUDE_CODE_MAX_RETRIES": "5"}})
+    s = w.ready()
+    w.api.trouble = "overloaded"
+    s.type("Do the next step.")
+    gives_up(w, s)
+    w.wait("the message goes", lambda: w.api.prompts(RESUME), 40)
+    time.sleep(3)
+    w.call("resume.dismiss", {"sessions": [s.info()["session"]]})
+    w.say("lab", "the person dismisses it")
+    gives_up(w, s)
+    time.sleep(30)
+    one_message(s)
+    if on_the_list(w):
+        raise Failed(f"the list says {on_the_list(w)}")
+
+
+@scenario("Claude's answer is refused in the middle (the output filter): it would be again, and nothing is sent")
+def filtered(w):
+    s = w.ready()
+    w.api.trouble = "filtered"
+    s.type("Do the next step.")
+    gives_up(w, s)
+    nothing_goes(w)
+    if on_the_list(w):
+        raise Failed(f"the list says {on_the_list(w)}")
+
+
+@scenario("An outage cuts the turn, and the API then refuses the conversation for good (400): one message, and the person is told")
+def refused_behind_an_outage(w):
+    s = cut(w)
+    w.api.trouble = "refused"
+    w.wait("it is given up", lambda: [state for _, state in on_the_list(w)] == ["failed"], 60)
+    time.sleep(20)
+    one_message(s)
+
+
+@scenario("The person stops a command, then one in the background ends while the API is down: the session is left to them", long=True)
+def stopped_in_an_outage(w):
+    write(f"{HOME}/.claude/settings.json",
+          {"permissions": {"allow": ["Bash"], "defaultMode": "default"}, "env": {"CLAUDE_CODE_MAX_RETRIES": "1"}})
+    s = w.ready()
+    w.api.acts = {"Start the server.": ("Bash", {"command": "sleep 25", "run_in_background": True}),
+                  "Delete the old files.": ("Bash", {"command": "tail -f /dev/null"})}
+    s.type("Start the server.")
+    w.wait("it runs", lambda: w.api.prompts("Start the server.", "one", ok=True), 30)
+    s.rests()
+    s.type("Delete the old files.")
+    w.wait("the command runs", lambda: w.api.prompts("Delete the old files.", "one", ok=True), 30)
+    time.sleep(2)
+    s.escape()
+    s.rests()
+    w.api.trouble = "overloaded"
+    w.wait("a turn of Claude Code's own fails", lambda: s.shows("API Error"), 60)
+    w.api.trouble = None
+    w.wait("the service took it for a cut", lambda: any(k == "resume.cut" for _, k, _ in w.journal()), 20)
+    w.wait("it is off the list", lambda: not on_the_list(w), 60)
+    nothing_goes(w, 10)
+
+
+@scenario("A key of its shell's is refused in a session: no account has to do with it, and nothing is sent")
+def own_key(w):
+    quick_to_give_up()
+    w.ready()
+    key = "sk-lab-0123456789-0123456789-0123456789"
+    config = json.load(open(f"{HOME}/.claude.json"))
+    config["customApiKeyResponses"] = {"approved": [key[-20:]], "rejected": []}
+    write(f"{HOME}/.claude.json", config)
+    w.tmux("set-environment", "-g", "ANTHROPIC_API_KEY", key)
+    s = w.open()
+    s.type("Do the next step.")
+    w.wait("the key is refused", lambda: s.shows("401"), 30)
+    nothing_goes(w)
+    if on_the_list(w):
+        raise Failed(f"the list says {on_the_list(w)}")
+
+
+@scenario("Four sessions the network left: once it is back they go on one after the other, with one message each", long=True)
+def many_sessions_back(w):
+    quick_to_give_up()
+    w.set(active_poll_seconds=30)
+    all = [w.ready()]
+    for n in range(3):
+        all.append(w.open())
+        all[-1].ask(f"Task {n}.", "one")
+    w.api.trouble = "cut"
+    for s in all:
+        s.type("Do the next step.")
+    w.wait("every one is cut", lambda: len(on_the_list(w)) == 4, 60)
+    time.sleep(25)
+    if w.api.prompts(RESUME):
+        raise Failed("a message went out while nobody could answer")
+    w.api.trouble = None
+    w.wait("they go on", lambda: len(w.api.prompts(RESUME, "one", ok=True)) == 4, 90)
+    at = sorted(c["at"] for c in w.api.prompts(RESUME))
+    if len(at) != 4 or min(b - a for a, b in zip(at, at[1:])) < 0.8:
+        raise Failed(f"they went {[round(t - at[0], 1) for t in at]} s after the first")
+    for s in all:
+        s.rests()
+        one_message(s)
+
+
 @scenario("The person opens the usage-limit menu by hand while the session waits: it opens, and the session goes on once it is closed")
 def menu_by_hand(w):
     s = waits(w)
@@ -753,6 +1037,43 @@ def stalled_in_a_refresh(w):
     each_in_its_place(w, w.two)
 
 
+@scenario("A session is killed while it waits for new tokens: the lock it left holds up no switch")
+def killed_in_a_refresh(w):
+    s = w.ready()
+    w.set(active_poll_seconds=3600)
+    for _ in range(16):  # as on a real computer: where fewer programs show, one that does not may be alive
+        w.start("sleep", "infinity")
+    w.token_ends(f"{HOME}/.claude")
+    before, w.one.slow = w.one.serial, 60
+    s.type("Do the next step.")
+    w.wait("Claude Code asks for new tokens", lambda: w.one.serial > before, 20)
+    s.kill()
+    asked = time.time()
+    w.run("bascule", "switch", "two", "--yes")
+    if time.time() - asked > 30:  # 7.5 s without a move, then the switch, on a slow disk at times; it was 70 s
+        raise Failed(f"the switch waited {time.time() - asked:.0f} s for a session that is no more")
+    each_in_its_place(w, w.two, but=[w.one])  # its new tokens went with the session
+    w.open().ask("Go on.", "two")
+
+
+@scenario("A limit while a slow server gives the next account its new tokens: the session goes on with a third one instead")
+def limit_while_the_next_is_renewed(w):
+    s = w.ready()
+    w.set(auto_send=True, active_poll_seconds=3600)
+    folder = w.place(w.two)
+    w.token_ends(folder)
+    before, w.two.slow = w.two.serial, 25
+    w.start("claude", "mcp", "get", "claude-bascule-none", cwd=folder, env={"CLAUDE_CONFIG_DIR": folder})
+    w.wait("Claude Code asks for two's new tokens", lambda: w.two.serial > before, 30)
+    w.one.limit("five_hour", 2 * HOUR)
+    s.refused("Do the next step.", "one")
+    s.goes_on("three", 30)
+    if tokens(folder).get("refreshToken") == w.two.refresh():
+        raise Failed("the lab is blind: two's new tokens had arrived already")
+    w.wait("two's new tokens are in place", lambda: tokens(folder).get("refreshToken") == w.two.refresh(), 30)
+    each_in_its_place(w, w.three)
+
+
 @scenario("Switches 100 ms apart under a session at work, five times: every sign-in in its place, the session on the last")
 def switches_under_a_session(w):
     s, active = w.ready(), w.one
@@ -849,6 +1170,98 @@ def unlinked_config(w):
     s.ask("And over there.", "two")
 
 
+@scenario("Claude Code keeps its files elsewhere (CLAUDE_CONFIG_DIR): a command typed there, and a switch reaches it")
+def other_folder(w):
+    folder, default = f"{HOME}/.config/claude", f"{HOME}/.claude"
+    there = {"CLAUDE_CONFIG_DIR": folder, "BROWSER": f"{ROOT}/lab/browser.py"}
+    os.makedirs(folder, mode=0o700)
+    os.rename(f"{HOME}/.claude.json", f"{folder}/.claude.json")
+    w.service = w.start("bascule", "daemon", cwd=HOME)  # as installed: it knows nothing of the terminals' variable
+    w.wait("the service looks at the default folder", lambda: w.state().get("claude_dir") == default, 20)
+    w.run("claude", "auth", "login", "--email", w.one.email, env=there)
+    typed = w.start("bascule", "status", env=there)
+    w.wait("the service ends, to start again there", lambda: w.service.poll() is not None, 15)
+    w.start_service()  # systemd does
+    w.wait("the command is over", lambda: typed.poll() is not None, 30)
+    if w.state()["claude_dir"] != folder:
+        raise Failed(f"the service works in {w.state()['claude_dir']}")
+    if any(kind == "service.revived" for _, kind, _ in w.journal()):
+        raise Failed("the Log says that the service did not start again, when it did")
+    w.run("bascule", "login", "two", env=there)
+    w.run("bascule", "switch", "two", "--yes", env=there)
+    if tokens(folder).get("refreshToken") != w.two.refresh() or tokens(w.place(w.one)).get("refreshToken") != w.one.refresh():
+        raise Failed("the switch did not reach the folder Claude Code uses")
+    w.run("claude", "-p", "Who answers?", env=there)
+    w.wait("two answers", lambda: w.api.prompts("Who answers?", "two", ok=True), 10)
+    if os.path.exists(f"{default}/.credentials.json"):
+        raise Failed("a sign-in went to the folder nobody uses")
+    # A terminal without it: its Claude Code is another one, where somebody signs in one day.
+    w.run("claude", "auth", "login", "--email", w.three.email, env={"BROWSER": there["BROWSER"]})
+    said = w.run("bascule", "status").stderr
+    if default not in said or folder not in said:
+        raise Failed(f"nothing says that this terminal's Claude Code is another one: {said}")
+    config = open(f"{HOME}/.config/bascule/config.toml").read()
+    write(f"{HOME}/.config/bascule/config.toml", config + "\nnot = a setting\n")
+    w.restart_service()
+    said = w.run("bascule", "status", env=there, check=False).stderr
+    if w.state()["claude_dir"] != folder or default in said:
+        raise Failed(f"a settings file nobody can read sends somebody to the default folder: {said}")
+    # Back to the default one, by hand: the account in use stays where it is, and that is said; the mod follows.
+    write(f"{HOME}/.config/bascule/config.toml", config)
+    w.install_mod()
+    kept = tokens(folder)
+    w.set(claude_config_dir="")
+    w.wait("the service ends, to start again there", lambda: w.service.poll() is not None, 15)
+    w.start_service()
+    left = [d for at, kind, d in w.journal() if kind == "claude.folder"][-1]
+    if left["account"] != "two" or tokens(folder) != kept:
+        raise Failed(f"nobody says that two stays in the former folder: {left}")
+    w.wait("the mod left the former folder", lambda: "bascule" not in w.run("claude", "plugin", "list", env=there).stdout, 30)
+
+
+@scenario("CLAUDE_CONFIG_DIR names ~/.claude itself: its config is another one, and a switch stops no session there")
+def default_folder_named(w):
+    default = f"{HOME}/.claude"
+    there = {"CLAUDE_CONFIG_DIR": default, "BROWSER": f"{ROOT}/lab/browser.py"}
+    os.makedirs(default, mode=0o700, exist_ok=True)
+    write(f"{default}/.claude.json", open(f"{HOME}/.claude.json").read())  # Claude Code was used both ways
+    w.run("claude", "auth", "login", "--email", w.one.email, env=there)
+    for a in (w.two, w.three):
+        w.sign_in(a)
+    w.start_service()
+    typed = w.start("bascule", "status", env=there)
+    w.wait("the service ends, to start again there", lambda: w.service.poll() is not None, 15)
+    w.start_service()
+    w.wait("the command is over", lambda: typed.poll() is not None, 40)
+    w.install_mod()
+    w.tmux("set-environment", "-g", "CLAUDE_CONFIG_DIR", default)
+    s = w.open()
+    s.ask("Start the task.", "one")
+    w.run("bascule", "switch", "two", "--yes", env=there)
+    s.ask("Go on.", "two")
+
+
+@scenario("Signed out for a moment, `bascule status` typed where a project has another folder: the service stays with the usual one")
+def signed_out_for_a_moment(w):
+    folder, default, its = f"{WORK}/project/claude", f"{HOME}/.claude", {"BROWSER": f"{ROOT}/lab/browser.py"}
+    os.makedirs(folder, mode=0o700)
+    s = w.ready()
+    w.set(auto_send=True)
+    w.run("claude", "auth", "logout")
+    w.wait("nobody is in use", lambda: "active" in (st := w.state()) and st["active"] is None, 20)
+    said = w.run("bascule", "status", env={"CLAUDE_CONFIG_DIR": folder}).stderr
+    if f"claude_config_dir = '{folder}'" not in said:
+        raise Failed(f"no line to paste: {said}")
+    time.sleep(3)
+    if w.service.poll() is not None or w.state()["claude_dir"] != default:
+        raise Failed("the service went to the project's folder")
+    w.run("claude", "auth", "login", "--email", w.one.email, env=its)
+    w.wait("one is in use again", lambda: w.state().get("active") == "one", 20)
+    w.one.limit("five_hour", 2 * HOUR)
+    s.type("Do the next step.")
+    s.goes_on("two", 30)
+
+
 # ---- sign-ins ------------------------------------------------------------------------------------------
 
 
@@ -872,6 +1285,43 @@ def sign_in(w):
         raise Failed(f"claude auth login ended with {login.returncode}; Claude Bascule sees {three}")
 
 
+@scenario("`/login` typed in a session with another account: the one it replaced is asked for, until it is signed in again")
+def login_in_a_session(w):
+    s = w.ready()
+    one = lambda: next(a for a in w.state()["accounts"] if a["name"] == "one")
+    s.login(w.three)
+    w.wait("the service sees that one's sign-in was replaced", lambda: one()["ended"] == "replaced", 20)
+    s.ask("Go on.", "three")
+    w.restart_service()
+    if one()["ended"] != "replaced":
+        raise Failed("the service that starts next forgets it")
+    w.run("bascule", "login", "one", env={"BROWSER": f"{ROOT}/lab/browser.py"})
+    w.wait("one has a sign-in again", lambda: one()["place"] == "resting" and not one()["ended"], 20)
+    each_in_its_place(w, w.three)
+
+
+@scenario("`/login` with a listed address in another of its organizations: it is not taken for the one kept here, and /login again ends it")
+def other_organization(w):
+    for a in w.accounts:
+        w.sign_in(a)
+    w.start_service()
+    usual, kept, its = w.two.org, tokens(w.place(w.two)), {"BROWSER": f"{ROOT}/lab/browser.py"}
+    w.two.org = "33333333-3333-4333-b333-333333333333"
+    w.run("claude", "auth", "login", "--email", w.two.email, env=its)
+    w.wait("nobody is in use", lambda: "active" in (s := w.state()) and s["active"] is None, 20)
+    r = w.run("bascule", "switch", "three", "--yes", check=False)
+    if r.returncode == 0 or "another organization" not in r.stderr:
+        raise Failed(f"bascule switch ended with {r.returncode}: {(r.stdout + r.stderr).strip()}")
+    if tokens(w.place(w.two)) != kept:
+        raise Failed("the sign-in kept here changed")
+    # Then as it says: the usual one again.
+    w.two.org = usual
+    w.run("claude", "auth", "login", "--email", w.two.email, env=its)
+    w.wait("two is in use", lambda: w.state().get("active") == "two", 20)
+    w.run("bascule", "switch", "three", "--yes")
+    each_in_its_place(w, w.three, but=[w.one])  # one's went with the first /login, as Claude Code does
+
+
 @scenario("A sign-in whose 30 days are over is recognised, and Claude Code moves on, open session included")
 def sign_in_over(w):
     w.set(active_poll_seconds=15)
@@ -891,7 +1341,7 @@ def sign_in_over(w):
     s.type("Do the next step.")
     w.wait("the session says its sign-in is over", lambda: s.shows("/login"), 20)
     w.wait("Claude Bascule moves Claude Code to the third account", lambda: w.state().get("active") == "three", 40)
-    s.ask("Do it now.", "three")
+    s.goes_on("three")
 
 
 # ---- Claude Code's commands ------------------------------------------------------------------------------
@@ -937,6 +1387,36 @@ def slow_start(w):
     w.wait("Claude Code asks for new tokens", lambda: w.one.serial > before, 30)
     w.wait("they are in place", lambda: tokens(f"{HOME}/.claude").get("refreshToken") == w.one.refresh(), 30)
     each_in_its_place(w, w.one, but=[w.three])
+
+
+@scenario("The disk is full when a resting account's tokens are due: none is asked for, and it goes on by itself with room again")
+def full_disk(w):
+    for a in w.accounts:
+        os.makedirs(w.place(a), mode=0o700)
+    # A small disk of its own for what Claude Bascule keeps, the resting sign-ins with it.
+    if ctypes.CDLL(None, use_errno=True).mount(b"tmpfs", STATE.encode(), b"tmpfs", 0, b"size=8m,mode=0700"):
+        raise Failed(f"no small disk: {os.strerror(ctypes.get_errno())}")
+    for a in w.accounts:
+        w.sign_in(a)
+    w.token_ends(w.place(w.two))
+    before = w.two.serial
+    with open(f"{STATE}/something-large", "wb", buffering=0) as f:
+        try:
+            while f.write(b"x" * 4096):
+                pass
+        except OSError:
+            pass
+    w.start_service()
+    w.wait("the service says that the disk is full", lambda: (w.state().get("obstacle") or {}).get("full"), 20)
+    if "is full" not in w.run("bascule", "status").stderr:
+        raise Failed("bascule status does not say it")
+    if w.two.serial != before:
+        raise Failed("Claude Code asked for new tokens it could not save")
+    os.remove(f"{STATE}/something-large")
+    w.wait("the service sees that there is room", lambda: "active" in (s := w.state()) and not s["obstacle"], 20)
+    w.wait("two's tokens are renewed by themselves", lambda: w.two.serial > before
+           and tokens(w.place(w.two)).get("refreshToken") == w.two.refresh(), 40)
+    each_in_its_place(w, w.one)
 
 
 @scenario("The service is stopped while Claude Code waits for a resting account's new tokens: they arrive all the same")

@@ -81,7 +81,7 @@ def popup_view(n=3, resume=(), **k):
                  "subscription": a["subscription"], "in_rotation": True, "exhausted_until": None, "read_at": uc.NOW, "windows": (a["usage"] or {}).get("windows", []), "error": None}
                 for i, a in enumerate(st["accounts"])]
     return {"at": uc.NOW, "version": "1.0.0", "language": "en", "observe_only": False, "auto_switch": True, "anticipate": True, "threshold_percent": 95.0, "thresholds": {},
-            "active": "alex", "accounts": accounts, "sessions": 2, "resume": [dict(session=e["session"], title=e["title"], state=e["state"], blocked_at_ms=e["blocked_at_ms"]) for e in resume],
+            "active": "alex", "accounts": accounts, "sessions": 2, "resume": [dict(session=e["session"], title=e["title"], state=e["state"], blocked_at_ms=e["blocked_at_ms"], ready_at_ms=e.get("ready_at_ms")) for e in resume],
             "web_account": "alex", "browser_name": "Google Chrome", "update": None, **k}
 
 
@@ -820,6 +820,18 @@ async def still_to_resume(p):
     return "1 to resume" in one and "to resume" not in none, f"{one!r} then {none!r}"
 
 
+@check("a try that is not for this minute says when it comes, and a session an outage cut shows its own message",
+       st=state(3, [ready(0, state="pending", ready_at_ms=uc.NOW + 40 * 60000), ready(1, usual="An API error cut you off.")]))
+async def cut_session(p):
+    await p.evaluate("go('sessions')")
+    chip = "document.querySelector('.tile .state').textContent"
+    later, message = await p.evaluate(f"[{chip}, document.querySelector('.composer input').value]")
+    await p.evaluate("STATE.resume[0].ready_at_ms = Date.now() + 9000")
+    await p.wait_for_timeout(POLL)
+    soon = await p.evaluate(chip)
+    return ":" in later and soon == "a few seconds" and message == "An API error cut you off.", f"{later!r} then {soon!r}, {message!r}"
+
+
 @check("the cross closes a small form at once; Escape does not lose what was typed in it")
 async def cross_closes(p):
     await p.evaluate("openRename(S.accounts[0])")
@@ -1446,6 +1458,12 @@ async def popup_still_to_resume(p):
     await p.evaluate("VIEW.resume[0].state = 'resumed'; refresh()")
     await p.wait_for_timeout(300)
     return one == "1" and await p.evaluate(n) == "", one
+
+
+@check("the popup: a try that is not for this minute says when it comes", popup=popup_view(3, [ready(0, state="pending", ready_at_ms=uc.NOW + 40 * 60000)]))
+async def popup_later(p):
+    chip = await p.evaluate("document.querySelector('.tile .state').textContent")
+    return ":" in chip, chip
 
 
 @check("the popup: it stays when no window opened, and says so", popup=popup_view())

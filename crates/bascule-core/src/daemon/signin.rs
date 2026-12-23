@@ -180,9 +180,16 @@ impl Daemon {
                 self.signins.remove(account);
                 Ok(json!({"adopted": false}))
             }
-            Ok(Settled::Placed { active, usage }) => {
+            Ok(Settled::Placed {
+                active,
+                usage,
+                address,
+            }) => {
                 self.signins.remove(account);
                 self.refused.remove(account);
+                if let Some(email) = address {
+                    self.has_new_address(account, &email);
+                }
                 self.event(
                     "login.adopted",
                     json!({"account": account, "ok": true, "active": active, "checked": usage.is_some()}),
@@ -312,6 +319,7 @@ impl Daemon {
         self.signins.retain(|n, _| listed(n));
         self.kept.done.retain(|n, _| listed(n));
         self.kept.told.retain(|n, _| listed(n));
+        self.kept.replaced.retain(listed);
     }
 
     /// The sign-in folders of accounts no longer listed: their tokens go with them.

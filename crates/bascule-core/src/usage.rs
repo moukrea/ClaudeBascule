@@ -387,6 +387,8 @@ pub fn error_kind(e: &str) -> &'static str {
         "signed_out"
     } else if e.starts_with("refresh:") {
         "refresh"
+    } else if e.starts_with("disk:") {
+        "disk"
     } else if e.contains("HTTP 429") {
         "rate_limited"
     } else if e.starts_with("usage: refused") {

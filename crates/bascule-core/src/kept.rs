@@ -142,22 +142,23 @@ fn last_settings(paths: &Paths) -> Option<(Settings, bool)> {
 /// pause is not undone (`Settings::save` writes them again). One that never was means the defaults.
 pub fn settings(paths: &Paths, known: Option<&Settings>) -> Found<Settings> {
     let file = paths.settings_file();
-    let known = known
-        .map(|k| (k.clone(), true))
-        .or_else(|| last_settings(paths));
+    let known = || {
+        let known = known.map(|k| (k.clone(), true));
+        known.or_else(|| last_settings(paths))
+    };
     let bytes = match std::fs::read(&file) {
         Ok(b) => Some(b),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
             return Found {
-                value: known.unwrap_or_default().0,
+                value: known().unwrap_or_default().0,
                 wrong: Some(e.to_string()),
             }
         }
     };
     let there = bytes.is_some();
     let Some(bytes) = bytes.filter(|b| !blank(b)) else {
-        let lost = known.filter(|(_, had_file)| *had_file || there);
+        let lost = known().filter(|(_, had_file)| *had_file || there);
         return Found {
             wrong: lost.is_some().then(|| LOST.into()),
             value: lost.unwrap_or_default().0,
@@ -166,7 +167,7 @@ pub fn settings(paths: &Paths, known: Option<&Settings>) -> Found<Settings> {
     match toml::from_str(&String::from_utf8_lossy(&bytes)) {
         Ok(value) => Found { value, wrong: None },
         Err(e) => Found {
-            value: known.unwrap_or_default().0,
+            value: known().unwrap_or_default().0,
             wrong: Some(format!("line {}", line_of(&bytes, &e))),
         },
     }

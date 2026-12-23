@@ -283,6 +283,28 @@ fn a_late_click_closes_no_chrome_that_is_not_the_one_asked_about() {
     );
 }
 
+#[test]
+fn the_question_goes_with_the_chrome_it_is_about() {
+    use crate::question::{Asks, Question};
+    let me = crate::opener::run_of(std::process::id()).unwrap();
+    for (tag, run, state, there) in [
+        ("cannot", me.as_str(), "restart", 1),
+        ("reached", &me, "ready", 0),
+        ("another", "4000000:1", "restart", 0),
+    ] {
+        let mut b = bench(&format!("goes-{tag}"));
+        b.turn(now_ms(), true, "restart");
+        b.d.put_question(Question {
+            title: String::new(),
+            body: String::new(),
+            button: String::new(),
+            asks: Asks::Restart { run: run.into() },
+        });
+        b.d.web.lock().unwrap().a11y_state = state.into();
+        assert_eq!(on_screen(&mut b.d), there, "{tag}");
+    }
+}
+
 /// An update restarts the service: between Chrome's end and its start, nobody else would start it.
 #[test]
 fn a_restart_is_whole_or_does_not_begin() {

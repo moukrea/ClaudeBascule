@@ -19,6 +19,7 @@
 ```sh
 cargo test --workspace      # crates/bascule/tests/service.rs runs the real service, in throwaway folders
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace -- -D warnings -D clippy::unchecked_time_subtraction
 (cd mod/bascule && claude plugin validate . && claude plugin test)   # the Claude Code mod
 (cd mod/pages && claude plugin validate . && claude plugin test)     # the pages published again
 node tools/strings-check.js # the texts, in six languages

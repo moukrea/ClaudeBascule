@@ -232,7 +232,7 @@ function paintBanner() {
   // On Windows only the installer makes the link.
   const lost = /Windows/.test(navigator.userAgent) ? "popup_no_host_win" : "popup_no_host";
   const text = down === "host" ? tr(lost) : down === "service" ? tr("popup_down")
-    : S && S.busy_since ? tr("b_busy", { t: fmtTime(S.busy_since) }) : S && S.observe_only ? tr("b_observe") : "";
+    : S && S.busy_since ? tr("b_busy", { t: fmtTime(S.busy_since) }) : S && S.observe_only ? tr("b_observe") : (S && (S.obstacle || S.switching)) || "";
   b.hidden = !text;
   b.className = "banner" + (down ? " bad" : "");
   if (text) draw(b, icon("alert"), el("span", { text }));
@@ -279,7 +279,7 @@ function card(a) {
   // A Claude Code sign-in ended (a.ended), or ends by a.renew_by; it is being made again (a.renewing), or
   // the user has to (a.asks), from the banner.
   if (a.credential_manager) sub.push(el("span", { class: "warn", text: tr("credman_short"), "data-tip": tr("credman_note") }));
-  else if (a.place === "signed_out") sub.push(el("span", { class: "warn", text: tr(a.ended ? "signin_ended" : "signed_out") }));
+  else if (a.place === "signed_out") sub.push(el("span", { class: "warn", text: tr(a.ended && a.ended !== "replaced" ? "signin_ended" : "signed_out") }));
   if (a.renewing) sub.push(el("span", { text: tr("renew_running") }));
   else if (a.renew_by && a.place !== "signed_out") sub.push(el("span", { class: "warn", text: tr("renew_short", { d: fmtWhen(a.renew_by) }) }));
   // Out of some models only, it goes on with the others: which ones.
@@ -326,6 +326,8 @@ const goneSaid = (entries) => (r) => {
   return gone.length ? { bad: tr("resume_gone", { s: gone.join(", ") }) } : null;
 };
 
+// A try that is not for this minute.
+const later = (e) => e.state === "pending" && e.ready_at_ms - Date.now() > 60000;
 function resumeList(entries) {
   const sendable = entries.filter((e) => ["ready", "needs_you", "failed"].includes(e.state));
   const left = entries.filter((e) => e.state !== "resumed").length;
@@ -338,7 +340,7 @@ function resumeList(entries) {
     const key = "send:" + e.session, going = busy.has(key) || busy.has("send");
     return el("div", { class: "tile", "data-k": e.session },
       el("div", { style: "min-width:0;display:grid;gap:1px" },
-        el("div", { class: "t" }, el("span", { class: "ellipsis", text: e.title || e.session, "data-tip": e.title || e.session }), el("span", { class: "state " + cls, text: tr("st_" + e.state) })),
+        el("div", { class: "t" }, el("span", { class: "ellipsis", text: e.title || e.session, "data-tip": e.title || e.session }), el("span", { class: "state " + cls, text: later(e) ? fmtWhen(e.ready_at_ms) : tr("st_" + e.state) })),
         e.blocked_at_ms ? el("div", { class: "s ellipsis", text: tr("blocked", { t: fmtWhen(e.blocked_at_ms) }) }) : null),
       can ? el("button", { class: "icon-btn", type: "button", "data-tip": tr("popup_resume"), "aria-label": tr("popup_resume"),
         disabled: going, onclick: () => act(() => call("resume", { sessions: [e.session] }), goneSaid([e]), { key }) }, going ? el("span", { class: "spinner" }) : icon("send")) : el("span"),

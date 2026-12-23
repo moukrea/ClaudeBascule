@@ -49,7 +49,7 @@ impl Daemon {
                     "token": v.and_then(|v| v.state.token.as_ref()).map(|t| json!({"expires_at": t.expires_at, "refresh_expires_at": t.refresh_expires_at})),
                     // Its sign-in ended (why), or must be renewed by this time (ms): the card offers
                     // a new sign-in.
-                    "ended": v.and_then(|v| v.state.ended.clone()),
+                    "ended": self.ended(&a.name),
                     // Windows' Credential Manager keeps it, out of our reach: who turned that on.
                     "credential_manager": v.and_then(|v| v.state.credential_manager),
                     "renew_by": v.and_then(|v| vault::renew_by(&v.state, now_ms(), self.settings.refresh_days_before)),
@@ -93,7 +93,13 @@ impl Daemon {
                 "version": env!("CARGO_PKG_VERSION"), "min_claude": crate::claude_mod::MIN_CLAUDE})
         };
         let resume = self.resume.values().filter(|e| !e.dismissed());
-        let resume: Vec<Value> = resume.map(|e| e.view()).collect();
+        let resume: Vec<Value> = resume
+            .map(|e| {
+                let mut v = e.view();
+                v["usual"] = json!(self.usual_text(e));
+                v
+            })
+            .collect();
         // Only a model is out: the rest goes on, and an older window would say that nothing does.
         let partly = self.rules.stuck.as_ref().is_some_and(|s| s.partly);
         let mut v = json!({
@@ -113,6 +119,11 @@ impl Daemon {
             "resume": resume, "events": self.events, "claude_mod": claude_mod,
             "update": *self.updates.lock().unwrap(), "platform": std::env::consts::OS, "web": self.web_view(),
             "pages": self.pages_view(),
+            // Where the Claude Code it switches keeps its files, why nothing can be saved on this
+            // computer, and the switch that waits for Claude Code.
+            "claude_dir": self.paths.main.dir.display().to_string(),
+            "obstacle": self.obstacle.as_ref().map(|o| json!({"full": o.full, "text": self.obstacle_words(o)})),
+            "switching": self.held_switch_view(),
         });
         // In demo mode no address leaves the service, in whatever text it is (an error, a title);
         // the settings go as they are: the window sends them back.

@@ -152,6 +152,8 @@ pub(super) struct Reader {
     pub(super) apart: Duration,
     /// The last account read for a limit, and when.
     for_limit: Option<(String, Instant)>,
+    /// Since when no read gets an answer of Anthropic's, of whatever account; None while they do.
+    pub(super) silent_ms: Option<i64>,
 }
 
 impl Reader {
@@ -169,6 +171,18 @@ impl Reader {
     /// Reading the account in use more often than the settings say was refused lately.
     pub(super) fn is_slow(&self) -> bool {
         self.slow_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// A read ended so. Whether Anthropic answers again, after a silence.
+    fn hears(&mut self, error: Option<&str>, now: i64) -> bool {
+        match answered(error) {
+            Some(true) => self.silent_ms.take().is_some(),
+            Some(false) => {
+                self.silent_ms.get_or_insert(now);
+                false
+            }
+            None => false,
+        }
     }
 
     /// An account was removed from the list: nothing of it is kept for another of the same name.
@@ -232,6 +246,7 @@ impl Default for Reader {
             patience: WAIT,
             apart: APART,
             for_limit: None,
+            silent_ms: None,
         }
     }
 }
@@ -345,6 +360,24 @@ fn numbers(job: &Job, slot: &Slot, is_main: bool, done: &mut Read) -> Result<Usa
         }
         // The same, none any more, or moved meanwhile (a switch).
         _ => answer,
+    }
+}
+
+/// Nobody answered at all, as a read's error says it: no connection, no name found. Not a server's error.
+fn no_answer(error: &str) -> bool {
+    error.contains(usage::NO_ANSWER) || error.starts_with("network:")
+}
+
+/// Whether a read got an answer of Anthropic's: its numbers, a refusal (a 429 too), a server's error. False:
+/// nobody's, or a page of the network's in its place. None when it asked nothing.
+fn answered(error: Option<&str>) -> Option<bool> {
+    let Some(e) = error else { return Some(true) };
+    match usage::error_kind(e) {
+        "rate_limited" | "refused" | "unknown_answer" => Some(true),
+        "blocked" => Some(false),
+        "network" if no_answer(e) => Some(false),
+        "network" if e.starts_with("usage: HTTP") => Some(true),
+        _ => None,
     }
 }
 
@@ -562,6 +595,9 @@ impl Daemon {
         };
         let now = now_ms();
         let kept = known.and_then(|v| v.usage.clone());
+        // What the sessions the API cut wait for (`cuts.rs`).
+        let back = self.reader.hears(r.error.as_deref(), now);
+        let good = r.error.is_none() && in_use && self.reader.unread.contains_key(&name);
         // Of before its reset was used: what is known of it is truer.
         let late = r.usage.as_ref().is_some_and(|u| self.of_before(&name, u));
         let usage = r.usage.filter(|_| !late);
@@ -604,6 +640,17 @@ impl Daemon {
             self.reading_changed(&name, kind, now);
         }
         self.rules.look_again = true;
+        if kind == Some("disk") {
+            self.cannot_save();
+        }
+        if in_use {
+            self.look_for_a_new_sign_in();
+        }
+        if good {
+            self.works_again(|_| true);
+        } else if back {
+            self.works_again(crate::resume::Cut::is_outage);
+        }
     }
 
     /// When an account whose read ended this way is read again, sooner or later than the regular
@@ -663,11 +710,13 @@ impl Daemon {
     fn retry_soon(&mut self, name: &str, error: &str) {
         let n = self.failures.get(name).copied().unwrap_or(0) + 1;
         self.failures.insert(name.to_string(), n);
-        let delay = Duration::from_secs((30u64 << (n - 1).min(4)).min(300));
+        // A session an outage cut goes on when this works again.
+        let most = if self.outage_waits() { 60 } else { 300 };
+        let delay = Duration::from_secs((30u64 << (n - 1).min(4)).min(most));
         self.retry_at
             .insert(name.to_string(), Instant::now() + delay);
         // The network is gone for every account: the others wait as long, one try is enough to know.
-        if error.contains(usage::NO_ANSWER) || error.starts_with("network:") {
+        if no_answer(error) {
             for other in std::mem::take(&mut self.reader.queue) {
                 self.read_at.insert(other.clone(), Instant::now());
                 self.retry_at.insert(other, Instant::now() + delay);
@@ -679,6 +728,45 @@ impl Daemon {
                 json!({"where": "states", "account": name, "error": e}),
             );
         }
+    }
+
+    /// An account is read at the next turn, whatever its last read said (but for a pause Anthropic asked);
+    /// one that was just read, once `apart` is over: sessions are cut one after the other.
+    pub(super) fn read_soon(&mut self, name: &str) {
+        let last = self.read_at.get(name).copied();
+        if let Some(t) = last.filter(|t| t.elapsed() < self.reader.apart) {
+            self.retry_at.insert(name.into(), t + self.reader.apart);
+            return;
+        }
+        self.read_at.remove(name);
+        self.retry_at.remove(name);
+    }
+
+    /// An account is read soon, to know whether Anthropic answers: the one in use, else one it does not hold
+    /// back (a 429).
+    pub(super) fn read_any_soon(&mut self) {
+        let active = self.active();
+        let all = self.list.accounts.iter().map(|a| a.name.clone());
+        let can = |n: &String| {
+            let there = |v: &AccountView| v.state.place != Where::SignedOut;
+            !self.read_held(n) && self.accounts.get(n).is_some_and(there)
+        };
+        let name = active.into_iter().chain(all).find(can);
+        if let Some(name) = name {
+            self.read_soon(&name);
+        }
+    }
+
+    /// Whether nothing of Anthropic's answers this computer any more: the reads worked, and get no answer
+    /// since. Claude Code can have a way out the service has not (a proxy): a session answered since says so.
+    pub(super) fn offline(&self) -> bool {
+        let Some(since) = self.reader.silent_ms else {
+            return false;
+        };
+        let answered = |s: &crate::claude_mod::Session| {
+            s.turn_end.as_deref() == Some("answer") && s.turn_at_ms > Some(since)
+        };
+        self.accounts.values().any(|v| v.usage.is_some()) && !self.sessions.values().any(answered)
     }
 
     /// How fast each window of the account in use fills, between its last two reads. (One that began

@@ -99,10 +99,7 @@ impl Daemon {
                 name: &a.name,
                 active: active.as_deref() == Some(a.name.as_str()),
                 ends_ms: self.ends_ms(&a.name),
-                ended: self
-                    .accounts
-                    .get(&a.name)
-                    .is_some_and(|v| v.state.ended.is_some()),
+                ended: self.ended(&a.name).is_some(),
                 aside: self.aside(&a.name),
                 ready: false,
                 failures: 0,
