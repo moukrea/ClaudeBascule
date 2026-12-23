@@ -1,7 +1,8 @@
 //! What a version without `switch.json` (0.18.1 and before) leaves to this one at an update, state by
 //! state: each of its switches whole or cut before any of its writes, itself started again or not, the
 //! former name put back by a session, the token refreshed since, with tokens that say whose they are or
-//! not. What it had not lost by then is not lost after, and each sign-in is in its own account's place.
+//! not, with an earlier switch in its journal or none, the third account signed out or not. What it had
+//! not lost by then is not lost after, and each sign-in is in its own account's place.
 
 use super::*;
 use crate::store::atomic_write;
@@ -34,8 +35,9 @@ fn object(n: &str) -> Value {
 }
 
 impl Older {
-    /// `a` is in use since a switch of twelve days ago; each sign-in was made on a day of its own.
-    fn new(root: &Path, ids: bool) -> Older {
+    /// `a` is in use, since a switch of twelve days ago or since ever; each sign-in was made on a day of its
+    /// own, and `c`'s may have ended.
+    fn new(root: &Path, ids: bool, switched: bool, c_ended: bool) -> Older {
         let mut p = Paths::from_env();
         p.state = root.join("state");
         p.vault = root.join("state/accounts");
@@ -66,7 +68,15 @@ impl Older {
                 atomic_write(&s.conf, &json!({"oauthAccount": object(n)})).unwrap();
             }
         }
-        o.journal("a", 12 * DAY);
+        if switched {
+            o.journal("a", 12 * DAY);
+        }
+        if c_ended {
+            let block = json!({"expiresAt": 0, "loginEnded": "time_limit",
+                "refreshTokenExpiresAt": o.now - DAY});
+            o.p.account_slot("c").set_oauth(Some(&block)).unwrap();
+            o.live.remove("c");
+        }
         o
     }
 
@@ -104,7 +114,7 @@ impl Older {
         };
         let (out, named) = (p.main.oauth().unwrap(), p.main.account().unwrap());
         let (kept, new) = (p.account_slot(&from), p.account_slot(to));
-        let Some(incoming) = new.oauth().unwrap() else {
+        let Some(incoming) = new.oauth().unwrap().filter(whose::usable) else {
             return;
         };
         let ends = |o: &Value| o["refreshTokenExpiresAt"].as_i64();
@@ -177,6 +187,9 @@ impl Older {
         self.say("this version starts");
         let mut wrong = vec![];
         for to in ["c", "a", "b"] {
+            if !self.live.contains_key(to) {
+                continue;
+            }
             if token(&p.main) != self.live[to] {
                 if let Err(e) = switch(&p, &list, to) {
                     wrong.push(format!("{to} cannot be switched to: {e:#}"));
@@ -186,11 +199,11 @@ impl Older {
             }
             self.refresh();
             look();
-            for n in NAMES {
+            for (n, live) in &self.live {
                 let entry = p.account_slot(n);
-                let own = if n == to { &p.main } else { &entry };
-                if token(own) != self.live[n] {
-                    wrong.push(format!("{n}'s {} is not in its place", self.live[n]));
+                let own = if *n == to { &p.main } else { &entry };
+                if token(own) != *live {
+                    wrong.push(format!("{n}'s {live} is not in its place"));
                 }
             }
             let named = p.main.email().unwrap_or_default();
@@ -205,19 +218,23 @@ impl Older {
     }
 }
 
-/// One state: whether the tokens say whose they are, how many of its writes the first switch made, what
-/// happened since (started again, the former name back, a refresh), the second switch.
-type Case = (bool, usize, [bool; 3], Option<(&'static str, usize)>);
+/// One state: whether the tokens say whose they are, whether an earlier switch was made, whether `c`
+/// is signed out, how many of its writes the first switch made, what happened since (started again, the
+/// former name back, a refresh), the second switch.
+type Case = ([bool; 3], usize, [bool; 3], Option<(&'static str, usize)>);
 
 fn cases() -> Vec<Case> {
     let mut out = vec![];
-    for bits in 0..8 {
-        let since = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0];
+    for bits in 0..32 {
+        let bit = |i: u32| bits & (1 << i) != 0;
+        let (since, before) = ([bit(0), bit(1), bit(2)], [bit(3), bit(4)]);
         for cut in 1..=5 {
-            out.push((true, cut, since, None));
-            out.push((false, cut, since, None));
+            for ids in [true, false] {
+                out.push(([ids, before[0], before[1]], cut, since, None));
+            }
             for to in ["a", "c"] {
-                out.extend((1..=5).map(|second| (false, cut, since, Some((to, second)))));
+                let first = [false, before[0], before[1]];
+                out.extend((1..=5).map(|second| (first, cut, since, Some((to, second)))));
             }
         }
     }
@@ -230,10 +247,10 @@ fn nothing_is_lost_of_what_an_older_version_left() {
     let all = cases();
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
     let one = |i: usize, root: PathBuf| -> Option<String> {
-        let (ids, cut, [again, name_back, refreshed], second) = all[i];
+        let ([ids, switched, c_ended], cut, [again, name_back, refreshed], second) = all[i];
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("state")).unwrap();
-        let mut o = Older::new(&root, ids);
+        let mut o = Older::new(&root, ids, switched, c_ended);
         let former = std::fs::read(&o.p.main.conf).unwrap();
         o.switch("b", cut, 5 * DAY);
         if again {
