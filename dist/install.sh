@@ -771,11 +771,26 @@ open_window() {
     return 0
   fi
   set -- "$window" ${by_app:+--after-update}
+  # KillMode: a browser that a link of the window opened stays when the window goes.
   if ! { command -v systemd-run >/dev/null 2>&1 \
-    && systemd-run --user --collect --quiet --unit "claude-bascule-app-$$-$(date +%s)" \
+    && systemd-run --user --collect --quiet --unit "claude-bascule-app-$$-$(date +%s)" -p KillMode=process \
       ${DISPLAY:+"--setenv=DISPLAY=$DISPLAY"} ${WAYLAND_DISPLAY:+"--setenv=WAYLAND_DISPLAY=$WAYLAND_DISPLAY"} \
       ${XAUTHORITY:+"--setenv=XAUTHORITY=$XAUTHORITY"} "$@" >/dev/null 2>&1; }; then
     leave "$@"
+  fi
+}
+
+# ---- Claude Code's folder ---------------------------------------------------------------------------------
+
+# This shell's Claude Code keeps its files elsewhere than in ~/.claude, which the service cannot see.
+# `bascule status` compares the two folders, takes this one when nobody is signed in to the other, and
+# says so (then fails when there is no account yet). The service ends to start again there: only once it
+# is no longer watched, and where nothing else does it, it is started from here.
+tell_folder() {
+  if [ -n "$by_app" ] || [ -z "${CLAUDE_CONFIG_DIR:-}" ]; then return 0; fi
+  limited 60 "$program" status 2>&1 >/dev/null | grep -F -- "$CLAUDE_CONFIG_DIR" >&2
+  if ! answers "$want" 60 && ! { restart_service && answers "$want" 60; }; then
+    warn "Claude Bascule $want is installed, but $why"
   fi
 }
 
@@ -960,6 +975,7 @@ main() {
     fi
     case ":$PATH:" in *":$bin:"*) ;; *) warn "Add $bin to your PATH to use the 'bascule' command." ;; esac
   fi
+  tell_folder
   say "Claude Bascule is installed."
 }
 
