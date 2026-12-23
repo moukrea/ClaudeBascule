@@ -231,11 +231,12 @@ the first to renew keeps it and the other has to sign in again. From a terminal:
 
 ## Uninstall
 
-- **Linux**: `systemctl --user disable --now claude-bascule; ~/.local/bin/bascule uninstall; rm -rf ~/.local/bin/bascule ~/.local/bin/bascule-app ~/.local/share/claude-bascule ~/.config/systemd/user/claude-bascule.service ~/.config/autostart/claude-bascule-service.desktop ~/.local/share/applications/claude-bascule.desktop`
-- **macOS**: `launchctl bootout gui/$(id -u)/io.github.moukrea.claudebascule; ~/.local/bin/bascule uninstall; rm -rf ~/Applications/Claude\ Bascule.app ~/Applications/.claude-bascule ~/Library/LaunchAgents/io.github.moukrea.claudebascule.plist ~/.local/bin/bascule`
-- **Windows**: in PowerShell `Get-Process bascule-app, bascule -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; & "$env:LOCALAPPDATA\Programs\ClaudeBascule\bascule.exe" uninstall; Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run ClaudeBascule; Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\ClaudeBascule", "$([Environment]::GetFolderPath('Programs'))\Claude Bascule.lnk"`
+- **Linux**: `~/.local/bin/bascule uninstall && rm -rf ~/.local/bin/bascule ~/.local/bin/bascule-app ~/.local/share/claude-bascule ~/.config/systemd/user/claude-bascule.service ~/.config/autostart/claude-bascule-service.desktop ~/.local/share/applications/claude-bascule.desktop`
+- **macOS**: `~/.local/bin/bascule uninstall && rm -rf ~/Applications/Claude\ Bascule.app ~/Applications/.claude-bascule ~/Library/LaunchAgents/io.github.moukrea.claudebascule.plist ~/.local/bin/bascule`
+- **Windows**: in PowerShell `& "$env:LOCALAPPDATA\Programs\ClaudeBascule\bascule.exe" uninstall; if ($?) { Get-Process bascule -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\ClaudeBascule", "$([Environment]::GetFolderPath('Programs'))\Claude Bascule.lnk" }`
 
-`bascule uninstall` takes out what Claude Bascule put in your browsers, your desktop and Claude Code (its mod).
+`bascule uninstall` stops the service and takes out what Claude Bascule put in your browsers, your desktop and Claude
+Code (its mod); its programs are only removed once that worked, and it says what did not.
 Your settings and the saved accounts stay in a private folder ([docs/internals.md](docs/internals.md#folders))
 until you delete it.
 

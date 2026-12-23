@@ -126,6 +126,40 @@ pub fn asked(paths: &Paths) -> Result<()> {
     how.map(|_| ())
 }
 
+/// Stop the service for good (`bascule uninstall`). What the system starts it with goes first: neither the system nor
+/// one of our programs that finds it gone (`now`) brings it back. It finishes what it is at.
+pub fn end(paths: &Paths) -> Result<()> {
+    if paths.state == crate::paths::default_folders(&paths.home).0 {
+        #[cfg(target_os = "linux")]
+        linux::end()?;
+        #[cfg(target_os = "macos")]
+        mac::end();
+        #[cfg(windows)]
+        win::end();
+    }
+    // The time systemd and launchd leave it.
+    let until = Instant::now() + Duration::from_secs(90);
+    let mut asked = None;
+    while is_there(paths) {
+        let pid = control::ping(paths, Duration::from_secs(3)).and_then(|p| p["pid"].as_u64());
+        if let Some(pid) = pid.filter(|p| asked != Some(*p)) {
+            #[cfg(unix)]
+            // SAFETY: a number and a signal.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+            #[cfg(windows)]
+            crate::platform::end_process(pid as u32);
+            asked = Some(pid);
+        }
+        if Instant::now() > until {
+            bail!("the service does not stop");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
 /// Whether a start is due, and the how manieth in a row it is: at once the first time, then a
 /// minute after, five, fifteen, an hour. After six quiet hours the count starts again.
 fn due(last: Option<&Value>, now: i64) -> Option<u64> {
@@ -184,16 +218,36 @@ mod linux {
             .unwrap_or_else(|| crate::paths::home_dir().join(".config"))
     }
 
-    pub fn start(asked: bool) -> Result<&'static str> {
+    const ENTRY: &str = "autostart/claude-bascule-service.desktop";
+
+    fn there(f: &str) -> Option<PathBuf> {
         let home = crate::paths::home_dir().join(".config");
-        let there = |f: &str| {
-            [config(), home.clone()]
-                .into_iter()
-                .map(|c| c.join(f))
-                .find(|p| p.is_file())
-        };
-        let unit = there("systemd/user/claude-bascule.service").is_some();
-        if unit && systemd_runs(Path::new("/run")) {
+        let all = [config(), home].into_iter().map(|c| c.join(f));
+        all.into_iter().find(|p| p.is_file())
+    }
+
+    /// Whether systemd looks after it here.
+    fn has_unit() -> bool {
+        there("systemd/user/claude-bascule.service").is_some() && systemd_runs(Path::new("/run"))
+    }
+
+    pub fn end() -> Result<()> {
+        if has_unit() {
+            let mut c = Command::new("systemctl");
+            c.args(["--user", "disable", "--now", "claude-bascule.service"]);
+            let done = crate::platform::output_within(&mut c, Duration::from_secs(100))?;
+            if !done.status.success() {
+                bail!("systemd did not stop it");
+            }
+        }
+        while let Some(entry) = there(ENTRY) {
+            std::fs::remove_file(entry)?;
+        }
+        Ok(())
+    }
+
+    pub fn start(asked: bool) -> Result<&'static str> {
+        if has_unit() {
             if !asked {
                 bail!("systemd looks after it, and it was stopped there");
             }
@@ -206,7 +260,7 @@ mod linux {
             return Ok("systemd");
         }
         // No systemd session when it was installed: the desktop's entry says how to start it.
-        let Some(entry) = there("autostart/claude-bascule-service.desktop") else {
+        let Some(entry) = there(ENTRY) else {
             bail!("it is not installed here");
         };
         let text = std::fs::read_to_string(entry)?;
@@ -272,18 +326,33 @@ mod mac {
     use crate::platform::output_within;
     use std::process::Command;
 
+    fn plist() -> std::path::PathBuf {
+        crate::paths::home_dir().join(format!("Library/LaunchAgents/{AGENT}.plist"))
+    }
+
+    fn launchctl(args: &[&str], secs: u64) -> Result<bool> {
+        let mut c = Command::new("/bin/launchctl");
+        Ok(output_within(c.args(args), Duration::from_secs(secs))?
+            .status
+            .success())
+    }
+
+    /// launchd forgets it, which ends it. Its file goes: any of our programs would load it again.
+    pub fn end() {
+        if plist().is_file() {
+            let agent = format!("gui/{}/{AGENT}", unsafe { libc::getuid() });
+            let _ = launchctl(&["bootout", &agent], 100);
+            let _ = std::fs::remove_file(plist());
+        }
+    }
+
     pub fn start(asked: bool) -> Result<&'static str> {
-        let plist = crate::paths::home_dir().join(format!("Library/LaunchAgents/{AGENT}.plist"));
+        let plist = plist();
         if !plist.is_file() {
             bail!("it is not installed here");
         }
         let gui = format!("gui/{}", unsafe { libc::getuid() });
-        let launchctl = |args: &[&str]| -> Result<bool> {
-            let mut c = Command::new("/bin/launchctl");
-            Ok(output_within(c.args(args), Duration::from_secs(20))?
-                .status
-                .success())
-        };
+        let launchctl = |args: &[&str]| launchctl(args, 20);
         let agent = format!("{gui}/{AGENT}");
         if asked {
             let _ = launchctl(&["enable", &agent]);
@@ -323,9 +392,23 @@ mod win {
         Ok("keeper")
     }
 
+    const RUN: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+    /// Off Windows' startup programs, nothing starts it again. Then the window, and its parent, which would: the
+    /// installer ends them the same way.
+    pub fn end() {
+        if !crate::update::installed_copy() {
+            return;
+        }
+        let run = |c: &mut Command| {
+            let _ = output_within(quiet(c), Duration::from_secs(20));
+        };
+        run(Command::new("reg").args(["delete", RUN, "/v", "ClaudeBascule", "/f"]));
+        run(Command::new("taskkill").args(["/F", "/IM", "bascule-app.exe"]));
+    }
+
     /// Whether the person took it off Windows' startup programs, or turned it off there.
     fn turned_off() -> bool {
-        const RUN: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
         const APPROVED: &str =
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
         let value = |key: &str| {

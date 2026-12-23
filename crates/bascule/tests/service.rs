@@ -87,6 +87,12 @@ mod fake {
         match words.as_slice() {
             ["--version"] => println!("2.1.352 (Claude Code)"),
             ["plugin", "list", ..] => println!("[]"),
+            ["plugin", "uninstall", ..] => {
+                println!("{}", json!({"failureCode": "not_installed"}))
+            }
+            ["plugin", "marketplace", "remove", ..] => {
+                println!("{}", json!({"failureCode": "not_configured"}))
+            }
             // Lists the account's connectors, and refreshes an expired token on the way.
             ["mcp", "list"] | ["mcp", "get", ..] => {
                 let creds = slot.unwrap().join(".credentials.json");
@@ -1350,6 +1356,31 @@ fn systemds_own_waits_and_says_that_it_turns() {
     hear("STOPPING=1");
 }
 
+/// Without a systemd session, `bascule uninstall` ends the service itself, and what would start it again.
+#[cfg(target_os = "linux")]
+fn an_uninstall_ends_the_service_for_good() {
+    let mut w = World::new("leave", &["perso", "pro"]);
+    w.usual_folders();
+    let entry = (w.paths.home).join(".config/autostart/claude-bascule-service.desktop");
+    std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+    // As the desktop starts it at login, without systemd.
+    let text = format!("[Desktop Entry]\nExec={} daemon\n", w.program.display());
+    std::fs::write(&entry, text).unwrap();
+    w.start();
+    assert!(w.pid().is_some());
+    let o = w.command(&["uninstall"]).output().unwrap();
+    let said = String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).to_string();
+    assert!(o.status.success(), "{said}");
+    assert!(w.pid().is_none(), "still there: {said}");
+    assert_eq!(w.events("daemon.stop").len(), 1, "it ended by itself");
+    // One of our programs that finds it gone does not bring it back.
+    let o = w.command(&["sessions"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not running"));
+    assert!(w.pid().is_none() && w.events("daemon.start").len() == 1);
+    // Nothing is left to stop.
+    assert!(w.command(&["uninstall"]).output().unwrap().status.success());
+}
+
 /// Without a systemd session (WSL, a container) nothing starts the service again: the command line
 /// does, and a session's link, once whoever asks, as the desktop's autostart entry says.
 #[cfg(target_os = "linux")]
@@ -2447,6 +2478,11 @@ fn main() {
         (
             "a_service_that_is_gone_is_started_again",
             a_service_that_is_gone_is_started_again,
+        ),
+        #[cfg(target_os = "linux")]
+        (
+            "an_uninstall_ends_the_service_for_good",
+            an_uninstall_ends_the_service_for_good,
         ),
         (
             "a_paused_service_never_switches",

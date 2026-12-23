@@ -30,8 +30,8 @@ def switch(value=None):
     return call("Get", GLib.Variant("(ss)", ("org.a11y.Status", "IsEnabled")), "(v)").unpack()[0]
 
 
-def passing_by():
-    """Another program uses the accessibility for a moment, as a screen reader does, and leaves."""
+def listening():
+    """Another program uses the accessibility, as a screen reader does, until this connection is closed."""
     s = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     at = s.call_sync("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", None, GLib.VariantType("(s)"), 0, 5000, None).unpack()[0]
     flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
@@ -43,7 +43,12 @@ def passing_by():
         except GLib.Error:
             pass  # older ones take the name only
     time.sleep(1)
-    c.close_sync(None)
+    return c
+
+
+def passing_by():
+    """For a moment only."""
+    listening().close_sync(None)
     time.sleep(0.5)
 
 
@@ -331,13 +336,25 @@ def scenario_after_an_update(l):
     l.wait("the next one looks at them", lambda: looks(2), 60)
     time.sleep(2)
     check(command(own) == f"{env}{theirs} {flag} %U", "one they put there since stays")
-    l.stop()
-    out = subprocess.run([l.program, "uninstall"], env=l.env, capture_output=True, text=True, timeout=120)
-    print("   " + "\n   ".join((out.stdout + out.stderr).replace(l.dir, "").strip().splitlines()))
-    check(out.returncode == 0, "`bascule uninstall`")
+
+    def uninstall():
+        out = subprocess.run([l.program, "uninstall"], env=l.env, capture_output=True, text=True, timeout=120)
+        print("   " + "\n   ".join((out.stdout + out.stderr).replace(l.dir, "").strip().splitlines()))
+        check(out.returncode == 0, "`bascule uninstall`")
+        return out.stdout
+
+    uninstall()
+    check(l.service.wait(20) == 0 and not l.answers(), "it stopped the service")
+    l.service = None
     check((command(own), command(auto)) == (f"{theirs} {flag} %U", f"{theirs} --no-startup-window"), "their launchers are theirs again")
     check(not switch() and setting("get") != "true", "the desktop's accessibility is off again")
     check(not os.path.exists(l.profiles + "/NativeMessagingHosts/io.github.moukrea.claudebascule.json"), "the browser has no link to it left")
+    # A screen reader works with it: it stays on.
+    switch(True)
+    l.write(l.dir + "/state/accessibility-on", "")
+    reader = listening()
+    check("left on" in uninstall() and switch(), "a screen reader keeps the desktop's accessibility")
+    reader.close_sync(None)
 
 
 def scenario_later_browser(l):

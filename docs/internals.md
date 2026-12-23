@@ -1461,8 +1461,9 @@ What this rests on in Claude Code, checked with 2.1.347 and 2.1.352 against a st
 
 ## What it puts in other programs
 
-`bascule uninstall` takes all of it out (`leave.rs`); the README's commands run it once the service is stopped,
-which would put it back, and before the programs are removed. The accounts and settings stay in their folder.
+`bascule uninstall` takes all of it out (`leave.rs`), once it has stopped the service, which would put it back, and
+what starts it: systemd's unit, launchd's agent, the desktop's or Windows' startup entry (`revive::end`). The README's
+commands remove the programs after it, and only when it worked. The accounts and settings stay in their folder.
 
 | | Where | When |
 | --- | --- | --- |

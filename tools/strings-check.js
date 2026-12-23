@@ -209,6 +209,8 @@ const INTERNAL = [
   /^a new sign-in is made in a folder|^there is no new sign-in to move/,
   /^no release in its address|^swap the folders|^which version/,
   /^open (keeper\.lock|7)$|^start the endpoint's thread|state folder is not the usual|service's endpoint is gone/,
+  // `bascule uninstall`, which only a terminal runs.
+  /^systemd did not stop it|^the service does not stop/,
   // Why nobody but the person starts the service again: in the journal's file, and the Log's tooltip.
   /^no way to start it on|^systemd looks after it|^it was turned off in/,
   /no way to move Claude in Chrome now/,

@@ -55,7 +55,7 @@ fn flatpaks(home: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
-/// Take everything out. The service must be stopped: it would put it back.
+/// Take everything out. The service is stopped (`revive::end`): it would put it back.
 pub fn run(paths: &Paths) -> Vec<Part> {
     let mut out = vec![];
     if crate::platform::not_in_a_test().is_err() {
@@ -107,6 +107,10 @@ pub fn run(paths: &Paths) -> Vec<Part> {
         ];
         let gone = all.iter().map(|b| key(b)).filter(gone).collect();
         out.push(part("browser links", gone));
+    }
+    // Without Claude Code there is nothing to take it out of.
+    if !crate::platform::has_claude() {
+        return out;
     }
     let r = crate::claude_mod::remove(paths);
     out.push(Part {
