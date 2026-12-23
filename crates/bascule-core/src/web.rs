@@ -4,6 +4,7 @@
 //! its tokens in the vault (`web-session.json`, private), and is never logged or printed.
 
 use crate::config::AccountList;
+use crate::kept::{stamp, Stamp};
 use crate::paths::Paths;
 use crate::store::atomic_write;
 use crate::sync::Mutex;
@@ -30,6 +31,26 @@ pub struct WebSession {
     /// Cookies as the extension's `chrome.cookies` API gives them.
     pub cookies: Vec<Value>,
     pub saved_at: i64,
+    #[serde(default)]
+    pub sign_in: SignIn,
+    /// The browser it was signed in with, by the id its Connector has there: claude.ai refuses it in
+    /// another one. None: nobody noted it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+}
+
+/// What is known of the claude.ai sign-in a saved session comes from. Claude Code is only let in
+/// with one Anthropic finds recent enough (`renew.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SignIn {
+    /// When the user made it; None when nobody noted it (before this was, or not seen).
+    pub at_ms: Option<i64>,
+    /// When Anthropic asked for a more recent one: only a new sign-in helps from then on. The session
+    /// goes on working for claude.ai itself.
+    pub old_ms: Option<i64>,
+    /// When the one quiet renewal it allows was tried (`renew::Try::Quiet`).
+    pub quiet_ms: Option<i64>,
 }
 
 fn file(paths: &Paths, name: &str) -> PathBuf {
@@ -40,13 +61,153 @@ pub fn load(paths: &Paths, name: &str) -> Option<WebSession> {
     crate::kept::read(paths, &file(paths, name))
 }
 
+/// The session saved for `name`, for the browser of the Connector `client`: none when it was signed in
+/// with another one.
+pub fn load_for(paths: &Paths, name: &str, client: Option<&str>) -> Option<WebSession> {
+    load(paths, name).filter(|s| theirs(s.client.as_deref(), client))
+}
+
+fn theirs(saved: Option<&str>, client: Option<&str>) -> bool {
+    saved.zip(client).is_none_or(|(a, b)| a == b)
+}
+
+/// What the service asks of a saved session at each of its turns: all but its cookies.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Saved {
+    pub sign_in: SignIn,
+    pub client: Option<String>,
+    /// When the browser stops taking it; None for one that lasts as long as the browser runs.
+    ends_ms: Option<i64>,
+}
+
+type Read<T> = Mutex<std::collections::BTreeMap<PathBuf, (Stamp, Option<T>)>>;
+
+/// What `read` finds in `file`, read again only when the file changed.
+fn once<T: Clone>(all: &Read<T>, file: PathBuf, read: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let mut all = all.lock().unwrap();
+    let now = stamp(&file);
+    if let Some((_, v)) = all.get(&file).filter(|(at, _)| *at == now) {
+        return v.clone();
+    }
+    let v = std::fs::read_to_string(&file).ok().and_then(|t| read(&t));
+    all.insert(file, (now, v.clone()));
+    v
+}
+
+static SAVED: Read<Saved> = Mutex::new(std::collections::BTreeMap::new());
+
+pub fn saved(paths: &Paths, name: &str) -> Option<Saved> {
+    once(&SAVED, file(paths, name), |t| {
+        let s: WebSession = serde_json::from_str(t).ok()?;
+        let ends: Vec<Option<i64>> = s
+            .cookies
+            .iter()
+            .filter(|c| is_key(c))
+            .map(cookie_end)
+            .collect();
+        Some(Saved {
+            sign_in: s.sign_in,
+            client: s.client,
+            // The last of its keys.
+            ends_ms: ends
+                .into_iter()
+                .collect::<Option<Vec<i64>>>()
+                .and_then(|all| all.into_iter().max()),
+        })
+    })
+}
+
+/// Whether a claude.ai session the browser would still take is saved for `name`.
 pub fn has(paths: &Paths, name: &str) -> bool {
-    file(paths, name).exists()
+    has_for(paths, name, None)
+}
+
+/// The same, in the browser of the Connector `client`.
+pub fn has_for(paths: &Paths, name: &str, client: Option<&str>) -> bool {
+    let now = crate::observe::now_ms();
+    saved(paths, name)
+        .is_some_and(|s| theirs(s.client.as_deref(), client) && s.ends_ms.is_none_or(|t| t > now))
+}
+
+/// The cookies that carry the session itself.
+fn is_key(c: &Value) -> bool {
+    matches!(
+        c.get("name").and_then(Value::as_str),
+        Some("sessionKey") | Some("sessionKeyV3")
+    )
+}
+
+/// The date a cookie ends at (Unix ms), None for one that lasts as long as the browser runs.
+fn cookie_end(c: &Value) -> Option<i64> {
+    (c.get("session").and_then(Value::as_bool) != Some(true))
+        .then(|| c.get("expirationDate").and_then(Value::as_f64))
+        .flatten()
+        .map(|s| (s * 1000.0) as i64)
 }
 
 pub fn save(paths: &Paths, name: &str, s: &WebSession) -> Result<()> {
     crate::store::private_dir(&paths.vault.join(name))?;
-    atomic_write(&file(paths, name), &serde_json::to_value(s)?)
+    let file = file(paths, name);
+    let done = atomic_write(&file, &serde_json::to_value(s)?);
+    SAVED.lock().unwrap().remove(&file);
+    done
+}
+
+/// One change of a saved session at a time: a note about the old sign-in must not write over the new
+/// one the browser has just reported.
+static CHANGES: Mutex<()> = Mutex::new(());
+
+/// Save the session the browser of the Connector `client` has for `name`. `fresh`: the user has just
+/// signed in with it; else what is known of its sign-in stays.
+pub fn keep(
+    paths: &Paths,
+    name: &str,
+    email: String,
+    cookies: Vec<Value>,
+    client: Option<&str>,
+    fresh: bool,
+    now_ms: i64,
+) -> Result<()> {
+    let _one = CHANGES.lock().unwrap();
+    let before = load(paths, name);
+    // The DevTools do not say which browser it is: for the very same session, the one noted before.
+    let same = before
+        .as_ref()
+        .filter(|s| same_session(&s.cookies, &cookies));
+    let noted = same.and_then(|s| s.client.clone());
+    let sign_in = if fresh {
+        SignIn {
+            at_ms: Some(now_ms),
+            ..SignIn::default()
+        }
+    } else {
+        before.map(|s| s.sign_in).unwrap_or_default()
+    };
+    save(
+        paths,
+        name,
+        &WebSession {
+            email,
+            cookies,
+            saved_at: now_ms,
+            sign_in,
+            client: client.map(str::to_string).or(noted),
+        },
+    )
+}
+
+/// Note something about the sign-in made at `at_ms` that `name`'s saved session comes from; nothing
+/// when another one took its place meanwhile.
+pub fn note(paths: &Paths, name: &str, at_ms: Option<i64>, change: impl FnOnce(&mut SignIn)) {
+    let _one = CHANGES.lock().unwrap();
+    let Some(mut s) = load(paths, name).filter(|s| s.sign_in.at_ms == at_ms) else {
+        return;
+    };
+    let before = s.sign_in;
+    change(&mut s.sign_in);
+    if s.sign_in != before {
+        let _ = save(paths, name, &s);
+    }
 }
 
 pub fn forget(paths: &Paths, name: &str) {
@@ -123,15 +284,22 @@ pub fn account_for(
 /// The version of the extension's folder the installer writes (`platform::extension_dir`; the
 /// copies made for Flatpak browsers are refreshed from it when the service starts).
 pub fn folder_version() -> Option<String> {
+    static SEEN: Read<String> = Mutex::new(std::collections::BTreeMap::new());
     let dir = crate::platform::extension_dir()?;
-    let text = std::fs::read_to_string(dir.join("manifest.json")).ok()?;
-    let manifest: Value = serde_json::from_str(&text).ok()?;
-    manifest.get("version")?.as_str().map(str::to_string)
+    once(&SEEN, dir.join("manifest.json"), |t| {
+        let manifest: Value = serde_json::from_str(t).ok()?;
+        manifest.get("version")?.as_str().map(str::to_string)
+    })
 }
 
 /// What the browser side knows and is asked, shared by the daemon and the control endpoint.
 #[derive(Default)]
 pub struct WebHub {
+    /// The Connector in charge, by the id it has in its browser: the one the commands go to, and
+    /// whose claude.ai counts (`heard`). The other browsers where one is, with when each was last
+    /// heard of: they are left alone.
+    pub client: Option<String>,
+    pub others: std::collections::BTreeMap<String, i64>,
     /// Commands for the extension, taken by `web.next`.
     pub queue: VecDeque<Value>,
     /// Last time the extension asked for commands (it does so constantly while connected).
@@ -166,6 +334,18 @@ pub struct WebHub {
     pub cic_by_hand: bool,
     /// When the browser last reported its claude.ai session (0: not since the service started).
     pub captured_ms: i64,
+    /// When the browser that is connected now first was (`seen`), and when one last closed.
+    pub connected_ms: i64,
+    pub left_ms: i64,
+    /// Since when it is not heard of, as a wait for its answer found it.
+    lost: Option<std::time::Instant>,
+    /// When the Connector last said hello (its browser started, or the service did), and what it can
+    /// do beyond the first ones' commands (`can`).
+    pub hello_ms: i64,
+    pub abilities: Vec<String>,
+    /// The Connector's answers to the commands that carry an id, until they are taken.
+    pub answers: std::collections::BTreeMap<i64, Value>,
+    last_id: i64,
     /// The browser driven through its DevTools protocol (one connection kept open), and its state:
     /// "off" (remote debugging not allowed), "available", "connecting", "connected", or an error.
     pub cdp: Arc<Mutex<Option<crate::cdp::Cdp>>>,
@@ -179,11 +359,28 @@ pub struct WebHub {
     /// shown in the window, nothing is asked.
     pub cic_pending: Option<crate::cic::Pending>,
     pub cic_hold: Option<String>,
-    /// A Claude Code sign-in renewal running or just ended (`renew.rs`), the renewals owed (by
-    /// account), and why each one does not run now (`renew::Decision::Hold`).
+    /// A Claude Code sign-in renewal running or just ended (`renew.rs`), and the renewals to try again
+    /// (by account).
     pub renew_flow: Option<crate::renew::Flow>,
     pub renew_pending: std::collections::BTreeMap<String, crate::cic::Pending>,
-    pub renew_hold: std::collections::BTreeMap<String, String>,
+    /// Where claude.ai goes back, in the browser in charge, once the renewals under way are done, and the
+    /// Connector asked to put it there (`renew::finish_batch`): kept until it says it did.
+    pub renew_back: Option<crate::renew::Back>,
+    /// What other browsers, closed in the middle, are still owed: put right when they are back. It holds
+    /// nothing in the one in charge.
+    pub owed: Vec<crate::renew::Back>,
+    /// The way back the Connector says it has just done, and when (`WRITTEN_MS`).
+    restored: Option<(i64, crate::renew::Back)>,
+    pub restoring: Option<crate::renew::Restoring>,
+    /// How many times it was asked.
+    pub restores: u32,
+    /// A service that stopped in the middle left it on another account: it goes back before anything
+    /// else starts.
+    pub restore_first: bool,
+    /// The sign-in under way, by hand or renewed.
+    pub signing: crate::login::Signing,
+    /// The user signs accounts in, one after the other (`daemon/sitting.rs`).
+    pub sitting: bool,
 }
 
 /// Moving Claude in Chrome to `to`: claude.ai carries `to`'s session while the user signs the
@@ -263,6 +460,10 @@ pub struct Absent {
     pub seen_ms: Option<i64>,
 }
 
+/// Chrome writes its cookies every 30 s, and as it ends; those changed while it ends can be lost (seen
+/// with Chrome 158).
+const WRITTEN_MS: i64 = 35_000;
+
 impl WebHub {
     /// The Connector is there, in the browser of this id. Kept on the disk for the next service.
     pub fn here(&mut self, paths: &Paths, browser: Option<String>, now_ms: i64) {
@@ -279,8 +480,9 @@ impl WebHub {
     pub fn absent(&mut self, paths: &Paths, id: Option<&str>, sessions: bool, now: i64) -> Absent {
         let mut last = self.seen_before.take().unwrap_or_else(|| Seen::load(paths));
         // It was there until this moment.
-        if let Some(s) = last.as_mut().filter(|s| self.seen_ms > s.at_ms) {
-            s.at_ms = self.seen_ms;
+        let until = self.seen_ms.max(self.left_ms);
+        if let Some(s) = last.as_mut().filter(|s| until > s.at_ms) {
+            s.at_ms = until;
             s.save(paths);
         }
         self.seen_before = Some(last.clone());
@@ -299,9 +501,213 @@ impl WebHub {
         now_ms - self.seen_ms < 45_000
     }
 
+    /// The Connector in charge asked or said something now.
+    pub fn seen(&mut self, now_ms: i64) {
+        // The computer's clock was set back: what was noted before is not ahead of now.
+        for t in [
+            &mut self.connected_ms,
+            &mut self.hello_ms,
+            &mut self.captured_ms,
+        ] {
+            *t = (*t).min(now_ms);
+        }
+        // A computer that slept is not a browser that closed: its Connector is the same.
+        if !self.connected(now_ms) && self.left_ms >= self.hello_ms {
+            self.connected_ms = now_ms;
+        }
+        self.seen_ms = now_ms;
+    }
+
+    /// Something came from the Connector `client`. Whether it is the one in charge: the first that
+    /// comes is, and another one once it has left; one browser at a time, since a claude.ai session
+    /// only works in the browser that signed in. The one where a renewal left claude.ai on another
+    /// account takes its turn back, to put it right.
+    pub fn heard(&mut self, client: &str, now_ms: i64) -> bool {
+        if self.client.as_deref() != Some(client) {
+            let alone = self.client.is_none() || !self.connected(now_ms);
+            let owed = |b: &crate::renew::Back| b.client.as_deref() == Some(client);
+            let due = self.owed.iter().any(owed) && self.free();
+            if !(alone || due) {
+                self.others.insert(client.to_string(), now_ms);
+                return false;
+            }
+            self.take_charge(client, now_ms);
+        }
+        self.seen(now_ms);
+        true
+    }
+
+    /// The Connector `client` is in charge from now on.
+    pub fn take_charge(&mut self, client: &str, now_ms: i64) {
+        self.others.remove(client);
+        let owed = |b: &crate::renew::Back| b.client.as_deref() == Some(client);
+        let theirs = |b: &mut crate::renew::Back| b.client.is_some() && !owed(b);
+        self.owed.extend(self.renew_back.take_if(theirs));
+        if self.renew_back.is_none() {
+            let i = self.owed.iter().position(owed);
+            self.renew_back = i.map(|i| self.owed.remove(i));
+        }
+        self.restore_first &= self.renew_back.is_some();
+        // A Connector removed and added again has another id: what the former one was owed never comes.
+        let extra = self.owed.len().saturating_sub(4);
+        self.owed.drain(..extra);
+        let Some(former) = self.client.replace(client.to_string()) else {
+            return;
+        };
+        if former == client {
+            return;
+        }
+        if self.connected(now_ms) {
+            self.others.insert(former, self.seen_ms);
+        }
+        // What the former one was asked, and what is known of it, is not this one's.
+        self.restores = 0;
+        self.restored = None;
+        self.queue.clear();
+        self.answers.clear();
+        self.abilities.clear();
+        (self.browser, self.version, self.account, self.unknown_email) = (None, None, None, None);
+        self.account_checked = false;
+        (self.hello_ms, self.captured_ms) = (0, 0);
+        self.restoring = None;
+        // It is asked at once who it is.
+        self.reload_asked = false;
+        self.first_poll_ms = now_ms - 10_001;
+        (self.connected_ms, self.seen_ms) = (now_ms, now_ms);
+    }
+
+    /// Whether the user's own sign-in to claude.ai in another browser may put it in charge: nothing is
+    /// under way in this one.
+    pub fn free(&self) -> bool {
+        !self.sitting
+            && self.renew_back.is_none()
+            && self.restoring.is_none()
+            && !self.renew_flow.as_ref().is_some_and(crate::renew::running)
+            && !self.cic_flow.as_ref().is_some_and(moving)
+            && self.signing.busy().is_none()
+    }
+
+    /// How many other browsers have a Connector connected now.
+    pub fn elsewhere(&self, now_ms: i64) -> usize {
+        let there = |t: &&i64| now_ms - **t < 45_000;
+        self.others.values().filter(there).count()
+    }
+
+    /// claude.ai goes to `to` once what has the browser now is done: a renewal, which would put it back
+    /// on the account it was on, or a sign-in by hand on its pages. False when nothing has it.
+    pub fn goes_back_to(&mut self, to: &str) -> bool {
+        if self.renew_back.is_none() && self.signing.busy().is_none() {
+            return false;
+        }
+        let back = self.renew_back.take().unwrap_or(crate::renew::Back {
+            account: self.account.clone(),
+            client: self.client.clone(),
+            moved: false,
+        });
+        self.renew_back = Some(crate::renew::Back {
+            moved: back.moved || back.account.as_deref() != Some(to),
+            account: Some(to.to_string()),
+            client: back.client,
+        });
+        if let Some(f) = self
+            .renew_flow
+            .as_mut()
+            .filter(|f| crate::renew::running(f))
+        {
+            f.follow = Some(to.to_string());
+        }
+        true
+    }
+
+    /// Its browser closed (the connection its native host waited on is gone).
+    pub fn left(&mut self) {
+        self.seen_ms = 0;
+        self.left_ms = crate::observe::now_ms();
+        self.stopped(self.left_ms);
+    }
+
+    /// The Connector was last there at `last_ms`. Its browser closed right after claude.ai went back? That
+    /// may not have been written: it is looked at again once the browser is back, and nothing is left to do
+    /// if it was.
+    pub fn stopped(&mut self, last_ms: i64) {
+        let soon = |(at, _): &mut (i64, _)| (last_ms - *at).abs() < WRITTEN_MS;
+        let done = self.restored.take_if(soon);
+        if let Some((_, back)) = done.filter(|_| self.renew_back.is_none()) {
+            self.renew_back = Some(crate::renew::Back {
+                moved: false,
+                ..back
+            });
+        }
+    }
+
+    /// Whether the connected Connector knows a kind of commands (`web.hello`'s `can`).
+    pub fn can(&self, what: &str) -> bool {
+        self.abilities.iter().any(|a| a == what)
+    }
+
+    /// Whether a renewal may use the Connector now: it said who it is and what it sees of claude.ai
+    /// (where claude.ai goes back afterwards), and does not reload itself for an update of its folder.
+    /// One that stays silent about it is taken as it is after a minute.
+    pub fn settled(&self, now_ms: i64, folder: Option<&str>) -> bool {
+        if !self.connected(now_ms) {
+            return false;
+        }
+        let current = folder.is_none() || self.version.as_deref() == folder;
+        let said = self.hello_ms >= self.connected_ms && self.captured_ms >= self.hello_ms;
+        (said && self.hello_ms > 0 && current) || now_ms - self.connected_ms > 60_000
+    }
+
+    /// Queue a command the Connector answers (`web.result` with its id).
+    pub fn push(&mut self, mut command: Value) -> i64 {
+        self.last_id = (self.last_id + 1).max(crate::observe::now_ms());
+        command["id"] = json!(self.last_id);
+        self.queue.push_back(command);
+        self.last_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_command(&self) -> i64 {
+        self.last_id
+    }
+
+    /// The Connector's answer to a command, kept for whoever waits for it.
+    pub fn answered(&mut self, id: i64, answer: Value) {
+        if let Some(r) = self.restoring.take_if(|r| r.id == id) {
+            // A switch may have sent it elsewhere meanwhile: it is asked again.
+            self.restores = 0;
+            if self.renew_back == r.back {
+                let now = crate::observe::now_ms();
+                self.restored = self.renew_back.take().map(|b| (now, b));
+            }
+            return;
+        }
+        self.answers.insert(id, answer);
+        while self.answers.len() > 20 {
+            self.answers.pop_first();
+        }
+    }
+
+    /// The user has just signed `name` in to claude.ai: what waited for that may run at once, whatever
+    /// else is under way and whichever account claude.ai was on before.
+    pub fn signed_in(&mut self, name: &str, now_ms: i64) {
+        let waits = |p: &crate::cic::Pending| p.cause.is_some_and(crate::cic::Cause::is_sign_in);
+        self.notes
+            .push_back(("web.signed_in".into(), json!({"account": name})));
+        if let Some(p) = self
+            .cic_pending
+            .as_mut()
+            .filter(|p| p.to == name && waits(p))
+        {
+            p.solved(now_ms);
+        }
+        if let Some(p) = self.renew_pending.get_mut(name).filter(|p| waits(p)) {
+            p.solved(now_ms);
+        }
+    }
+
     /// Ask the browser to use `name`'s session (it saves its current one first).
     pub fn push_switch(&mut self, paths: &Paths, name: &str) -> Result<()> {
-        let s = load(paths, name).with_context(|| {
+        let s = load_for(paths, name, self.client.as_deref()).with_context(|| {
             format!("no claude.ai session saved for {name}: sign it in in the browser once")
         })?;
         self.queue
@@ -317,7 +723,8 @@ impl WebHub {
     /// claude.ai is signed out instead and the user signs in on the page the move opens. claude.ai
     /// goes back to its account when the move ends, unless `keep_web`.
     fn begin_cic(&mut self, paths: &Paths, name: &str, keep_web: bool, id: i64) {
-        let cookies = load(paths, name).map(|s| s.cookies).unwrap_or_default();
+        let session = load_for(paths, name, self.client.as_deref());
+        let cookies = session.map(|s| s.cookies).unwrap_or_default();
         let restore = if keep_web {
             None
         } else {
@@ -345,7 +752,7 @@ impl WebHub {
         now_ms: i64,
         by_user: bool,
     ) -> Result<i64> {
-        if load(paths, name).is_none() {
+        if load_for(paths, name, self.client.as_deref()).is_none() {
             anyhow::bail!("no claude.ai session saved for {name}: sign it in in the browser once");
         }
         let id = now_ms;
@@ -427,6 +834,52 @@ impl WebHub {
     }
 }
 
+/// Queue a command the Connector answers; its id.
+pub fn push(web: &Arc<Mutex<WebHub>>, command: Value) -> i64 {
+    web.lock().unwrap().push(command)
+}
+
+/// The answer to a command, when it has come. An error once the browser is gone, or closed since the
+/// command was sent, even if it is back. A computer that slept is not a browser that closed: it has a
+/// few seconds to be heard again.
+pub fn take_answer(web: &Arc<Mutex<WebHub>>, id: i64) -> Result<Option<Value>> {
+    let mut hub = web.lock().unwrap();
+    if let Some(a) = hub.answers.remove(&id) {
+        return Ok(Some(a));
+    }
+    // A command's id is when it was sent (`push`).
+    let mut gone = hub.left_ms >= id || hub.seen_ms == 0;
+    if hub.connected(crate::observe::now_ms()) {
+        hub.lost = None;
+    } else {
+        let since = *hub.lost.get_or_insert_with(std::time::Instant::now);
+        gone |= since.elapsed() > std::time::Duration::from_secs(5);
+    }
+    if gone {
+        anyhow::bail!("not connected to Chrome: the browser closed");
+    }
+    Ok(None)
+}
+
+/// Send the Connector a command and wait for its answer.
+pub fn ask(web: &Arc<Mutex<WebHub>>, command: Value, within: std::time::Duration) -> Result<Value> {
+    let id = push(web, command);
+    let start = std::time::Instant::now();
+    loop {
+        match take_answer(web, id) {
+            Ok(Some(a)) => return Ok(a),
+            Ok(None) if start.elapsed() < within => {}
+            r => {
+                // Not done later, once nobody waits for it.
+                web.lock().unwrap().queue.retain(|c| c["id"] != id);
+                r?;
+                anyhow::bail!("the Connector did not answer in time");
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// Connect to the browser's DevTools (Chrome asks the user to allow it), keeping the connection.
 pub fn cdp_connect(web: &Arc<Mutex<WebHub>>) -> Result<()> {
     let handle = web.lock().unwrap().cdp.clone();
@@ -482,15 +935,8 @@ pub fn cdp_capture(
         .by_name(&name)
         .map(|a| a.email.clone())
         .unwrap_or_default();
-    save(
-        paths,
-        &name,
-        &WebSession {
-            email,
-            cookies,
-            saved_at: now_ms,
-        },
-    )?;
+    let fresh = !load(paths, &name).is_some_and(|s| same_session(&s.cookies, &cookies));
+    keep(paths, &name, email, cookies, None, fresh, now_ms)?;
     Ok(Some(name))
 }
 
@@ -921,6 +1367,177 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_session_ends_with_its_cookies() {
+        let root = std::env::temp_dir().join(format!("bascule-web-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut p = Paths::from_env();
+        p.vault = root.clone();
+        let now = crate::observe::now_ms();
+        let day = 86_400_000;
+        let put = |name: &str, end: Option<i64>| {
+            let key = match end {
+                Some(e) => {
+                    json!({"name": "sessionKey", "value": "k", "expirationDate": e as f64 / 1000.0})
+                }
+                None => json!({"name": "sessionKey", "value": "k", "session": true}),
+            };
+            let cookies = vec![key, json!({"name": "lastActiveOrg", "value": "o"})];
+            keep(&p, name, String::new(), cookies, None, false, now).unwrap();
+        };
+        assert!(!has(&p, "none"));
+        put("lasts", Some(now + 20 * day));
+        assert!(has(&p, "lasts"));
+        // Its cookie's date passed: the browser would refuse it.
+        put("over", Some(now - day));
+        assert!(!has(&p, "over"));
+        put("session", None);
+        assert!(has(&p, "session"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn what_is_known_of_a_sign_in_stays_until_the_next_one() {
+        let root = std::env::temp_dir().join(format!("bascule-web-known-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut p = Paths::from_env();
+        p.vault = root.clone();
+        let cookies = |v: &str| vec![json!({"name": "sessionKey", "value": v, "session": true})];
+        let known = || load(&p, "a").unwrap().sign_in;
+        // Written before this was noted.
+        crate::store::private_dir(&root.join("a")).unwrap();
+        atomic_write(
+            &root.join("a/web-session.json"),
+            &json!({"email": "a@x.io", "cookies": cookies("k1"), "saved_at": 1}),
+        )
+        .unwrap();
+        assert_eq!(known(), SignIn::default());
+        note(&p, "a", None, |s| s.old_ms = Some(5));
+        assert_eq!(known().old_ms, Some(5));
+        // claude.ai changed the key on its own: nothing new is known.
+        keep(&p, "a", "a@x.io".into(), cookies("k2"), None, false, 6).unwrap();
+        assert_eq!(known().old_ms, Some(5));
+        // The user signed in.
+        keep(&p, "a", "a@x.io".into(), cookies("k3"), None, true, 7).unwrap();
+        assert_eq!(
+            known(),
+            SignIn {
+                at_ms: Some(7),
+                ..SignIn::default()
+            }
+        );
+        // What a try with the former sign-in found out says nothing of this one, whose cookies stay.
+        note(&p, "a", None, |s| s.old_ms = Some(8));
+        assert_eq!(known().old_ms, None);
+        assert_eq!(load(&p, "a").unwrap().cookies, cookies("k3"));
+        note(&p, "a", Some(7), |s| s.quiet_ms = Some(9));
+        assert_eq!(known().quiet_ms, Some(9));
+        note(&p, "nobody", None, |s| s.old_ms = Some(8));
+        assert!(load(&p, "nobody").is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_connectors_answers_reach_who_asked() {
+        let web: Arc<Mutex<WebHub>> = Default::default();
+        web.lock().unwrap().seen_ms = crate::observe::now_ms();
+        let there = web.clone();
+        let connector = std::thread::spawn(move || {
+            for _ in 0..100 {
+                let next = there.lock().unwrap().queue.pop_front();
+                if let Some(c) = next {
+                    let id = c["id"].as_i64().unwrap();
+                    there
+                        .lock()
+                        .unwrap()
+                        .answered(id, json!({"ok": true, "for": c["type"]}));
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        let secs = std::time::Duration::from_secs(5);
+        let a = ask(&web, json!({"type": "x"}), secs).unwrap();
+        assert_eq!(a["for"], "x");
+        connector.join().unwrap();
+        // Nobody answers: the command is taken back.
+        let e = ask(&web, json!({"type": "y"}), std::time::Duration::ZERO).unwrap_err();
+        assert_eq!(crate::cic::cause(&e.to_string()), crate::cic::Cause::Slow);
+        assert!(web.lock().unwrap().queue.is_empty());
+        // The browser closed: said at once, even when it is back before anybody looked.
+        let closed = |e: anyhow::Error| e.to_string().contains("the browser closed");
+        let id = push(&web, json!({"type": "z"}));
+        {
+            let mut hub = web.lock().unwrap();
+            hub.left_ms = id;
+            hub.seen(crate::observe::now_ms());
+        }
+        assert!(closed(take_answer(&web, id).unwrap_err()));
+        web.lock().unwrap().left();
+        assert!(closed(ask(&web, json!({"type": "z"}), secs).unwrap_err()));
+        // The computer slept for an hour: the browser is still there, and says so in a moment.
+        let id = {
+            let mut hub = web.lock().unwrap();
+            hub.seen_ms = crate::observe::now_ms() - 3_600_000;
+            hub.left_ms = 0;
+            hub.push(json!({"type": "z"}))
+        };
+        assert!(take_answer(&web, id).unwrap().is_none());
+        web.lock().unwrap().seen(crate::observe::now_ms());
+        assert!(take_answer(&web, id).unwrap().is_none());
+        // Two commands in the same millisecond have two ids.
+        let mut hub = web.lock().unwrap();
+        assert_ne!(hub.push(json!({})), hub.push(json!({})));
+    }
+
+    #[test]
+    fn a_renewal_waits_until_the_connector_said_what_it_sees() {
+        let now = 1_000_000;
+        let mut hub = WebHub::default();
+        assert!(!hub.settled(now, None), "not connected");
+        hub.seen(now - 2_000);
+        hub.seen(now);
+        assert_eq!(hub.connected_ms, now - 2_000);
+        assert!(!hub.settled(now, Some("1.0")), "no hello yet");
+        hub.hello_ms = now - 1_000;
+        hub.version = Some("1.0".into());
+        assert!(
+            !hub.settled(now, Some("1.0")),
+            "claude.ai's account not known"
+        );
+        hub.captured_ms = now - 500;
+        assert!(hub.settled(now, Some("1.0")));
+        assert!(!hub.settled(now, Some("1.1")), "about to reload itself");
+        // It never says: taken as it is after a minute, while it is connected.
+        hub.seen(now + 30_000);
+        hub.seen(now + 61_000);
+        assert!(hub.settled(now + 61_000, Some("1.1")));
+        assert!(!hub.settled(now + 200_000, Some("1.1")));
+        // The browser closed and opened again: what it said before counts no more.
+        hub.left();
+        assert!(!hub.settled(now + 61_000, Some("1.0")));
+        hub.seen(now + 70_000);
+        assert!(!hub.settled(now + 71_000, Some("1.0")));
+        hub.hello_ms = now + 71_000;
+        hub.captured_ms = now + 72_000;
+        assert!(hub.settled(now + 72_000, Some("1.0")));
+    }
+
+    #[test]
+    fn a_new_claude_ai_session_frees_what_waited_for_it() {
+        let mut hub = WebHub::default();
+        let mut p = crate::cic::Pending::new("a", 0);
+        p.failed(crate::cic::Cause::SignIn, "x", 0);
+        hub.cic_pending = Some(p.clone());
+        p.failed(crate::cic::Cause::Reauth, "x", 0);
+        hub.renew_pending.insert("a".into(), p);
+        hub.signed_in("b", 5);
+        assert_eq!(hub.renew_pending["a"].next_ms, None);
+        hub.signed_in("a", 5);
+        assert_eq!(hub.renew_pending["a"].next_ms, Some(5));
+        assert_eq!(hub.cic_pending.unwrap().next_ms, Some(5));
+    }
+
+    #[test]
     fn same_session_compares_the_session_key() {
         let a = vec![
             json!({"name": "sessionKey", "value": "k1"}),
@@ -931,5 +1548,108 @@ mod tests {
         assert!(same_session(&a, &b));
         assert!(!same_session(&a, &c));
         assert!(!same_session(&[], &[]));
+    }
+
+    #[test]
+    fn one_browser_is_in_charge_at_a_time() {
+        let mut hub = WebHub::default();
+        let at = |s: i64| 1_000_000 + s * 1_000;
+        assert!(hub.heard("a", at(1)));
+        hub.hello_ms = at(1);
+        hub.account = Some("x".into());
+        // The second one is known of, and left alone.
+        assert!(!hub.heard("b", at(2)));
+        assert_eq!(
+            (hub.elsewhere(at(2)), hub.client.as_deref()),
+            (1, Some("a"))
+        );
+        assert_eq!(hub.account.as_deref(), Some("x"));
+        // The first one closes in the middle of a renewal: the second takes over. What was for the first
+        // is not for it, and what the first is owed holds nothing there.
+        let owed = crate::renew::Back {
+            account: Some("x".into()),
+            client: Some("a".into()),
+            moved: false,
+        };
+        hub.renew_back = Some(owed.clone());
+        hub.queue.push_back(json!({"type": "switch"}));
+        hub.left();
+        assert!(hub.heard("b", at(3)));
+        assert!(hub.queue.is_empty() && hub.account.is_none() && hub.hello_ms == 0);
+        assert!(hub.renew_back.is_none() && hub.free() && !hub.goes_back_to("y"));
+        // The first one is back: not in the middle of what the second one does, then at once.
+        hub.sitting = true;
+        assert!(!hub.heard("a", at(4)));
+        hub.sitting = false;
+        assert!(hub.heard("a", at(5)));
+        assert_eq!(hub.client.as_deref(), Some("a"));
+        assert_eq!((hub.renew_back.clone(), hub.owed.len()), (Some(owed), 0));
+        // The same browser again, after a sleep: nothing is asked of it anew.
+        hub.left_ms = at(4);
+        hub.hello_ms = at(6);
+        hub.seen(at(9_000));
+        assert_eq!(hub.connected_ms, at(5));
+    }
+
+    /// The browser closes as claude.ai goes back: what it says it did may not be on its disk.
+    #[test]
+    fn a_way_back_done_as_the_browser_closes_is_done_again() {
+        let back = crate::renew::Back {
+            account: Some("x".into()),
+            client: Some("a".into()),
+            moved: false,
+        };
+        for (later_ms, again) in [(1_000, true), (WRITTEN_MS + 1_000, false)] {
+            let mut hub = WebHub::default();
+            hub.heard("a", crate::observe::now_ms());
+            hub.renew_back = Some(back.clone());
+            hub.restoring = Some(crate::renew::Restoring {
+                id: 7,
+                since_ms: 0,
+                back: Some(back.clone()),
+            });
+            hub.answered(7, json!({"ok": true}));
+            assert!(hub.renew_back.is_none());
+            hub.restored.as_mut().unwrap().0 -= later_ms;
+            hub.left();
+            assert_eq!(hub.renew_back.as_ref(), again.then_some(&back));
+        }
+    }
+
+    /// The network puts the clock right by an hour: the Connector is as known as before.
+    #[test]
+    fn a_clock_set_back_does_not_hold_the_connector() {
+        let mut hub = WebHub::default();
+        let t = 1_800_000_000_000;
+        hub.heard("a", t);
+        (hub.hello_ms, hub.captured_ms) = (t + 100, t + 200);
+        assert!(hub.settled(t + 1_000, None));
+        let t = t - 3_600_000;
+        hub.heard("a", t);
+        hub.captured_ms = t + 10;
+        assert!(hub.settled(t + 1_000, None));
+    }
+
+    #[test]
+    fn a_session_serves_in_its_own_browser_only() {
+        let root = std::env::temp_dir().join(format!("bascule-web-client-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut p = Paths::from_env();
+        p.vault = root.clone();
+        let key = |v: &str| vec![json!({"name": "sessionKey", "value": v, "session": true})];
+        keep(&p, "x", "x@x.io".into(), key("k"), Some("a"), false, 1).unwrap();
+        assert!(has_for(&p, "x", Some("a")) && has(&p, "x"));
+        assert!(!has_for(&p, "x", Some("b")));
+        assert!(load_for(&p, "x", Some("b")).is_none());
+        // Seen again through the DevTools, it is still that browser's; another one may be this one's.
+        keep(&p, "x", "x@x.io".into(), key("k"), None, false, 1).unwrap();
+        assert!(!has_for(&p, "x", Some("b")));
+        keep(&p, "x", "x@x.io".into(), key("k2"), None, false, 1).unwrap();
+        assert!(has_for(&p, "x", Some("b")));
+        let mut hub = WebHub::default();
+        hub.heard("b", 1_000);
+        keep(&p, "x", "x@x.io".into(), key("k3"), Some("a"), false, 1).unwrap();
+        assert!(hub.push_switch(&p, "x").is_err() && hub.queue.is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -102,7 +102,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .lamp.off { background: var(--stop); }
 .banner { flex: none; margin: 0 22px 6px; padding: 12px 18px; border-radius: 16px; background: var(--caution-soft); color: var(--caution); display: flex; gap: 10px; align-items: center; font-weight: 500; }
 .banner.bad { background: var(--stop-soft); color: var(--stop); }
-.banner svg { width: 17px; height: 17px; }
+.banner svg { width: 17px; height: 17px; flex: none; }
 .banner .grow { flex: 1; min-width: 0; }
 /* The service is on its way back: nothing to do, nothing wrong. */
 .banner.calm { background: var(--card); color: var(--ink-2); box-shadow: var(--lift); }

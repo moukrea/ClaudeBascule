@@ -30,7 +30,7 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 const NAMES: [&str; 3] = ["a", "b", "c"];
-const DAY: i64 = 86_400_000;
+const MINUTE: i64 = 60_000;
 
 struct Rng(u64);
 
@@ -254,7 +254,8 @@ impl Model {
     }
 
     fn sign_in(&mut self, account: &'static str, ids: bool) -> Value {
-        let mut new = self.token(account, 5_000_000_000_000 + self.serial * DAY);
+        // Each lasts as long: made ten minutes after another one, it ends ten minutes after it.
+        let mut new = self.token(account, 5_000_000_000_000 + self.serial * 10 * MINUTE);
         if ids {
             new["accountUuid"] = json!(format!("id-{account}"));
             new["organizationUuid"] = json!(format!("org-{account}"));
@@ -781,7 +782,7 @@ fn start_again(m: &Shared, calmly: bool) {
             heal(p, list)?;
             // As the service does then: a sign-in made in the entry of the account in use.
             if let Some(n) = waiting(p, list) {
-                place(p, list, &n, &p.account_slot(&n), PATIENCE)?;
+                place(p, list, &n, &p.account_slot(&n), PATIENCE, true)?;
             }
             anyhow::ensure!(clean, "a lock of a killed program is still there");
             Ok(())
@@ -895,7 +896,7 @@ fn one(seed: u64, root: &Path) -> (Count, Vec<String>, Vec<String>) {
                         break;
                     }
                     let r = doing(&shared, &format!("place the sign-in of {to}"), |p, l| {
-                        place(p, l, to, &aside, PATIENCE)
+                        place(p, l, to, &aside, PATIENCE, true)
                     });
                     match r {
                         None => {
