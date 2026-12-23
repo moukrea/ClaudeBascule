@@ -738,6 +738,61 @@ fn what_the_session_is_told_says_what_becomes_of_it() {
     }
 }
 
+/// Seen for real on 20 December: the others only needed a sign-in, the person worked from afar, and the
+/// sessions said « Next back: Monday » for 32 hours. What would get them going now is said in them too.
+#[test]
+fn a_stopped_session_says_what_would_get_it_going_now() {
+    for agent in [false, true] {
+        let offered = with_a_reset(full(4 * DAY));
+        let (mut d, _t) = three(&format!("help-{agent}"), offered, full(DAY), full(5 * DAY));
+        let pro = d.paths.account_slot("pro");
+        pro.set_oauth(Some(&ended())).unwrap();
+        d.read_account("pro");
+        hello(&d, "s1", true);
+        d.mod_tick();
+        // For an answer the loop cannot give in time; nothing of it while another account has room.
+        let help = |d: &mut Daemon| {
+            d.rules.look_again = true;
+            d.accounts_tick();
+            d.mods.lock().unwrap().help.clone()
+        };
+        let now = help(&mut d);
+        assert!(
+            now.starts_with("To go on now, sign in again: pro@example.com. Offered"),
+            "{now}"
+        );
+        let out = d.accounts.get_mut("perso").unwrap().usage.replace(roomy());
+        has(&mut d, "third", roomy());
+        assert_eq!(help(&mut d), "");
+        d.accounts.get_mut("perso").unwrap().usage = out;
+        has(&mut d, "third", full(5 * DAY));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let by = LastTurn::limit(Some("seven_day".into()), Some(now_ms() + 4 * DAY), now_ms());
+        report(
+            &d,
+            json!({"kind": if agent { "state" } else { "limit" }, "session": "s1",
+            "claim": "seven_day", "resets_at_ms": by.resets_at_ms, "at_ms": by.ended_at_ms}),
+        );
+        d.handle(Cmd::ModLimit {
+            session: "s1".into(),
+            agent,
+            by,
+            reply: tx,
+        });
+        let r = rx.recv().unwrap().unwrap();
+        let menu = r["menu"].as_str().unwrap();
+        for words in [
+            "No account left. Next back: perso@example.com, ",
+            "To go on now, sign in again: pro@example.com. Offered reset: perso@example.com (ends: ",
+        ] {
+            assert!(menu.contains(words), "{menu}");
+        }
+        let next =
+            "on that account. This session goes on by itself as soon as an account has room.";
+        assert_eq!(menu.contains(next), !agent, "{menu}");
+    }
+}
+
 #[test]
 fn a_model_limit_ends_as_soon_as_another_account_has_room() {
     let fable = |reset: i64| {

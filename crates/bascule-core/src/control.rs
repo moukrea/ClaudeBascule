@@ -430,16 +430,15 @@ fn client(ctx: &Arc<Ctx>, stream: Stream, browser: bool) -> Result<()> {
 fn standing(ctx: &Ctx, session: Option<&str>) -> Option<Value> {
     let watching = ctx.shared.lock().unwrap()["observe_only"] == true;
     let s = settings(ctx).value;
-    let interactive = {
+    let (interactive, help) = {
         let hub = ctx.mods.lock().unwrap();
-        session
-            .and_then(|id| hub.sessions.get(id))
-            .is_some_and(|s| s.interactive)
+        let its = session.and_then(|id| hub.sessions.get(id));
+        (its.is_some_and(|s| s.interactive), hub.help.clone())
     };
     if watching || !interactive || !s.auto_switch || !s.switch_on_limit {
         return None;
     }
-    let (text, menu) = strings::limit_taken(&s, false);
+    let (text, menu) = strings::limit_taken(&s, false, &help);
     let lang = s.lang();
     let hint = strings::tr(&lang, "limit_menu_hint");
     let away = format!("{} {hint}", strings::tr(&lang, "service_away"));
@@ -473,7 +472,8 @@ fn take_limit(ctx: &Ctx, p: &Value, standing: Option<Value>) -> Result<Value> {
     let mut answer = done.unwrap_or_else(|_| json!({"switched": false, "reason": "taken"}));
     if let Some(s) = standing {
         if agent && answer["reason"] == "taken" {
-            let (text, menu) = strings::limit_taken(&settings(ctx).value, true);
+            let help = ctx.mods.lock().unwrap().help.clone();
+            let (text, menu) = strings::limit_taken(&settings(ctx).value, true, &help);
             answer["message"] = json!(text);
             answer["menu"] = json!(menu);
         // Not answered in time, or a limit told again.

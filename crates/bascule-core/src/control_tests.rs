@@ -519,6 +519,18 @@ fn a_limit_is_answered_at_once_whatever_the_loop_is_at() {
     assert_eq!(r["menu"], standing["menu"]);
     // It names no account: which one takes over is not known yet.
     assert_eq!(r["message"], standing["message"]);
+    // With no account left, as far as the loop knew, what would help now is said at once too.
+    s.mods.lock().unwrap().help = "To go on now, sign in again: b.".into();
+    let again = call(&s.paths, "mod.report", limit()).unwrap();
+    let said = format!(
+        "{} To go on now, sign in again: b.",
+        standing["message"].as_str().unwrap()
+    );
+    assert_eq!(again["message"], said);
+    assert!(
+        again["menu"].as_str().unwrap().starts_with(&said),
+        "{again}"
+    );
     // The hub knows the stop, and the loop finds the command when it comes back.
     assert!(s.mods.lock().unwrap().sessions["s1"].hit_limit());
     let Ok(Cmd::ModLimit { session, reply, .. }) = s.rx.try_recv() else {

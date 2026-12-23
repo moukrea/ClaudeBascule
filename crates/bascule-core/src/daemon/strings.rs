@@ -1229,15 +1229,21 @@ fn when_from(lang: &str, ms: i64, now: chrono::DateTime<chrono::Local>) -> Strin
 }
 
 /// What a limit Claude Bascule takes on is answered with before it is known how: the message, and
-/// the text for Claude Code's usage-limit menu. An `agent`'s did not stop its session.
-pub(crate) fn limit_taken(s: &crate::config::Settings, agent: bool) -> (String, String) {
+/// the text for Claude Code's usage-limit menu. An `agent`'s did not stop its session. `help`: what
+/// would get it going now (`ModHub::help`).
+pub(crate) fn limit_taken(
+    s: &crate::config::Settings,
+    agent: bool,
+    help: &str,
+) -> (String, String) {
     let lang = s.lang();
     let next = match (agent, s.auto_send) {
         (true, _) => "limit_taken_agent",
         (_, true) => "limit_taken_auto",
         (_, false) => "limit_taken_app",
     };
-    let text = tr(&lang, next);
+    let text = format!("{} {help}", tr(&lang, next));
+    let text = text.trim_end().to_string();
     let menu = format!("{text} {}", tr(&lang, "limit_menu_hint"));
     (text, menu)
 }

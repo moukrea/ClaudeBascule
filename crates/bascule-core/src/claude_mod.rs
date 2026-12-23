@@ -668,6 +668,8 @@ pub struct ModHub {
     /// From how many percent of a window a session's mod reports each point more, at once (0: not
     /// said yet). In the answers to its reports.
     pub watch: f64,
+    /// What would get a stopped session going now, with no account left: a sign-in, an offered reset.
+    pub help: String,
     /// What a look at the mod has to say, for the daemon's journal and notifications.
     pub notes: Vec<(&'static str, Value)>,
 }

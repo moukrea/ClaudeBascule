@@ -270,8 +270,8 @@ impl Daemon {
         back.unwrap_or_default()
     }
 
-    /// The same, in the session a limit just stopped, with what becomes of it: nothing after an
-    /// `agent`'s, which left it at work.
+    /// The same, in the session a limit just stopped, with what would get it going now (the person may be
+    /// far from this computer) and what becomes of it: nothing after an `agent`'s, which left it at work.
     pub(super) fn no_account_text(&self, lang: &str, agent: bool) -> String {
         let goes = self.settings.auto_send && !self.observe_only;
         let next = match (agent, goes) {
@@ -279,12 +279,12 @@ impl Daemon {
             (_, true) => tr(lang, "limit_waits_auto"),
             (_, false) => tr(lang, "limit_waits_app"),
         };
-        sentences(&[self.no_account_words(lang), next])
+        sentences(&[self.no_account_words(lang), self.help_words(lang), next])
     }
 
     /// What would give the sessions somewhere to go: a sign-in only the person can make, a reset
     /// Anthropic offers.
-    fn help_words(&self, lang: &str) -> String {
+    pub(super) fn help_words(&self, lang: &str) -> String {
         let all: Vec<String> = self.list.accounts.iter().map(|a| a.name.clone()).collect();
         let rotation = engine::rotation(&self.settings, &all);
         let out = |n: &&String| {

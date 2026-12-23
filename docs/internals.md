@@ -669,7 +669,8 @@ its kind names only, and no turn.
 The answer to a limit comes at once, whatever the service's loop is at (`control::take_limit`: a
 quota read can hold it for minutes): what the loop did when it is quick, else what stands. It
 carries a message the mod shows as a toast, and `menu`, the text it answers Claude Code's
-usage-limit menu with (below), when Claude Bascule takes the session on. `menu` is null for a
+usage-limit menu with (below), when Claude Bascule takes the session on. With no account left, both say
+what would get the session going now: a sign-in only the person can make, a reset Anthropic offers. `menu` is null for a
 `claude -p` run, for a session that is only shown, and when automatic switching or `switch_on_limit`
 is off: the menu is then Claude Code's as usual. A mod that hears nothing (the service restarts) asks
 again every second, for as long as the menu can wait. Every answer has the same as `standing`, for a limit that comes while the service

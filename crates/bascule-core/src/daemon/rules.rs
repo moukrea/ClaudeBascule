@@ -150,7 +150,18 @@ impl Daemon {
         if (self.rules.look_again || back.is_some() || old) && !first {
             self.review();
             self.tell_unread();
+            self.keep_help();
         }
+    }
+
+    /// What a session stopped now is told of what would get it going, when the loop cannot answer in time
+    /// (`control::standing`): nothing while another account has room.
+    fn keep_help(&self) {
+        let help = match self.active() {
+            Some(a) if !self.room_elsewhere(&a) => self.help_words(&self.lang()),
+            _ => String::new(),
+        };
+        self.mods.lock().unwrap().help = help;
     }
 
     // ---- what is known ----------------------------------------------------------------------
