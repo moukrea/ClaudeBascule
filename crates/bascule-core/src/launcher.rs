@@ -266,14 +266,17 @@ fn commands(entry: &str, f: impl Fn(&str) -> String) -> String {
         .collect()
 }
 
-/// The program a command starts, behind `env` and its values.
+/// The program a command starts, behind `env` and its values. None behind an option of `env`'s: which word is
+/// its value depends on the option.
 fn program(cmd: &str) -> Option<String> {
     let mut words = exec_words(cmd).into_iter();
     let first = words.next()?;
     if first.rsplit('/').next() != Some("env") {
         return Some(first);
     }
-    words.find(|w| !w.contains('='))
+    words
+        .find(|w| !w.contains('='))
+        .filter(|w| !w.starts_with('-'))
 }
 
 fn sum(text: &str) -> String {
@@ -858,6 +861,23 @@ mod tests {
         std::fs::remove_file(exe).unwrap();
         assert_eq!(d.prepare().removed, [id]);
         assert_eq!(d.own(id), None);
+    }
+
+    /// The desktop hides an entry whose `TryExec` is no program.
+    #[test]
+    fn a_copy_names_a_program_or_none() {
+        for (exec, named) in [
+            ("env FOO=1 /usr/bin/chrome %U", Some("/usr/bin/chrome")),
+            ("env -u WAYLAND_DISPLAY /usr/bin/chrome %U", None),
+            ("/usr/bin/env -i A=1 /usr/bin/chrome %U", None),
+            ("env A=1 -S chrome", None),
+        ] {
+            let text = copy(
+                &format!("[Desktop Entry]\nExec={exec}\n"),
+                Path::new("x.desktop"),
+            );
+            assert_eq!(main_value(&text, "TryExec"), named, "{exec}");
+        }
     }
 
     #[test]
