@@ -37,6 +37,7 @@ claude_mod.sessions
 claude_mod.status.claude
 claude_mod.status.current
 claude_mod.status.enabled
+claude_mod.status.error
 claude_mod.status.installed
 claude_mod.status.supported
 claude_mod.version
@@ -69,6 +70,7 @@ sessions[].lastTurn.ended_at_ms
 sessions[].lastTurn.limit_kind
 sessions[].lastTurn.reason
 sessions[].model
+sessions[].old_mod
 sessions[].session
 sessions[].status
 sessions[].title

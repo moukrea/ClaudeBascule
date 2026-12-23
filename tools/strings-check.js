@@ -109,7 +109,7 @@ const VALUES = {
   mod_link_: every(body(app, "function modState("), /"(\w+)"/g),
   mod_tip_: every(body(app, "function modState("), /"(\w+)"/g),
   w_: every(core[`${CORE}/usage.rs`], /"((?:five_hour|seven_day)\w*)"/g).filter((w) => w !== "seven_day_overage_included"),
-  st_: variants("EntryState"),
+  st_: variants("EntryState").filter((s) => s !== "dismissed"), // kept in the service only
   status_: ["idle", "busy", "waiting", "unknown"],
   lt_: every(all, /reason: Some\("(\w+)"/g),
   imp_cli_: every(body(all, "fn restore_cli("), /Ok\("(\w+)"\)/g),
@@ -189,7 +189,8 @@ const INTERNAL = [
   /service already runs|no active account|no tokens?$|no oauthAccount kept|not on this system/,
   /^(connect |run security|open the (browser|folder)|start the browser|Claude Bascule's own program|no parent directory|no file name)/,
   // Claude Code's own words, quoted as they are (mod_failed), and the numbers of a quota read's refusal.
-  /^claude (7|plugin list): |^usage: HTTP/,
+  /^claude (7|plugin list): |^claude 7$|^usage: HTTP/,
+  /^no answer$/, // a reason the service gives in words (`in_words`)
   /unexpected sign-in address|the installer is not text|no release published yet|a page without file|supporting file outside/,
   /^a new sign-in is made in a folder|^there is no new sign-in to move/,
   /^no release in its address|^swap the folders|^which version/,

@@ -28,6 +28,7 @@ class Account:
         self.uuid = f"{digit * 8}-{digit * 4}-4{digit * 3}-8{digit * 3}-{digit * 12}"
         self.org = f"{digit * 8}-{digit * 4}-4{digit * 3}-9{digit * 3}-{digit * 12}"
         self.used = {"five_hour": used, "seven_day": used}
+        self.models = {}  # when the week of a model resets, by a word of its name: it is over until then
         self.resets = {"five_hour": time.time() + 3 * HOUR, "seven_day": time.time() + 4 * DAY}
 
     def access(self):
@@ -39,6 +40,13 @@ class Account:
     def limit(self, window, resets_in):
         """The account reached this window's limit; the window resets in so many seconds."""
         self.used[window], self.resets[window] = 100, time.time() + resets_in
+
+    def limit_model(self, model, resets_in):
+        """The week of one model is over on this account: its other models go on."""
+        self.models[model] = time.time() + resets_in
+
+    def model_out(self, model):
+        return next((m for m, at in self.models.items() if m in (model or "") and at > time.time()), None)
 
     def comes_back(self):
         """Its windows reset now: it has room again."""
@@ -63,10 +71,19 @@ class Account:
                   f"{p}{short}-status": "rejected" if self.used[w] >= 100 else "allowed"}
         return h
 
+    def model_headers(self, model):
+        at, p = int(self.models[model]), "anthropic-ratelimit-unified-"
+        return self.headers() | {p + "status": "rejected", p + "representative-claim": "seven_day_overage_included",
+                                 p + "reset": at, p + "7d_oi-utilization": 1.0, p + "7d_oi-reset": at,
+                                 p + "7d_oi-status": "rejected"}
+
     def usage(self):
         self.full()
-        return {w: {"utilization": float(self.used[w]),
-                    "resets_at": datetime.fromtimestamp(self.resets[w], timezone.utc).isoformat()} for w in self.used}
+        iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
+        weeks = [{"kind": "weekly_scoped", "group": "weekly", "percent": 100, "severity": "critical", "is_active": True,
+                  "resets_at": iso(at), "scope": {"model": {"id": None, "display_name": m.capitalize()}, "surface": None}}
+                 for m, at in self.models.items() if at > time.time()]
+        return {w: {"utilization": float(self.used[w]), "resets_at": iso(self.resets[w])} for w in self.used} | {"limits": weeks}
 
     def profile(self):
         return {"account": {"uuid": self.uuid, "email": self.email, "display_name": self.name, "full_name": self.name,
@@ -83,6 +100,11 @@ class Api:
     def __init__(self, accounts, flags, cert, key, say):
         self.accounts, self.flags, self.say = accounts, flags, say
         self.calls, self.lock = [], threading.Lock()
+        # What a scenario can have the Messages API do: fail (`overloaded`), refuse for a moment though no limit is
+        # reached (`throttled`), take its time (seconds), start so many agents in its next answer, or take the
+        # account each session worked with 30 s ago for its own, as Claude Code does with macOS's keychain.
+        self.trouble, self.slow, self.agents, self.keeps = None, 0, 0, 0
+        self.kept = {}
         api = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -161,13 +183,35 @@ class Api:
         if not account:
             say("401, no valid sign-in")
             return self.send(h, call, 401, error("authentication_error", "invalid bearer token"))
+        if self.keeps:
+            session = str((body.get("metadata") or {}).get("user_id"))
+            if time.time() - self.kept.get(session, (None, 0))[1] > self.keeps:
+                self.kept[session] = account, time.time()
+            account = self.kept[session][0]
+            call["account"] = account.name
+        if self.trouble:
+            say(self.trouble)
+        if self.trouble == "overloaded":
+            return self.send(h, call, 529, error("overloaded_error", "Overloaded"))
+        if self.trouble == "throttled":
+            return self.send(h, call, 429, error("rate_limit_error", "Rate limited. Please try again later."),
+                             {"x-should-retry": "false"})
+        if call["kind"] == "prompt":
+            time.sleep(self.slow)
         full = account.full()
         if full:
             say(f"429, {account.name} is out ({full})")
             refusal = error("rate_limit_error", "This request would exceed your account's rate limit.")
             return self.send(h, call, 429, refusal,
                              {**account.headers(), "retry-after": 3600, "x-should-retry": "false"})
-        say(f"answered on {account.name}")
+        out = account.model_out(body.get("model"))
+        if out:
+            say(f"429, the week of {out} is over on {account.name}")
+            refusal = error("rate_limit_error", "This request would exceed your account's rate limit.")
+            return self.send(h, call, 429, refusal,
+                             {**account.model_headers(out), "retry-after": 3600, "x-should-retry": "false"})
+        starts, self.agents = (self.agents, 0) if call["kind"] == "prompt" else (0, self.agents)
+        say(f"answered on {account.name}" + (f", with {starts} agents" if starts else ""))
         text = call["answer"] = f"Answer {len(self.calls)}, on account {account.name}."
         message = {"id": f"msg_{time.time_ns()}", "type": "message", "role": "assistant", "model": body.get("model"),
                    "content": [], "stop_reason": None, "stop_sequence": None,
@@ -179,12 +223,20 @@ class Api:
         for k, v in {"content-type": "text/event-stream", "connection": "close", **account.headers()}.items():
             h.send_header(k, str(v))
         h.end_headers()
+        blocks = [({"type": "text", "text": ""}, {"type": "text_delta", "text": text})]
+        for n in range(starts):
+            work = json.dumps({"description": f"part {n}", "prompt": f"Agent work number {n}."})
+            blocks.append(({"type": "tool_use", "id": f"toolu_{time.time_ns()}{n}", "name": "Agent", "input": {}},
+                           {"type": "input_json_delta", "partial_json": work}))
+        parts = [part for n, (block, delta) in enumerate(blocks) for part in (
+            ("content_block_start", {"index": n, "content_block": block}),
+            ("content_block_delta", {"index": n, "delta": delta}),
+            ("content_block_stop", {"index": n}))]
+        why = {"stop_reason": "tool_use" if starts else "end_turn", "stop_sequence": None}
         for kind, data in [
             ("message_start", {"message": message}),
-            ("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}),
-            ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": text}}),
-            ("content_block_stop", {"index": 0}),
-            ("message_delta", {"delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 3}}),
+            *parts,
+            ("message_delta", {"delta": why, "usage": {"output_tokens": 3}}),
             ("message_stop", {}),
         ]:
             h.wfile.write(f"event: {kind}\ndata: {json.dumps({**data, 'type': kind})}\n\n".encode())

@@ -11,7 +11,7 @@
 use crate::alive;
 use crate::claude_mod;
 use crate::config::{editing, AccountList, Settings};
-use crate::daemon::{Cmd, Wish};
+use crate::daemon::{strings, Cmd, Wish};
 use crate::kept;
 use crate::login::{self, Login};
 use crate::observe::log;
@@ -29,6 +29,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// How long a session's mod waits for the service's loop to handle its limit: it is then answered
+/// with what stands (`standing`).
+const LIMIT_ANSWER: Duration = Duration::from_millis(700);
 
 pub fn socket_path(paths: &Paths) -> PathBuf {
     paths.state.join("bascule.sock")
@@ -372,6 +376,7 @@ fn client(ctx: &Arc<Ctx>, stream: Stream, browser: bool) -> Result<()> {
                 continue;
             }
         }
+        let mut polled = None;
         let (id, reply) = match parsed {
             Ok(m) => {
                 let id = m.get("id").cloned().unwrap_or(Value::Null);
@@ -384,6 +389,9 @@ fn client(ctx: &Arc<Ctx>, stream: Stream, browser: bool) -> Result<()> {
                 if browser && !browser_may(&method) {
                     (id, Err("not allowed".to_string()))
                 } else {
+                    if method == "mod.next" {
+                        polled = params["session"].as_str().map(str::to_string);
+                    }
                     (id, answered(ctx, &method, dispatch(ctx, &method, &params)))
                 }
             }
@@ -393,9 +401,87 @@ fn client(ctx: &Arc<Ctx>, stream: Stream, browser: bool) -> Result<()> {
             Ok(result) => json!({"id": id, "ok": true, "result": result}),
             Err(e) => json!({"id": id, "ok": false, "error": e}),
         };
-        writeln!(w, "{out}")?;
+        if let Err(e) = writeln!(w, "{out}") {
+            // A session's link ended while it waited: the command is for the one after it.
+            if let Some(session) = polled {
+                let mut hub = ctx.mods.lock().unwrap();
+                hub.give_back(&session, out["result"].clone());
+            }
+            return Err(e.into());
+        }
     }
     Ok(())
+}
+
+/// What the service does with a limit whatever its loop is at: the sentence that stands for its
+/// answer until it has one, and what the mod says if the service goes away meanwhile. None when a
+/// limit is Claude Code's own business: automatic switching or « Switch on limit » off, nobody at
+/// the prompt.
+fn standing(ctx: &Ctx, session: Option<&str>) -> Option<Value> {
+    let watching = ctx.shared.lock().unwrap()["observe_only"] == true;
+    let s = settings(ctx).value;
+    let interactive = {
+        let hub = ctx.mods.lock().unwrap();
+        session
+            .and_then(|id| hub.sessions.get(id))
+            .is_some_and(|s| s.interactive)
+    };
+    if watching || !interactive || !s.auto_switch || !s.switch_on_limit {
+        return None;
+    }
+    let (text, menu) = strings::limit_taken(&s);
+    let lang = s.lang();
+    let hint = strings::tr(&lang, "limit_menu_hint");
+    let away = format!("{} {hint}", strings::tr(&lang, "service_away"));
+    Some(json!({"message": text, "menu": menu, "away": away}))
+}
+
+/// A usage limit stopped a session (`mod.report`, kind `limit`). The hub knows it by now; the
+/// service's loop handles it (it reads the account when it must, and switches), and may be in the
+/// middle of something else for minutes. The session cannot wait: past a moment, it gets what
+/// stands.
+fn take_limit(ctx: &Ctx, p: &Value, standing: Option<Value>) -> Result<Value> {
+    let session: String = p
+        .get("session")
+        .and_then(Value::as_str)
+        .context("no session")?
+        .chars()
+        .take(100)
+        .collect();
+    let agent = p.get("agent").and_then(Value::as_bool) == Some(true);
+    let claim = p
+        .get("claim")
+        .and_then(Value::as_str)
+        .map(|c| c.chars().filter(|c| !c.is_control()).take(40).collect());
+    let resets_at_ms = p.get("resets_at_ms").and_then(Value::as_i64);
+    let at_ms = p
+        .get("at_ms")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(now_ms);
+    let done = ask(
+        ctx,
+        |reply| Cmd::ModLimit {
+            session,
+            agent,
+            claim,
+            resets_at_ms,
+            at_ms,
+            reply,
+        },
+        LIMIT_ANSWER,
+    );
+    let mut answer = done.unwrap_or_else(|_| json!({"switched": false, "reason": "taken"}));
+    if let Some(s) = standing {
+        // Not answered in time, or a limit told again.
+        if matches!(answer["reason"].as_str(), Some("taken" | "duplicate")) {
+            answer["menu"] = s["menu"].clone();
+            if answer["reason"] == "taken" {
+                answer["message"] = s["message"].clone();
+            }
+        }
+        answer["standing"] = s;
+    }
+    Ok(answer)
 }
 
 /// Have the service's loop do something, and wait for its answer. Carried out whatever happens, even
@@ -610,7 +696,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             // Merge the given keys into the current settings, check them, write the TOML file.
             let _one = editing();
             let now = settings(ctx);
-            let mut cur = serde_json::to_value(now.value)?;
+            let mut cur = serde_json::to_value(&now.value)?;
             if let (Some(c), Some(n)) = (
                 cur.as_object_mut(),
                 p.get("settings").and_then(Value::as_object),
@@ -619,7 +705,9 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                     c.insert(k.clone(), v.clone());
                 }
             }
-            let s: Settings = serde_json::from_value(cur).context("invalid settings")?;
+            let mut s: Settings = serde_json::from_value(cur).context("invalid settings")?;
+            // The window sends every setting: this one was chosen when it changes.
+            s.auto_send_chosen |= s.auto_send != now.value.auto_send;
             if !(1.0..=100.0).contains(&s.threshold_percent) {
                 bail!("threshold_percent must be between 1 and 100");
             }
@@ -757,40 +845,16 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             let _ = ctx.tx.lock().unwrap().send(Cmd::Restate);
             Ok(json!({"ok": true}))
         }
-        // The Claude Code mod, from a session: `hello`, `state`, `title`, `resume` (its answer to
-        // a resume request) or `limit` (a usage limit stopped the session's turn).
+        // The Claude Code mod, from a session: where it stands, `limit` (a usage limit stopped its
+        // turn), `resume` (its answer to a resume request). Answered at once, whatever the
+        // service's loop is at.
         "mod.report" => {
-            if p.get("kind").and_then(Value::as_str) == Some("limit") {
-                let session = p
-                    .get("session")
-                    .and_then(Value::as_str)
-                    .context("no session")?
-                    .chars()
-                    .take(100)
-                    .collect();
-                let claim = p
-                    .get("claim")
-                    .and_then(Value::as_str)
-                    .map(|c| c.chars().filter(|c| !c.is_control()).take(40).collect());
-                let resets_at_ms = p.get("resets_at_ms").and_then(Value::as_i64);
-                let at_ms = p
-                    .get("at_ms")
-                    .and_then(Value::as_i64)
-                    .unwrap_or_else(now_ms);
-                return ask(
-                    ctx,
-                    |reply| Cmd::ModLimit {
-                        session,
-                        claim,
-                        resets_at_ms,
-                        at_ms,
-                        reply,
-                    },
-                    long,
-                );
-            }
             let known = ctx.mods.lock().unwrap().report(p, now_ms());
-            Ok(json!({"ok": true, "known": known}))
+            let standing = standing(ctx, p.get("session").and_then(Value::as_str));
+            if p.get("kind").and_then(Value::as_str) == Some("limit") {
+                return take_limit(ctx, p, standing);
+            }
+            Ok(json!({"ok": true, "known": known, "standing": standing}))
         }
         // Long poll from a session's `bascule mod link`: its next command, or null after
         // `timeout_ms`; `{"type": "hello"}` when the service does not know the session.
@@ -833,16 +897,26 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 _ => Ok(claude_mod::status(&ctx.paths)),
             };
             drop(working);
-            let mut hub = ctx.mods.lock().unwrap();
             if method != "mod.status" {
+                // What the person chose stays: removed, it is not installed again by itself.
+                if r.is_ok() {
+                    claude_mod::want(&ctx.paths, method == "mod.install");
+                }
                 log(
                     &ctx.paths,
                     method,
-                    json!({"ok": r.is_ok(), "error": r.as_ref().err().map(|e| format!("{e:#}"))}),
+                    json!({"ok": r.is_ok(), "error": r.as_ref().err().map(|e| format!("{e:#}")), "kept": true}),
                 );
             }
             let st = r?;
+            let mut hub = ctx.mods.lock().unwrap();
             hub.status = Some(st.clone());
+            // The sessions already open let go of a mod that was removed.
+            if method == "mod.remove" {
+                let all: Vec<String> = hub.sessions.keys().cloned().collect();
+                all.iter()
+                    .for_each(|id| hub.give(id, json!({"type": "reload"})));
+            }
             Ok(json!(st))
         }
         m if POPUP_METHODS.contains(&m) => {

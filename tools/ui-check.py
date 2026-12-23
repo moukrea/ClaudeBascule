@@ -128,7 +128,7 @@ def fake_state(lang, n, variant=""):
     rotation, shown), "banner" (every account out, waiting for one), "cic" (a Claude in Chrome move),
     "offline" (a browser that never had the Connector and the Claude Code mod to update: the top bar's
     longest labels), "closed" (the browser had the Connector and is closed), "no_claude" (no Claude Code),
-    "mod_absent" (Claude Code without the mod), "a11y_<state>" (the unattended Claude in Chrome move's
+    "mod_absent" (Claude Code without the mod), "mod_broken" (which it cannot load), "a11y_<state>" (the unattended Claude in Chrome move's
     readiness: ready, restart, permission), "renew" (the active account's sign-in ends in a day and is
     being renewed), "ended" (the active account's sign-in ended: Claude Code is signed out; its renewal
     failed and is tried again later)."""
@@ -152,14 +152,14 @@ def fake_state(lang, n, variant=""):
     for a in accts:
         a["in_rotation"] = not rotation or a["name"] in rotation
     sessions = [{"session": f"s{i}", "title": t, "cwd": c, "model": "claude-fable-5-2", "status": st, "dialog": None,
-                 "interactive": True, "mod_version": "1.0.0",
+                 "interactive": True, "mod_version": "1.0.0", "old_mod": i == 1,
                  "lastTurn": {"ended_at_ms": NOW - 300_000 if i == 2 else None, "limit_kind": "seven_day" if i == 2 else None,
                               "reason": "limit" if i == 2 else None, "resets_at_ms": NOW + 2 * DAY if i == 2 else None}}
                 for i, (t, c, st) in enumerate(SESSION_TITLES)]
     resume = [{"session": "s0", "title": SESSION_TITLES[0][0], "cwd": SESSION_TITLES[0][1], "state": "ready", "blocked_at_ms": NOW - 2 * HOUR,
-               "note": None, "text": None},
+               "note": service_says("shown_cancelled", lang), "text": None},
               {"session": "s2", "title": SESSION_TITLES[2][0], "cwd": SESSION_TITLES[2][1], "state": "needs_you", "blocked_at_ms": NOW - 3 * HOUR,
-               "note": service_says("limit_menu_open", lang), "text": None},
+               "note": service_says("held_busy", lang), "text": None},
               {"session": "s3", "title": SESSION_TITLES[3][0], "cwd": SESSION_TITLES[3][1], "state": "resumed", "blocked_at_ms": NOW - 5 * HOUR, "note": None, "text": None}]
     a0, a1 = names[0], names[min(1, n - 1)]
     events = [{"at": NOW - 9 * HOUR, "kind": "daemon.start", "data": {}},
@@ -171,6 +171,7 @@ def fake_state(lang, n, variant=""):
                   {"title": "Incident review: the queue that never drained", "url": "https://claude.ai/artifacts/0f6c2d8e-made-up-3"}]}},
               {"at": NOW - 5 * HOUR, "kind": "web.switch_failed", "data": {"account": a1, "error": "claude.ai did not accept the saved session"}},
               {"at": NOW - 4 * HOUR, "kind": "cic.failed", "data": {"account": a1, "error": "Claude in Chrome did not offer to sign in"}},
+              {"at": NOW - 3.5 * HOUR, "kind": "resume.retry", "data": {"session": "s1", "title": SESSION_TITLES[1][0], "next_ms": NOW}},
               {"at": NOW - 3 * HOUR, "kind": "session.limit", "data": {"session": "s2", "title": SESSION_TITLES[2][0], "lastTurn": {"limit_kind": "seven_day"}}}]
     events += [{"at": NOW - (2 - i * 0.3) * HOUR, "kind": "usage.rate_limited", "data": {"account": a0, "retry_after_s": 3600}} for i in range(3)]
     web = {"connected": True, "browser": "Mozilla/5.0 (X11; Linux x86_64) Chrome/141.0 Safari/537.36", "version": "1.0.0",
@@ -190,7 +191,8 @@ def fake_state(lang, n, variant=""):
                               "error": "DevTools: not connected to Chrome; the desktop's accessibility did not answer in time"}
     if variant == "cic":
         web["cic_flow"] = {"id": 7, "to": names[-1], "restore": a0, "started_ms": NOW - 20_000, "stage": "waiting", "mode": "manual"}
-    # The Claude Code mod: installed and current; older than the app ("offline"); missing ("mod_absent").
+    # The Claude Code mod: installed and current; older than the app ("offline"); missing ("mod_absent"); not
+    # loaded by this Claude Code ("mod_broken").
     mod = {"claude": "2.1.337", "supported": True, "installed": "1.0.0", "enabled": True, "current": True, "checked_ms": NOW, "error": None}
     if variant == "offline":
         mod.update(installed="0.9.0", current=False)
@@ -198,6 +200,8 @@ def fake_state(lang, n, variant=""):
         mod.update(installed=None, enabled=False, current=False)
     if variant == "no_claude":
         mod.update(claude=None, supported=False, installed=None, enabled=False, current=False)
+    if variant == "mod_broken":
+        mod.update(error="hooks/register.js: this version of Claude Code has no $.prompt.submit (made-up)")
     notes = ("# 1.1.0\n## New\n- The window stays tidy with five accounts or more, at every size.\n- Claude in Chrome moves on macOS and Windows too.\n"
              "## Fixes\n- A long account name no longer pushes the switch button out of its card.\n- Quotas read again after waking from sleep.")
     return {"accounts": accts, "active": a0, "at": NOW, "default_message": "Continue.", "events": events,
@@ -254,8 +258,8 @@ VIEWS = {
     "journal": "page = 'journal'; render(true);",
     **{f"settings:{t}": f"openSettings('{t}');" for t in SETTINGS_TABS},
     "settings:claude_code-absent": "openSettings('claude_code');",
+    "settings:claude_code-broken": "openSettings('claude_code');",
     **{f"settings:browser-{ax}": "openSettings('browser');" for ax in ("ready", "restart", "permission", "closed", "offline")},
-    "mod-offer": "openModOffer();",
     "switch": "confirmSwitch(S.accounts.find((a) => a.place === 'resting') || S.accounts[0]);",
     "cic": "",
     "resets": "openResets(S.accounts.find((a) => a.usage && a.usage.resets) || S.accounts[0]);",
@@ -279,7 +283,7 @@ VIEWS = {
 VARIANT = {"accounts-hidden": "hidden", "accounts-banner": "banner", "accounts-offline": "offline", "cic": "cic",
            "accounts-closed": "closed", "accounts-no-claude": "no_claude", "settings:browser-closed": "closed", "settings:browser-offline": "offline",
            "accounts-renew": "renew", "accounts-ended": "ended",
-           "settings:claude_code-absent": "mod_absent", "mod-offer": "mod_absent",
+           "settings:claude_code-absent": "mod_absent", "settings:claude_code-broken": "mod_broken",
            **{f"settings:browser-{ax}": f"a11y_{ax}" for ax in ("ready", "restart", "permission")}}
 # Views whose content changes with the number of accounts.
 PER_COUNT = ["accounts", "accounts-hidden", "accounts-renew", "accounts-ended", "menu", "settings:accounts", "settings:browser", "switch", "import"]
@@ -290,7 +294,6 @@ PREPARE = """
     closePop(); while (modals.length) modals[modals.length - 1].close();
     document.getElementById('toasts').replaceChildren(); __FAIL__ = {}; updating = null; away = null;
     cicShown = 0; cicSignShown = 0;
-    modOffered = true; // the offer to install the mod is its own view ("mod-offer")
     window.__CALLS__ = { 'mod.status': st.claude_mod.status, 'accounts.export': { accounts: st.accounts.length, with_web: st.accounts.length - 1,
       path: '/home/user/Downloads/claude-bascule-backup-2026-12-05-made-up.json', dir: '/home/user/Downloads' } };
     theme = th; applyTheme();

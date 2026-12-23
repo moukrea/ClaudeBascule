@@ -119,7 +119,7 @@ fn a_browser_is_known_to_have_the_connector_and_not_the_others() {
 }
 
 /// What is told in a test: title, body, whether it waits for the person.
-fn told(d: &Daemon) -> Vec<(String, String, bool)> {
+fn told_how(d: &Daemon) -> Vec<(String, String, bool)> {
     let all = d.told.borrow_mut().drain(..).collect::<Vec<_>>();
     all.into_iter()
         .map(|n| (n.title, n.body, n.for_you))
@@ -132,25 +132,31 @@ fn notices_turned_off_are_news_never_what_needs_the_person() {
     d.settings.notify = false;
     d.notify("News", "a switch", false);
     d.notify_you("For you", "a sign-in", true);
-    assert_eq!(told(&d), [("For you".into(), "a sign-in".into(), true)]);
+    assert_eq!(told_how(&d), [("For you".into(), "a sign-in".into(), true)]);
     // A session a limit stopped, ready to go on: the person has to say so.
     hello(&d, "s1", true);
     d.mod_tick();
     limit(&mut d, "s1", now_ms());
     d.resume.get_mut("s1").unwrap().ready_at_ms = 0;
     d.process_resume();
-    let all = told(&d);
+    let all = told_how(&d);
     assert!(all.iter().any(|(_, _, for_you)| *for_you), "{all:?}");
     // macOS's keychain that waits for its password, a settings file somebody has to look at.
     d.look_at_keychain(true);
     d.settings_unreadable("line 3");
-    let all = told(&d);
+    let all = told_how(&d);
     assert_eq!(all.len(), 2, "{all:?}");
     assert!(all.iter().all(|(_, _, for_you)| *for_you), "{all:?}");
+    // Claude Code refuses the mod, or cannot load it; that it was installed is news.
+    d.mod_note("claude_mod.broken", json!({"error": "x"}));
+    d.mod_note("mod.install", json!({"ok": false, "error": "x"}));
+    assert_eq!(told_how(&d).len(), 2);
+    d.mod_note("mod.install", json!({"ok": true}));
+    assert!(told_how(&d).is_empty());
     d.settings.notify = true;
     d.settings.hide_emails = true;
     d.notify("pro@example.com", "and perso@example.com", false);
-    let (title, body, for_you) = told(&d).remove(0);
+    let (title, body, for_you) = told_how(&d).remove(0);
     assert!(
         !title.contains("pro@") && !body.contains("perso@"),
         "{title} {body}"

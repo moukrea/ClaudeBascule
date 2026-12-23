@@ -67,9 +67,10 @@ impl Daemon {
             .sessions
             .values()
             .map(|s| {
-                let model = models.get(&s.session).cloned();
-                json!({"session": s.session, "title": s.title, "cwd": s.cwd, "status": s.status, "lastTurn": s.last_turn,
-                    "dialog": s.waiting_for, "model": model, "interactive": s.interactive, "mod_version": s.mod_version})
+                let model = models.get(s.conversation()).cloned();
+                json!({"session": s.session, "conversation": s.conversation(), "title": s.title, "cwd": s.cwd, "status": s.status,
+                    "lastTurn": s.last_turn, "dialog": s.waiting_for, "model": model, "interactive": s.interactive,
+                    "mod_version": s.mod_version, "old_mod": s.older_mod()})
             })
             .collect();
         let claude_mod = {
@@ -77,6 +78,8 @@ impl Daemon {
             json!({"status": hub.status, "working": hub.working, "sessions": hub.sessions.len(),
                 "version": env!("CARGO_PKG_VERSION"), "min_claude": crate::claude_mod::MIN_CLAUDE})
         };
+        let resume = self.resume.values().filter(|e| !e.dismissed());
+        let resume: Vec<Value> = resume.map(|e| e.view()).collect();
         let mut v = json!({
             "at": now_ms(), "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "observe_only": self.observe_only,
             "language": self.lang(), "system_language": crate::config::system_language(), "default_message": self.settings.resume_text(),
@@ -84,7 +87,7 @@ impl Daemon {
             // What only the file has (a sign-in, an account added) is news for the Log too.
             "journal": crate::journal::size(&self.paths),
             "waiting_return": self.waiting_return, "accounts": accounts, "sessions": sessions,
-            "resume": self.resume.values().collect::<Vec<_>>(), "events": self.events, "claude_mod": claude_mod,
+            "resume": resume, "events": self.events, "claude_mod": claude_mod,
             "update": *self.updates.lock().unwrap(), "platform": std::env::consts::OS, "web": self.web_view(),
         });
         // In demo mode no address leaves the service, in whatever text it is (an error, a title);

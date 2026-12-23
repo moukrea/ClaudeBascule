@@ -19,7 +19,7 @@
 </p>
 
 If you use several Claude accounts with Claude Code, Claude Bascule moves Claude Code to another
-account **before** you hit a usage limit, and offers to resume the work a limit interrupted.
+account **before** you hit a usage limit, and gets the work a limit interrupted going again.
 
 - **Automatic switch**: when the account in use nears a limit (95 % by default), Claude Code moves
   to the account with the most room left, or to the next one in your order. Your running sessions
@@ -27,14 +27,13 @@ account **before** you hit a usage limit, and offers to resume the work a limit 
 - **All your quotas at a glance**: 5-hour, weekly and per-model limits of every account, and the
   resets Anthropic offers you.
 - **Switch by hand** whenever you like, in one click.
-- **Resume interrupted sessions** with a message of your choice, on their own or in one click,
-  through Claude Bascule's mod for Claude Code.
+- **Interrupted sessions go on by themselves** with a message of your choice, or in one click if
+  you prefer to be asked, through Claude Bascule's mod for Claude Code.
 - **Everything adjustable**: thresholds, delays, the order of accounts, notifications, theme,
   language (English, French, German, Spanish, Italian, Portuguese).
 - **Updates itself**: a new version installs on its own, within a few hours, once nothing is under
-  way (a switch, a session to resume, a sign-in), or when you click **Update**. One that does not
-  work on your computer gives way to the version you had, by itself. **Settings → About** turns
-  updates off.
+  way (a switch, a sign-in), or when you click **Update**. One that does not work on your computer
+  gives way to the version you had, by itself. **Settings → About** turns updates off.
 
 Your sign-in tokens stay on your computer. Claude Bascule only talks to Anthropic to read quotas,
 as Claude Code does.
@@ -91,25 +90,29 @@ listed accounts, so a switch never stops a session: **Settings → Switching** t
 Claude Bascule works on its own: it reads every account's quotas from Anthropic (the account in
 use every 5 minutes) and switches before the threshold.
 
-When you open the app, it offers to install its mod for Claude Code (Claude Code 2.1.304 or
-later). In each Claude Code session, the mod:
+It installs its mod for Claude Code by itself (Claude Code 2.1.333 or later), and tells you so
+once. In each Claude Code session of a terminal, the mod:
 
 - tells Claude Bascule the moment a usage limit stops the session, so it switches at once instead
   of at the next quota read;
 - lets per-model limits (a model's weekly limit) count only for models your sessions are using;
-- resumes the session after the switch with your message: on its own, or when you click **Send**
-  in the app, as you choose in **Settings → Resume**. It only sends while the session is idle,
-  and never answers a question Claude Code is asking you;
+- gets the session going again with your message: as soon as an account has room, be it at once or
+  days later, across restarts and updates. **Settings → Resume** has it ask you first instead. The
+  message never goes over a running turn, a question Claude Code is asking you, or a prompt you are
+  typing; it is tried again until Claude answers, and Claude Bascule tells you if it gives up. A
+  session you went on with, interrupted or dismissed is left alone. One you open again more than a
+  day after its limit waits for your word;
 - keeps Claude Code's usage-limit menu ("What do you want to do?") from holding the session when
-  Claude Bascule has switched accounts: the session shows where Claude Bascule went instead, and
-  `/rate-limit-options` still opens the menu. A menu that is open waits for you: the
-  session resumes as soon as you close it, and the app says so meanwhile.
+  Claude Bascule takes the limit on: the session shows what happens instead, and
+  `/rate-limit-options` still opens the menu. A menu that is open waits for you: the session
+  resumes as soon as you close it, and the app says so meanwhile.
 
 The mod is installed with Claude Code's own plugin command, for your user only, and follows the
-app's updates. It never reads your sign-in. **Settings → Claude Code** shows its version and the
-sessions connected, and installs, updates or removes it. A session that was already open connects
-at its next start or after `/reload-plugins`. The Claude Code dot at the top of the window shows
-how many sessions are connected.
+app's updates, in the sessions already open too. It never reads your sign-in. **Settings → Claude
+Code** shows its version and the sessions connected, and removes it for good. A session marked
+"older mod" was opened under an earlier Claude Bascule: start it again, or type `/reload-plugins` in
+it, to give it all of this. The Claude Code dot at the top of the window shows how many sessions are
+connected.
 
 ## claude.ai in your browser (optional)
 

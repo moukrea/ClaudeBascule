@@ -707,11 +707,6 @@ impl World {
         rx
     }
 
-    /// The turn that hit the limit is over: the mod says the session is idle.
-    fn idle(&self) {
-        self.report(json!({"kind": "state", "session": "s1", "status": "idle", "at_ms": now()}));
-    }
-
     /// What the mod does: `bascule mod report`, the report on stdin; the service's answer.
     fn report(&self, body: Value) -> Value {
         self.spawn(&["mod", "report"], &format!("{body}\n"))
@@ -1570,6 +1565,24 @@ fn a_paused_service_never_switches() {
     assert_eq!(w.events("switch")[0]["reason"], "wall: five_hour");
 }
 
+/// What the mod says with each of its reports: where its session stands.
+fn stands(more: Value) -> Value {
+    let mut r = json!({"kind": "state", "protocol": 2, "session": "s1", "conversation": "c1", "title": "Fix it",
+        "cwd": "/w", "interactive": true, "status": "idle", "stop": null});
+    for (k, v) in more.as_object().unwrap() {
+        r[k] = v.clone();
+    }
+    r
+}
+
+/// Its report of a five-hour limit that stopped the session.
+fn limit(at: i64, resets_at: i64) -> Value {
+    let stop = json!({"at_ms": at, "claim": "five_hour", "resets_at_ms": resets_at, "menu": false});
+    stands(
+        json!({"kind": "limit", "at_ms": at, "claim": "five_hour", "resets_at_ms": resets_at, "stop": stop}),
+    )
+}
+
 /// A usage limit stops a session: the mod's own commands report it, the service switches, and the
 /// session gets the message that resumes it.
 fn a_stopped_session_goes_on_by_itself() {
@@ -1582,16 +1595,14 @@ fn a_stopped_session_goes_on_by_itself() {
         "hello",
         "the service asks who it is"
     );
+    w.report(stands(json!({"kind": "hello"})));
     let t = now();
-    w.report(json!({"kind": "hello", "session": "s1", "title": "Fix it", "cwd": "/w", "interactive": true, "status": "busy", "busy_at_ms": t - 5000}));
-    let a = w.report(json!({"kind": "limit", "session": "s1", "claim": "five_hour", "resets_at_ms": t + HOUR, "at_ms": t}));
-    assert_eq!(
-        (a["switched"].clone(), a["to"].clone()),
-        (json!(true), json!("pro")),
-        "{a}"
-    );
+    w.usage("perso", &[("five_hour", 100.0, HOUR)]);
+    let stopped = limit(t, t + HOUR);
+    // Answered at once, before the switch if that takes a moment.
+    let a = w.report(stopped.clone());
     assert!(a["menu"].is_string(), "{a}");
-    w.idle();
+    w.wait("the switch", 10, |s| s["active"] == "pro");
     let c = link.recv_timeout(at_most(10)).expect("the resume message");
     assert_eq!(
         (c["type"].clone(), c["text"].clone()),
@@ -1600,8 +1611,16 @@ fn a_stopped_session_goes_on_by_itself() {
             json!(bascule_core::config::default_resume_message("en"))
         )
     );
-    w.report(json!({"kind": "resume", "session": "s1", "id": c["id"], "outcome": "sent"}));
-    w.report(json!({"kind": "state", "session": "s1", "status": "busy", "at_ms": now()}));
+    w.report(stands(
+        json!({"kind": "resume", "id": c["id"], "outcome": "sent", "stop": stopped["stop"]}),
+    ));
+    // Claude's answer is what ends it, not the turn that starts.
+    let turn = now();
+    w.report(stands(json!({"status": "busy", "turn_at_ms": turn})));
+    w.wait("the message taken", 5, |s| {
+        s["resume"][0]["state"] == "sent"
+    });
+    w.report(stands(json!({"turn_at_ms": turn, "turn_end": "answer"})));
     w.wait("resumed", 5, |s| s["resume"][0]["state"] == "resumed");
     assert_eq!(w.custody(&["perso", "pro"]), "pro");
 }
@@ -1613,22 +1632,21 @@ fn the_first_account_back_is_taken() {
     w.wait("both accounts read", 15, read);
     let link = w.spawn(&["mod", "link"], "{\"session\":\"s1\",\"pid\":null}\n");
     link.recv_timeout(at_most(5)).unwrap();
-    let hello = |at: i64| json!({"kind": "hello", "session": "s1", "title": "Fix it", "interactive": true, "status": "busy", "busy_at_ms": at});
+    w.report(stands(json!({"kind": "hello"})));
     let t = now();
     let back = t + 20_000;
-    w.report(hello(t - 5000));
     w.usage("perso", &[("five_hour", 100.0, back - t)]);
-    let a = w.report(json!({"kind": "limit", "session": "s1", "claim": "five_hour", "resets_at_ms": back, "at_ms": t}));
-    assert_eq!(a["to"], "pro", "{a}");
-    w.idle();
+    w.report(limit(t, back));
+    w.wait("the switch", 10, |s| s["active"] == "pro");
     link.recv_timeout(at_most(10))
         .expect("the first resume message");
-    w.report(json!({"kind": "state", "session": "s1", "status": "busy", "at_ms": now()}));
+    // It goes on, and meets the other account's limit.
+    let turn = now();
+    w.report(stands(json!({"status": "busy", "turn_at_ms": turn})));
     w.usage("pro", &[("five_hour", 100.0, 2 * HOUR)]);
-    let a = w.report(json!({"kind": "limit", "session": "s1", "claim": "five_hour", "resets_at_ms": t + 2 * HOUR, "at_ms": now() + 1}));
-    assert_eq!(a["reason"], "none_available", "{a}");
-    assert_eq!(a["back"]["account"], "perso", "{a}");
-    w.idle();
+    w.report(limit(now() + 1, t + 2 * HOUR));
+    let s = w.wait("no account left", 10, |s| s["waiting_return"].is_array());
+    assert_eq!(s["waiting_return"][0], "perso", "{s}");
     assert!(
         link.try_recv().is_err(),
         "nothing is sent while no account is there"
@@ -1739,6 +1757,10 @@ fn the_command_line_reaches_the_service() {
         "--request-at-ms",
         &sent,
     ];
+    // An account that still has room is left as it is: a refusal can pass.
+    let a = run(&limit);
+    assert_eq!(a["reason"], "room", "{a}");
+    w.usage("perso", &[("five_hour", 100.0, HOUR)]);
     let a = run(&limit);
     assert_eq!(
         (&a["switched"], &a["to"]),
@@ -1748,6 +1770,7 @@ fn the_command_line_reaches_the_service() {
     let late = run(&limit);
     assert_eq!(late["reason"], "already_switched", "{late}");
     assert_eq!(w.state()["active"], "pro");
+    w.usage("perso", &[("five_hour", 10.0, HOUR)]);
     run(&["switch", "perso", "--yes"]);
     assert_eq!(w.events("switch").last().unwrap()["reason"], "manual");
     assert_eq!(w.custody(&["perso", "pro"]), "perso");
@@ -1793,7 +1816,10 @@ fn a_model_limit_goes_where_the_model_has_room() {
     let a = w.report(
         json!({"kind": "limit", "session": "s1", "claim": null, "resets_at_ms": null, "at_ms": t}),
     );
-    assert_eq!(a["to"], "third", "{a}");
+    // Answered at once: it names the account only when the switch was over by then.
+    assert!(a["menu"].is_string(), "{a}");
+    let s = w.wait("the switch", 10, |s| s["active"] != "perso");
+    assert_eq!(s["active"], "third");
 }
 
 /// `bascule observe` records and changes nothing.

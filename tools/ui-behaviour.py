@@ -537,6 +537,16 @@ async def log_file_only(p):
     return "Account added" in text, text
 
 
+@check("the Log names a session by its title, or says that it is closed: never by its id")
+async def log_names_sessions(p):
+    await p.evaluate(journal(0))
+    await p.evaluate("""() => { STATE.events = [{ at: 1, kind: 'resume.sent', data: { session: 'gone-1', title: 'Closed since', cwd: '/w' } }];
+      JOURNAL = ['s1', 'gone-1', 'gone-2'].map((session, i) => ({ at: Date.now() - i, first: Date.now() - i, count: 1, kind: 'resume.failed', data: { session, why: 'no answer' } })); STATE.journal = 9; }""")
+    await p.wait_for_timeout(POLL)
+    log = await p.evaluate("[...document.querySelectorAll('.ev')].map((e) => e.innerText.replace(/\\s+/g, ' ')).join(' | ')")
+    return uc.SESSION_TITLES[1][0] in log and "Closed since" in log and "a session that is closed" in log and "gone-" not in log, log
+
+
 @check("no raw code of the service in the Log: a reason has words, or is not shown")
 async def log_words(p):
     await p.evaluate("""STATE.settings.language = 'fr'; STATE.language = 'fr'; STATE.events = [

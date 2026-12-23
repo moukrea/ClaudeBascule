@@ -58,13 +58,20 @@
   note the Claude Code version with any new observation in `docs/internals.md`. See for yourself in the
   lab (`tools/claude-lab/lab.py`): the real Claude Code, made-up accounts, no network, never the real
   `~/.claude`. What Claude Bascule relies on there gets a scenario.
-- Session detection and resume go through the Claude Code mod (`mod/`, `claude_mod.rs`): it reports
-  a limit and submits the resume message with the mods API (`$.prompt.submit`, only while the
-  session is idle, once per request). The only Claude Code menu it answers is the usage-limit menu
-  Claude Code opens by itself right after a limit Claude Bascule takes on (a `command.run` hook
-  answering `/rate-limit-options` in its place); a dialog that is open waits for the person, and
-  the resume goes once it is closed. Never simulate keystrokes. The mod never reads credentials
-  and no token passes through it. Its tests run with `claude plugin test` in `mod/bascule`.
+- Session detection and resume go through the Claude Code mod (`mod/`, `claude_mod.rs`,
+  `resume.rs`): it says with each report where the session stands, a limit that stopped it
+  included, and submits the resume message with the mods API (`$.prompt.submit`): one message per
+  stop and per conversation, never over a turn of the main loop, an open dialog or a prompt being
+  typed. A stop ends with an answer of Claude's (never `busy`, a turn that merely started, or time) or
+  by the person's hand, for good: a prompt of theirs, Escape, « Dismiss ». The transcript says which
+  (`transcript.rs`), and is read before anything is sent; in doubt, the session is only shown. The
+  only Claude Code menu
+  it answers is the usage-limit menu Claude Code opens by itself right after a limit Claude Bascule
+  takes on (a `command.run` hook answering `/rate-limit-options` in its place); a dialog that is
+  open waits for the person, and the resume goes once it is closed. Never simulate keystrokes. The
+  mod never reads credentials and no token passes through it; it reads the prompt box only to see
+  that it changes. What it says must stay readable by the service of another version, both ways:
+  sessions stay open for days. Its tests run with `claude plugin test` in `mod/bascule`.
 - **The page never rebuilds what the person is touching** (`app/ui`, the Connector's popup): describe the
   page from the state and let `draw()` (`dom.js`) change what differs; name repeated elements with
   `data-k`; take the element from `ev.currentTarget` in a handler. An action goes through `act()` with a

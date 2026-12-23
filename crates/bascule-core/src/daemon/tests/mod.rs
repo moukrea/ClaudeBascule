@@ -4,6 +4,7 @@ mod accounts;
 mod alive;
 mod custody;
 mod limits;
+mod mods;
 mod renewal;
 mod resume;
 mod updates;
@@ -73,7 +74,7 @@ fn daemon(tag: &str, auto_send: bool) -> (Daemon, Tmp) {
     pro.set_account(Some(&json!({"emailAddress": "pro@example.com"})))
         .unwrap();
     let settings = Settings {
-        notify: false,
+        notify: true,
         web_follow: false,
         cic_follow: false,
         read_resets: false,
@@ -82,6 +83,12 @@ fn daemon(tag: &str, auto_send: bool) -> (Daemon, Tmp) {
         spontaneous_restart_seconds: 0,
         ..Default::default()
     };
+    (start(p, list, settings), tmp)
+}
+
+/// The service starts on these folders, with the quotas both accounts had: perso at its five-hour
+/// wall, pro with room.
+fn start(p: Paths, list: AccountList, settings: Settings) -> Daemon {
     let (_tx, rx) = std::sync::mpsc::channel();
     let mut d = Daemon::new(
         p,
@@ -101,7 +108,66 @@ fn daemon(tag: &str, auto_send: bool) -> (Daemon, Tmp) {
         Some(usage(&[("five_hour", 10.0), ("seven_day", 20.0)]));
     d.accounts.get_mut("perso").unwrap().usage =
         Some(usage(&[("five_hour", 100.0), ("seven_day", 40.0)]));
-    (d, tmp)
+    d
+}
+
+/// The service stops (a crash, an update) and another one starts in its place.
+fn restarted(d: Daemon) -> Daemon {
+    let (paths, list, settings) = (d.paths.clone(), d.list.clone(), d.settings.clone());
+    drop(d);
+    start(paths, list, settings)
+}
+
+/// No account has room but the active one's own, once its window resets.
+fn all_out(d: &mut Daemon) {
+    d.accounts.get_mut("pro").unwrap().usage =
+        Some(usage(&[("five_hour", 100.0), ("seven_day", 20.0)]));
+}
+
+/// A report of a mod up to 0.18.1.
+fn report(d: &Daemon, r: Value) -> bool {
+    d.mods.lock().unwrap().report(&r, now_ms())
+}
+
+/// Where a session stands, as this version's mod says it with every report; `more` changes it.
+fn stands(d: &Daemon, id: &str, more: Value) {
+    let now = now_ms();
+    let mut r = json!({"kind": "state", "protocol": 2, "session": id, "conversation": format!("c-{id}"),
+        "title": "Fix the login", "titled": true, "cwd": "/w", "interactive": true, "status": "idle",
+        "waiting_for": null, "busy_at_ms": now - 60_000, "turn_at_ms": now - 60_000, "started_ms": now - 600_000,
+        "turn_end": "error", "claude_version": "2.1.352", "mod_version": env!("CARGO_PKG_VERSION"),
+        "stop": null, "request": null});
+    for (k, v) in more.as_object().unwrap() {
+        r[k] = v.clone();
+    }
+    // A stop ends the turn it is told of.
+    if let (Some(at), None) = (r["stop"]["at_ms"].as_i64(), more.get("turn_at_ms")) {
+        r["turn_at_ms"] = json!(at - 100);
+    }
+    assert!(report(d, r));
+}
+
+/// The stop of a weekly limit, as the mod keeps saying it.
+fn week(at: i64) -> Value {
+    json!({"at_ms": at, "how": "stop_failure", "claim": "seven_day", "resets_at_ms": at + 3 * 86_400_000,
+        "message": "You've hit your weekly limit", "menu": true})
+}
+
+/// One turn of the service's loop, for the sessions.
+fn turn(d: &mut Daemon) {
+    d.mod_tick();
+    d.process_resume();
+}
+
+/// The next command of a session's link.
+fn next(d: &Daemon, id: &str) -> Option<Value> {
+    d.mods.lock().unwrap().next(id, now_ms())
+}
+
+/// The next resume request its mod gets.
+fn asked(d: &Daemon, id: &str) -> Value {
+    let c = std::iter::from_fn(|| next(d, id)).find(|c| c["type"] == "resume");
+    c.expect("no resume request")
 }
 
 /// A third account that rests with some room, less than pro.
@@ -126,25 +192,131 @@ fn hello(d: &Daemon, id: &str, interactive: bool) {
     let mut hub = d.mods.lock().unwrap();
     hub.report(
         &json!({"kind": "hello", "session": id, "title": "Fix the login", "cwd": "/w",
-            "interactive": interactive, "status": "busy", "busy_at_ms": now - 60_000}),
+            "interactive": interactive, "status": "idle", "busy_at_ms": now - 60_000}),
         now,
     );
 }
 
+/// A five-hour limit, as a mod up to 0.18.1 tells it: to the hub, then to the loop.
 fn limit(d: &mut Daemon, id: &str, at: i64) -> Value {
+    let (claim, resets_at_ms) = ("five_hour", at + 3_600_000);
+    report(
+        d,
+        json!({"kind": "limit", "session": id, "claim": claim, "resets_at_ms": resets_at_ms, "at_ms": at}),
+    );
     let (tx, rx) = std::sync::mpsc::channel();
     d.handle(Cmd::ModLimit {
         session: id.into(),
-        claim: Some("five_hour".into()),
-        resets_at_ms: Some(at + 3_600_000),
+        agent: false,
+        claim: Some(claim.into()),
+        resets_at_ms: Some(resets_at_ms),
         at_ms: at,
         reply: tx,
     });
     rx.recv().unwrap().unwrap()
 }
 
-fn state(d: &Daemon, id: &str) -> EntryState {
-    d.resume[id].state.clone()
+/// The entry of the conversation a session shows.
+fn listed<'a>(d: &'a mut Daemon, id: &str) -> &'a mut Entry {
+    let is = |e: &&mut Entry| e.session == id || e.conversation == id;
+    let e = d.resume.values_mut().find(is);
+    e.unwrap_or_else(|| panic!("{id} is not on the list"))
+}
+
+fn state(d: &mut Daemon, id: &str) -> EntryState {
+    listed(d, id).state.clone()
+}
+
+/// The numbers a read of the account brings from now on.
+fn numbers(d: &mut Daemon, name: &str, windows: &[(&str, f64)]) {
+    let mut u = usage(windows);
+    u.fetched_at = now_ms() + 3_600_000;
+    d.accounts.get_mut(name).unwrap().usage = Some(u);
+}
+
+/// Rows of a conversation's transcript, as Claude Code writes them.
+fn writes(d: &Daemon, conversation: &str, rows: &[Value]) {
+    use std::io::Write;
+    let folder = d.paths.main.dir.join("projects/-w");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join(format!("{conversation}.jsonl"));
+    let mut f = std::fs::OpenOptions::new();
+    let mut f = f.create(true).append(true).open(file).unwrap();
+    for r in rows {
+        writeln!(f, "{r}").unwrap();
+    }
+}
+
+fn row(kind: &str, at_ms: i64, more: Value) -> Value {
+    let at = chrono::DateTime::from_timestamp_millis(at_ms).unwrap();
+    let mut r = json!({"type": kind, "uuid": format!("row-{at_ms}"), "timestamp": at.to_rfc3339()});
+    for (k, v) in more.as_object().unwrap() {
+        r[k] = v.clone();
+    }
+    r
+}
+
+/// The answer of a weekly limit (`week`).
+fn refusal(at_ms: i64) -> Value {
+    let info = json!({"rateLimitType": "seven_day", "resetsAt": at_ms / 1000 + 3 * 86_400});
+    let text = json!([{"type": "text", "text": "You've hit your weekly limit"}]);
+    row(
+        "assistant",
+        at_ms,
+        json!({"error": "rate_limit", "isApiErrorMessage": true, "apiErrorParams": {"rate_limit_info": info},
+            "message": {"model": "<synthetic>", "content": text}}),
+    )
+}
+
+/// A prompt, by what gave it: `human`, `plugin` (Claude Bascule), `auto-continuation`.
+fn prompt(by: &str, at_ms: i64) -> Value {
+    let origin = json!({"kind": by});
+    row(
+        "user",
+        at_ms,
+        json!({"origin": origin, "message": {"role": "user", "content": "Go on."}}),
+    )
+}
+
+/// The person cancels Claude Code's own continue at the reset.
+fn cancels(at_ms: i64) -> Value {
+    let cancel = "Automatic continue cancelled · /rate-limit-options to wait again";
+    row(
+        "system",
+        at_ms,
+        json!({"subtype": "informational", "content": cancel}),
+    )
+}
+
+fn answer(at_ms: i64) -> Value {
+    let text = json!([{"type": "text", "text": "Done."}]);
+    row(
+        "assistant",
+        at_ms,
+        json!({"message": {"model": "claude-opus-5-5", "content": text}}),
+    )
+}
+
+fn api_error(at_ms: i64, name: &str) -> Value {
+    let text = json!([{"type": "text", "text": "API Error"}]);
+    row(
+        "assistant",
+        at_ms,
+        json!({"error": name, "isApiErrorMessage": true, "message": {"model": "<synthetic>", "content": text}}),
+    )
+}
+
+/// The time, a moment later than anything before.
+fn later() -> i64 {
+    std::thread::sleep(Duration::from_millis(3));
+    now_ms()
+}
+
+/// What the person was told, since last asked.
+fn told(d: &Daemon) -> Vec<String> {
+    let all = std::mem::take(&mut *d.told.borrow_mut());
+    let line = |n: crate::platform::Notice| format!("{}: {}", n.title, n.body);
+    all.into_iter().map(line).collect()
 }
 
 /// What Claude Code (2.1.352) leaves once a sign-in's 30 days are over.
@@ -174,16 +346,8 @@ fn entry(session: &str, state: EntryState, updated_ms: i64) -> Entry {
     Entry {
         session: session.into(),
         title: format!("title of {session}"),
-        cwd: None,
-        blocked_at_ms: 0,
-        limit_kind: None,
         state,
-        text: None,
-        ready_at_ms: 0,
         updated_ms,
-        note: None,
-        sends: 0,
-        request: None,
-        account: None,
+        ..Default::default()
     }
 }

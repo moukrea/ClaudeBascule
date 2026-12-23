@@ -98,7 +98,10 @@ const fmtDate = (iso) => new Date(iso).toLocaleDateString(lang, { day: "numeric"
 const fmtDeadline = (ms) => new Date(ms).toLocaleString(lang, { weekday: "long", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" });
 const acct = (id) => ((S && S.accounts) || []).find((a) => a.name === id);
 const lab = (id) => (id ? (acct(id) || {}).label || id : "");
-const sess = (id) => (((S && S.sessions) || []).find((s) => s.session === id) || {}).title || id;
+// A session, by its id: the journal's file has no title (it is what the person typed), so one that is
+// closed is only named by the events the service still holds.
+const sessOf = (id) => [...(S.sessions || []), ...(S.resume || []), ...(S.events || []).map((e) => e.data || {})].find((s) => s.session === id && s.title) || {};
+const sess = (id) => sessOf(id).title || tr("a_session");
 // The terminal sessions the Claude Code mod connected (a `claude -p` run is not resumed).
 const termSessions = () => ((S && S.sessions) || []).filter((s) => s.interactive);
 function plan(a) {
@@ -531,9 +534,9 @@ function renderBar() {
   const cm = S.claude_mod || {};
   const k = modState();
   const link = document.getElementById("link");
-  const lampClass = { ok: "", checking: " idle", no_claude: " idle", old_claude: " warn", absent: " warn", off: " warn", outdated: " warn" }[k];
+  const lampClass = { ok: "", checking: " idle", no_claude: " idle", old_claude: " warn", absent: " warn", off: " warn", outdated: " warn", broken: " warn" }[k];
   draw(link, el("span", { class: "lamp" + lampClass }), el("span", { class: "lt", text: tr("mod_link_" + k, { n: cm.sessions || 0 }) }));
-  link.dataset.tip = tr("mod_tip_" + k, { n: cm.sessions || 0, v: (cm.status || {}).claude || "", m: cm.min_claude || "" });
+  link.dataset.tip = tr("mod_tip_" + k, { n: cm.sessions || 0, v: (cm.status || {}).claude || "", m: cm.min_claude || "", e: (cm.status || {}).error || "" });
   link.classList.add("clickable");
   link.onclick = () => openSettings("claude_code");
   // The browser (Claude Bascule Connector), like the mod. Closed, it is not missing: only a browser
@@ -1090,7 +1093,7 @@ function openAddAccount() {
   ] });
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") go(m); });
 }
-// The Claude Code mod: where it stands, and the offer to install it.
+// The Claude Code mod: where it stands. The service installs it by itself.
 function modState() {
   const cm = (S && S.claude_mod) || {};
   const st = cm.status;
@@ -1099,48 +1102,20 @@ function modState() {
   if (!st.supported) return "old_claude";
   if (!st.installed) return "absent";
   if (!st.enabled) return "off";
+  if (st.error) return "broken";
   return st.current ? "ok" : "outdated";
 }
-async function modAction(method, m, done) {
-  const doing = tr(method === "mod.remove" ? "mod_removing" : "mod_installing");
+async function modAction(method, done) {
+  if (running.has("mod")) return;
   // What Claude Code answered stays as it said it; anything else is Claude Bascule's.
   const why = (e) => { const said = sayError(e); return said.includes(String(e)) ? tr("mod_failed", { e: String(e) }) : said; };
-  if (m) {
-    m.setClosable(false);
-    m.setBody(el("div", { class: "wait" }, el("span", { class: "spinner" }), doing));
-    m.setActions([]);
-    try { await call(method); m.close(); toast(tr("mod_installed")); } catch (e) {
-      m.setClosable(true);
-      m.setBody(el("p", { text: why(e), "data-tip": String(e) }));
-      m.setActions([{ label: tr("close"), onClick: (mm) => mm.close() }, { label: tr("retry"), primary: true, onClick: () => modAction(method, m, done) }]);
-    }
-    refresh();
-  } else {
-    if (running.has("mod")) return;
-    running.add("mod");
-    if (done) done();
-    const line = toast(doing, "run");
-    try { await call(method); line.set(tr(method === "mod.remove" ? "mod_removed" : "mod_installed")); } catch (e) { line.set(why(e), "bad", String(e)); }
-    running.delete("mod");
-    await refresh();
-    if (done) done();
-  }
-}
-function openModOffer() {
-  modal({ title: tr("mod_offer_title"), body: el("div", { style: "display:grid;gap:10px" }, el("p", { text: tr("mod_offer_body") }), el("p", { class: "muted small", text: tr("mod_offer_note") })),
-    actions: [
-      { label: tr("mod_never"), onClick: (m) => { m.close(); setting({ offer_claude_mod: false }); } },
-      { label: tr("mod_later"), onClick: (m) => m.close() },
-      { label: tr("mod_install"), primary: true, icon: "download", onClick: (m) => modAction("mod.install", m) },
-    ] });
-}
-// Offered once per window, when Claude Code can run the mod and it is not installed.
-let modOffered = false;
-function maybeOfferMod() {
-  if (modOffered || modals.length || S.observe_only || S.settings.offer_claude_mod === false) return;
-  if ((S.claude_mod || {}).working || modState() !== "absent") return;
-  modOffered = true;
-  openModOffer();
+  running.add("mod");
+  done();
+  const line = toast(tr(method === "mod.remove" ? "mod_removing" : "mod_installing"), "run");
+  try { await call(method); line.set(tr(method === "mod.remove" ? "mod_removed" : "mod_installed")); } catch (e) { line.set(why(e), "bad", String(e)); }
+  running.delete("mod");
+  await refresh();
+  done();
 }
 function notesView(md) {
   const box = el("div", { class: "notes" });
@@ -1350,8 +1325,6 @@ async function sendResume(entries, key) {
   const r = await act(() => call("resume.send", { sessions: entries.map((e) => e.session), texts }), goneSaid(entries), { key, doing: tr("st_sending") });
   if (r !== undefined) for (const e of entries) draft(e);
 }
-// What the service adds about it, but for what its state says already.
-const noteOf = (e) => (e.note && !["dialog open", "permission prompt"].includes(e.note) ? sayError(e.note, null, true) : null);
 // The sessions that had left the list when the service was asked.
 const goneSaid = (entries) => (r) => {
   const gone = ((r && r.unknown) || []).map((id) => (entries.find((e) => e.session === id) || {}).title || id);
@@ -1375,7 +1348,7 @@ function renderSessions(root) {
       list.append(el("div", { class: "tile", "data-k": e.session },
         el("div", { style: "min-width:0;display:grid;gap:4px" },
           el("div", { class: "t" }, el("span", { class: "ellipsis", text: e.title || e.session, "data-tip": e.title || e.session, "data-tip-sub": e.cwd || null }), el("span", { class: "state " + cls, text: known("st_", e.state) })),
-          el("div", { class: "s ellipsis", text: [tr("blocked", { t: fmtSeen(e.blocked_at_ms) }), noteOf(e)].filter(Boolean).join(" · "), "data-tip": noteOf(e) })),
+          el("div", { class: "s ellipsis", text: [tr("blocked", { t: fmtSeen(e.blocked_at_ms) }), e.note].filter(Boolean).join(" · "), "data-tip": e.note || null })),
         more,
         canSend(e) ? el("div", { class: "composer" },
           el("input", { type: "text", value: drafts[stopOf(e)] ?? e.text ?? S.default_message, "aria-label": tr("s_resume_message"),
@@ -1399,7 +1372,8 @@ function renderSessions(root) {
     const more = menuButton("more", () => [{ icon: "plus", label: tr("add_resume"), onClick: () => act(() => call("resume.add", { sessions: [s.session] }), null, { key: "add:" + s.session }) }]);
     const turn = lt.reason ? known("lt_", lt.reason) + whichLimit(lt.limit_kind) + (lt.ended_at_ms ? ` · ${fmtSeen(lt.ended_at_ms)}` : "") : "—";
     panel.append(el("div", { class: "prow", "data-k": s.session },
-      el("span", { class: "ellipsis", text: s.title || s.session, "data-tip": s.title || s.session, "data-tip-sub": s.cwd || null }),
+      el("span", { class: "ellipsis", "data-tip": s.title || s.session, "data-tip-sub": s.cwd || null }, s.title || s.session,
+        s.old_mod ? el("span", { class: "muted small", text: " · " + tr("old_mod"), "data-tip": tr("old_mod_tip") }) : null),
       el("span", { class: "md muted", text: s.model ? prettyModel(s.model) : "—", "data-tip": s.model || null }),
       el("span", {}, el("span", { class: "state " + (s.status === "busy" ? "go" : ""), text: known("status_", s.status || "unknown") })),
       el("span", { class: "lt ellipsis" + (lt.reason === "limit" ? " stop" : ""), text: turn, "data-tip": lt.reason ? turn : null }), more));
@@ -1409,7 +1383,7 @@ function renderSessions(root) {
 
 // ---------- journal ----------
 let filter = "all";
-const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.withdrawn": "warn", "resume.needs_you": "lim", all_exhausted: "lim",
+const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.retry": "warn", "claude_mod.broken": "lim", "resume.needs_you": "lim", all_exhausted: "lim",
   "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "cic.switched": "sw", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn",
   "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim", "update.error": "lim", "update.waits": "warn", "update.repaired": "ok", "update.went_back": "lim", "update.check_failed": "warn", "claude.missing": "lim", "renew.done": "ok", "renew.failed": "lim",
   "notify.failed": "warn", "file.unreadable": "warn", "accounts.rebuilt": "warn", "service.revived": "warn", keychain: "warn", "step.failing": "lim", error: "lim" };
@@ -1432,8 +1406,10 @@ function evText(e) {
     case "resume.sent": return tr("ev_resume_sent", { s });
     case "resume.resumed": return tr("ev_resume_resumed", { s });
     case "resume.failed": return tr("ev_resume_failed", { s });
-    case "resume.withdrawn": return tr("ev_resume_withdrawn", { s, v: d.to || "" });
-    case "resume.needs_you": return tr("ev_resume_needs_you", { s }) + (d.dialog && d.dialog !== "dialog open" ? ` · ${d.dialog}` : "");
+    case "resume.retry": return tr("ev_resume_retry", { s, t: fmtWhen(d.next_ms) });
+    case "settings.auto_send": return tr("ev_auto_send");
+    case "claude_mod.broken": return tr("mod_tip_broken", { e: d.error || "" });
+    case "resume.needs_you": return tr("ev_resume_needs_you", { s }) + (d.dialog ? ` · ${d.dialog}` : "");
     case "all_exhausted": return tr("ev_all_exhausted");
     case "anticipate.no_room": return tr("ev_no_room", { w: prettyWindows(d.over) });
     case "anticipate.model_idle": return tr("ev_model_idle", { w: prettyWindows(d.over) });
@@ -1534,7 +1510,7 @@ function renderJournal(root) {
     if (dl !== day) { day = dl; panel.append(el("div", { class: "day", text: dl })); }
     const text = evText(e) + evReason(e, why);
     panel.append(el("div", { class: "ev", "data-k": e.at + e.kind }, el("time", { text: fmtTime(e.at) }), el("span", { class: "k " + (KIND[e.kind] || "") }),
-      el("span", { text, "data-tip": why || (e.data || {}).cwd || null }, e.count > 1 ? el("span", { class: "times", text: "× " + e.count }) : null), evLinks(e)));
+      el("span", { text, "data-tip": why || (e.data || {}).cwd || sessOf((e.data || {}).session).cwd || null }, e.count > 1 ? el("span", { class: "times", text: "× " + e.count }) : null), evLinks(e)));
   }
   if (evs.length) root.append(panel);
   if (more) root.append(el("div", { class: "hidden-note" }, el("button", { class: "btn flat", type: "button", disabled: reading, onclick: () => readJournal(true) }, icon("down"), tr("older"))));
@@ -1700,14 +1676,14 @@ function openSettings(startTab = "switch", focusKeys = []) {
       const status = {
         checking: tr("mod_tip_checking"), no_claude: tr("mod_tip_no_claude"), old_claude: tr("mod_tip_old_claude", { v: ms.claude, m: cm.min_claude }),
         absent: tr("mod_st_absent"), off: tr("mod_st_off", { v: ms.installed }), outdated: tr("mod_st_outdated", { v: ms.installed, c: cm.version }),
-        ok: tr("mod_st_ok", { v: ms.installed, n: cm.sessions || 0 }) }[k];
+        broken: tr("mod_tip_broken", { e: ms.error }), ok: tr("mod_st_ok", { v: ms.installed, n: cm.sessions || 0 }) }[k];
       const busy = !!cm.working || runs("mod");
       const btn = (method, label, iconName, ink) => el("button", { class: "btn" + (ink ? " ink" : ""), type: "button", disabled: busy,
-        onclick: () => modAction(method, null, paint) }, icon(iconName), label);
+        onclick: () => modAction(method, paint) }, icon(iconName), label);
       const acts = [];
       if (k === "absent") acts.push(btn("mod.install", tr("mod_install"), "download", true));
       if (k === "off" || k === "outdated") acts.push(btn("mod.install", tr(k === "off" ? "mod_enable" : "mod_update"), "download", true));
-      if (["ok", "off", "outdated"].includes(k)) acts.push(btn("mod.remove", tr("mod_remove"), "trash"));
+      if (["ok", "off", "outdated", "broken"].includes(k)) acts.push(btn("mod.remove", tr("mod_remove"), "trash"));
       return [
         el("div", { class: "about" },
           el("div", { class: "web-ico" + (k === "ok" ? " on" : "") }, icon("puzzle")),
@@ -1897,7 +1873,6 @@ function take(st, always, e) {
   // After render, which sets the language the offer is written in.
   updateNotices(st);
   if (outdated(st)) { store.set("restarted_for", st.version); invoke("restart").catch(() => {}); return; }
-  maybeOfferMod();
 }
 // Wait until the service's state says how something ended (`seen` gives it, or nothing yet), `ms` at most.
 const watching = new Set();
