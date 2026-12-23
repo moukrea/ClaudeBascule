@@ -13,8 +13,10 @@ import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import artifacts
+
 HOSTS = ["api.anthropic.com", "platform.claude.com", "console.anthropic.com", "mcp-proxy.anthropic.com",
-         "claude.ai", "claude.com", "downloads.claude.ai"]
+         "claude.ai", "claude.com", "downloads.claude.ai", *artifacts.HOSTS]
 HOUR, DAY = 3600, 86400
 
 
@@ -132,10 +134,12 @@ def iso(t):
 
 class Api:
     """The server, on this computer's port 443. `calls` keeps every request; `say` takes a line for each that
-    a reader of the trace needs. `flags` are the server's flags for Claude Code."""
+    a reader of the trace needs. `flags` are the server's flags for Claude Code. `acts`: the tool the model uses
+    when a prompt holds this text, (its name, its input); it answers once it has the tool's result."""
 
     def __init__(self, accounts, flags, cert, key, say):
         self.accounts, self.flags, self.say = accounts, flags, say
+        self.artifacts, self.acts = artifacts.Artifacts(say), {}
         self.calls, self.lock = [], threading.Lock()
         # What a scenario can have the Messages API do: fail (`overloaded`, `broken`: 500, `expired`: 401, `cut`: no
         # network), refuse for a moment though no limit is
@@ -194,6 +198,8 @@ class Api:
             pass  # the program hung up
 
     def route(self, h, call, body, account):
+        if given := self.artifacts.answer(call["method"], call["host"], call["path"], account, body):
+            return self.send(h, call, *given)
         path = call["path"] if call["host"] in ("api.anthropic.com", "platform.claude.com") else None
         if path and path.startswith("/api/organizations/") and path.endswith("/reset_rate_limits"):
             return self.claim(h, call, body, account)
@@ -223,9 +229,11 @@ class Api:
 
     def send(self, h, call, code, value, headers=None):
         call["status"] = code
-        data = json.dumps(value).encode()
+        page = isinstance(value, str)
+        data = b"" if value is None else value.encode() if page else json.dumps(value).encode()
+        kind = "text/html" if page else "application/json"
         h.send_response(code)
-        for k, v in {"content-type": "application/json", "content-length": len(data), **(headers or {})}.items():
+        for k, v in {"content-type": kind, "content-length": len(data), **(headers or {})}.items():
             h.send_header(k, str(v))
         h.end_headers()
         if h.command != "HEAD":
@@ -234,6 +242,7 @@ class Api:
     def messages(self, h, call, body, account):
         """The Messages API: a short answer that names the account, or the refusal of one at its limit."""
         call["text"] = said(body.get("messages") or [])
+        call["told"] = said(body.get("messages") or [], whole=True)
         # A session's own work goes out with its tools; a title or a probe of the quota has none.
         call["kind"] = "prompt" if body.get("tools") else "aside"
         say = lambda what: call["kind"] == "prompt" and self.say(f"« {short(call['text'])} » → {what}")
@@ -290,16 +299,17 @@ class Api:
             h.send_header(k, str(v))
         h.end_headers()
         blocks = [({"type": "text", "text": ""}, {"type": "text_delta", "text": text})]
-        for n in range(starts):
-            work = json.dumps({"description": f"part {n}", "prompt": f"Agent work number {n}.",
-                               **({"model": self.agents_model} if self.agents_model else {})})
-            blocks.append(({"type": "tool_use", "id": f"toolu_{time.time_ns()}{n}", "name": "Agent", "input": {}},
-                           {"type": "input_json_delta", "partial_json": work}))
+        work = {"model": self.agents_model} if self.agents_model else {}
+        used = [("Agent", {"description": f"part {n}", "prompt": f"Agent work number {n}.", **work}) for n in range(starts)]
+        used += [act for asked, act in self.acts.items() if call["kind"] == "prompt" and asked in call["text"]]
+        for n, (tool, given) in enumerate(used):
+            blocks.append(({"type": "tool_use", "id": f"toolu_{time.time_ns()}{n}", "name": tool, "input": {}},
+                           {"type": "input_json_delta", "partial_json": json.dumps(given)}))
         parts = [part for n, (block, delta) in enumerate(blocks) for part in (
             ("content_block_start", {"index": n, "content_block": block}),
             ("content_block_delta", {"index": n, "delta": delta}),
             ("content_block_stop", {"index": n}))]
-        why = {"stop_reason": "tool_use" if starts else "end_turn", "stop_sequence": None}
+        why = {"stop_reason": "tool_use" if used else "end_turn", "stop_sequence": None}
         for kind, data in [
             ("message_start", {"message": message}),
             *parts,
@@ -350,8 +360,9 @@ class Api:
             "organization": {"uuid": account.org, "name": account.name}})
 
 
-def said(messages):
-    """What the user said since the model last answered, without the reminders Claude Code adds."""
+def said(messages, whole=False):
+    """What the user said since the model last answered; `whole`: with the reminders Claude Code adds and the tools'
+    results."""
     new = []
     for m in messages:
         new = [] if m.get("role") == "assistant" else [*new, m]
@@ -360,7 +371,8 @@ def said(messages):
         content = m.get("content")
         blocks = [{"text": content}] if isinstance(content, str) else content or []
         parts += [b.get("text") or "" for b in blocks if isinstance(b, dict)]
-    return "\n".join(p for p in parts if p and not p.startswith("<system-reminder>"))
+        parts += [json.dumps(b["content"]) for b in blocks if whole and isinstance(b, dict) and b.get("content")]
+    return "\n".join(p for p in parts if p and (whole or not p.startswith("<system-reminder>")))
 
 
 def short(text):
