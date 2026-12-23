@@ -678,10 +678,15 @@ impl WebHub {
 
     /// The Connector's answer to a command, kept for whoever waits for it.
     pub fn answered(&mut self, id: i64, answer: Value) {
-        if let Some(r) = self.restoring.take_if(|r| r.id == id) {
-            // A switch may have sent it elsewhere meanwhile: it is asked again.
+        if self.restoring.as_ref().is_some_and(|r| r.id == id) {
             self.restores = 0;
-            if self.renew_back == r.back {
+            // claude.ai is on a session that could not be saved, and has no other copy: it stays on it, and
+            // is asked again after a while (`Daemon::batch_tick`).
+            if answer["ok"] == false {
+                return;
+            }
+            // A switch may have sent it elsewhere meanwhile: it is asked again.
+            if self.restoring.take().is_some_and(|r| r.back == self.renew_back) {
                 let now = crate::observe::now_ms();
                 self.restored = self.renew_back.take().map(|b| (now, b));
             }
@@ -1374,6 +1379,27 @@ mod tests {
             hub.left();
             assert_eq!(hub.renew_back.as_ref(), again.then_some(&back));
         }
+    }
+
+    /// They have just signed in, and the disk is full: put back now, claude.ai would lose that sign-in.
+    #[test]
+    fn claude_ai_stays_on_a_session_that_could_not_be_saved() {
+        let mut hub = WebHub::default();
+        let back = crate::renew::Back::default();
+        hub.renew_back = Some(back.clone());
+        hub.restoring = Some(crate::renew::Restoring {
+            id: 7,
+            since_ms: 0,
+            back: Some(back),
+        });
+        // However often that is: it is still owed, and nothing starts meanwhile.
+        for _ in 0..5 {
+            hub.restores += 1;
+            hub.answered(7, json!({"ok": false, "error": "x"}));
+            assert!(hub.renew_back.is_some() && hub.restoring.is_some() && hub.restores == 0);
+        }
+        hub.answered(7, json!({"ok": true}));
+        assert!(hub.renew_back.is_none() && hub.restoring.is_none());
     }
 
     /// The network puts the clock right by an hour: the Connector is as known as before.

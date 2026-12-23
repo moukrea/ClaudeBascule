@@ -309,16 +309,18 @@ async function switchTo(cmd) {
   return { ok: false, error: r && r.account ? "claude.ai names another account" : "claude.ai did not answer" };
 }
 
+// Whether the session in place, which `capture` has just told the service, has no copy anywhere: it could not be
+// saved, or claude.ai did not say whose it is, and the service saves no guess over another session.
+const UNSAVED = { ok: false, error: "claude.ai's session could not be saved: nothing was changed" };
+const unsaved = async (now) => (!now || (now.account === null && now.checked === false)) && !!keyOf(await sessionCookies());
+
 // The session in place is saved for its account before claude.ai leaves it: `now`, what is known of it, or
 // `stop`, why nothing may change (no network, or it could not be saved). An account outside the list is saved
 // nowhere: it is kept here until it is back (renewPut).
 async function keepSession() {
   const now = await capture(true);
   if (now && now.session === "offline") return { stop: { ok: false, offline: true, error: "claude.ai did not answer" } };
-  // claude.ai did not say whose it is, and the service saves no guess over another session: this one is new.
-  const unsaved = !now || (now.account === null && now.checked === false);
-  if (unsaved && keyOf(await sessionCookies())) return { stop: { ok: false, error: "claude.ai's session could not be saved: nothing was changed" } };
-  return { now };
+  return (await unsaved(now)) ? { stop: UNSAVED } : { now };
 }
 
 // ---- Claude Code's sign-ins (the service's renew.rs). claude.ai is put on the account to sign in, Claude
@@ -618,7 +620,8 @@ async function approve(id, cmd, client) {
 
 // They are done: claude.ai goes back to `to` (its saved session, which is the latest), else to what it
 // was before the first one; the pages opened for them close, the sitting's window after it said who
-// is signed in (`show`). A browser that was opened for it ends with that window.
+// is signed in (`show`). A browser that was opened for it ends with that window. On a session that has no copy
+// anywhere, which they may have just signed in to, claude.ai stays, and the service asks again.
 async function renewEnd(cmd) {
   const { renewBefore, renewTabs = [] } = await chrome.storage.session.get(["renewBefore", "renewTabs"]);
   for (const t of new Set([...renewTabs, ...(await optionsPages()).map((t) => t.id)])) chrome.tabs.remove(t).catch(() => {});
@@ -629,17 +632,18 @@ async function renewEnd(cmd) {
     if (tab.url !== WAIT_PAGE) await chrome.tabs.update(tab.id, { url: WAIT_PAGE }).catch(() => {});
   }
   const now = await capture(true); // the last account's session, as claude.ai left it
+  const stays = await unsaved(now);
   const { unlistedBefore } = await chrome.storage.local.get("unlistedBefore");
   const back = cmd.cookies && cmd.cookies.length ? cmd.cookies : renewBefore || unlistedBefore;
-  const moved = !!back && !(cmd.to && now && now.account === cmd.to) && keyOf(await sessionCookies()) !== keyOf(back);
+  const moved = !stays && !!back && !(cmd.to && now && now.account === cmd.to) && keyOf(await sessionCookies()) !== keyOf(back);
   if (moved) await setSession(back);
   // The user's pages are on another account: claude.ai followed a switch (`reload`), or the browser was
   // closed in the middle and came back with them.
-  if (back && (cmd.reload || (moved && !renewBefore))) await reloadClaudeTabs();
+  if (!stays && back && (cmd.reload || (moved && !renewBefore))) await reloadClaudeTabs();
   // Not before the cookies are on the disk: a browser that closes meanwhile is asked again.
-  forgets = setTimeout(() => chrome.storage.local.remove("unlistedBefore"), 35000);
-  await chrome.storage.session.remove(["renewBefore", "renewTabs", "sitTab"]);
-  await capture(true);
+  if (!stays) forgets = setTimeout(() => chrome.storage.local.remove("unlistedBefore"), 35000);
+  await chrome.storage.session.remove(["renewTabs", "sitTab", ...(stays ? [] : ["renewBefore"])]);
+  if (!stays) await capture(true);
   if (said) await sleep(2500);
   if (tab) await chrome.tabs.remove(tab.id).catch(() => {});
   await chrome.storage.session.remove("sitting");
@@ -648,8 +652,8 @@ async function renewEnd(cmd) {
   // The service may open a page next: in a browser that ends with that window, it would bring it back with all its
   // tabs. One that goes on without a window (macOS) answers in the end.
   if (tab && !(await chrome.windows.getAll()).length) await sleep(5000);
-  await answer(cmd, { ok: true });
-  if (updateWaits) selfUpdate(updateWaits);
+  await answer(cmd, stays ? UNSAVED : { ok: true });
+  if (updateWaits && !stays) selfUpdate(updateWaits);
 }
 
 // ---- Moving Claude in Chrome. Another extension: its own page is not ours to touch, claude.ai's consent for

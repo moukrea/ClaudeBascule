@@ -1092,6 +1092,29 @@ def scenario_unsaved(l):
     l.left_alone()
 
 
+def scenario_unsaved_after(l):
+    """They sign in in the window, and that session cannot be saved: claude.ai stays on it until it can be, then goes back."""
+    l.settings(["active", "a1"])
+    l.account("active", l.dir + "/main", days=20)
+    l.account("a1", l.slot("a1"), session=False)
+    l.prepare("active")
+    l.open_browser()
+    l.start()
+    connected(l)
+    saved = l.slot("a1") + "/web-session.json"
+    os.makedirs(saved + "/x")
+    out = said(renew(l))
+    check("signed in again" in out.lower(), "Claude Code is signed in all the same")
+    time.sleep(20)
+    check(l.session() == "F-a1-1", f"claude.ai stays on it ({l.session()})")
+    shutil.rmtree(saved)
+    l.wait("claude.ai is on S-active", lambda: l.session() == "S-active", 200, l.session)
+    journal(l)
+    with open(saved) as f:
+        check("F-a1-1" in f.read(), "it is saved")
+    l.left_alone()
+
+
 def scenario_click(l):
     """They are asked; an update starts the service again; then they click « Sign in »."""
     l.settings(["active", "a1"])
@@ -1138,7 +1161,7 @@ def scenario_no_connector(l):
 
 SCENARIOS = {f.__name__[len("scenario_"):].replace("_", "-"): f for f in (
     scenario_sitting, scenario_fresh, scenario_again, scenario_closed, scenario_quit, scenario_other, scenario_refused, scenario_skip, scenario_mail,
-    scenario_too_soon, scenario_rapid, scenario_switched, scenario_unlisted, scenario_two_browsers, scenario_profile, scenario_offline, scenario_unsaved,
+    scenario_too_soon, scenario_rapid, scenario_switched, scenario_unlisted, scenario_two_browsers, scenario_profile, scenario_offline, scenario_unsaved, scenario_unsaved_after,
     scenario_no_connector, scenario_click, scenario_real_press)}
 
 
