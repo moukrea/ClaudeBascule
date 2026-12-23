@@ -255,8 +255,7 @@ impl Daemon {
         }
         let wished = self.settings.auto_switch && self.settings.switch_on_limit;
         if let Some(o) = self.obstacle.as_ref().filter(|_| wished) {
-            let error = format!("nothing can be saved in {}", o.folder.display());
-            return json!({"switched": false, "reason": "failed", "active": active, "error": error});
+            return json!({"switched": false, "reason": "failed", "active": active, "error": o.to_string()});
         }
         if !(self.can_auto() && self.settings.switch_on_limit) {
             return json!({"switched": false, "reason": "auto_off", "active": active});

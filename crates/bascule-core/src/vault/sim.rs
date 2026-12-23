@@ -381,7 +381,7 @@ impl Model {
             self.grants[g].over = true;
         }
         // Just now, or a few seconds ago.
-        let ago = if self.rng.chance(50) { 3 } else { 0 };
+        let ago = if self.rng.chance(50) { 8 } else { 0 };
         for (lock, _) in p.held {
             aged(&lock, ago);
             self.orphans.extend(time_of(&lock).map(|t| (lock, t)));
@@ -722,6 +722,7 @@ fn world(seed: u64, root: &Path) -> Shared {
     let mut p = Paths::from_env();
     p.state = root.join("state");
     p.vault = root.join("state/accounts");
+    p.config_dir = root.join("config");
     p.files_only = true;
     p.main = Slot::config_dir(root.join("main")).files_only();
     let mut list = AccountList::default();

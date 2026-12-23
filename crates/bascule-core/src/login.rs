@@ -272,6 +272,21 @@ fn waiting(paths: &Paths, name: &str) -> Result<Option<Value>> {
     Ok(slot.oauth()?.filter(|o| sign_in_ended(o, now).is_none()))
 }
 
+/// Why the sign-in in `slot` cannot be this account's: it is another one's (`vault::not_theirs`), or its
+/// address changed at Anthropic and another account of the list has the new one.
+fn not_this(paths: &Paths, account: &Account, slot: &Slot) -> Option<String> {
+    let theirs = crate::vault::not_theirs(paths, account, slot);
+    let list = AccountList::load(&paths.accounts_file()).unwrap_or_default();
+    let taken = |e: &String| list.by_email(e).is_some_and(|a| a.name != account.name);
+    theirs.or_else(|| {
+        let new = slot.email().filter(taken)?;
+        Some(format!(
+            "the address of {} is now {new} at Anthropic (remove the account and add it again)",
+            account.email
+        ))
+    })
+}
+
 /// After `claude auth login` exits: its folder must hold a usable sign-in of the account. Another
 /// one's is dropped and reported; what the account had is untouched either way.
 pub fn verify(paths: &Paths, account: &Account) -> Result<()> {
@@ -279,7 +294,7 @@ pub fn verify(paths: &Paths, account: &Account) -> Result<()> {
     if waiting(paths, &account.name)?.is_none() {
         bail!("no new tokens after sign-in: the login did not finish");
     }
-    if let Some(why) = crate::vault::not_theirs(paths, account, &slot) {
+    if let Some(why) = not_this(paths, account, &slot) {
         forget(&slot);
         bail!("{why}: not kept, sign in again with the right account");
     }
@@ -364,7 +379,7 @@ pub enum Settled {
 pub fn found(paths: &Paths, list: &AccountList, account: &Account) -> Result<Option<Slot>> {
     let aside = paths.signin_slot(&account.name);
     if waiting(paths, &account.name)?.is_some() {
-        if let Some(why) = crate::vault::not_theirs(paths, account, &aside) {
+        if let Some(why) = not_this(paths, account, &aside) {
             forget(&aside);
             bail!("{why}: not kept");
         }
@@ -505,9 +520,7 @@ mod tests {
     #[test]
     fn a_sign_in_that_would_reach_nobody_is_refused_before_it_starts() {
         use crate::credman::tests::turned_on_in;
-        let mut l = lab("apart");
-        l.paths.config_dir = l.root.join("config");
-        l.list.save(&l.paths.accounts_file()).unwrap();
+        let l = lab("apart");
         let p = &l.paths;
         let refused = |n: &str| refuse_out_of_reach(p, l.list.by_name(n).unwrap()).is_err();
         assert!(!refused("a") && !refused("b"));
@@ -565,12 +578,14 @@ mod tests {
         let mut p = Paths::from_env();
         p.state = root.join("state");
         p.vault = root.join("state/accounts");
+        p.config_dir = root.join("config");
         p.files_only = true;
         p.main = Slot::config_dir(root.join("main")).files_only();
         let list: AccountList = toml::from_str(
             "[[account]]\nname=\"a\"\nemail=\"a@x.io\"\n[[account]]\nname=\"b\"\nemail=\"b@x.io\"\n",
         )
         .unwrap();
+        list.save(&p.accounts_file()).unwrap();
         p.main.set_oauth(Some(&block("AR", 2, "ua"))).unwrap();
         p.main
             .set_account(Some(&json!({"emailAddress": "a@x.io"})))

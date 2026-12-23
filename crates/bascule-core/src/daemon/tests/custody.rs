@@ -99,18 +99,13 @@ fn all_who_ask_for_a_switch_that_waits_hear_how_it_ends() {
 #[test]
 fn sessions_at_a_limit_go_to_another_account_than_one_that_stays_held() {
     let (mut d, _t) = daemon("held-target", false);
-    let lock = d.paths.account_slot("pro").dir.join(".oauth_refresh.lock");
-    std::fs::create_dir(&lock).unwrap();
+    let lock = renews(&d, "pro");
     let limit = Why::Limit {
         source: None,
         claim: None,
         windows: vec!["five_hour".into()],
     };
-    let lasts = |d: &mut Daemon| {
-        let h = d.held_switch.as_mut().unwrap();
-        h.since = Instant::now() - Duration::from_secs(11);
-        d.held_switch_tick();
-    };
+    let lasts = |d: &mut Daemon| waited(d, 11);
     let view = |d: &Daemon| {
         d.publish();
         d.shared.lock().unwrap()["switching"].clone()
@@ -148,6 +143,50 @@ fn sessions_at_a_limit_go_to_another_account_than_one_that_stays_held() {
     assert!(lock.exists(), "never taken from its holder");
     let said = d.told.borrow();
     assert!(said.iter().all(|n| !n.title.contains("could not")));
+}
+
+/// Nobody is signed in to Claude Code, and the account just signed in is being renewed: Claude Code uses it
+/// once that is over, however long it lasts.
+#[test]
+fn a_first_sign_in_that_waits_is_never_dropped() {
+    let (mut d, _t) = daemon("held-first", false);
+    with_a_third(&mut d);
+    d.paths.main.set_oauth(None).unwrap();
+    d.paths.main.set_account(None).unwrap();
+    d.handle(Cmd::Restate);
+    d.rules.started = Some(Instant::now());
+    d.rules.arrived = vec!["pro".into()];
+    let lock = renews(&d, "pro");
+    at_once(|| d.first_sign_in());
+    for secs in [11, 101] {
+        waited(&mut d, secs);
+        at_once(|| d.accounts_tick());
+        assert_eq!(d.switching_to(), Some("pro"), "{secs}");
+    }
+    std::fs::remove_dir(&lock).unwrap();
+    d.held_switch_tick();
+    assert_eq!(d.active().as_deref(), Some("pro"));
+}
+
+/// The folder of the account a switch goes to cannot be written. Windows says it as it says that another
+/// program holds it: that is looked at before anybody hears that Claude Code is at work there.
+#[test]
+fn a_switch_does_not_wait_for_a_folder_nobody_can_write() {
+    let (mut d, _t) = daemon("held-refused", false);
+    renews(&d, "pro");
+    hello(&d, "s1", true);
+    d.mod_tick();
+    d.sessions.get_mut("s1").unwrap().status = "waiting".into();
+    d.hold_switch("pro", &Why::Return, false, "test");
+    let refused = |s: Step| match s {
+        Step::Write(_) => Err(std::io::ErrorKind::PermissionDenied.into()),
+        _ => Ok(()),
+    };
+    waits_for(&mut d, 11);
+    sim::run(refused, || d.held_switch_tick()).ok().unwrap();
+    assert!(d.held_switch.is_none() && !d.obstacle.as_ref().unwrap().full);
+    let said = d.told.borrow();
+    assert!(said.len() == 1 && said[0].body.contains("cannot be written"));
 }
 
 #[test]
@@ -222,6 +261,139 @@ fn an_account_goes_by_its_new_address() {
     d.do_switch("perso", "manual", true).unwrap();
     assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
     assert_eq!(main.email().as_deref(), Some("new@example.com"));
+}
+
+/// A session that knew the account before writes its former address back; or there is none.
+#[test]
+fn an_account_does_not_go_back_to_the_address_it_left() {
+    let (mut d, _t) = daemon("address-back", false);
+    let main = d.paths.main.clone();
+    let says = |d: &mut Daemon, email: &str| {
+        let object =
+            json!({"emailAddress": email, "accountUuid": "u-perso", "organizationUuid": "o-perso"});
+        main.set_account(Some(&object)).unwrap();
+        d.custody_at = None;
+        d.custody_tick();
+        d.list.by_name("perso").unwrap().email.clone()
+    };
+    says(&mut d, "perso@example.com");
+    for email in [
+        "new@example.com",
+        "perso@example.com",
+        "",
+        "new@example.com",
+        "no address",
+    ] {
+        assert_eq!(says(&mut d, email), "new@example.com", "{email}");
+    }
+    assert_eq!(d.told.borrow().len(), 1);
+    // It changed once more.
+    assert_eq!(says(&mut d, "newer@example.com"), "newer@example.com");
+}
+
+/// pro's address changed at Anthropic, and it is signed in again: `claude auth login` left this.
+fn signs_in_as_new(d: &Daemon, rt: &str) {
+    signs_in(d, "pro", rt);
+    let slot = d.paths.signin_slot("pro");
+    slot.set_account(Some(&pro_as("new@example.com"))).unwrap();
+}
+
+fn pro_as(email: &str) -> Value {
+    json!({"emailAddress": email, "accountUuid": "u-pro", "organizationUuid": "o-pro"})
+}
+
+/// The locks of a killed program are gone, as a few seconds after the next start.
+fn without_locks(dir: &std::path::Path) {
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = e.path();
+        match path.is_dir() {
+            true if path.extension().is_some_and(|x| x == "lock") => {
+                std::fs::remove_dir(&path).unwrap()
+            }
+            true => without_locks(&path),
+            false => {}
+        }
+    }
+}
+
+/// The list has the new address before the tokens are put in place: whatever stops it in between, a kill or
+/// a file that cannot be written, the account is never left under an address nobody has, and the next try
+/// ends it.
+#[test]
+fn a_sign_in_under_a_new_address_is_never_put_where_nobody_knows_it() {
+    use crate::daemon::signin::Then;
+    let (mut cut, mut done) = (0, false);
+    for step in 1..200 {
+        for killed in [true, false] {
+            let (mut d, t) = daemon(&format!("address-cut-{step}-{killed}"), false);
+            let entry = d.paths.account_slot("pro");
+            entry.set_account(Some(&pro_as("pro@example.com"))).unwrap();
+            d.handle(Cmd::Restate);
+            signs_in_as_new(&d, "RT-pro-2");
+            let at = std::rc::Rc::new(std::cell::Cell::new(0));
+            let n = at.clone();
+            let hook = move |s: Step| {
+                if matches!(s, Step::Write(_) | Step::Replace(_)) {
+                    n.set(n.get() + 1);
+                    if n.get() == step && killed {
+                        sim::kill();
+                    }
+                    if n.get() == step {
+                        return Err(std::io::ErrorKind::PermissionDenied.into());
+                    }
+                }
+                Ok(())
+            };
+            let _ = sim::run(hook, || d.take_in("pro", Then::Nothing, None));
+            done = at.get() < step;
+            cut += u32::from(!done);
+            // Later, with nothing in the way.
+            let when = format!("{step}, killed: {killed}");
+            without_locks(&t.0);
+            let mut d = super::restarted(d);
+            at_once(|| {
+                for _ in 0..2 {
+                    d.custody_at = None;
+                    d.custody_tick();
+                }
+                d.take_in("pro", Then::Nothing, None);
+                let listed = d.list.by_name("pro").unwrap().email.clone();
+                assert_eq!(listed, "new@example.com", "{when}");
+                assert_eq!(entry.email().unwrap(), listed, "{when}");
+                d.do_switch("pro", "manual", true).expect(&when);
+            });
+            assert_eq!(places(&d), ["RT-pro-2", "RT-perso", ""], "{when}");
+        }
+        if done {
+            break;
+        }
+    }
+    assert!(done && cut > 6, "{cut}");
+}
+
+/// Another card has the new address already: the sign-in is refused in words, and the account goes on with
+/// the one it had.
+#[test]
+fn a_new_address_another_account_has_is_refused() {
+    let (mut d, _t) = daemon("address-taken", false);
+    let entry = d.paths.account_slot("pro");
+    entry.set_account(Some(&pro_as("pro@example.com"))).unwrap();
+    d.list.add("new@example.com").unwrap();
+    d.list.save(&d.paths.accounts_file()).unwrap();
+    d.handle(Cmd::Restate);
+    signs_in_as_new(&d, "RT-pro-2");
+    d.take_in("pro", crate::daemon::signin::Then::Nothing, None);
+    let said = &events_of(&d, "login.adopted")[0]["data"];
+    let error = said["error"].as_str().unwrap();
+    assert!(
+        error.contains("is now new@example.com at Anthropic"),
+        "{error}"
+    );
+    assert_eq!(d.list.by_name("pro").unwrap().email, "pro@example.com");
+    // Not tried again for ever.
+    assert!(!d.on_its_way("pro") && !d.paths.signin_slot("pro").dir.exists());
+    d.do_switch("pro", "manual", true).unwrap();
+    assert_eq!(places(&d), ["RT-pro", "RT-perso", ""]);
 }
 
 #[test]

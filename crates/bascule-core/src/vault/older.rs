@@ -41,6 +41,7 @@ impl Older {
         let mut p = Paths::from_env();
         p.state = root.join("state");
         p.vault = root.join("state/accounts");
+        p.config_dir = root.join("config");
         p.files_only = true;
         p.main = Slot::config_dir(root.join("main")).files_only();
         std::fs::create_dir_all(&p.main.dir).unwrap();

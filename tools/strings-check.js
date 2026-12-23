@@ -211,8 +211,6 @@ const INTERNAL = [
   /no launcher found|browser launcher found|no way to move Claude in Chrome now/,
   // An import asks whose a sign-in is; without an answer, its quotas say whether it works.
   /^profile: /,
-  // Two accounts whose addresses were exchanged at Anthropic: in the journal's file.
-  /^7 is another account's address$/,
   // Quoted in the Log, after « A notification could not be shown ».
   /^the desktop did not show the notification|^no notifications on this system/,
 ];

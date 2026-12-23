@@ -213,6 +213,7 @@ mod tests {
         let mut p = Paths::from_env();
         p.state = root.join("state");
         p.vault = root.join("state/accounts");
+        p.config_dir = root.join("config");
         p.files_only = true;
         p.main = Slot::config_dir(root.join("main")).files_only();
         let list: AccountList = toml::from_str(
@@ -1066,8 +1067,11 @@ mod tests {
         assert_eq!(active_account(&p, &list).unwrap().name, "a");
         assert_eq!(states(&p, &list).unwrap()[0].place, Where::Active);
         assert!(heal(&p, &list).unwrap().is_empty() && !misnamed(&p, &list));
-        let new = Some(("a".to_string(), "new-a@x.io".to_string()));
-        assert_eq!(new_address(&p, &list), new);
+        let new = new_address(&p, &list).unwrap();
+        assert_eq!(
+            (&new.0[..], &new.1["emailAddress"]),
+            ("a", &json!("new-a@x.io"))
+        );
         // It can be left, and taken again.
         switch(&p, &list, "b").unwrap();
         switch(&p, &list, "a").unwrap();

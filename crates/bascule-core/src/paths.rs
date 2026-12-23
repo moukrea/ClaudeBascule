@@ -159,7 +159,8 @@ impl Paths {
     }
 
     /// For the Claude Code whose files are in this folder (the setting `claude_config_dir`): an absolute
-    /// one, or one of the home (`~/…`); any other text means its default one. A test has its own.
+    /// one, or one of the home (`~/…`); any other text means its default one, and so does a folder of
+    /// Claude Bascule's own. A test has its own.
     pub fn with_claude_in(mut self, folder: &str) -> Self {
         if std::env::var_os("BASCULE_CLAUDE_DIR").is_some_and(|v| !v.is_empty()) {
             return self;
@@ -168,13 +169,22 @@ impl Paths {
             Some(rest) => self.home.join(rest),
             None => PathBuf::from(folder.trim()),
         };
-        self.claude_config = dir.is_absolute().then_some(dir);
+        self.claude_config = Some(dir).filter(|d| d.is_absolute() && !self.owns(d));
         let main = match &self.claude_config {
             Some(dir) => Slot::config_dir(dir),
             None => Slot::main(&self.home),
         };
         self.main = main.with_its_config();
         self
+    }
+
+    /// Whether this folder is one of Claude Bascule's own. Each account's is laid out like Claude Code's:
+    /// taken for its place, the only copy of a sign-in would be a second one.
+    fn owns(&self, dir: &Path) -> bool {
+        let dir = real(dir);
+        [&self.state, &self.vault]
+            .iter()
+            .any(|own| dir.starts_with(real(own)))
     }
 
     /// Have this `claude` work in the folder Claude Bascule switches, whatever the environment says.
@@ -229,13 +239,25 @@ fn claude_folder(settings: &Path) -> Option<String> {
     Some(all.get("claude_config_dir")?.as_str()?.to_string())
 }
 
+/// This folder, links followed as far as it exists.
+fn real(dir: &Path) -> PathBuf {
+    let whole = |up: &Path| {
+        let there = std::fs::canonicalize(up).ok()?;
+        Some(there.join(dir.strip_prefix(up).ok()?))
+    };
+    dir.ancestors()
+        .find_map(whole)
+        .unwrap_or_else(|| dir.to_path_buf())
+}
+
 /// Where the Claude Code of a terminal keeps its files, next to the one Claude Bascule switches.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Here {
     Same,
-    /// Nobody is signed in where Claude Bascule looks, and nothing was ever chosen: it is this one.
+    /// It is this folder: nothing was ever chosen, and nobody is signed in where Claude Bascule looks, or
+    /// the sign-in is the same.
     Take(PathBuf),
-    /// Another one: a switch does not reach its sessions.
+    /// Another one, whose account is named in this file: a switch does not reach its sessions.
     Other(PathBuf),
 }
 
@@ -243,16 +265,20 @@ impl Paths {
     /// Compare with the folder this terminal gives its Claude Code (`var`: its `CLAUDE_CONFIG_DIR`).
     pub fn here(&self, var: Option<PathBuf>) -> Here {
         let mut there = match &var {
-            Some(dir) if dir.is_absolute() => Slot::config_dir(dir),
-            // From the folder the terminal happens to be in.
+            Some(dir) if dir.is_absolute() && !self.owns(dir) => Slot::config_dir(dir),
+            // From the folder the terminal happens to be in; or an account's, looked at by hand.
             Some(_) => return Here::Same,
             None => Slot::main(&self.home),
         };
+        there = there.with_its_config();
         if self.files_only {
             there = there.files_only();
         }
-        let real = |d: &Path| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf());
-        if real(&there.dir) == real(&self.main.dir) {
+        // The default folder, named by the variable, has another config; on macOS, another item of the
+        // keychain too.
+        let sign_in = |s: &Slot| (real(&s.creds), s.keychain.clone());
+        let shared = sign_in(&there) == sign_in(&self.main);
+        if shared && real(&there.conf) == real(&self.main.conf) {
             return Here::Same;
         }
         // Known to be so: a keychain that is locked just now says nothing, and Windows' Credential Manager
@@ -260,10 +286,9 @@ impl Paths {
         let nobody =
             matches!(self.main.oauth(), Ok(None)) && crate::credman::took(&self.main).is_none();
         match (var, there.oauth()) {
-            (Some(dir), _) if nobody && self.claude_config.is_none() => Here::Take(dir),
-            (Some(dir), _) => Here::Other(dir),
+            (Some(dir), _) if (nobody || shared) && self.claude_config.is_none() => Here::Take(dir),
             // Its default folder: only where it is one that serves.
-            (None, Ok(Some(_))) => Here::Other(there.dir),
+            (Some(_), _) | (None, Ok(Some(_))) => Here::Other(there.conf),
             (None, _) => Here::Same,
         }
     }
@@ -396,27 +421,47 @@ mod tests {
         for d in [h.join(".claude"), mine.clone()] {
             std::fs::create_dir_all(d).unwrap();
         }
+        let other = |dir: &Path| Here::Other(dir.join(".claude.json"));
         assert_eq!(p.here(None), Here::Same);
-        assert_eq!(p.here(Some(h.join(".claude"))), Here::Same);
         assert_eq!(p.here(Some("relative".into())), Here::Same);
+        // An account's own folder, looked at by hand, is never taken for Claude Code's.
+        (p.state, p.vault) = (h.join("state"), h.join("state/accounts"));
+        let entry = p.vault.join("pro");
+        assert_eq!(
+            p.here(Some(entry.clone())),
+            Here::Same,
+            "even before it is made"
+        );
+        std::fs::create_dir_all(&entry).unwrap();
+        assert_eq!(p.here(Some(entry.clone())), Here::Same);
+        let set = p.clone().with_claude_in(&entry.display().to_string());
+        assert_eq!((set.claude_config, set.main.dir), (None, h.join(".claude")));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&p.vault, h.join("link")).unwrap();
+            assert_eq!(p.here(Some(h.join("link/pro"))), Here::Same);
+        }
         // Nobody signed in to the default folder: this terminal says where Claude Code works.
         assert_eq!(p.here(Some(mine.clone())), Here::Take(mine.clone()));
         // On Windows, somebody may be, out of reach; not once Anthropic turned that off again.
         let hidden = crate::credman::tests::turned_on_in(&p.main, || p.here(Some(mine.clone())));
-        assert_eq!(hidden, Here::Other(mine.clone()));
+        assert_eq!(hidden, other(&mine));
         assert_eq!(p.here(Some(mine.clone())), Here::Take(mine.clone()));
         // It cannot be read just now.
         std::fs::create_dir(&p.main.creds).unwrap();
-        assert_eq!(p.here(Some(mine.clone())), Here::Other(mine.clone()));
+        assert_eq!(p.here(Some(mine.clone())), other(&mine));
         std::fs::remove_dir(&p.main.creds).unwrap();
         sign_in(&p.main);
-        assert_eq!(p.here(Some(mine.clone())), Here::Other(mine.clone()));
+        assert_eq!(p.here(Some(mine.clone())), other(&mine));
+        // The default folder named by the variable: the same sign-in, and a config of its own.
+        let default = h.join(".claude");
+        assert_eq!(p.here(Some(default.clone())), Here::Take(default));
         // Once chosen, it stays, and a terminal without the variable uses the default one.
         let default = p.main.clone();
         p.claude_config = Some(mine.clone());
         p.main = Slot::config_dir(&mine).files_only();
         assert_eq!(p.here(Some(mine.clone())), Here::Same);
-        assert_eq!(p.here(None), Here::Other(h.join(".claude")));
+        assert_eq!(p.here(None), other(&h));
         default.set_oauth(None).unwrap();
         assert_eq!(p.here(None), Here::Same, "nobody uses it");
         std::fs::remove_dir_all(h).unwrap();

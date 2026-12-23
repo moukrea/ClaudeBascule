@@ -232,10 +232,11 @@ fn holder_ended(lock: &Path, guards: Guards) -> bool {
     known().unwrap_or(false)
 }
 
-/// Left alone for that long, a lock is the one its note is about. A new holder writes its own just after
-/// it made the folder: until then the note is that of the one before, whose folder can say that it was
-/// made at the same time (half a millisecond apart on Windows' disks, more where times are coarser).
-const NOTED: Duration = Duration::from_secs(2);
+/// It has not moved for that long, as Claude Code asks too: a live holder touches it every five seconds,
+/// whatever is thought of its process. And a new holder writes its note just after it made the folder:
+/// until then the note is that of the one before, whose folder can say that it was made at the same time
+/// (half a millisecond apart on Windows' disks, more where times are coarser).
+const STILL: Duration = Duration::from_millis(7500);
 
 /// Whether the program that made the folder is gone: it is known to have ended; or it did not touch
 /// it for its time, and the folder does not move while it is looked at. The computer's clock can be
@@ -249,7 +250,7 @@ fn abandoned(dir: &Path, guards: Guards) -> std::io::Result<Option<SystemTime>> 
         let age = crate::store::now().duration_since(t);
         age.is_ok_and(|age| age > d)
     };
-    if !ours && untouched_for(NOTED) && holder_ended(dir, guards) {
+    if !ours && untouched_for(STILL) && holder_ended(dir, guards) {
         return Ok(Some(t));
     }
     let limit = if ours {
@@ -652,7 +653,7 @@ mod tests {
             std::fs::write(folder.join(".oauth_refresh.lock.owner"), note.to_string()).unwrap();
         };
         let taken = || Held::take(&locks, Duration::ZERO).map(drop).is_ok();
-        takes(3);
+        takes(8);
         notes(&space);
         assert!(!taken(), "it runs");
         notes("elsewhere");
@@ -665,10 +666,13 @@ mod tests {
         notes(&space);
         let seen = crate::platform::processes_show();
         assert_eq!(is_held(&locks[0].0, Guards::Renewal), !seen);
-        // Taken by another one a moment ago, the note is still that of the one before.
-        takes(0);
-        assert!(!taken());
-        takes(3);
+        // Taken by another one a moment ago, the note is still that of the one before; and a live holder
+        // touches it every five seconds, whatever is thought of its process.
+        for ago in [0, 6] {
+            takes(ago);
+            assert!(!taken(), "{ago} s");
+        }
+        takes(8);
         assert_eq!(taken(), seen);
         // Another session took it since, and has not noted it yet.
         for (l, _) in &locks {

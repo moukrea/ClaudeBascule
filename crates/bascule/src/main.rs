@@ -489,10 +489,10 @@ fn look_at_this_terminal() -> Result<()> {
                 std::thread::sleep(Duration::from_millis(300));
             }
         }
-        Here::Other(dir) => eprintln!(
-            "This terminal's Claude Code keeps its files in {}. Claude Bascule switches the one in {}: the sessions of this terminal do not follow (setting claude_config_dir in {}).",
-            dir.display(),
-            paths.main.dir.display(),
+        Here::Other(conf) => eprintln!(
+            "This terminal's Claude Code keeps its account in {}. Claude Bascule switches the one that has it in {}: the sessions of this terminal do not follow (setting claude_config_dir in {}).",
+            conf.display(),
+            paths.main.conf.display(),
             paths.settings_file().display()
         ),
     }
@@ -799,13 +799,6 @@ fn run() -> Result<()> {
                     login::prove(s, settings.reads_resets())
                 })? {
                     login::Settled::Waits { why, .. } => Some(why),
-                    login::Settled::Placed {
-                        address: Some(email),
-                        ..
-                    } => {
-                        vault::readdress(&paths, &account.name, &email)?;
-                        None
-                    }
                     _ => None,
                 }
             };

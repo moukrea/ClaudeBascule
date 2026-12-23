@@ -5,11 +5,11 @@
 //! back there: the name only counts when the tokens say nothing.
 
 use super::moves;
-use crate::config::{Account, AccountList};
+use crate::config::{is_email, Account, AccountList};
 use crate::paths::Paths;
 use crate::platform::KeychainLocked;
 use crate::store::{email_of, fp, sign_in_ended, Slot, TokenInfo};
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Mutex;
@@ -326,35 +326,35 @@ pub fn organization(paths: &Paths, account: &Account, tokens: &Value) -> Option<
     of(tokens).or_else(|| of(&account_object(paths, account, tokens)))
 }
 
-/// A listed account whose address changed at Anthropic, and the new one: Claude Code's own object has
-/// its ids and an address nobody has here.
-pub fn new_address(paths: &Paths, list: &AccountList) -> Option<(String, String)> {
+/// A listed account whose address changed at Anthropic, and Claude Code's own object, which has its ids
+/// and an address nobody has here.
+pub fn new_address(paths: &Paths, list: &AccountList) -> Option<(String, Value)> {
     let object = paths.main.account_seen().ok().flatten()?;
-    let (who, email) = (Who::of(&object)?, email_of(&object)?);
+    let who = Who::of(&object)?;
+    let email = email_of(&object).filter(|e| is_email(e))?;
     if list.by_email(&email).is_some() {
         return None;
     }
     let is = |a: &&Account| known(paths, a).is_some_and(|k| k.is(&who));
     let account = list.accounts.iter().find(is)?;
-    Some((account.name.clone(), email))
+    Some((account.name.clone(), object))
 }
 
-/// The account goes by its new address from now on: in the list, which is returned, and in its vault
-/// entry, which tells who it is by it.
-pub fn readdress(paths: &Paths, name: &str, email: &str) -> Result<AccountList> {
+/// The account goes by the address of `object`, its own, from now on: in the list first, which is
+/// returned, then in its vault entry, which tells who it is by it. Cut short in between, what brought the
+/// address (Claude Code's place, a new sign-in in its folder) is there still, and mends it.
+pub fn readdress(paths: &Paths, name: &str, object: &Value) -> Result<AccountList> {
+    let email = email_of(object).unwrap_or_default();
     let _one = crate::config::editing();
     let file = paths.accounts_file();
     let mut list = AccountList::load(&file)?;
-    anyhow::ensure!(
-        list.set_email(name, email),
-        "{email} is another account's address"
-    );
-    list.save(&file)?;
-    let object = paths.main.account().ok().flatten();
-    let its = |o: &Value| email_of(o).is_some_and(|e| e.eq_ignore_ascii_case(email));
-    if let Some(object) = object.filter(its) {
-        let _ = paths.account_slot(name).set_account(Some(&object));
+    let before = list.by_name(name).map(|a| a.email.clone());
+    let before = before.with_context(|| format!("unknown account '{name}'"))?;
+    if !list.set_email(name, &email) {
+        bail!("the address of {before} is now {email} at Anthropic (remove the account and add it again)");
     }
+    list.save(&file)?;
+    paths.account_slot(name).set_account(Some(object))?;
     Ok(list)
 }
 

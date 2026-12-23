@@ -16,6 +16,12 @@ pub struct Obstacle {
     pub folder: PathBuf,
 }
 
+impl std::fmt::Display for Obstacle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "nothing can be saved in {}", self.folder.display())
+    }
+}
+
 /// The first one, of the folders sign-ins and their trace are written in. Known by writing in each: what a
 /// disk says of its room is not all (a quota, a network disk that counts nothing).
 pub fn obstacle(paths: &Paths) -> Option<Obstacle> {

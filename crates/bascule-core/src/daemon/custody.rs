@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 /// A switch Claude Code holds up: it renews the token there, or saves its credentials.
 pub(super) struct HeldSwitch {
-    to: String,
-    why: Why,
+    pub(super) to: String,
+    pub(super) why: Why,
     manual: bool,
     /// What the user chose for it, and all who wait for its end.
     pub(super) follow: Option<(bool, bool)>,
@@ -22,15 +22,15 @@ pub(super) struct HeldSwitch {
     /// The account in use when it was asked for.
     from: Option<String>,
     pub(super) since: Instant,
-    /// The person heard that sessions wait for it.
-    told: bool,
+    /// When something else to do was last looked for.
+    pub(super) looked: Option<Instant>,
 }
 
 /// How long a switch is tried again: Claude Code waits up to half a minute for each answer to a
 /// renewal, and one that hangs is given up by its own rule after a minute.
 const HELD_FOR: Duration = Duration::from_secs(100);
-/// Most end within a second or two. Past this, the sessions a limit stopped do not wait for one account
-/// when another has room, and the person is told.
+/// Most end within a second or two. Each time this went by, another account with room is looked for, for
+/// the sessions a limit stopped; without one, the person is told.
 const LASTS: Duration = Duration::from_secs(10);
 /// It shows in the window from then on.
 const SHOWN_AFTER: Duration = Duration::from_secs(3);
@@ -39,6 +39,11 @@ const LOOK_EVERY: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 
 /// How long `.claude.json` may name another account than the one in place before it is put right: a
 /// `/login` writes the name first, and the tokens a moment later.
 const MISNAMED_FOR: Duration = Duration::from_secs(5);
+
+/// What is kept of an address an account left (`Said`): never the address.
+fn left(name: &str, email: &str) -> String {
+    format!("left {name} {}", crate::store::fp(&email.to_lowercase()))
+}
 
 impl Daemon {
     /// How long a switch waits for Claude Code before the service goes on with the rest: it is tried
@@ -69,7 +74,7 @@ impl Daemon {
             replies: vec![],
             from: self.active(),
             since: Instant::now(),
-            told: false,
+            looked: None,
         });
     }
 
@@ -119,28 +124,50 @@ impl Daemon {
         }
         let (to, why, manual) = (h.to.clone(), h.why.clone(), h.manual);
         let waited = h.since.elapsed();
+        let looked = h.looked.unwrap_or(h.since);
         self.follow_override = h.follow;
         let r = self.take(&to, &why, manual, Trust::Fresh);
         self.follow_override = None;
         let Err(e) = r else { return };
         let held = crate::claude_locks::busy(&e);
-        // Before a limit, nobody waits for it: the sessions still work.
-        if held && waited > LASTS && !manual && !matches!(why, Why::Over(_)) {
-            let target = crate::claude_locks::busy_in(&e, &self.paths.account_slot(&to));
-            if target && self.take_another(&to, &why) {
+        let stopped = !manual && !matches!(why, Why::Over(_));
+        if held && looked.elapsed() > LASTS {
+            if let Some(h) = &mut self.held_switch {
+                h.looked = Some(Instant::now());
+            }
+            // On Windows, a folder that cannot be written looks like one another program holds.
+            if self.cannot_save() {
+                let error = self.obstacle.as_ref().map(|o| o.to_string());
+                self.end_held_switch(Err(error.unwrap_or_default()));
                 return;
             }
-            let news = self.used_lately();
-            if let Some(h) = self.held_switch.as_mut().filter(|h| news && !h.told) {
-                h.told = true;
-                let title = tr(&self.lang(), "switch_waits_title");
-                self.notify(&title, &self.waits_words(&to), true);
+            // Before a limit, nobody waits for it: the sessions still work.
+            if stopped {
+                let target = crate::claude_locks::busy_in(&e, &self.paths.account_slot(&to));
+                if target && self.take_another(&to, &why) {
+                    return;
+                }
+                if self.used_lately() && self.said.again_after("held", &to, 0, 3_600_000) {
+                    let title = tr(&self.lang(), "switch_waits_title");
+                    self.notify(&title, &self.waits_words(&to), true);
+                }
             }
         }
         if held && waited <= HELD_FOR {
             return;
         }
         let e = format!("{e:#}");
+        if held && stopped {
+            // It has room and no other account can take them all: it is not given up. Everything is looked at
+            // again, a first sign-in included.
+            self.end_held_switch(Err(e));
+            if self.active().is_some() {
+                let _ = self.settle(why.windows(), Some(why.clone()));
+            } else {
+                self.rules.arrived.push(to);
+            }
+            return;
+        }
         if held {
             self.event(
                 "switch.failed",
@@ -204,27 +231,42 @@ impl Daemon {
             }
             self.handle(Cmd::Restate);
         }
-        if let Some((name, email)) = vault::new_address(&self.paths, &self.list) {
-            self.new_address(&name, &email);
-        }
+        self.look_at_addresses();
         self.adopt_waiting();
     }
 
-    /// The address of an account changed at Anthropic. It is the same account (its ids are), which goes
-    /// by the new one from now on: in the list, for its next sign-in, on its card.
-    pub(super) fn new_address(&mut self, name: &str, email: &str) {
-        let former = self.label(name);
-        match vault::readdress(&self.paths, name, email) {
-            Ok(list) => self.list = list,
+    /// Claude Code's own config gives an account another address than the list: it changed at Anthropic, and
+    /// the account goes by it from then on. Not back to one it left less than a day ago, which an older
+    /// session can write there.
+    fn look_at_addresses(&mut self) {
+        let Some((name, object)) = vault::new_address(&self.paths, &self.list) else {
+            return;
+        };
+        let email = crate::store::email_of(&object).unwrap_or_default();
+        if self.said.lately(&left(&name, &email), 86_400_000) {
+            return;
+        }
+        match vault::readdress(&self.paths, &name, &object) {
+            Ok(_) => self.has_new_address(&name, &email),
             // Tried again in a minute.
             Err(e) => {
                 let e = format!("{e:#}");
                 if self.said.first("address", &e, 0) {
                     self.event("error", json!({"where": "accounts.address", "error": e}));
                 }
-                return;
             }
         }
+    }
+
+    /// The list just gave this account its new address: it is the same account, and the person hears of
+    /// it once.
+    pub(super) fn has_new_address(&mut self, name: &str, email: &str) {
+        let former = self.label(name);
+        if let Some(a) = self.list.by_name(name) {
+            self.said.again_after(&left(name, &a.email), "", 0, 0);
+        }
+        self.list_seen = None;
+        self.load_accounts();
         self.event("accounts.email_changed", json!({"account": name}));
         let lang = self.lang();
         let body = tr(&lang, "new_address_body")

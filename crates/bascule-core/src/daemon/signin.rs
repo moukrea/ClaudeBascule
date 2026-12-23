@@ -188,7 +188,7 @@ impl Daemon {
                 self.signins.remove(account);
                 self.refused.remove(account);
                 if let Some(email) = address {
-                    self.new_address(account, &email);
+                    self.has_new_address(account, &email);
                 }
                 self.event(
                     "login.adopted",

@@ -9,7 +9,7 @@
 
 use super::whose::{self, by_ids, mark, named_right, owner, usable, Mark};
 use crate::claude_locks::{busy, free_left, Guards, Held};
-use crate::config::{Account, AccountList};
+use crate::config::{is_email, Account, AccountList};
 use crate::credman;
 use crate::paths::Paths;
 use crate::store::{atomic_write, pause, sign_in_ended, sweep, unreadable, Ready, Slot, TokenInfo};
@@ -529,7 +529,7 @@ pub struct Placed {
     pub active: bool,
     /// The fingerprint of its refresh token.
     pub now_live: String,
-    /// The account's address, when it is another one than in the list: it changed at Anthropic.
+    /// The account's address, when the list had another one: it changed at Anthropic (`readdress`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
 }
@@ -573,8 +573,9 @@ pub fn place(
     let in_place = held(&paths.main)?;
     let active = owner(paths, list, in_place.as_ref().map(Mark::of).as_ref())
         .is_some_and(|a| a.name == name);
-    let object = from.account().ok().flatten();
-    let address = object.as_ref().and_then(crate::store::email_of);
+    let named = |o: &Value| crate::store::email_of(o).filter(|e| is_email(e));
+    let object = from.account().ok().flatten().filter(|o| named(o).is_some());
+    let address = object.as_ref().and_then(named);
     let address = address.filter(|e| !e.eq_ignore_ascii_case(&account.email));
     let done = |refresh: &str| Placed {
         active,
@@ -590,16 +591,25 @@ pub fn place(
     }
     let there = if active { in_place } else { held(&entry)? };
     let outgoing = there.as_ref().map(Mark::of);
-    if let Some(o) = &outgoing {
-        let other = o
-            .who
-            .as_ref()
+    let good = there.as_ref().is_some_and(usable);
+    let theirs = outgoing.as_ref().and_then(|o| o.who.as_ref());
+    if good
+        && theirs
             .zip(incoming.who.as_ref())
-            .is_some_and(|(a, b)| !a.same_person(b));
-        let good = there.as_ref().is_some_and(usable);
-        if other && good {
-            bail!("another account's sign-in is there: nothing was changed");
-        }
+            .is_some_and(|(a, b)| !a.same_person(b))
+    {
+        bail!("another account's sign-in is there: nothing was changed");
+    }
+    // Before the tokens: an entry under an address the list does not have is nobody's.
+    let listed = match (&address, &object) {
+        (Some(_), Some(object)) => Some(whose::readdress(paths, name, object)?),
+        _ => None,
+    };
+    let account = listed
+        .as_ref()
+        .and_then(|l| l.by_name(name))
+        .unwrap_or(account);
+    if let Some(o) = &outgoing {
         // A later sign-in was made there; or this very one, by a try that was cut short, and Claude
         // Code has used it since.
         let same = o.same_sign_in(&incoming) == Some(true);

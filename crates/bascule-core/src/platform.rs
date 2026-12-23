@@ -783,7 +783,9 @@ pub fn process_ended(pid: u32, start: Option<&str>) -> bool {
                 .map_or("", |(_, r)| r)
                 .split_whitespace();
             let dead = matches!(rest.next(), Some("Z" | "X"));
-            let another = |t: &str| start.is_some_and(|s| s != t);
+            // Written in another way than today's, it says nothing.
+            let known = start.filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+            let another = |t: &str| known.is_some_and(|s| s != t);
             return dead || rest.nth(18).is_some_and(another);
         }
         false
@@ -1919,6 +1921,10 @@ mod tests {
     #[test]
     fn a_process_that_ended_is_told_from_one_that_runs() {
         assert!(!process_ended(std::process::id(), None));
+        // A start written in another way says nothing.
+        for form in ["", "1:7", "9.5", "-1", "2026-12-23T16:00:00Z"] {
+            assert!(!process_ended(std::process::id(), Some(form)), "{form}");
+        }
         // Its own number, given to a program that started at another time since.
         let other = process_ended(std::process::id(), Some("1"));
         assert_eq!(other, cfg!(target_os = "linux"));

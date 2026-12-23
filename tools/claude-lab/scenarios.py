@@ -767,7 +767,7 @@ def killed_in_a_refresh(w):
     s.kill()
     asked = time.time()
     w.run("bascule", "switch", "two", "--yes")
-    if time.time() - asked > 8:
+    if time.time() - asked > 30:  # 7.5 s without a move, then the switch, on a slow disk at times; it was 70 s
         raise Failed(f"the switch waited {time.time() - asked:.0f} s for a session that is no more")
     each_in_its_place(w, w.two, but=[w.one])  # its new tokens went with the session
     w.open().ask("Go on.", "two")
