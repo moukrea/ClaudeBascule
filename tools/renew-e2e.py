@@ -249,6 +249,7 @@ class Web:
 
 
 class Lab:
+    TRACE = 0  # how many lines of the service's own output are shown when a scenario fails
     WEB = Web
 
     def __init__(self, program):
@@ -355,12 +356,16 @@ class Lab:
         def call(method, session=None, **params):
             state["id"] += 1
             page = {"sessionId": session} if session else {}
-            out.write(json.dumps({"id": state["id"], "method": method, "params": params, **page}).encode() + b"\0")
+            ended = lambda: RuntimeError(f"Chrome ended ({p.poll()}): " + open(self.dir + "/chrome.log").read()[-900:])
+            try:
+                out.write(json.dumps({"id": state["id"], "method": method, "params": params, **page}).encode() + b"\0")
+            except BrokenPipeError:
+                raise ended() from None
             while True:
                 while b"\0" not in state["buf"]:
                     d = os.read(r4, 65536)
                     if not d:
-                        raise RuntimeError("Chrome ended: " + open(self.dir + "/chrome.log").read()[-600:])
+                        raise ended()
                     state["buf"] += d
                 line, state["buf"] = state["buf"].split(b"\0", 1)
                 m = json.loads(line)
@@ -1089,15 +1094,25 @@ SCENARIOS = {f.__name__[len("scenario_"):].replace("_", "-"): f for f in (
     scenario_click, scenario_real_press)}
 
 
-def together(names, jobs):
-    """Several at once, each in a program and on a display of its own; the one that uses the accessibility
-    bus, which they share, comes last and alone."""
+def together(names, jobs, apart=None, wayland=()):
+    """Several at once, each in a program and on a display of its own. The one that uses the accessibility
+    bus, which they share, comes last and alone; where all of them do, each has a whole session (`apart`: the
+    option of cic-e2e-linux.sh that gives one). `wayland`: those that need GNOME's compositor."""
+    # Each its own number: xvfb-run's own choice of a free one is not made for several at once.
+    first = 200 + os.getpid() % 5000 * 10
 
     def run(name):
-        # Each its own number: xvfb-run's own choice of a free one is not made for several at once.
-        display = str(150 + names.index(name))
+        display = str(first + names.index(name))
         c = ["xvfb-run", "-n", display, "-s", "-screen 0 1280x900x24", sys.executable, "-I", os.path.abspath(__file__), sys.argv[1], name]
-        r = subprocess.run(c, env={**os.environ, "RENEW_E2E_JOBS": "1"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if apart:
+            c = [ROOT + "/tools/cic-e2e-linux.sh", apart, name]
+        env = {**os.environ, "RENEW_E2E_JOBS": "1", "BASCULE_E2E_DISPLAY": display, "BASCULE_BIN": sys.argv[1]}
+        if name in wayland:
+            if not shutil.which("mutter"):
+                print(f"== {name}: not played, there is no mutter here", flush=True)
+                return 0
+            env["BASCULE_E2E_DESKTOP"] = "wayland"
+        r = subprocess.run(c, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         print(r.stdout, end="", flush=True)
         return r.returncode
 
@@ -1107,7 +1122,7 @@ def together(names, jobs):
     return bad + sum(bool(run(n)) for n in alone)
 
 
-def main(scenarios=SCENARIOS, lab=Lab):
+def main(scenarios=SCENARIOS, lab=Lab, apart=None, wayland=()):
     if len(sys.argv) < 2 or not CHROME:
         sys.exit("usage: renew-e2e.py <bascule program> [scenario...] (and Chrome installed)")
     rt = os.environ.get("XDG_RUNTIME_DIR", "")
@@ -1116,9 +1131,12 @@ def main(scenarios=SCENARIOS, lab=Lab):
     os.umask(0o077)
     names, jobs = sys.argv[2:] or list(scenarios), int(os.environ.get("RENEW_E2E_JOBS", "1"))
     if jobs > 1 and len(names) > 1:
-        sys.exit(1 if together(names, jobs) else 0)
+        sys.exit(1 if together(names, jobs, apart, wayland) else 0)
     bad = 0
     for name in names:
+        if name in wayland and not WAYLAND:
+            bad += together([name], 1, apart, wayland)
+            continue
         t0 = time.time()
         print(f"== {name}: {scenarios[name].__doc__.splitlines()[0]}", flush=True)
         # A step that hangs says where, and ends the run.
@@ -1133,6 +1151,8 @@ def main(scenarios=SCENARIOS, lab=Lab):
                 print("     ", ev["at"][11:23], ev["kind"], json.dumps(ev["data"])[:400])
             print("      last pages:", l.web.seen[-20:])
             print("      calls:", [c.strip()[:160] for c in l.calls("")][-12:])
+            for t in open(l.dir + "/service.log").read().splitlines()[-lab.TRACE:] if lab.TRACE and l.service else []:
+                print("      ", t[:330])
         finally:
             l.close()
         print("   (%.0f s)" % (time.time() - t0), flush=True)

@@ -204,7 +204,8 @@ jobs:
     # fixture pages that stand in for Claude in Chrome's options and claude.ai's consent, and the
     # service's accessibility code drives them (crates/bascule-core/tests/cic_e2e.rs). On Linux, the
     # sign-ins too: the whole service and the real Connector, with stand-ins for claude.ai, Claude Code
-    # and the user (tools/renew-e2e.py).
+    # and the user (tools/renew-e2e.py), and a stand-in for Claude in Chrome with its real id, for what follows a
+    # switch in the browser (tools/moves-e2e.py).
     name: Claude in Chrome move (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -252,6 +253,11 @@ jobs:
         env:
           RENEW_E2E_JOBS: "3"
         run: tools/cic-e2e-linux.sh --renew
+      - name: What follows a switch (Linux)
+        if: runner.os == 'Linux' && !cancelled()
+        env:
+          RENEW_E2E_JOBS: "3"
+        run: tools/cic-e2e-linux.sh --moves
       - name: Run
         if: runner.os != 'Linux'
         shell: bash

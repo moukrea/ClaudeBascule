@@ -4,7 +4,7 @@
 # claude.ai, Claude Code, Anthropic and the desktop), with a stand-in for Claude in Chrome that has its id, its options
 # page and its steps (tools/claude-in-chrome).
 #   tools/cic-e2e-linux.sh --moves [scenario...] runs it, in a session of its own (display, D-Bus, accessibility bus).
-import importlib.util, json, os, shutil, signal, socket, sys, time
+import importlib.util, json, os, shutil, signal, socket, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 spec = importlib.util.spec_from_file_location("renew_e2e", ROOT + "/tools/renew-e2e.py")
@@ -38,7 +38,7 @@ CHAT = """<!doctype html><meta charset="utf-8"><title>Claude</title><p>%s</p><te
 class Web(base.Web):
     def __init__(self, lab):
         # What Claude in Chrome is on, each time that changed; accounts claude.ai wants signed in again for it.
-        self.cics, self.cic_again = [], set()
+        self.cics, self.others, self.profiles, self.cic_again = [], [], False, set()
         super().__init__(lab)
 
     @property
@@ -49,11 +49,12 @@ class Web(base.Web):
         if host != "claude.ai":
             return False
         if path == "/cic":
-            self.cics.append(json.loads(q["state"]))
+            # That of their other profile, where claude.ai is on zed.
+            (self.others if self.profiles and who == "zed" else self.cics).append(json.loads(q["state"]))
             page.send(200, "")
         elif path == "/oauth/authorize" and q.get("client_id") == CIC_CLIENT and who and who not in self.cic_again:
             page.send(200, CONSENT % {"email": who + "@example.com", "who": who, "cic": CIC, "real": "true" if self.real_press else "false"})
-        elif path in ("/one", "/two", "/chat"):
+        elif path in ("/one", "/two", "/three", "/chat"):
             page.send(200, CHAT % path)
         else:
             return False
@@ -62,13 +63,21 @@ class Web(base.Web):
 
 class Lab(base.Lab):
     WEB = Web
+    TRACE = 60
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.env["BASCULE_A11Y_DEBUG"] = "1"
+
+    alone = False  # no Connector
 
     def extensions(self):
-        return {EXT: self.ext, CIC: self.dir + "/claude-in-chrome"}
+        all = {EXT: self.ext, CIC: self.dir + "/claude-in-chrome"}
+        return {CIC: all[CIC]} if self.alone else all
 
     def computer(self, *names, on, cic, claude_ai=None, sessions=None, **settings):
         """Accounts `names`, Claude Code on `on`; Claude in Chrome's first state; claude.ai on `claude_ai`."""
-        self.settings(names, **{"cic_follow": True, "auto_renew": False, **settings})
+        self.settings(names, **{"cic_follow": True, "auto_renew": False, "notify": False, **settings})
         for n in names:
             self.account(n, self.dir + "/main" if n == on else self.slot(n), days=20, session=sessions is None or n in sessions)
         shutil.copytree(ROOT + "/tools/claude-in-chrome", self.dir + "/claude-in-chrome")
@@ -88,12 +97,18 @@ class Lab(base.Lab):
     def ask(self, method, **params):
         with socket.socket(socket.AF_UNIX) as c:
             c.settimeout(150)
-            c.connect(self.dir + "/state/bascule.sock")
+            for _ in range(100):
+                try:
+                    c.connect(self.dir + "/state/bascule.sock")
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    time.sleep(0.1)  # the service has just started
             c.sendall(json.dumps({"id": 1, "method": method, "params": params}).encode() + b"\n")
             return json.loads(c.makefile().readline())
 
     def state(self):
-        return self.ask("state")["result"]
+        # One that has just started answers before it knows anything of the browser.
+        return {"web": {}, **self.ask("state")["result"]}
 
     def switch(self, to, **follow):
         r = self.ask("switch", to=to, **follow)
@@ -101,11 +116,15 @@ class Lab(base.Lab):
 
     def cic_on(self, who, secs=120):
         self.wait(f"Claude in Chrome is on {who}", lambda: self.web.cic["signed"] and self.web.cic["account"] == who + "@example.com", secs, lambda: json.dumps(self.web.cic))
-        self.wait("the service knows", lambda: self.state()["web"]["cic_account"] == who, 30, lambda: str(self.state()["web"]))
+        self.wait("the service knows", lambda: self.state()["web"]["cic_account"] == who, secs, self.where)
 
     def tidy(self):
         """No page of ours is left, and theirs were not loaded again."""
         self.left_alone()
+
+    def holds(self, what, why, secs=60):
+        key = {"Claude in Chrome": "cic_hold", "claude.ai": "web_hold"}[what]
+        self.wait(f"{what} waits: {why}", lambda: self.state()["web"][key] == why, secs, lambda: str(self.state()["web"][key]))
 
     def attach(self, address):
         for t in self.cdp("Target.getTargets")["targetInfos"]:
@@ -115,7 +134,39 @@ class Lab(base.Lab):
 
     def run_in(self, address, js):
         s = self.attach(address)[1]
-        return self.cdp("Runtime.evaluate", session=s, expression=js, returnByValue=True)["result"].get("value")
+        return self.cdp("Runtime.evaluate", session=s, expression=js, returnByValue=True, awaitPromise=True)["result"].get("value")
+
+    def where(self):
+        """What the service says of the browser."""
+        return json.dumps({k: v for k, v in self.state()["web"].items() if v not in (None, "", [], False)})
+
+    def allowed(self):
+        """They turned Chrome's remote debugging on, and allow the connection."""
+        self.ask("cdp.connect")
+        self.wait("DevTools are allowed", lambda: self.state()["web"]["cdp"] == "connected", 40, self.where)
+
+    def windows(self):
+        """The pages in each window of their browser."""
+        all = {}
+        for t in self.cdp("Target.getTargets")["targetInfos"]:
+            try:
+                if t["type"] == "page":
+                    all.setdefault(self.cdp("Browser.getWindowForTarget", targetId=t["targetId"])["windowId"], []).append(t["url"][:60])
+            except RuntimeError:
+                pass  # it has just closed
+        return all
+
+    def window(self):
+        t = next(t for t in self.cdp("Target.getTargets")["targetInfos"] if t["url"] == PAGES[0])
+        return self.cdp("Browser.getWindowForTarget", targetId=t["targetId"])
+
+    def minimize(self):
+        """Their window, by its button: nothing of it is drawn any more."""
+        self.cdp("Browser.setWindowBounds", windowId=self.window()["windowId"], bounds={"windowState": "minimized"})
+        self.wait("their window is minimized", self.minimized, 10, self.window)
+
+    def minimized(self):
+        return self.window()["bounds"]["windowState"] == "minimized"
 
     def told(self):
         return self.calls("notify-send")
@@ -169,13 +220,113 @@ def scenario_move_new_account(l):
     check(l.web.cic["outs"] == 0 and l.web.cic["account"] == "b@example.com", "it was not signed out, and stays there")
 
 
+def scenario_move_devtools(l):
+    """Through the DevTools Chrome lets it use: the same, behind the person's page, in no window of its own."""
+    l.computer("a", "b", on="a", cic={})
+    l.idle(30)
+    l.flags.append("--remote-debugging-port=0")
+    l.go(access="0")
+    l.allowed()
+    most = []
+    t0 = time.time()
+    l.switch("b")
+    l.wait("Claude in Chrome is on b", lambda: most.append(l.windows()) or (l.web.cic["signed"] and l.web.cic["account"] == "b@example.com"), 90, l.where)
+    l.cic_on("b")
+    print("   %.1f s after the switch" % (time.time() - t0))
+    l.back("S-a")
+    journal(l)
+    l.tidy()
+    more = [w for w in most if len(w) > 1]
+    check(not more, f"no window opened {more[:1] or ''}")
+    check(not l.told(), "without a word")
+
+
+def scenario_move_devtools_alone(l):
+    """DevTools and no Connector: claude.ai's session is changed and put back without it."""
+    l.alone = True
+    l.computer("a", "b", on="a", cic={})
+    l.idle(30)
+    l.flags.append("--remote-debugging-port=0")
+    l.open_browser(access="0")
+    l.start()
+    l.allowed()
+    l.switch("b")
+    l.cic_on("b")
+    l.back("S-a")
+    journal(l)
+    l.tidy()
+
+
+def scenario_move_minimized(l, devtools=False):
+    """Their window is minimized: the same, and it stays so."""
+    l.computer("a", "b", on="a", cic={})
+    l.idle(30)
+    if devtools:
+        l.flags.append("--remote-debugging-port=0")
+    l.go(access="0" if devtools else "1")
+    if devtools:
+        l.allowed()
+    l.minimize()
+    l.switch("b")
+    l.cic_on("b")
+    l.back("S-a")
+    journal(l)
+    check(l.minimized(), "their window is still minimized")
+    l.tidy()
+
+
+def scenario_move_devtools_minimized(l):
+    """The same through DevTools, in a tab of the minimized window."""
+    scenario_move_minimized(l, devtools=True)
+
+
+def scenario_move_profile(l, devtools=False):
+    """Their browser is open in another profile too, used last, with a Claude in Chrome of its own: only the Connector's moves."""
+    l.computer("a", "b", on="a", cic={})
+    l.web.profiles = True
+    if devtools:
+        l.flags.append("--remote-debugging-port=0")
+    l.idle(30)
+    default, other = l.profiles + "/Default/Preferences", l.profiles + "/Profile 1/Preferences"
+    v = json.load(open(default))
+    del v["extensions"]["settings"][EXT]
+    v["extensions"]["settings"] = {CIC: v["extensions"]["settings"][CIC]}
+    v["session"] = {"restore_on_startup": 5}
+    l.write(other, json.dumps({k: v[k] for k in ("extensions", "session")}))
+    l.go(access="0" if devtools else "1")
+    second = [CHROME, *l.flags, "--user-data-dir=" + l.profiles, "--profile-directory=Profile 1", "https://claude.ai/three"]
+    subprocess.run(second, env={**l.env, "HOME": l.dir + "/elsewhere"}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    l.wait("it is open there too", lambda: "https://claude.ai/three" in l.pages(), 30, l.pages)
+    theirs = [t for t in l.cdp("Target.getTargets")["targetInfos"] if t["url"] == "https://claude.ai/three"][0]
+    l.cdp("Storage.setCookies", browserContextId=theirs["browserContextId"], cookies=[{"name": c["name"], "value": c["value"], "domain": c["domain"], "path": "/", "secure": True, "httpOnly": c["httpOnly"], "expires": c["expirationDate"]} for c in l.cookies("zed")])
+    l.run_in("https://claude.ai/three", "location.reload()")
+    time.sleep(3)
+    if devtools:
+        l.allowed()
+    l.switch("b")
+    l.cic_on("b")
+    time.sleep(3)
+    journal(l)
+    seen = {json.dumps([s["account"], s["outs"]]) for s in l.web.others}
+    check(len(seen) <= 1, f"the other profile's Claude in Chrome was not touched {seen}")
+    one = l.run_in("https://claude.ai/one", "fetch('/api/account').then((r) => r.json()).then((a) => a.email_address)")
+    check(one == "a@example.com", f"claude.ai is back on a there ({one})")
+    check(l.pages() == sorted([*PAGES, "https://claude.ai/three"]), "no page of ours is left")
+
+
+def scenario_move_devtools_profile(l):
+    """The same through DevTools, whose tabs open in the profile used last."""
+    scenario_move_profile(l, devtools=True)
+
+
 def scenario_move_no_session(l):
     """claude.ai has no session of the account: nothing is touched, they are asked once, and it follows once they signed in."""
     l.computer("a", "b", on="a", cic={}, sessions=["a"])
-    l.idle(0)
+    l.idle(30)
     l.go()
     l.switch("b")
-    l.wait("they are asked", l.told, 60)
+    l.wait("they are asked", l.told, 60, l.where)
+    l.holds("Claude in Chrome", "sign_in")
     time.sleep(20)
     journal(l)
     check(l.session() == "S-a" and l.web.cic["account"] == "a@example.com" and l.web.cic["outs"] == 0, "claude.ai and Claude in Chrome are as they were")
@@ -197,7 +348,7 @@ def scenario_move_refused(l):
     l.idle(30)
     l.go()
     l.switch("b")
-    l.wait("they are asked", l.told, 90)
+    l.wait("they are asked", l.told, 90, l.where)
     time.sleep(10)
     journal(l)
     l.back("S-a")
@@ -213,7 +364,8 @@ def scenario_move_offline(l):
     l.go()
     l.web.offline = True
     l.switch("b")
-    time.sleep(40)
+    l.holds("Claude in Chrome", "offline")
+    time.sleep(10)
     journal(l)
     check(l.session() == "S-a" and l.web.cic["account"] == "a@example.com" and l.web.cic["outs"] == 0, "claude.ai and Claude in Chrome are as they were")
     check(not l.told(), "without a word")
@@ -233,7 +385,7 @@ def scenario_move_killed(l):
     l.stop(signal.SIGKILL)
     check(not l.web.cic["signed"], "killed in the middle")
     l.start()
-    l.wait("the service answers", lambda: "renew" in l.status(), 30)
+    l.wait("the service answers", lambda: l.state().get("web"), 30)
     check(l.state()["web"]["cic_account"] != "a", "Claude in Chrome is not shown on an account it is not on")
     l.cic_on("b", 180)
     l.back("S-a")
@@ -250,8 +402,10 @@ def scenario_move_in_use(l):
     l.wait("the page is there", lambda: l.run_in("https://claude.ai/chat", "document.readyState") == "complete", 20)
     l.run_in("https://claude.ai/chat", "document.querySelector('textarea').value = 'half a sentence'")
     l.cdp("Target.activateTarget", targetId=page)
+    time.sleep(1)
     l.switch("b")
-    time.sleep(45)
+    l.holds("Claude in Chrome", "in_use")
+    time.sleep(30)
     check(l.session() == "S-a" and l.web.cic["account"] == "a@example.com", "nothing moves while they write")
     l.idle(30)
     l.cic_on("b", 240)
@@ -283,7 +437,8 @@ def scenario_web_unlisted(l):
     l.wait("the service sees it", lambda: l.state()["web"].get("unknown_email") == "zed@example.com", 60)
     time.sleep(10)
     l.switch("b")
-    time.sleep(20)
+    l.holds("claude.ai", "theirs")
+    time.sleep(10)
     journal(l)
     check(l.session() == "S-zed", "claude.ai is on their account")
     l.tidy()
@@ -294,10 +449,10 @@ def scenario_web_closed(l):
     l.computer("a", "b", "c", on="a", cic={}, cic_follow=False, web_follow=True)
     l.idle(30)
     l.start()
-    l.wait("the service answers", lambda: "renew" in l.status(), 30)
+    l.wait("the service answers", lambda: l.state().get("web"), 30)
     l.switch("c")
     l.switch("b")
-    l.open_browser(access="1")
+    l.open_browser(access="1", forget=False)
     l.back("S-b")
     l.wait("their pages are on it", lambda: ("claude.ai/one", "b") in l.web.seen and ("claude.ai/two", "b") in l.web.seen, 30)
     journal(l)
@@ -321,4 +476,5 @@ def scenario_only_claude_code(l):
 SCENARIOS = {k[len("scenario_"):].replace("_", "-"): f for k, f in list(globals().items()) if k.startswith("scenario_")}
 
 if __name__ == "__main__":
-    base.main(SCENARIOS, Lab)
+    # A window is minimized for good in a compositor only.
+    base.main(SCENARIOS, Lab, "--moves", wayland=("move-minimized", "move-devtools-minimized"))

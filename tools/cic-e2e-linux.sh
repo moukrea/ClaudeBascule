@@ -99,7 +99,9 @@ print(s.call_sync(\"org.a11y.Bus\", \"/org/a11y/bus\", \"org.a11y.Bus\", \"GetAd
       [ -S "$XDG_RUNTIME_DIR/bascule-e2e" ] || { tail -5 "$XDG_RUNTIME_DIR/mutter.log" >&2; kill "$reg" "$bus"; exit 1; }
       WAYLAND_DISPLAY=bascule-e2e XDG_SESSION_TYPE=wayland "$@"
     else
-      xvfb-run -a -s "-screen 0 1280x900x24" "$@"
+      # A number of its own when several run at once.
+      display=-a; [ -z "${BASCULE_E2E_DISPLAY:-}" ] || display="-n $BASCULE_E2E_DISPLAY"
+      xvfb-run $display -s "-screen 0 1280x900x24" "$@"
     fi
     code=$?
     kill "$reg" "$bus" $shell 2>/dev/null
