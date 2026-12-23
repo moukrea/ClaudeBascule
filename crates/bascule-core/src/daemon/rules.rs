@@ -18,7 +18,8 @@ const NOW_MS: i64 = 120_000;
 /// An account that could not be taken is left out for this long (minutes), the first time and the next
 /// ones: the fault may pass, and be nobody's (a full disk).
 const UNFIT: [u64; 3] = [1, 5, 30];
-/// A model counts as used lately for this long after its last answer.
+/// A model counts as used lately for this long after its last answer, and as at work after the refusal of
+/// an agent.
 const LATELY_MS: i64 = 3_600_000;
 /// A service that starts waits this long for the first numbers of the account in use, before it decides
 /// on the ones the last run left.
@@ -38,6 +39,9 @@ pub(super) struct Rules {
     pub stuck: Option<Stuck>,
     /// The windows a report of another program named, until an account has room on them.
     named: Vec<String>,
+    /// The models agents were refused on, with their session, and when: nothing tells of the agents that
+    /// are answered.
+    agents: HashMap<(String, String), i64>,
     unfit: HashMap<String, Unfit>,
     /// The windows over their threshold when the person chose the account in use.
     accepted: Vec<String>,
@@ -170,6 +174,11 @@ impl Daemon {
                 need.lately.push(model.clone());
             }
         }
+        for ((session, model), at) in &self.rules.agents {
+            if now - at < LATELY_MS && self.sessions.contains_key(session) {
+                need.working.push(model.clone());
+            }
+        }
         for e in self.resume.values().filter(|e| e.waits()) {
             need.waiting.extend(self.model_of(e));
         }
@@ -178,6 +187,14 @@ impl Daemon {
             models.dedup();
         }
         need
+    }
+
+    /// An agent of this session was refused, and asked for these models: they are at work.
+    pub(super) fn agents_use(&mut self, session: &str, models: Vec<String>) {
+        let now = now_ms();
+        self.rules.agents.retain(|_, at| now - *at < LATELY_MS);
+        let its = models.into_iter().map(|m| ((session.to_string(), m), now));
+        self.rules.agents.extend(its);
     }
 
     /// The model's window a refusal's words name (« You've hit your Fable limit »), among those the
@@ -824,6 +841,13 @@ impl Daemon {
 impl Daemon {
     pub fn left_out_for(&self, name: &str) -> Duration {
         self.rules.unfit[name].until - Instant::now()
+    }
+
+    pub fn an_hour_without_agents(&mut self) {
+        self.rules
+            .agents
+            .values_mut()
+            .for_each(|at| *at -= LATELY_MS);
     }
 
     pub fn left_out_no_more(&mut self, name: &str) {

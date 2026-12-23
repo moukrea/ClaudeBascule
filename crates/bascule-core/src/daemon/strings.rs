@@ -805,6 +805,14 @@ pub(crate) fn tr(lang: &str, key: &str) -> String {
             "Limite di utilizzo: se ne occupa Claude Bascule. Propone di riprendere questa sessione appena un account ha spazio.",
             "Limite de utilização: o Claude Bascule trata disso. Propõe retomar esta sessão assim que uma conta tenha margem.",
         ],
+        "limit_taken_agent" => [
+            "Usage limit: Claude Bascule takes it on.",
+            "Limite d'usage : Claude Bascule s'en occupe.",
+            "Nutzungslimit: Claude Bascule kümmert sich darum.",
+            "Límite de uso: Claude Bascule se ocupa.",
+            "Limite di utilizzo: se ne occupa Claude Bascule.",
+            "Limite de utilização: o Claude Bascule trata disso.",
+        ],
         "service_away" => [
             "Claude Bascule is not running on this computer any more: this session will not resume on its own.",
             "Claude Bascule ne tourne plus sur cet ordinateur : cette session ne repartira pas toute seule.",
@@ -908,6 +916,14 @@ pub(crate) fn tr(lang: &str, key: &str) -> String {
             "La cuenta aún tiene margen: Claude Bascule vuelve a intentar esta sesión en un momento.",
             "L'account ha ancora margine: Claude Bascule riprova questa sessione tra un attimo.",
             "A conta ainda tem margem: o Claude Bascule tenta de novo esta sessão dentro de momentos.",
+        ],
+        "limit_agent_room" => [
+            "An agent was refused, and the account still has room.",
+            "Un agent a été refusé, et le compte a encore de la marge.",
+            "Ein Agent wurde abgewiesen, und das Konto hat noch Spielraum.",
+            "Se ha rechazado a un agente, y la cuenta aún tiene margen.",
+            "Un agente è stato rifiutato, e l'account ha ancora margine.",
+            "Um agente foi recusado, e a conta ainda tem margem.",
         ],
         "auto_send_title" => [
             "Stopped sessions now resume on their own",
@@ -1213,13 +1229,13 @@ fn when_from(lang: &str, ms: i64, now: chrono::DateTime<chrono::Local>) -> Strin
 }
 
 /// What a limit Claude Bascule takes on is answered with before it is known how: the message, and
-/// the text for Claude Code's usage-limit menu.
-pub(crate) fn limit_taken(s: &crate::config::Settings) -> (String, String) {
+/// the text for Claude Code's usage-limit menu. An `agent`'s did not stop its session.
+pub(crate) fn limit_taken(s: &crate::config::Settings, agent: bool) -> (String, String) {
     let lang = s.lang();
-    let next = if s.auto_send {
-        "limit_taken_auto"
-    } else {
-        "limit_taken_app"
+    let next = match (agent, s.auto_send) {
+        (true, _) => "limit_taken_agent",
+        (_, true) => "limit_taken_auto",
+        (_, false) => "limit_taken_app",
     };
     let text = tr(&lang, next);
     let menu = format!("{text} {}", tr(&lang, "limit_menu_hint"));

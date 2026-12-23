@@ -529,6 +529,27 @@ fn a_limit_is_answered_at_once_whatever_the_loop_is_at() {
     assert!(reply.send(Ok(json!({}))).is_err());
 }
 
+/// An agent's limit: the session itself is not stopped, and nothing says that it goes on.
+#[test]
+fn an_agents_limit_is_answered_at_once_too() {
+    let s = service("busy-agent");
+    call(&s.paths, "mod.report", stands(json!({}))).unwrap();
+    let words = "You've hit your Fable limit · resets Dec 26";
+    let its = json!({"kind": "limit", "agent": true, "claim": null, "resets_at_ms": null, "at_ms": 5,
+        "message": words, "model": "claude-fable-5-2"});
+    let r = call(&s.paths, "mod.report", stands(its)).unwrap();
+    assert_eq!(r["reason"], "taken", "{r}");
+    let menu = r["menu"].as_str().unwrap();
+    assert!(menu.ends_with("/rate-limit-options."), "{menu}");
+    assert!(!menu.contains("his session"), "{menu}");
+    let Ok(Cmd::ModLimit { agent, by, .. }) = s.rx.try_recv() else {
+        panic!("no command for the loop");
+    };
+    assert!(agent && by.ended_at_ms == Some(5));
+    assert_eq!(by.message.as_deref(), Some(words));
+    assert_eq!(by.model.as_deref(), Some("claude-fable-5-2"));
+}
+
 #[test]
 fn a_quick_loop_answers_with_what_it_did() {
     let s = service("quick");

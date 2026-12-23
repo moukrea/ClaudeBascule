@@ -270,15 +270,16 @@ impl Daemon {
         back.unwrap_or_default()
     }
 
-    /// The same, in the session a limit just stopped, with what becomes of it.
-    pub(super) fn no_account_text(&self, lang: &str) -> String {
+    /// The same, in the session a limit just stopped, with what becomes of it: nothing after an
+    /// `agent`'s, which left it at work.
+    pub(super) fn no_account_text(&self, lang: &str, agent: bool) -> String {
         let goes = self.settings.auto_send && !self.observe_only;
-        let next = if goes {
-            "limit_waits_auto"
-        } else {
-            "limit_waits_app"
+        let next = match (agent, goes) {
+            (true, _) => String::new(),
+            (_, true) => tr(lang, "limit_waits_auto"),
+            (_, false) => tr(lang, "limit_waits_app"),
         };
-        sentences(&[self.no_account_words(lang), tr(lang, next)])
+        sentences(&[self.no_account_words(lang), next])
     }
 
     /// What would give the sessions somewhere to go: a sign-in only the person can make, a reset

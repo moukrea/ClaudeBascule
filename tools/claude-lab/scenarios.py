@@ -435,6 +435,26 @@ def agents(w):
     nobody_else_is_out(w, "one")
 
 
+@scenario("The agents use a model whose week is over here, and their session does not: a switch, their next run works, the session goes on")
+def agents_on_another_model(w):
+    write(f"{HOME}/.claude/settings.json", {"permissions": {"allow": ["Agent"], "defaultMode": "default"}})
+    s = w.ready()
+    w.one.limit_model("fable", 3 * DAY)
+    w.api.agents, w.api.agents_model = 3, "fable"
+    s.type("Start the agents.")
+    w.wait("the agents are refused", lambda: len(w.api.prompts("Agent work number", "one", ok=False)) == 3, 30)
+    w.wait("Claude Code is on the second account", lambda: w.state()["active"] == "two", 20)
+    s.rests()
+    w.api.agents = 3
+    s.type("Start them again.")
+    w.wait("they work there", lambda: len(w.api.prompts("Agent work number", "two", ok=True)) == 3, 30)
+    s.rests()
+    s.ask("And the next step.", "two")
+    nobody_else_is_out(w, "one")
+    if w.api.prompts(RESUME):
+        raise Failed("Claude Bascule's message went to a session no limit stopped")
+
+
 @scenario("The session keeps its sign-in for 30 seconds after a switch, as on macOS: only the first account is out")
 def old_sign_in(w):
     s = w.ready()

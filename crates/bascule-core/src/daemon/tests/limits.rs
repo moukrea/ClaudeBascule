@@ -118,9 +118,7 @@ fn a_subagents_limit_moves_the_account_and_leaves_the_session_alone() {
     d.handle(Cmd::ModLimit {
         session: "s1".into(),
         agent: true,
-        claim: Some("five_hour".into()),
-        resets_at_ms: Some(at + 3_600_000),
-        at_ms: at,
+        by: LastTurn::limit(Some("five_hour".into()), Some(at + 3_600_000), at),
         reply: tx,
     });
     let r = rx.recv().unwrap().unwrap();
@@ -136,6 +134,109 @@ fn a_subagents_limit_moves_the_account_and_leaves_the_session_alone() {
     turn(&mut d);
     assert!(d.resume.is_empty());
     assert_eq!(next(&d, "s1"), None);
+}
+
+/// The mod tells that an agent of a session at work on Opus was refused.
+fn agent_refused(d: &mut Daemon, words: Option<&str>, model: Option<&str>) -> Value {
+    writes(d, "abc", &[answer(now_ms() - 5_000)]);
+    let its = json!({"conversation": "abc", "status": "busy", "turn_end": null});
+    stands(d, "s1", its);
+    d.mod_tick();
+    let r = json!({"at_ms": later(), "claim": null, "resets_at_ms": null, "message": words, "model": model});
+    let by = crate::claude_mod::limit_of(&r, now_ms());
+    let (tx, rx) = std::sync::mpsc::channel();
+    d.handle(Cmd::ModLimit {
+        session: "s1".into(),
+        agent: true,
+        by,
+        reply: tx,
+    });
+    rx.recv().unwrap().unwrap()
+}
+
+const FABLE_OUT: &str = "You've hit your Fable limit · resets Dec 26";
+
+/// The main loop works on Opus and its agents on Fable, whose week is over here: the refusal is judged by
+/// the agent's model, not by the session's, or every agent fails for days on an account with « room ».
+#[test]
+fn an_agents_limit_is_its_own_models() {
+    let passing = "Server is temporarily limiting requests (not your usage limit)";
+    let (fable, opus) = (Some("claude-fable-5-2"), Some("claude-opus-5-5"));
+    for (tag, words, model, moves) in [
+        ("words", Some(FABLE_OUT), None, true),
+        ("model", Some("You've hit your limit"), fable, true),
+        // A mod up to 0.18.1 says neither: the model may be any that is out.
+        ("older-mod", None, None, true),
+        ("other-model", Some(passing), opus, false),
+    ] {
+        let (mut d, _t) = daemon(&format!("agents-{tag}"), true);
+        for (name, used) in [("perso", 100.0), ("pro", 5.0)] {
+            let all = [
+                ("five_hour", 10.0),
+                ("seven_day", 20.0),
+                ("model:Fable", used),
+            ];
+            numbers(&mut d, name, &all);
+        }
+        let r = agent_refused(&mut d, words, model);
+        assert_eq!(r["switched"], moves, "{tag}: {r}");
+        let out: Vec<_> = d.exhausted.values().flat_map(|e| &e.windows).collect();
+        assert_eq!(out, vec!["model:Fable"; usize::from(moves)], "{tag}");
+        // The session goes on by itself, or is over: nothing is sent there, and nothing says so.
+        turn(&mut d);
+        assert!(d.resume.is_empty(), "{tag}");
+        let menu = r["menu"].as_str().unwrap();
+        assert!(!menu.contains("his session"), "{tag}: {menu}");
+        let to = menu.starts_with("Usage limit: Claude Bascule switched to pro@example.com.");
+        assert_eq!(to, moves, "{tag}: {menu}");
+    }
+}
+
+/// Nobody has room for the agents' model: Claude Code stays, however often they try, and says who comes
+/// back; the main loop has all its room here.
+#[test]
+fn agents_whose_model_is_out_everywhere_move_nothing() {
+    let (mut d, _t) = daemon("agents-everywhere", true);
+    let days = now_ms() + 3 * 86_400_000;
+    for (name, five, back) in [("perso", 60.0, days + 7_200_000), ("pro", 10.0, days)] {
+        numbers(&mut d, name, &[("five_hour", five), ("model:Fable", 100.0)]);
+        resets(&mut d, name, "model:Fable", back);
+    }
+    for n in 0..4 {
+        let r = agent_refused(&mut d, Some(FABLE_OUT), Some("claude-fable-5-2"));
+        assert_eq!(r["reason"], "none_available", "{r}");
+        let menu = r["menu"].as_str().unwrap();
+        let said = "No account left for Fable. Next back: pro@example.com, ";
+        assert!(
+            menu.starts_with(said) && !menu.contains("his session"),
+            "{menu}"
+        );
+        turn(&mut d);
+        d.review();
+        assert_eq!(told(&d).len(), usize::from(n == 0));
+    }
+    assert!(events_of(&d, "switch").is_empty());
+    assert!(d.resume.is_empty());
+}
+
+/// The mods say nothing of the agents that are answered: for an hour, the model of a refused one is at work
+/// like its session's own, and Claude Code does not go back where it is out.
+#[test]
+fn the_model_of_a_refused_agent_is_at_work() {
+    let (mut d, _t) = daemon("agents-at-work", true);
+    for (name, five, fable) in [("perso", 10.0, 100.0), ("pro", 96.0, 5.0)] {
+        numbers(&mut d, name, &[("five_hour", five), ("model:Fable", fable)]);
+        d.tiers.insert(name.into(), "default_claude_max_20x".into());
+    }
+    agent_refused(&mut d, Some(FABLE_OUT), None);
+    assert_eq!(d.active().as_deref(), Some("pro"));
+    // The other one has more room for the session itself.
+    d.last_switch.as_mut().unwrap().at_ms -= 600_000;
+    d.review();
+    assert_eq!(d.active().as_deref(), Some("pro"));
+    d.an_hour_without_agents();
+    d.review();
+    assert_eq!(d.active().as_deref(), Some("perso"));
 }
 
 /// The stop of a session, with what Claude Code named and said.

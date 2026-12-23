@@ -517,7 +517,8 @@ a limit, a sign-in, a setting) and once a minute, and applies the answer.
   with less than three points of room, or half an hour of work. Until its own limit is near, an account
   never gives way to one that does less at a level above: each switch climbs, and the same numbers
   never send Claude Code back and forth (a test tries thousands of situations). A model that worked
-  within the hour is no reason to leave an account, but one that has room for it comes first.
+  within the hour is no reason to leave an account, but one that has room for it comes first. The model
+  an agent was refused on is at work for an hour: nothing tells of the agents that are answered.
 - **Which account**: numbers read lately come before older ones. Among equals, the one the sessions
   can go on with for longest, at the pace of a few sessions: the room of each window, its next reset,
   the plan's size (`rateLimitTier`), the end of the sign-in. What is left of a week that ends within
@@ -656,8 +657,10 @@ its kind names only, and no turn.
   (`-utilization`, `-reset`, `-status`), on a subscription only (an API key leaves them empty).
   Model-scoped weekly windows are not in a session's rate limits: without a claim, the service
   reads the active account and takes the windows at their wall.
-- `StopFailure` comes for a subagent too (`agent_id`): the report says `agent`, the account is
-  handled, and the session is left alone, since its main loop works on.
+- `StopFailure` comes for a subagent too (`agent_id`): the report says `agent`, with Claude Code's words
+  and the agent's model (`message`, `model`; not up to 0.18.1), which can be another one than its
+  session's. The account is handled, and the session is left alone, since its main loop works on: what it
+  is told promises nothing of its going on.
 - A process that comes to show a stopped conversation (`claude --resume`, `/resume`, the agents view,
   which moves it to a new process under a new id, a reload of the mod) knows it from
   `$.session.messages()`: the last answer is « You've hit your … limit ». Its stop says
@@ -678,7 +681,8 @@ is temporarily limiting requests (not your usage limit) »), be told late, or be
 The account's own numbers decide: those read since the refusal, or less than a minute before when they
 show the full window already, else new ones. It is out on the windows they show, until they say; a
 model's week counts for the model the refusal names (« You've hit your Fable limit », after a `/model`),
-else for the one of the session's last answer. When the numbers cannot be had, the account is left for
+else for the one of the session's last answer, or its agent's own (any model's that is out when the mod
+does not say it). When the numbers cannot be had, the account is left for
 ten minutes. When it has room, the session is tried again on it, later each time. A limit met before
 the last switch, or within two minutes after it with the window and the reset of the account just left,
 is that account's: a session goes on for a moment with the sign-in it had (30 seconds with macOS's

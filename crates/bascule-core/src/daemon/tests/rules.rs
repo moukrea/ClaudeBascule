@@ -106,9 +106,7 @@ fn stopped(
     d.handle(Cmd::ModLimit {
         session: id.into(),
         agent: false,
-        claim: claim.map(str::to_string),
-        resets_at_ms,
-        at_ms: at,
+        by: LastTurn::limit(claim.map(str::to_string), resets_at_ms, at),
         reply: tx,
     });
     rx.recv().unwrap().unwrap()

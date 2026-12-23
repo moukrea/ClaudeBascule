@@ -133,7 +133,7 @@ impl Daemon {
         }
         // Claude Code opens its menu for it again, unless the session goes on by itself.
         let goes = s.interactive && self.opens_stopped(s);
-        let menu = goes.then(|| limit_taken(&self.settings).1);
+        let menu = goes.then(|| limit_taken(&self.settings, false).1);
         json!({"switched": false, "reason": "before", "menu": menu})
     }
 

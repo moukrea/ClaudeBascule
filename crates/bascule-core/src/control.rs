@@ -439,7 +439,7 @@ fn standing(ctx: &Ctx, session: Option<&str>) -> Option<Value> {
     if watching || !interactive || !s.auto_switch || !s.switch_on_limit {
         return None;
     }
-    let (text, menu) = strings::limit_taken(&s);
+    let (text, menu) = strings::limit_taken(&s, false);
     let lang = s.lang();
     let hint = strings::tr(&lang, "limit_menu_hint");
     let away = format!("{} {hint}", strings::tr(&lang, "service_away"));
@@ -459,31 +459,25 @@ fn take_limit(ctx: &Ctx, p: &Value, standing: Option<Value>) -> Result<Value> {
         .take(100)
         .collect();
     let agent = p.get("agent").and_then(Value::as_bool) == Some(true);
-    let claim = p
-        .get("claim")
-        .and_then(Value::as_str)
-        .map(|c| c.chars().filter(|c| !c.is_control()).take(40).collect());
-    let resets_at_ms = p.get("resets_at_ms").and_then(Value::as_i64);
-    let at_ms = p
-        .get("at_ms")
-        .and_then(Value::as_i64)
-        .unwrap_or_else(now_ms);
+    let by = claude_mod::limit_of(p, now_ms());
     let done = ask(
         ctx,
         |reply| Cmd::ModLimit {
             session,
             agent,
-            claim,
-            resets_at_ms,
-            at_ms,
+            by,
             reply,
         },
         LIMIT_ANSWER,
     );
     let mut answer = done.unwrap_or_else(|_| json!({"switched": false, "reason": "taken"}));
     if let Some(s) = standing {
+        if agent && answer["reason"] == "taken" {
+            let (text, menu) = strings::limit_taken(&settings(ctx).value, true);
+            answer["message"] = json!(text);
+            answer["menu"] = json!(menu);
         // Not answered in time, or a limit told again.
-        if matches!(answer["reason"].as_str(), Some("taken" | "duplicate")) {
+        } else if matches!(answer["reason"].as_str(), Some("taken" | "duplicate")) {
             answer["menu"] = s["menu"].clone();
             if answer["reason"] == "taken" {
                 answer["message"] = s["message"].clone();

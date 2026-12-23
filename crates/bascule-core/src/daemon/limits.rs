@@ -25,12 +25,15 @@ enum Out {
     Unknown,
 }
 
-/// What was refused, as far as it is known: the model of the session's last answer, and Claude Code's
-/// words, which name the model when the person took another since (« You've hit your Fable limit »).
+/// What was refused, as far as it is known: the model of the session's last answer, or its agent's, and
+/// Claude Code's words, which name the model when the person took another since (« You've hit your Fable
+/// limit »).
 #[derive(Default)]
 struct Refused {
     model: Option<String>,
     words: Option<String>,
+    /// The session whose agent it was.
+    agent_of: Option<String>,
 }
 
 /// The full windows that stop a session: the five hours, the week, else the model's that the refusal
@@ -164,6 +167,10 @@ impl Daemon {
                 (vec![window], now_ms() + UNREAD_MARK_MS)
             }
         };
+        if let Some(session) = &what.agent_of {
+            let its = windows.iter().filter_map(|w| engine::window_model(w));
+            self.agents_use(session, its.chain(what.model.clone()).collect());
+        }
         let why = Why::Limit {
             source,
             claim: claim.map(str::to_string),
@@ -232,8 +239,8 @@ impl Daemon {
     }
 
     /// What the mod shows in the session after a limit: where Claude Bascule went, and how the
-    /// session goes on.
-    fn limit_message(&self, answer: &Value) -> Option<String> {
+    /// session goes on. After an `agent`'s, it was not stopped: nothing is said of it.
+    fn limit_message(&self, answer: &Value, agent: bool) -> Option<String> {
         let lang = self.lang();
         // A straggler of the account Claude Bascule just left: the session is on the new one.
         let to = if answer["switched"] == true || answer["reason"] == "switching" {
@@ -244,19 +251,20 @@ impl Daemon {
             None
         };
         if let Some(to) = to {
+            let switched = tr(&lang, "limit_switched").replace("{a}", &self.label(to));
+            if agent {
+                return Some(switched);
+            }
             let next = if self.settings.auto_send && !self.observe_only {
                 "limit_resume_auto"
             } else {
                 "limit_resume_app"
             };
-            return Some(format!(
-                "{} {}",
-                tr(&lang, "limit_switched").replace("{a}", &self.label(to)),
-                tr(&lang, next)
-            ));
+            return Some(format!("{switched} {}", tr(&lang, next)));
         }
         match answer["reason"].as_str() {
-            Some("none_available") => Some(self.no_account_text(&lang)),
+            Some("none_available") => Some(self.no_account_text(&lang, agent)),
+            Some("room") if agent => Some(tr(&lang, "limit_agent_room")),
             Some("room") => Some(tr(&lang, "limit_with_room")),
             // An account has room and could not be taken.
             Some("failed") => {
@@ -317,8 +325,14 @@ impl Daemon {
         };
         let at = by.ended_at_ms.unwrap_or(now);
         let what = Refused {
-            model: self.session_model(s.conversation()),
+            // An agent's own: it can be another one than its session's.
+            model: if agent {
+                by.model.clone()
+            } else {
+                self.session_model(s.conversation())
+            },
             words: by.message.clone(),
+            agent_of: agent.then(|| s.session.clone()),
         };
         // Met since the switch, on an account whose window resets at the same minute as the last one's:
         // the account in use says whether it is out itself.
@@ -357,7 +371,7 @@ impl Daemon {
         if again {
             self.refused_with_room(s);
         }
-        let message = self.limit_message(&answer);
+        let message = self.limit_message(&answer, agent);
         // Claude Bascule takes the session on (it switched, or resumes it when an account comes
         // back): the mod answers Claude Code's usage-limit menu with this text instead of letting
         // the menu hold the session (docs/internals.md, "The usage-limit menu").

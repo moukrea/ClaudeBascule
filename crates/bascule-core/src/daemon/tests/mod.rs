@@ -280,9 +280,7 @@ fn limit(d: &mut Daemon, id: &str, at: i64) -> Value {
     d.handle(Cmd::ModLimit {
         session: id.into(),
         agent: false,
-        claim: Some(claim.into()),
-        resets_at_ms: Some(resets_at_ms),
-        at_ms: at,
+        by: LastTurn::limit(Some(claim.into()), Some(resets_at_ms), at),
         reply: tx,
     });
     rx.recv().unwrap().unwrap()

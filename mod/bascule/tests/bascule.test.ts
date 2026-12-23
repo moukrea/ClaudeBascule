@@ -542,9 +542,11 @@ test('a limit a subagent met is told apart, and does not hide the main loop\'s o
   const s = stubs(on, { limits: WEEK, answer: TAKEN })
   await start($, s.clock)
   await $.turn.start({ text: 'go', turnId: 't1' })
-  await $.classic.StopFailure({ error: 'rate_limit', agent_id: 'a1', agent_type: 'general-purpose' })
+  // Its own model's: the session can use another one.
+  const words = "You've hit your Fable limit · resets Dec 26"
+  await $.classic.StopFailure({ error: 'rate_limit', agent_id: 'a1', agent_type: 'general-purpose', last_assistant_message: words, model: 'claude-fable-5-2' })
   await s.clock.settle()
-  expect(last(s)).toMatchObject({ kind: 'limit', agent: true, claim: 'seven_day', stop: null })
+  expect(last(s)).toMatchObject({ kind: 'limit', agent: true, claim: 'seven_day', message: words, model: 'claude-fable-5-2', stop: null })
   // The switch went by, the main loop worked on, and meets the next account's limit.
   await $.classic.StopFailure({ error: 'rate_limit' })
   await $.turn.complete({ turnId: 't1', reason: 'error', answer: '', durationMs: 5, isAborted: false })

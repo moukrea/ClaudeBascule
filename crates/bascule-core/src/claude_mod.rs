@@ -492,6 +492,9 @@ pub struct LastTurn {
     pub menu: bool,
     /// Claude Code's words (« You've hit your weekly limit · resets … »).
     pub message: Option<String>,
+    /// The model an agent asked for: it can be another one than its session's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// The session started in a conversation stopped before.
     #[serde(skip)]
     pub before: bool,
@@ -836,13 +839,19 @@ fn conversation_of<'a>(r: &'a Value, id: &'a str) -> &'a str {
     r.get("conversation").and_then(Value::as_str).unwrap_or(id)
 }
 
-/// The limit of a `limit` report (protocol 1).
-fn limit_of(r: &Value, now: i64) -> LastTurn {
-    LastTurn::limit(
+/// The limit a `limit` report names: the session's own, or its agent's, with Claude Code's words and the
+/// agent's model (a mod up to 0.18.1 tells neither).
+pub fn limit_of(r: &Value, now: i64) -> LastTurn {
+    let by = LastTurn::limit(
         text(r, "claim", 40),
         r.get("resets_at_ms").and_then(Value::as_i64),
         r.get("at_ms").and_then(Value::as_i64).unwrap_or(now),
-    )
+    );
+    LastTurn {
+        message: text(r, "message", 200),
+        model: text(r, "model", 80),
+        ..by
+    }
 }
 
 #[cfg(test)]

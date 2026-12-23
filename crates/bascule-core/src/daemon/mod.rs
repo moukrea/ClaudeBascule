@@ -70,16 +70,14 @@ pub enum Cmd {
         request_at_ms: Option<i64>,
         reply: Reply,
     },
-    /// The Claude Code mod saw a usage limit stop a session's turn: `claim` is the full window
-    /// the session saw (`five_hour`, `seven_day`), `at_ms` when the turn stopped. The control
-    /// endpoint answers the mod itself when this takes too long (`control::take_limit`).
+    /// The Claude Code mod saw a usage limit stop a session's turn: what it says of it
+    /// (`claude_mod::limit_of`). The control endpoint answers the mod itself when this takes too long
+    /// (`control::take_limit`).
     ModLimit {
         session: String,
         /// A subagent met it: the session itself goes on.
         agent: bool,
-        claim: Option<String>,
-        resets_at_ms: Option<i64>,
-        at_ms: i64,
+        by: LastTurn,
         reply: Reply,
     },
     Send {
@@ -660,12 +658,9 @@ impl Daemon {
             Cmd::ModLimit {
                 session,
                 agent,
-                claim,
-                resets_at_ms,
-                at_ms,
+                by,
                 reply,
             } => {
-                let by = LastTurn::limit(claim, resets_at_ms, at_ms);
                 let _ = reply.send(Ok(self.mod_limit(&session, by, agent)));
             }
             // Answered once they are read (`take_reads`).
