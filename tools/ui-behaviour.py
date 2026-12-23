@@ -1133,6 +1133,18 @@ async def backup_without(p):
     return "3 accounts saved" in text and "Without a Claude Code sign-in" in text and "Studio Nordlicht" in text, text
 
 
+@check("an account whose sign-in is out of reach, or cannot be read just now, is never told to sign in again", st=state(3))
+async def out_of_reach(p):
+    await p.evaluate("""Object.assign(STATE.accounts[0], { credential_manager: 'person', token: null, usage: null });
+      Object.assign(STATE.accounts[1], { usage_error: 'states: the login keychain is locked', usage: null })""")
+    await p.wait_for_timeout(POLL)
+    said = await p.evaluate("[...document.querySelectorAll('.card')].slice(0, 2).map((e) => e.innerText)")
+    await p.evaluate("document.querySelector('.card .more').click()")
+    menu = await p.evaluate("[...document.querySelectorAll('.menu-item')].map((e) => e.innerText)")
+    want = "Out of reach" in said[0] and "CLAUDE_CODE_FORCE_WINDOWS_CREDMAN" in said[0] and "can't be read right now" in said[1]
+    return want and menu and not any("Sign in" in t for t in said + menu), str(said + menu)
+
+
 @check("each failure of a quota read has its own words on the card", st=state(5))
 async def quota_errors(p):
     await p.evaluate("""['refresh: Claude Code did not refresh the token', 'usage: HTTP 429, retry after 600s', 'usage: refused (HTTP 401)', 'usage: request failed', 'run claude mcp list: No such file or directory']
