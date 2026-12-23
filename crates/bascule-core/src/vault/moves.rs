@@ -64,6 +64,11 @@ fn file(paths: &Paths) -> PathBuf {
     paths.state.join("switch.json")
 }
 
+/// Whether a sign-in was ever seen in Claude Code's place.
+pub fn was_in_place(paths: &Paths) -> bool {
+    read(paths).last.is_some()
+}
+
 fn read(paths: &Paths) -> Book {
     std::fs::read(file(paths))
         .ok()

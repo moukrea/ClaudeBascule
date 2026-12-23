@@ -17,8 +17,8 @@ mod sim;
 mod whose;
 
 pub use moves::{
-    clean, heal, place, recheck_account, switch, switch_within, waiting, Cut, Healed, Placed,
-    SwitchReport, PATIENCE,
+    clean, heal, place, recheck_account, switch, switch_within, waiting, was_in_place, Cut, Healed,
+    Placed, SwitchReport, PATIENCE,
 };
 pub use obstacle::{obstacle, Obstacle};
 pub use refresh::{due, fresh_access, refresh, refresh_within, renew_refused};

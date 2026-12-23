@@ -2,13 +2,12 @@
 
 use crate::paths::Paths;
 use crate::store::takes;
-use serde::Serialize;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
 /// A folder of the sign-ins that takes no file any more: no account's fault, and the person's to put
 /// right.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Obstacle {
     /// No room is left on its disk; else the folder cannot be written (its rights, a disk mounted
     /// read-only).

@@ -115,7 +115,7 @@ impl Daemon {
             "pages": self.pages_view(),
             // Where the Claude Code it switches keeps its files, why nothing can be saved on this
             // computer, and the switch that waits for Claude Code.
-            "claude_dir": self.paths.main.dir,
+            "claude_dir": self.paths.main.dir.display().to_string(),
             "obstacle": self.obstacle.as_ref().map(|o| json!({"full": o.full, "text": self.obstacle_words(o)})),
             "switching": self.held_switch_view(),
         });

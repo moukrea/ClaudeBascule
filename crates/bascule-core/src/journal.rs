@@ -20,6 +20,7 @@ const LEFT_OUT: &[&str] = &[
     "daemon.stop",
     "endpoint.trouble",
     "heal",
+    "mod.left",
     "mod.reload",
     "moves.approved",
     "notified",

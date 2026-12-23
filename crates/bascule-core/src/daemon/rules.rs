@@ -56,7 +56,7 @@ pub(super) struct Rules {
     /// How full a window of the account in use is by its sessions' own figures, past the last read.
     figures: f64,
     /// The account in use at the last turn, and for how many turns nobody has been.
-    seen: Option<String>,
+    pub seen: Option<String>,
     nobody: u32,
     /// The accounts signed in or imported here since the last look (after the start).
     pub started: Option<Instant>,
@@ -92,6 +92,7 @@ impl Daemon {
     /// without numbers is the last one to be chosen).
     pub(super) fn start_accounts(&mut self) {
         self.restate();
+        self.look_at_folder();
         let last = crate::kept::last_state(&self.paths).unwrap_or_default();
         let now = now_ms();
         for a in last["accounts"].as_array().into_iter().flatten() {

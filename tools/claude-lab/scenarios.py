@@ -902,6 +902,8 @@ def other_folder(w):
     w.wait("the command is over", lambda: typed.poll() is not None, 30)
     if w.state()["claude_dir"] != folder:
         raise Failed(f"the service works in {w.state()['claude_dir']}")
+    if any(kind == "service.revived" for _, kind, _ in w.journal()):
+        raise Failed("the Log says that the service did not start again, when it did")
     w.run("bascule", "login", "two", env=there)
     w.run("bascule", "switch", "two", "--yes", env=there)
     if tokens(folder).get("refreshToken") != w.two.refresh() or tokens(w.place(w.one)).get("refreshToken") != w.one.refresh():
@@ -915,11 +917,66 @@ def other_folder(w):
     said = w.run("bascule", "status").stderr
     if default not in said or folder not in said:
         raise Failed(f"nothing says that this terminal's Claude Code is another one: {said}")
-    with open(f"{HOME}/.config/bascule/config.toml", "a") as f:
-        f.write("\nnot = a setting\n")
+    config = open(f"{HOME}/.config/bascule/config.toml").read()
+    write(f"{HOME}/.config/bascule/config.toml", config + "\nnot = a setting\n")
     w.restart_service()
-    if w.state()["claude_dir"] != folder:
-        raise Failed("a settings file nobody can read sends the service to the default folder")
+    said = w.run("bascule", "status", env=there, check=False).stderr
+    if w.state()["claude_dir"] != folder or default in said:
+        raise Failed(f"a settings file nobody can read sends somebody to the default folder: {said}")
+    # Back to the default one, by hand: the account in use stays where it is, and that is said; the mod follows.
+    write(f"{HOME}/.config/bascule/config.toml", config)
+    w.install_mod()
+    kept = tokens(folder)
+    w.set(claude_config_dir="")
+    w.wait("the service ends, to start again there", lambda: w.service.poll() is not None, 15)
+    w.start_service()
+    left = [d for at, kind, d in w.journal() if kind == "claude.folder"][-1]
+    if left["account"] != "two" or tokens(folder) != kept:
+        raise Failed(f"nobody says that two stays in the former folder: {left}")
+    w.wait("the mod left the former folder", lambda: "bascule" not in w.run("claude", "plugin", "list", env=there).stdout, 30)
+
+
+@scenario("CLAUDE_CONFIG_DIR names ~/.claude itself: its config is another one, and a switch stops no session there")
+def default_folder_named(w):
+    default = f"{HOME}/.claude"
+    there = {"CLAUDE_CONFIG_DIR": default, "BROWSER": f"{ROOT}/lab/browser.py"}
+    os.makedirs(default, mode=0o700, exist_ok=True)
+    write(f"{default}/.claude.json", open(f"{HOME}/.claude.json").read())  # Claude Code was used both ways
+    w.run("claude", "auth", "login", "--email", w.one.email, env=there)
+    for a in (w.two, w.three):
+        w.sign_in(a)
+    w.start_service()
+    typed = w.start("bascule", "status", env=there)
+    w.wait("the service ends, to start again there", lambda: w.service.poll() is not None, 15)
+    w.start_service()
+    w.wait("the command is over", lambda: typed.poll() is not None, 40)
+    w.install_mod()
+    w.tmux("set-environment", "-g", "CLAUDE_CONFIG_DIR", default)
+    s = w.open()
+    s.ask("Start the task.", "one")
+    w.run("bascule", "switch", "two", "--yes", env=there)
+    s.ask("Go on.", "two")
+
+
+@scenario("Signed out for a moment, `bascule status` typed where a project has another folder: the service stays with the usual one")
+def signed_out_for_a_moment(w):
+    folder, default, its = f"{WORK}/project/claude", f"{HOME}/.claude", {"BROWSER": f"{ROOT}/lab/browser.py"}
+    os.makedirs(folder, mode=0o700)
+    s = w.ready()
+    w.set(auto_send=True)
+    w.run("claude", "auth", "logout")
+    w.wait("nobody is in use", lambda: "active" in (st := w.state()) and st["active"] is None, 20)
+    said = w.run("bascule", "status", env={"CLAUDE_CONFIG_DIR": folder}).stderr
+    if f"claude_config_dir = '{folder}'" not in said:
+        raise Failed(f"no line to paste: {said}")
+    time.sleep(3)
+    if w.service.poll() is not None or w.state()["claude_dir"] != default:
+        raise Failed("the service went to the project's folder")
+    w.run("claude", "auth", "login", "--email", w.one.email, env=its)
+    w.wait("one is in use again", lambda: w.state().get("active") == "one", 20)
+    w.one.limit("five_hour", 2 * HOUR)
+    s.type("Do the next step.")
+    s.goes_on("two", 30)
 
 
 # ---- sign-ins ------------------------------------------------------------------------------------------

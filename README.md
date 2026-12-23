@@ -73,9 +73,11 @@ starts with your session, and starts again by itself if it ever stops.
 3. That's it: automatic switching is on (the lightning toggle at the top).
 
 If your Claude Code keeps its files elsewhere than in `~/.claude` (you set `CLAUDE_CONFIG_DIR`), run
-`bascule status` once in a terminal where it is set: Claude Bascule switches that Claude Code from
-then on. It switches one folder. If you had one per account, behind aliases, start plain `claude`
-from now on: a session started in another folder does not follow.
+`bascule status` in a terminal where it is set, before you add an account: Claude Bascule switches that
+Claude Code from then on. Once it has switched the one in `~/.claude`, the command prints the line to put
+in its settings instead; the account in use in `~/.claude` stays signed in there, and you sign it in
+again. Claude Bascule switches one folder. If you had one per account, behind aliases, start plain
+`claude` from now on: a session started in another folder does not follow.
 
 A Claude Code sign-in lasts about 30 days, using it does not extend it, and Anthropic only gives a new
 one to somebody who signed in to claude.ai recently. So on each of your computers, each account needs

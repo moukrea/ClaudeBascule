@@ -358,6 +358,8 @@ pub struct Daemon {
     /// Why nothing can be saved on this computer (`cannot_save`), and when that was last looked at.
     obstacle: Option<vault::Obstacle>,
     obstacle_at: Instant,
+    /// The folder of Claude Code's the last run worked in, when it is another one: the mod leaves it.
+    former: Option<Paths>,
     started_ms: i64,
     /// Nothing is asked of the user this long after the start: the browser may be connecting.
     quiet_start_ms: i64,
@@ -454,6 +456,7 @@ impl Daemon {
             keep_error: None,
             obstacle: None,
             obstacle_at: Instant::now(),
+            former: None,
             started_ms: now_ms(),
             quiet_start_ms: 3 * 60_000,
             hands: Hands::default(),

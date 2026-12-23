@@ -1516,6 +1516,7 @@ function evText(e) {
     case "claude.unlisted": return tr("ev_unlisted", { a: lab(d.name) });
     case "accounts.email_changed": return tr("ev_email_changed", { a: lab(d.account) });
     case "obstacle": return tr(d.over ? "ev_obstacle_over" : "ev_obstacle");
+    case "claude.folder": return tr("ev_folder", { d: d.folder });
     case "anticipate.no_room": return tr("ev_no_room", { w: prettyWindows(d.over) });
     case "anticipate.model_idle": return tr("ev_model_idle", { w: prettyWindows(d.over) });
     case "login": return tr("ev_login", { a: lab(d.account || d.name) });

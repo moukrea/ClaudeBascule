@@ -284,8 +284,11 @@ impl Daemon {
         let found = vault::obstacle(&self.paths);
         if found != self.obstacle {
             self.obstacle = found;
-            let data = self.obstacle.as_ref().map(|o| json!(o));
-            self.event("obstacle", data.unwrap_or(json!({"over": true})));
+            let data = self.obstacle.as_ref().map_or(
+                json!({"over": true}),
+                |o| json!({"full": o.full, "folder": o.folder.display().to_string()}),
+            );
+            self.event("obstacle", data);
             match self.obstacle.clone() {
                 Some(o) => {
                     let what = if o.full { "full" } else { "read-only" };

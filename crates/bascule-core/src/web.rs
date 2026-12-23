@@ -974,9 +974,6 @@ pub fn cdp_capture(
     Ok(Some(name))
 }
 
-/// The session in place is kept before the browser leaves it: one that could not be saved would be lost.
-const KEPT_FIRST: &str = "claude.ai's session could not be saved: nothing was changed";
-
 /// claude.ai to `name`'s saved session through Chrome's DevTools (when the extension is absent).
 pub fn cdp_switch(web: &Arc<Mutex<WebHub>>, paths: &Paths, name: &str) -> Result<()> {
     let session = load(paths, name).with_context(|| {
@@ -990,7 +987,7 @@ pub fn cdp_switch(web: &Arc<Mutex<WebHub>>, paths: &Paths, name: &str) -> Result
             let mut guard = handle.lock().unwrap();
             let cdp = guard.as_mut().context("not connected to Chrome")?;
             let now = crate::observe::now_ms();
-            cdp_capture(cdp, &paths, now).context(KEPT_FIRST)?;
+            let _ = cdp_capture(cdp, &paths, now);
             let target: Vec<Value> = session
                 .cookies
                 .iter()
@@ -1033,7 +1030,7 @@ pub fn cdp_login(web: &Arc<Mutex<WebHub>>, paths: &Paths) {
             let handle = web.lock().unwrap().cdp.clone();
             let mut guard = handle.lock().unwrap();
             let cdp = guard.as_mut().context("not connected to Chrome")?;
-            cdp_capture(cdp, &paths, crate::observe::now_ms()).context(KEPT_FIRST)?;
+            let _ = cdp_capture(cdp, &paths, crate::observe::now_ms());
             cdp.set_session(&[])?;
             cdp.open_login()?;
             let end = std::time::Instant::now() + std::time::Duration::from_secs(600);
@@ -1377,7 +1374,7 @@ fn devtools_move(
     let r = (|| -> Result<Moved> {
         let cdp = guard.as_mut().context("not connected to Chrome")?;
         // The browser's current session is kept for its account first.
-        if let Some(current) = cdp_capture(cdp, paths, now_ms).context(KEPT_FIRST)? {
+        if let Ok(Some(current)) = cdp_capture(cdp, paths, now_ms) {
             let mut hub = web.lock().unwrap();
             hub.account = Some(current);
             hub.account_checked = false;

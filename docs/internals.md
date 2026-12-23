@@ -16,12 +16,16 @@ observation (Claude Code 2.1.x, November 2026); they can change with any Claude 
   with or without `CLAUDE_CONFIG_DIR` (2.1.337): it is the global config then (`Slot::with_its_config`).
 - Claude Bascule works in one of these folders: the setting `claude_config_dir`, else the default one. The
   service does not see the terminals' variable. A command typed in a terminal compares the two
-  (`Paths::here`): it sets the setting when nobody is signed in to the default folder, and says so when
-  the terminal's Claude Code is another one than the one that is switched. `CLAUDE_CONFIG_DIR=~/.claude` is
-  not the default either: its config is `~/.claude/.claude.json`, and on macOS its keychain item another
-  one. Claude Bascule's own folders, laid out the same way, are never taken for Claude Code's. The service
-  starts again when the setting changes; with a settings file it cannot read, it stays in the folder it
-  had.
+  (`Paths::here`). It sets the setting where nobody was ever signed in to the default folder (signed out for
+  a moment, it is still the one: `switch.json`); otherwise it says that the terminal's Claude Code is
+  another one, and prints the line that would change it. `CLAUDE_CONFIG_DIR=~/.claude` is not the default
+  either: its config is `~/.claude/.claude.json`, and on macOS its keychain item another one; with the same
+  sign-in and a config of its own, that folder is taken. Claude Bascule's own folders, laid out the same
+  way, are never taken for Claude Code's.
+- When the setting changes, the service starts again there. The account in use in the former folder stays
+  signed in there, the only place its sign-in is: a notification names it (`claude.folder`), and the mod
+  leaves that Claude Code. With a settings file nobody can read, the service and the command line stay in the
+  folder of the last state.
 - `.credentials.json` holds other keys (MCP logins under `mcpOAuth`): only `claudeAiOauth` is ever
   written, every other key is kept.
 - A running Claude Code re-reads its credentials when the file's modification time changes, before
@@ -1043,8 +1047,7 @@ else (`control::browser_may`).
   `account_session_invalid`; `/api/bootstrap` then has no account): the browser is in fact signed
   out. The capture says so (`session: "invalid"`), the service shows claude.ai as signed out and
   forgets the vault's copy of that same session, since switching to it would sign the browser out.
-- A switch saves the browser's current session (when it cannot, nothing is changed: that session would
-  be lost), removes the session cookies, sets the target's,
+- A switch saves the browser's current session, removes the session cookies, sets the target's,
   reloads claude.ai tabs and checks that claude.ai names the account. When the target's session
   turns out dead, the browser goes back to the session it had.
 - A claude.ai session belongs to the browser that signed in: copied into another browser it is

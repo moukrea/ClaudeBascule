@@ -427,6 +427,56 @@ fn a_sign_in_nobody_moved_in_reaches_claude_code() {
     assert_eq!(d.accounts["perso"].state.place, Where::Active);
 }
 
+/// The person had the service work in another folder of Claude Code's: the account in use in the former one
+/// stays there, which is said once, and the mod leaves it.
+#[test]
+fn the_account_left_in_another_folder_is_named() {
+    let (mut d, _t) = daemon("folder", false);
+    d.settings.auto_switch = false;
+    d.accounts_tick();
+    let former = d.paths.main.dir.clone();
+    let mut paths = d.paths.clone();
+    let new = former.with_file_name("other");
+    paths.main = crate::store::Slot::config_dir(&new).files_only();
+    let again = |mut d: Daemon, paths: &Paths| {
+        d.remember();
+        let (list, settings) = (d.list.clone(), d.settings.clone());
+        let mut d = start(paths.clone(), list, settings);
+        d.recall();
+        d.start_accounts();
+        d
+    };
+    let mut d = again(d, &paths);
+    let said = d.told.borrow_mut().drain(..).collect::<Vec<_>>();
+    assert_eq!(said.len(), 1);
+    assert!(said[0].body.contains("perso@example.com stays signed in"));
+    let event = &events_of(&d, "claude.folder")[0]["data"];
+    assert_eq!(event["account"], "perso");
+    let leaves = d.former.take().unwrap().claude_config;
+    assert_eq!(leaves, Some(former));
+    // Not at each start.
+    let d = again(d, &paths);
+    assert!(d.told.borrow().is_empty() && d.former.is_none());
+}
+
+/// A home folder whose name is no text: the state is made all the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_whose_name_is_no_text_leaves_the_state_whole() {
+    use std::os::unix::ffi::OsStringExt;
+    let (mut d, _t) = daemon("no-text", false);
+    let name = std::ffi::OsString::from_vec(b"jos\xe9".to_vec());
+    let dir = d.paths.main.dir.with_file_name(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    d.paths.main = crate::store::Slot::config_dir(&dir).files_only();
+    let refused = |_: Step| Err(std::io::ErrorKind::PermissionDenied.into());
+    assert!(sim::run(refused, || d.cannot_save()).ok().unwrap());
+    d.publish();
+    let state = d.shared.lock().unwrap().clone();
+    assert!(state["claude_dir"].as_str().unwrap().contains("jos"));
+    d.remember();
+}
+
 /// The disk is full: a limit moves nothing, no account is left out for it, the person hears it once, in
 /// words, and everything goes on by itself once there is room.
 #[test]

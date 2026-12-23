@@ -368,8 +368,16 @@ fn install_from_folder(paths: &Paths) -> Result<ModStatus> {
     Ok(st)
 }
 
-/// Remove the mod: uninstall the plugin, remove the marketplace, delete the files.
+/// Remove the mod: take it out of Claude Code, delete the files.
 pub fn remove(paths: &Paths) -> Result<ModStatus> {
+    take_out(paths)?;
+    let _ = std::fs::remove_dir_all(dir(paths));
+    Ok(status(paths))
+}
+
+/// Uninstall the plugin and remove the marketplace. The files stay: the Claude Code of another folder may
+/// use them.
+pub fn take_out(paths: &Paths) -> Result<()> {
     let r = plugin_cmd(paths, &["plugin", "uninstall", PLUGIN, "--scope", "user"])?;
     if !ok(&r) && r.get("failureCode").and_then(Value::as_str) != Some("not_installed") {
         bail!("{}", failure(&r));
@@ -378,8 +386,7 @@ pub fn remove(paths: &Paths) -> Result<ModStatus> {
     if !ok(&r) && r.get("failureCode").and_then(Value::as_str) != Some("not_configured") {
         bail!("{}", failure(&r));
     }
-    let _ = std::fs::remove_dir_all(dir(paths));
-    Ok(status(paths))
+    Ok(())
 }
 
 /// An installed mod follows the app's version (the update path), and gets its files back when

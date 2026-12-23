@@ -467,7 +467,7 @@ fn look_at_this_terminal() -> Result<()> {
     }
     let paths = Paths::from_env();
     let var = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty());
-    match paths.here(var.map(Into::into)) {
+    match paths.here(var.clone().map(Into::into)) {
         Here::Same => {}
         Here::Take(dir) => {
             let ran = control::is_running(&paths);
@@ -479,24 +479,38 @@ fn look_at_this_terminal() -> Result<()> {
                 "Claude Code keeps its files in {}: Claude Bascule switches that one from now on.",
                 dir.display()
             );
-            // The service ends, and starts again there.
-            let there = || {
-                let state = revive::call(&paths, "command line", "state", json!({}));
-                state.is_ok_and(|s| s["claude_dir"] == json!(dir))
+            // The service ends, and starts again there; from here when nothing else does it.
+            let folder = dir.display().to_string();
+            let there = || match control::call(&paths, "state", json!({})) {
+                Ok(state) => state["claude_dir"] == folder[..],
+                Err(_) => {
+                    revive::missed(&paths, "command line");
+                    false
+                }
             };
-            let until = Instant::now() + Duration::from_secs(30);
+            let until = Instant::now() + Duration::from_secs(45);
             while ran && !there() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(300));
             }
         }
         Here::Other(conf) => eprintln!(
-            "This terminal's Claude Code keeps its account in {}. Claude Bascule switches the one that has it in {}: the sessions of this terminal do not follow (setting claude_config_dir in {}).",
+            "This terminal's Claude Code keeps its account in {}. Claude Bascule switches the one that has it in {}: the sessions of this terminal do not follow. To switch this one instead, give the setting below this value in {}. The account in use in the other folder stays there: sign it in again afterwards.\nclaude_config_dir = {}",
             conf.display(),
             paths.main.conf.display(),
-            paths.settings_file().display()
+            paths.settings_file().display(),
+            as_toml(&var.unwrap_or_default().to_string_lossy()),
         ),
     }
     Ok(())
+}
+
+/// A text as the settings file takes it: to the letter between single quotes (`C:\…`), unless it holds one.
+fn as_toml(text: &str) -> String {
+    if text.contains(['\'', '\n']) {
+        toml::Value::from(text).to_string()
+    } else {
+        format!("'{text}'")
+    }
 }
 
 /// While the service switches: what Claude Code holds it up with, once that lasts. Until what this gives
@@ -520,7 +534,14 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     if matches!(
         cli.cmd,
-        Cmd::Status { .. } | Cmd::Switch { .. } | Cmd::Login { .. } | Cmd::Refresh { .. }
+        Cmd::Status { .. }
+            | Cmd::Switch { .. }
+            | Cmd::Login { .. }
+            | Cmd::Refresh { .. }
+            | Cmd::Import { .. }
+            | Cmd::Mod {
+                cmd: ModCmd::Install
+            }
     ) {
         look_at_this_terminal()?;
     }
@@ -1390,6 +1411,17 @@ fn usage_view(state: &serde_json::Value, now_ms: i64) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The line a person pastes in the settings file, whatever the folder is called.
+    #[test]
+    fn a_folder_is_written_as_the_settings_file_takes_it() {
+        assert_eq!(as_toml(r"C:\Users\u\claude"), r"'C:\Users\u\claude'");
+        for folder in ["", "/home/u/it's here", "/a b", "C:\\x"] {
+            let line = format!("claude_config_dir = {}", as_toml(folder));
+            let read: Settings = toml::from_str(&line).unwrap();
+            assert_eq!(read.claude_config_dir, folder);
+        }
+    }
 
     #[test]
     fn a_status_line_asks_for_a_sign_in_only_when_one_ended() {
