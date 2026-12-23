@@ -43,6 +43,13 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Use a reset Anthropic offers an account (« bascule status --quotas » lists them): what it refills
+    /// starts again from zero. It cannot be undone.
+    Reset {
+        name: String,
+        #[arg(long)]
+        yes: bool,
+    },
     /// Sign an account in (or again). Its new sign-in takes its place once it has worked.
     Login { name: String },
     /// Sign in to claude.ai again, in one window of the browser, for the accounts whose Claude Code
@@ -360,6 +367,90 @@ fn by_the_service(
     }
 }
 
+/// Ask before something that shows at once, or cannot be undone.
+fn confirm(question: &str) -> Result<()> {
+    eprint!("{question} [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    if !matches!(answer.trim(), "y" | "Y" | "o" | "O" | "yes" | "oui") {
+        bail!("cancelled");
+    }
+    Ok(())
+}
+
+/// Use an offered reset: the service does it, whatever becomes of this terminal.
+fn use_reset(paths: &Paths, name: &str, yes: bool) -> Result<()> {
+    let state = || by_the_service(paths, "state", json!({}));
+    let account = |state: &serde_json::Value| {
+        let all = state["accounts"].as_array().into_iter().flatten();
+        all.into_iter().find(|a| a["name"] == name).cloned()
+    };
+    let now = observe::now_ms();
+    let first = state()?.context("the Claude Bascule service is not running: it uses the reset")?;
+    let a = account(&first).with_context(|| format!("unknown account '{name}'"))?;
+    let usage: Option<Usage> = serde_json::from_value(a["usage"].clone()).unwrap_or_default();
+    let usage = usage.with_context(|| format!("the quotas of {name} are not known yet"))?;
+    let g = bascule_core::resets::first(&usage, now)
+        .with_context(|| format!("no reset can be used on {name} now"))?;
+    let its = usage.windows.iter().filter(|w| g.refills(&w.name));
+    let its: Vec<String> = its
+        .map(|w| format!("{} {:.0} %", w.name, w.percent))
+        .collect();
+    let left = 100.0 - bascule_core::resets::fullest(&usage, g, now);
+    println!("{}: back to 0 % on {name} ({}).", g.label, its.join(", "));
+    println!(
+        "{} left, until {}.{}",
+        g.resets_left,
+        when(g.ends_ms()),
+        if left >= 1.0 {
+            format!(" This account is not at its limit: {left:.0} % is still to use, and would be lost.")
+        } else {
+            String::new()
+        }
+    );
+    if !yes {
+        confirm("Use this reset? It cannot be undone.")?;
+    }
+    let ask = json!({"account": name, "grant": g.id});
+    by_the_service(paths, "reset.use", ask)?.context("the service is not running any more")?;
+    let mut said = false;
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        // It starts again, at an update: the reset goes on with it.
+        let Ok(Some(s)) = state() else { continue };
+        let ended = s["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rev()
+            .find(|e| {
+                let kinds = ["reset.used", "reset.failed"];
+                let its = e["kind"].as_str().is_some_and(|k| kinds.contains(&k));
+                its && e["at"].as_i64() >= Some(now) && e["data"]["account"] == name
+            });
+        let reset = account(&s).map(|a| a["reset"].clone()).unwrap_or_default();
+        match ended {
+            Some(e) if e["kind"] == "reset.used" => {
+                println!("Used. {name} starts again from zero.");
+                return Ok(());
+            }
+            Some(e) => bail!(
+                "not used: {}",
+                e["data"]["why"].as_str().unwrap_or("unknown")
+            ),
+            None if reset["running"] != true => {
+                bail!("the service says no more of it: see its log")
+            }
+            None if reset["checking"] == true && !said => {
+                said = true;
+                eprintln!("Anthropic has not said whether it was used: finding out, without asking for another one…");
+            }
+            None => {}
+        }
+    }
+}
+
 fn run_daemon(paths: Paths, observe_only: bool) -> Result<()> {
     let code = bascule_core::daemon::run_service(paths, observe_only)?;
     if code == alive::TAKEN {
@@ -379,7 +470,7 @@ fn run() -> Result<()> {
                 renew_notes(&paths)
             };
             if quotas {
-                let views = observe::read_accounts(&paths, &list, settings.read_resets)?;
+                let views = observe::read_accounts(&paths, &list, settings.reads_resets())?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&views)?);
                     return Ok(());
@@ -522,13 +613,7 @@ fn run() -> Result<()> {
                 .map(|a| a.name.clone())
                 .unwrap_or_else(|| "?".into());
             if !yes {
-                eprint!("Switch Claude Code from {from} to {name}? Every running session follows at its next request. [y/N] ");
-                std::io::stderr().flush()?;
-                let mut answer = String::new();
-                std::io::stdin().lock().read_line(&mut answer)?;
-                if !matches!(answer.trim(), "y" | "Y" | "o" | "O" | "yes" | "oui") {
-                    bail!("cancelled");
-                }
+                confirm(&format!("Switch Claude Code from {from} to {name}? Every running session follows at its next request."))?;
             }
             // Through the service: it then knows, and resumes blocked sessions.
             if by_the_service(&paths, "switch", json!({"to": name}))?.is_some() {
@@ -556,6 +641,7 @@ fn run() -> Result<()> {
                 eprintln!("Claude Code's config still names the other account: {e}");
             }
         }
+        Cmd::Reset { name, yes } => use_reset(&load()?.0, &name, yes)?,
         Cmd::Login { name } => {
             let (paths, list, settings) = load()?;
             let account = list
@@ -601,7 +687,7 @@ fn run() -> Result<()> {
                 r["waits"].as_str().map(str::to_string)
             } else {
                 match login::settle(&paths, &list, &account, &|s| {
-                    login::prove(s, settings.read_resets)
+                    login::prove(s, settings.reads_resets())
                 })? {
                     login::Settled::Waits { why, .. } => Some(why),
                     _ => None,
@@ -725,7 +811,7 @@ fn run() -> Result<()> {
         Cmd::Observe { once } => {
             let (paths, list, settings) = load()?;
             if once {
-                let views = observe::read_accounts(&paths, &list, settings.read_resets)?;
+                let views = observe::read_accounts(&paths, &list, settings.reads_resets())?;
                 // The sessions come from the running service (the mod reports to it).
                 let sessions = control::call(&paths, "state", json!({}))
                     .map(|st| st["sessions"].clone())

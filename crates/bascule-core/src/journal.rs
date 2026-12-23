@@ -22,6 +22,7 @@ const LEFT_OUT: &[&str] = &[
     "renew.hold",
     "renew.start",
     "request.dropped",
+    "reset.asked",
     "resume.asked",
     "resume.dropped",
     "resume.moved",
@@ -103,6 +104,7 @@ fn group_of(kind: &str) -> &'static str {
     } else if kind.contains("limit")
         || kind.starts_with("all_exhausted")
         || kind.starts_with("anticipate.")
+        || kind.starts_with("reset.")
     {
         "limit"
     } else if kind.starts_with("resume") {

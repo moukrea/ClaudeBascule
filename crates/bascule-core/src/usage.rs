@@ -3,7 +3,7 @@
 //!
 //! Offered resets (docs/internals.md): with `cedar_ember=1` the same
 //! call returns the account's reset grants, but only to a request that presents itself as
-//! Claude Code (its User-Agent). Read only: Bascule never claims a reset.
+//! Claude Code (its User-Agent). Using one is `resets.rs`'s.
 
 use crate::sync::Mutex;
 use anyhow::{Context, Result};
@@ -44,6 +44,9 @@ pub struct Usage {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 pub struct Grant {
+    /// What a request to use it names; empty when Anthropic gave none that can be sent.
+    #[serde(default)]
+    pub id: String,
     pub label: String,
     pub resets_total: u64,
     pub resets_left: u64,
@@ -67,11 +70,57 @@ pub struct Resets {
     pub grants: Vec<Grant>,
 }
 
+impl Grant {
+    /// Whether it refills this window. Anthropic names the ones it clears, a model's week by a name of
+    /// its own; without any name it is taken to refill them all.
+    pub fn refills(&self, window: &str) -> bool {
+        let model = crate::engine::window_model(window).map(|_| MODELS_WEEK);
+        let named = |c: &String| c == window || Some(c.as_str()) == model;
+        self.clears.is_empty() || self.clears.iter().any(named)
+    }
+
+    pub fn ends_ms(&self) -> Option<i64> {
+        self.ends_at.as_deref().and_then(crate::engine::parse_ms)
+    }
+
+    /// Why nobody can use it, whatever the account is at; None: it can be used now, or once a limit is
+    /// reached.
+    pub fn barred(&self, now: i64) -> Option<&'static str> {
+        if self.resets_left == 0 {
+            Some("used")
+        } else if self.paused {
+            Some("paused")
+        } else if self.ends_ms().is_some_and(|t| t <= now) {
+            Some("ended")
+        } else {
+            (!self.usable_now && !self.use_requires_limit).then_some("not_now")
+        }
+    }
+}
+
+/// How Anthropic names the model-scoped week in what a reset clears.
+pub const MODELS_WEEK: &str = "seven_day_overage_included";
+
 impl Resets {
+    /// Whether one was used so lately that no other can be yet.
+    pub fn cooling(&self, now: i64) -> bool {
+        let until = self.cooldown_until.as_deref();
+        until
+            .and_then(crate::engine::parse_ms)
+            .is_some_and(|t| t > now)
+    }
+
     /// Grants with at least one reset left.
     pub fn available(&self) -> impl Iterator<Item = &Grant> {
         self.grants.iter().filter(|g| g.resets_left > 0)
     }
+}
+
+/// Whether an id Anthropic gave can go back to it, in a request or an address: Claude Code refuses any
+/// other (2.1.352).
+pub fn can_be_sent(id: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    (1..=128).contains(&id.len()) && id.chars().all(plain)
 }
 
 fn parse_resets(v: &Value) -> Option<Resets> {
@@ -86,6 +135,7 @@ fn parse_resets(v: &Value) -> Option<Resets> {
         .flatten()
         .filter_map(Value::as_object)
         .map(|g| Grant {
+            id: st(g, "id").filter(|id| can_be_sent(id)).unwrap_or_default(),
             label: st(g, "label").unwrap_or_default(),
             resets_total: g.get("resets_total").and_then(Value::as_u64).unwrap_or(0),
             resets_left: g.get("resets_left").and_then(Value::as_u64).unwrap_or(0),
@@ -424,6 +474,50 @@ mod tests {
         assert_eq!(avail.len(), 1);
         assert!(avail[0].usable_now && avail[0].label.contains("Fable"));
         assert_eq!(avail[0].kind.as_deref(), Some("full"));
+        assert_eq!(avail[0].id, "g2");
+        // What it refills, and whether anybody can use it.
+        let (weekly, fable) = (&r.grants[0], &r.grants[1]);
+        for (window, by_weekly, by_fable) in [
+            ("seven_day", true, false),
+            ("model:Fable", true, true),
+            ("seven_day_opus", true, true),
+            ("five_hour", false, false),
+            ("limit:monthly", false, false),
+        ] {
+            let both = (weekly.refills(window), fable.refills(window));
+            assert_eq!(both, (by_weekly, by_fable), "{window}");
+        }
+        let ends = fable.ends_ms().unwrap();
+        assert_eq!(weekly.barred(1), Some("used"));
+        assert_eq!(fable.barred(ends - 1), None);
+        assert_eq!(fable.barred(ends), Some("ended"));
+        let with = |change: &dyn Fn(&mut Grant)| {
+            let mut g = fable.clone();
+            change(&mut g);
+            g.barred(1)
+        };
+        assert_eq!(with(&|g| g.paused = true), Some("paused"));
+        assert_eq!(with(&|g| g.usable_now = false), Some("not_now"));
+        let once_reached = |g: &mut Grant| (g.usable_now, g.use_requires_limit) = (false, true);
+        assert_eq!(with(&once_reached), None);
+    }
+
+    /// An id goes back to Anthropic in a request: nothing else than an id may.
+    #[test]
+    fn a_grant_without_an_id_that_can_be_sent_has_none() {
+        for (id, kept) in [
+            ("0b5f-11_A", "0b5f-11_A"),
+            ("../../organizations", ""),
+            ("a b", ""),
+            ("", ""),
+        ] {
+            let body = json!({"grants": [{"id": id, "resets_left": 1}]});
+            assert_eq!(parse_resets(&body).unwrap().grants[0].id, kept, "{id}");
+        }
+        // A state written before the ids is still read.
+        let old = json!({"label": "x", "resets_total": 1, "resets_left": 1, "usable_now": true,
+            "use_requires_limit": false, "clears": [], "ends_at": null, "kind": null, "paused": false});
+        assert_eq!(serde_json::from_value::<Grant>(old).unwrap().id, "");
     }
 
     /// The rows of `limits` name their window by `kind` ("Classify a row on this, never on a label",

@@ -213,9 +213,49 @@ struct Answers {
     refused: HashSet<String>,
     /// Every access token a quota read carried.
     tokens: Vec<String>,
+    /// The weekly resets offered to an account: how many are left.
+    offers: HashMap<String, u64>,
+    /// The requests to use one: whose, their id, whether one was used for it. The answer to the next one is
+    /// lost.
+    claims: Vec<(String, String, bool)>,
+    lost: bool,
     /// The files GitHub serves, by the end of their address.
     files: BTreeMap<String, String>,
     unknown: Vec<String>,
+}
+
+impl Answers {
+    /// An offered reset is asked for, as Claude Code does it. One is used for one request; None: the
+    /// answer is lost.
+    fn claim(&mut self, who: &str, target: &str, body: &str) -> Option<Value> {
+        let b: Value = serde_json::from_str(body).unwrap_or_default();
+        let (offer, id) = (
+            format!("weekly-{who}"),
+            b["request_id"].as_str().unwrap_or(""),
+        );
+        let right = target.ends_with(&format!("/organizations/o-{who}/reset_rate_limits"))
+            && b["program"] == "cedar_ember"
+            && b["grant_id"] == offer.as_str()
+            && id.len() == 36;
+        let served = self.claims.iter().any(|(_, i, used)| i == id && *used);
+        let left = self.offers.get(who).copied().unwrap_or(0);
+        let used = right && !served && left > 0;
+        self.claims.push((who.into(), id.into(), used));
+        if used {
+            self.offers.insert(who.into(), left - 1);
+            for w in self.usage.get_mut(who).into_iter().flatten() {
+                if w.0 == "seven_day" {
+                    w.1 = 0.0;
+                }
+            }
+        }
+        let result = match (right, used) {
+            (true, true) => "reset",
+            (true, false) => "already_used",
+            _ => "ineligible",
+        };
+        (!std::mem::take(&mut self.lost)).then(|| json!({ "result": result }))
+    }
 }
 
 fn serve(answers: Arc<Mutex<Answers>>) -> u16 {
@@ -229,7 +269,7 @@ fn serve(answers: Arc<Mutex<Answers>>) -> u16 {
                 let mut first = String::new();
                 let _ = r.read_line(&mut first);
                 let target = first.split_whitespace().nth(1).unwrap_or("").to_string();
-                let mut token = String::new();
+                let (mut token, mut length) = (String::new(), 0);
                 loop {
                     let mut h = String::new();
                     if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
@@ -239,10 +279,22 @@ fn serve(answers: Arc<Mutex<Answers>>) -> u16 {
                         if k.eq_ignore_ascii_case("authorization") {
                             token = v.trim().trim_start_matches("Bearer ").to_string();
                         }
+                        if k.eq_ignore_ascii_case("content-length") {
+                            length = v.trim().parse().unwrap_or(0);
+                        }
                     }
                 }
+                let mut sent = vec![0; length];
+                let _ = r.read_exact(&mut sent);
+                let sent = String::from_utf8_lossy(&sent).to_string();
                 let mut a = answers.lock().unwrap();
-                let (status, body) = if target.starts_with("/api.anthropic.com/api/hello") {
+                let (status, body) = if target.ends_with("/reset_rate_limits") {
+                    let who = token.split('.').nth(1).unwrap_or("").to_string();
+                    match a.claim(&who, &target, &sent) {
+                        Some(v) => ("200 OK", v.to_string()),
+                        None => return,
+                    }
+                } else if target.starts_with("/api.anthropic.com/api/hello") {
                     ("200 OK", String::new())
                 } else if target.starts_with("/api.anthropic.com/api/oauth/usage") {
                     let who = token.split('.').nth(1).unwrap_or("").to_string();
@@ -265,6 +317,16 @@ fn serve(answers: Arc<Mutex<Answers>>) -> u16 {
                                     v[&name] = json!({"utilization": p, "resets_at": iso(resets)})
                                 }
                             }
+                        }
+                        if let Some(left) = a
+                            .offers
+                            .get(&who)
+                            .filter(|_| target.contains("cedar_ember=1"))
+                        {
+                            v["cedar_ember"] = json!({"grants": [{"id": format!("weekly-{who}"),
+                                "label": "One weekly reset", "resets_total": 2, "resets_left": left,
+                                "usable_now": *left > 0, "use_requires_limit": false, "paused": false,
+                                "clears": ["seven_day"], "ends_at": iso(now() + 5 * DAY)}]});
                         }
                         ("200 OK", v.to_string())
                     }
@@ -1829,6 +1891,70 @@ fn the_command_line_reaches_the_service() {
     assert!(!w.paths.account_slot("pro").dir.exists());
 }
 
+/// `bascule reset`, whose answer is lost: the account's quotas say that the reset was used, and no other
+/// one is. Then nobody has quota left, and another account's is used by itself.
+fn an_offered_reset_is_used_once() {
+    let w = World::new("reset", &["perso", "pro", "third"]);
+    let set = format!("{SETTINGS}use_resets = \"none_left\"\n");
+    std::fs::write(w.paths.settings_file(), set).unwrap();
+    let used = |name: &str, five_hours: f64, week: f64| {
+        let windows = [
+            ("five_hour", five_hours, HOUR),
+            ("seven_day", week, 3 * DAY),
+        ];
+        w.usage(name, &windows);
+    };
+    for (name, offers) in [("pro", 2), ("third", 1)] {
+        used(name, 10.0, 100.0);
+        w.answers.lock().unwrap().offers.insert(name.into(), offers);
+    }
+    w.start();
+    let left = |s: &Value, name: &str| -> Option<u64> {
+        let all = s["accounts"].as_array()?;
+        let a = all.iter().find(|a| a["name"] == name)?;
+        a["usage"]["resets"]["grants"][0]["resets_left"].as_u64()
+    };
+    w.wait("the offers", 15, |s| {
+        read(s) && left(s, "pro") == Some(2) && left(s, "third") == Some(1)
+    });
+    w.answers.lock().unwrap().lost = true;
+    let o = w.command(&["reset", "pro", "--yes"]).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stdout).to_string();
+    let error = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(o.status.success(), "{said}{error}");
+    let words = ["One weekly reset", "seven_day 100 %"];
+    assert!(words.iter().all(|x| said.contains(x)), "{said}");
+    let s = w.wait("one is left", 15, |s| left(s, "pro") == Some(1));
+    assert_eq!(percent(&s, "pro", "seven_day"), Some(0.0));
+    let claims = || w.answers.lock().unwrap().claims.clone();
+    assert_eq!(claims().len(), 1, "{:?}", claims());
+    // Its five hours are used up, which that reset does not refill; then the last account is out.
+    used("pro", 100.0, 0.0);
+    w.wait("pro is out", 15, |s| {
+        let seen = percent(s, "pro", "five_hour") == Some(100.0);
+        if !seen {
+            w.reread();
+        }
+        seen
+    });
+    used("perso", 10.0, 100.0);
+    let (now, resets) = (now().to_string(), (now() / 1000 + 3600).to_string());
+    let mut report = w.command(&["limit", "--claim", "seven_day", "--resets-at", &resets]);
+    let o = report.args(["--request-at-ms", &now]).output().unwrap();
+    let a: Value = serde_json::from_slice(&o.stdout).unwrap_or_default();
+    // A read a moment before may have had it begin already.
+    let begun = a["reason"] == "switching" && a["reset"] == true;
+    assert!(begun || a["active"] == "third", "{a}");
+    w.wait("Claude Code goes on with third", 30, |s| {
+        s["active"] == "third"
+    });
+    let all = claims();
+    let whose: Vec<&str> = all.iter().map(|(who, ..)| who.as_str()).collect();
+    assert_eq!(whose, ["pro", "third"]);
+    assert!(all.iter().all(|(_, _, used)| *used), "{all:?}");
+    assert_eq!(w.events("reset.used").len(), 2);
+}
+
 /// The service has its place and nobody answers here (a home two computers share, the service on the
 /// other one): the command line does the switch itself, and says so.
 #[cfg(target_os = "linux")]
@@ -2281,6 +2407,10 @@ fn main() {
         (
             "the_command_line_reaches_the_service",
             the_command_line_reaches_the_service,
+        ),
+        (
+            "an_offered_reset_is_used_once",
+            an_offered_reset_is_used_once,
         ),
         #[cfg(target_os = "linux")]
         (

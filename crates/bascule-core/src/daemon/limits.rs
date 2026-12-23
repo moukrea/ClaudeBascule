@@ -244,10 +244,15 @@ impl Daemon {
         let by_program = matches!(&why, Why::Limit { source, .. } if source.is_some());
         let moved = self.settle(&windows, Some(why));
         // A program goes on asking for the same model; a session is on the list to resume.
-        if by_program && matches!(moved, Moved::Nowhere | Moved::Failed(_)) {
+        let stays = matches!(moved, Moved::Nowhere | Moved::Failed(_) | Moved::Refills(_));
+        if by_program && stays {
             self.keep_named(&windows);
         }
         self.publish();
+        // It goes on by itself in a moment, as a switch Claude Code holds up.
+        if let Moved::Refills(to) = &moved {
+            return json!({"switched": false, "reason": "switching", "active": active, "to": to, "reset": true});
+        }
         if !(self.can_auto() && self.settings.switch_on_limit) {
             return json!({"switched": false, "reason": "auto_off", "active": active});
         }
@@ -271,7 +276,9 @@ impl Daemon {
                     .map(|(n, at)| json!({"account": n, "at_ms": at}));
                 json!({"switched": false, "reason": "none_available", "active": active, "back": back})
             }
-            Moved::Stays => json!({"switched": false, "reason": "room", "active": active}),
+            Moved::Stays | Moved::Refills(_) => {
+                json!({"switched": false, "reason": "room", "active": active})
+            }
         }
     }
 
@@ -279,6 +286,19 @@ impl Daemon {
     /// session goes on. After an `agent`'s, it was not stopped: nothing is said of it.
     fn limit_message(&self, answer: &Value, agent: bool) -> Option<String> {
         let lang = self.lang();
+        let next = if self.settings.auto_send && !self.observe_only {
+            "limit_resume_auto"
+        } else {
+            "limit_resume_app"
+        };
+        if answer["reset"] == true {
+            let of = self.label(answer["to"].as_str().unwrap_or_default());
+            let text = tr(&lang, "limit_refills").replace("{a}", &of);
+            return Some(match agent {
+                true => text,
+                false => format!("{text} {}", tr(&lang, next)),
+            });
+        }
         // A straggler of the account Claude Bascule just left: the session is on the new one.
         let to = if answer["switched"] == true || answer["reason"] == "switching" {
             answer["to"].as_str()
@@ -292,11 +312,6 @@ impl Daemon {
             if agent {
                 return Some(switched);
             }
-            let next = if self.settings.auto_send && !self.observe_only {
-                "limit_resume_auto"
-            } else {
-                "limit_resume_app"
-            };
             return Some(format!("{switched} {}", tr(&lang, next)));
         }
         match answer["reason"].as_str() {

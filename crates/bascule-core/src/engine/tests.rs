@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod refills;
+
 const NOW: i64 = 1_797_000_000_000;
 const HOUR: i64 = HOUR_MS;
 const DAY: i64 = 24 * HOUR;
@@ -73,6 +75,10 @@ struct World {
     signed_out: bool,
     automatic: bool,
     just_switched: bool,
+    /// The setting for the offered resets, whether sessions need an account, the offers left out.
+    resets: Mode,
+    wanted: bool,
+    left_out: Vec<String>,
 }
 
 fn world() -> World {
@@ -84,6 +90,9 @@ fn world() -> World {
         signed_out: false,
         automatic: true,
         just_switched: false,
+        resets: Mode::Never,
+        wanted: true,
+        left_out: vec![],
     }
 }
 
@@ -120,6 +129,11 @@ impl World {
             accepted: &self.accepted,
             automatic: self.automatic,
             just_switched: self.just_switched,
+            refills: Refills {
+                mode: self.resets,
+                wanted: self.wanted,
+                out: &self.left_out,
+            },
         })
     }
 }

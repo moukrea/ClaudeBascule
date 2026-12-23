@@ -413,7 +413,7 @@ fn a_switch_by_hand_is_kept_until_a_limit() {
     assert_eq!(active(&d), "perso", "before its sessions stop");
 }
 
-/// The notice says « Offered reset: pro. Use it with /limit-reset in Claude Code, on that account. »: the
+/// The notice says « Offered reset: pro », which can be used in Claude Code too, on that account: the
 /// person goes there, and is left there until a session meets the limit. So is the choice of an account
 /// over its threshold, when an update starts the service again.
 #[test]
@@ -791,7 +791,7 @@ fn a_stopped_session_says_what_would_get_it_going_now() {
             assert!(menu.contains(words), "{menu}");
         }
         let next =
-            "on that account. This session goes on by itself as soon as an account has room.";
+            "in Claude Bascule. This session goes on by itself as soon as an account has room.";
         assert_eq!(menu.contains(next), !agent, "{menu}");
     }
 }
@@ -1239,7 +1239,8 @@ fn what_is_said_before_the_limit_is_true() {
     has(&mut d, "perso", u);
     assert!(d.offered().is_empty(), "nobody uses it");
     works_with(&mut d, "aaaa-1111", "claude-fable-5-2");
-    assert_eq!(d.offered(), [("perso".to_string(), None)]);
+    let offered: Vec<String> = d.offered().into_iter().map(|o| o.account).collect();
+    assert_eq!(offered, ["perso"]);
 }
 
 #[test]
@@ -1429,7 +1430,6 @@ fn close_to_the_limit_with_nowhere_to_go_what_would_help_is_said_once() {
         "95 % of the week used.",
         "sign in again: pro@example.com.",
         "Offered reset: perso@example.com (ends: ",
-        "/limit-reset",
     ] {
         assert!(said[0].contains(words), "{words}: {said:?}");
     }

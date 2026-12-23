@@ -8,6 +8,7 @@ mod limits;
 mod mods;
 mod reads;
 mod renewal;
+mod resets;
 mod resume;
 mod rules;
 mod updates;
@@ -235,6 +236,7 @@ fn quiet_hands() -> Hands {
         here: Arc::new(|| true),
         open: Arc::new(|_| Ok(())),
         prove: Arc::new(|_, _| crate::login::Proof::Works(Box::default())),
+        claim: Arc::new(|_, _, c| unreachable!("a reset is asked for: {c:?}")),
         // Without one, no sign-in starts at all (`login::Program`).
         program: Default::default(),
         run: Arc::new(|work| work()),

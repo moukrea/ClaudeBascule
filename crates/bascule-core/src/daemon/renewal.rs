@@ -6,7 +6,7 @@ use super::strings::{day, tr};
 use super::Daemon;
 use crate::alive;
 use crate::observe::now_ms;
-use crate::question::Question;
+use crate::question::{Asks, Question};
 use crate::renew::{self, Decision, Means, Show, Situation, Stage, Standing, Stop, Try, Turn, Way};
 use crate::sync::Raised;
 use serde_json::{json, Value};
@@ -556,6 +556,7 @@ impl Daemon {
                 format!("{body} {}", tr(&lang, "ask_where"))
             },
             button: tr(&lang, "ask_action"),
+            asks: Asks::SignIn,
         });
     }
 

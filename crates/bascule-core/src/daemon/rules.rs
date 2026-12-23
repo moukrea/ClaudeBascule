@@ -82,6 +82,8 @@ pub(super) enum Moved {
     Failed(Vec<(String, String)>),
     /// Nobody has room (`Rules::stuck`).
     Nowhere,
+    /// A reset Anthropic offers this account is being used: the sessions wait for it.
+    Refills(String),
 }
 
 impl Daemon {
@@ -129,6 +131,7 @@ impl Daemon {
             d.look_at_figures();
             let _ = d.read_due(false);
         });
+        self.step("resets", |d| d.claims_tick());
         self.step("account in use", |d| d.who_is_in_use());
         self.step("sessions without the mod", |d| d.look_for_unseen());
         self.step("claude auth", |d| d.auth_tick());
@@ -165,7 +168,7 @@ impl Daemon {
     /// (`control::standing`): nothing while another account has room.
     fn keep_help(&self) {
         let help = match self.active() {
-            Some(a) if !self.room_elsewhere(&a) => self.help_words(&self.lang()),
+            Some(a) if !self.room_elsewhere(&a) => self.help_words(&self.lang(), true, false).0,
             _ => String::new(),
         };
         self.mods.lock().unwrap().help = help;
@@ -427,6 +430,9 @@ impl Daemon {
         if let Some(to) = self.switching_to() {
             return Moved::Waits(to.to_string());
         }
+        if let Some(account) = self.refilling(&active) {
+            return Moved::Refills(account);
+        }
         // It was signed out at the last look, which may be over: /logout in Claude Code, then /login with
         // the same account.
         let known = self.accounts.get(&active).map(|v| &v.state.place);
@@ -458,7 +464,9 @@ impl Daemon {
                 .filter(|w| !full(w))
                 .cloned()
                 .collect();
-            let d = engine::decide(&Situation {
+            let needs = [&need.windows, &need.working, &need.waiting];
+            let out = self.claims.kept.left_out(now_ms());
+            let mut d = engine::decide(&Situation {
                 now: now_ms(),
                 settings: &self.settings,
                 active: Some(&own),
@@ -472,7 +480,22 @@ impl Daemon {
                     .last_switch
                     .as_ref()
                     .is_some_and(|s| now_ms() - s.at_ms < gap),
+                refills: engine::Refills {
+                    mode: self.use_mode(),
+                    wanted: waits || self.at_work() || needs.iter().any(|n| !n.is_empty()),
+                    out: &out,
+                },
             });
+            if let Some(r) = d.refill.take() {
+                let begun = self.use_by_itself(&r);
+                if r.why != engine::WOULD_BE_LOST {
+                    // One that could not begin is left out: what else is there?
+                    if !begun {
+                        continue;
+                    }
+                    return Moved::Refills(r.account);
+                }
+            }
             let Some(pick) = d.go else {
                 self.say_idle(&own, &need);
                 let out = self.kept_out(&active, &need.windows);
@@ -803,6 +826,7 @@ impl Daemon {
                 accepted: &[],
                 automatic: true,
                 just_switched: false,
+                refills: Default::default(),
             });
             let to = d.go.map_or(others[0].name.clone(), |p| p.to);
             match self.take(&to, &Why::FirstSignIn, false, Trust::Fresh) {

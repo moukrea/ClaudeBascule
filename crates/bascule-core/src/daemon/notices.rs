@@ -2,10 +2,12 @@
 //! back, a limit that nears with nowhere to go, an account whose numbers stopped. Each says what
 //! happens next, once per situation, and names what the person can do only when there is something.
 
+use super::resets::Offered;
 use super::strings::{tr, when};
 use super::Daemon;
 use crate::engine::{self, Cause, Room, Stuck, Trust};
 use crate::observe::now_ms;
+use crate::question::{Asks, Question};
 use crate::vault::Where;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -149,7 +151,7 @@ fn window_words(lang: &str, w: &str) -> Option<String> {
 }
 
 /// Sentences one after the other, without the empty ones.
-fn sentences(all: &[String]) -> String {
+pub(super) fn sentences(all: &[String]) -> String {
     let said: Vec<&str> = all
         .iter()
         .map(|s| s.trim())
@@ -290,12 +292,15 @@ impl Daemon {
             (_, true) => tr(lang, "limit_waits_auto"),
             (_, false) => tr(lang, "limit_waits_app"),
         };
-        sentences(&[self.no_account_words(lang), self.help_words(lang), next])
+        let help = self.help_words(lang, true, false).0;
+        sentences(&[self.no_account_words(lang), help, next])
     }
 
     /// What would give the sessions somewhere to go: a sign-in only the person can make, a reset
     /// Anthropic offers.
-    pub(super) fn help_words(&self, lang: &str) -> String {
+    /// `nobody_left`: said once no account has room; `button`: in a notice, which has one. And whether
+    /// there is something for the person to do.
+    pub(super) fn help_words(&self, lang: &str, nobody_left: bool, button: bool) -> (String, bool) {
         let all: Vec<String> = self.list.accounts.iter().map(|a| a.name.clone()).collect();
         let rotation = engine::rotation(&self.settings, &all);
         let out = |n: &&String| {
@@ -308,24 +313,20 @@ impl Daemon {
         } else {
             tr(lang, "help_sign_in").replace("{a}", &names.join(", "))
         };
-        let offered = self.offered().into_iter().map(|(n, ends)| {
-            let a = self.label(&n);
-            match ends {
-                Some(t) => tr(lang, "offered_until")
-                    .replace("{t}", &when(lang, t))
-                    .replace("{a}", &a),
-                None => tr(lang, "offered").replace("{a}", &a),
-            }
-        });
         let mut said = vec![sign_in];
-        said.extend(offered);
-        sentences(&said)
+        // With nobody left, one that is used by itself waits for a reason of its own (an account is back in a
+        // moment, no session needs it): nothing the person can do.
+        let mut offered = self.offered();
+        offered.retain(|o| !(nobody_left && self.uses_alone(o)));
+        let theirs = !names.is_empty() || offered.iter().any(|o| !self.uses_alone(o));
+        said.extend(offered.iter().map(|o| self.offered_words(lang, o, button)));
+        (sentences(&said), theirs)
     }
 
-    /// The accounts where a reset Anthropic offers would give the sessions room, and until when, the
-    /// first to end first: it refills every window that is full there, or about to be. One that cannot
-    /// be used now says so itself (`usable_now`, or once a limit is reached).
-    pub(super) fn offered(&self) -> Vec<(String, Option<i64>)> {
+    /// The accounts where a reset Anthropic offers would give the sessions room, the first to end first:
+    /// it refills every window that is full there, or about to be. One that cannot be used now says so
+    /// itself (`Grant::barred`).
+    pub(super) fn offered(&self) -> Vec<Offered> {
         let now = now_ms();
         let need = self.need(&[]);
         let used = [&need.working[..], &need.waiting[..]].concat();
@@ -333,12 +334,8 @@ impl Daemon {
             engine::window_in_use(&w.name, &used)
                 && w.percent >= self.settings.threshold_for(engine::threshold_key(&w.name))
         };
-        let refills = |g: &crate::usage::Grant, w: &str| {
-            let model = engine::window_model(w).map(|_| "seven_day_overage_included");
-            g.clears.is_empty() || g.clears.iter().any(|c| c == w || Some(c.as_str()) == model)
-        };
         let active = self.active();
-        let mut out: Vec<(String, Option<i64>)> = self
+        let mut out: Vec<Offered> = self
             .accounts
             .values()
             .filter(|v| v.state.place != Where::SignedOut)
@@ -347,20 +344,50 @@ impl Daemon {
                 let mut u = self.numbers(&v.state.name, in_use)?;
                 u.expire_resets(now);
                 let full: Vec<&str> = u.windows.iter().filter(full).map(|w| &w.name[..]).collect();
-                let ends = u
-                    .resets
-                    .as_ref()?
-                    .available()
-                    .filter(|g| !g.paused && (g.usable_now || g.use_requires_limit))
-                    .filter(|g| !full.is_empty() && full.iter().all(|w| refills(g, w)))
-                    .map(|g| g.ends_at.as_deref().and_then(engine::parse_ms))
-                    .filter(|t| t.is_none_or(|t| t > now))
-                    .min_by_key(|t| t.unwrap_or(i64::MAX))?;
-                Some((v.state.name.clone(), ends))
+                let grants = &u.resets.as_ref()?.grants;
+                let g = grants
+                    .iter()
+                    .filter(|g| g.barred(now).is_none())
+                    .filter(|g| !full.is_empty() && full.iter().all(|w| g.refills(w)))
+                    .min_by_key(|g| g.ends_ms().unwrap_or(i64::MAX))?;
+                Some(Offered {
+                    account: v.state.name.clone(),
+                    grant: g.id.clone(),
+                    ends: g.ends_ms(),
+                })
             })
             .collect();
-        out.sort_by_key(|(_, t)| t.unwrap_or(i64::MAX));
+        out.sort_by_key(|o| o.ends.unwrap_or(i64::MAX));
         out
+    }
+
+    /// A notice that says what would help: what the person can do about it (`theirs`) goes out even with
+    /// the notices turned off, and an offered reset with the button that uses it. Not one Claude Bascule
+    /// uses by itself.
+    fn tell_help(&self, title: &str, body: &str, theirs: bool) {
+        let mut offered = self.offered();
+        offered.retain(|o| !o.grant.is_empty() && !self.uses_alone(o));
+        let Some(o) = offered.first() else {
+            return if theirs {
+                self.notify_you(title, body, true)
+            } else {
+                self.notify(title, body, true)
+            };
+        };
+        let lang = self.lang();
+        let button = match offered.len() {
+            1 => tr(&lang, "use_reset"),
+            _ => tr(&lang, "use_reset_of").replace("{a}", &self.label(&o.account)),
+        };
+        self.put_question(Question {
+            title: title.into(),
+            body: body.into(),
+            button,
+            asks: Asks::Reset {
+                account: o.account.clone(),
+                grant: o.grant.clone(),
+            },
+        });
     }
 
     /// Nobody can take some sessions: once, and again only when another account comes back first.
@@ -377,8 +404,8 @@ impl Daemon {
             return;
         }
         let lang = self.lang();
-        let offered: Vec<String> = self.offered().into_iter().map(|(n, _)| n).collect();
-        let shown: Vec<String> = offered.iter().map(|n| self.label(n)).collect();
+        let offered = self.offered();
+        let shown: Vec<String> = offered.iter().map(|o| self.label(&o.account)).collect();
         self.event(
             "all_exhausted",
             serde_json::json!({"return": s.back, "offered_resets": shown, "account": active,
@@ -400,8 +427,7 @@ impl Daemon {
             self.notify_you(&title, &sentences(&[body, tr(&lang, others)]), true);
             return;
         }
-        let help = self.help_words(&lang);
-        let theirs = !help.is_empty();
+        let (help, theirs) = self.help_words(&lang, true, true);
         let body = sentences(&[
             self.no_account_words(&lang),
             self.sessions_words(&lang, false),
@@ -411,16 +437,7 @@ impl Daemon {
             Some(m) => tr(&lang, "all_out_model_title").replace("{m}", &m),
             None => tr(&lang, "all_out_title"),
         };
-        self.notify_for(theirs, &title, &body);
-    }
-
-    /// What the person can do something about (`theirs`) goes out even with the notices turned off.
-    fn notify_for(&self, theirs: bool, title: &str, body: &str) {
-        if theirs {
-            self.notify_you(title, body, true);
-        } else {
-            self.notify(title, body, true);
-        }
+        self.tell_help(&title, &body, theirs);
     }
 
     /// The account in use, where the sessions waited, has room again.
@@ -477,8 +494,7 @@ impl Daemon {
         }
         let lang = self.lang();
         let why = Why::Over(vec![(w.clone(), *p)]);
-        let help = self.help_words(&lang);
-        let theirs = !help.is_empty();
+        let (help, theirs) = self.help_words(&lang, false, true);
         let next = match (&help[..], reset) {
             ("", t) if t > 0 => tr(&lang, "near_resets").replace("{t}", &when(&lang, t)),
             _ => help,
@@ -489,7 +505,7 @@ impl Daemon {
             next,
         ]);
         let title = tr(&lang, "near_title").replace("{a}", &self.label(active));
-        self.notify_for(theirs, &title, &body);
+        self.tell_help(&title, &body, theirs);
     }
 
     /// Accounts that have room could not be taken: each once, and once more, with who comes back first,

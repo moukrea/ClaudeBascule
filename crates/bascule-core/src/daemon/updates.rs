@@ -541,6 +541,9 @@ impl Daemon {
         if self.mods.lock().unwrap().working {
             return Some("claude_mod");
         }
+        if self.claims.kept.now.is_some() {
+            return Some("reset");
+        }
         // A sign-in by hand, or one Claude Bascule renews (`renew.rs`: its `claude auth login`
         // and claude.ai's account in the browser, put back when it ends), or a sitting, from the
         // moment its browser opens.

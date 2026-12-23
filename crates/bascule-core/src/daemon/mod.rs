@@ -13,6 +13,7 @@ mod mods;
 mod notices;
 mod reads;
 mod renewal;
+mod resets;
 mod resume;
 mod rules;
 mod signin;
@@ -113,6 +114,14 @@ pub enum Cmd {
     SkipSignIn {
         reply: Reply,
     },
+    /// The person uses a reset Anthropic offers an account: the one named (its id), or the first that
+    /// serves there; `by`: `person` (the window, the command line), or `notice`.
+    UseReset {
+        account: String,
+        grant: Option<String>,
+        by: String,
+        reply: Reply,
+    },
     /// The « Update » button: install that version (the latest when none is named).
     Update {
         version: Option<String>,
@@ -140,6 +149,7 @@ impl Cmd {
             Cmd::Add { .. } => "resume list",
             Cmd::AdoptLogin { .. } => "new sign-in",
             Cmd::Renew { .. } | Cmd::SkipSignIn { .. } => "sign-in",
+            Cmd::UseReset { .. } => "reset",
             Cmd::Update { .. } => "update",
             Cmd::Restate => "accounts",
             Cmd::Asked(cmd, _) => cmd.what(),
@@ -209,6 +219,8 @@ pub struct Daemon {
     failures: HashMap<String, u32>,
     retry_at: HashMap<String, Instant>,
     exhausted: ExhaustedMap,
+    /// The offered resets being used (`resets.rs`).
+    claims: resets::Claims,
     /// What the rules keep between two looks, what was told already, and the sessions the mod does
     /// not see.
     rules: rules::Rules,
@@ -340,6 +352,8 @@ type HereFn = dyn Fn() -> bool + Send + Sync;
 type OpenFn = dyn Fn(&Paths) -> Result<(), crate::opener::Not> + Send + Sync;
 type ProveFn = dyn Fn(&crate::store::Slot, bool) -> crate::login::Proof + Send + Sync;
 type RunFn = dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync;
+type ClaimFn =
+    dyn Fn(&Paths, &AccountList, &crate::resets::Claim) -> crate::resets::Said + Send + Sync;
 
 /// What the renewals ask of the system and of Anthropic, replaced in tests.
 #[derive(Clone)]
@@ -347,6 +361,8 @@ struct Hands {
     here: Arc<HereFn>,
     open: Arc<OpenFn>,
     prove: Arc<ProveFn>,
+    /// Asks Anthropic to use an offered reset.
+    claim: Arc<ClaimFn>,
     /// The program that signs in.
     program: crate::login::Program,
     /// How what takes its time is run: beside the service's loop; in it, in tests.
@@ -359,9 +375,10 @@ impl Default for Hands {
             here: Arc::new(crate::presence::here),
             open: Arc::new(crate::opener::open),
             prove: Arc::new(crate::login::prove),
+            claim: Arc::new(crate::resets::send),
             program: Default::default(),
             run: Arc::new(|work| {
-                let _ = alive::spawn("new sign-in", work);
+                let _ = alive::spawn("request", work);
             }),
         }
     }
@@ -385,6 +402,11 @@ impl Daemon {
         let last_switch = last_switch(&paths);
         // What an earlier run left: where claude.ai goes back, what the user was asked.
         let kept = crate::renew::Kept::load(&paths);
+        let claims = if observe_only {
+            Default::default()
+        } else {
+            resets::Claims::load(&paths)
+        };
         let web: Arc<Mutex<crate::web::WebHub>> = Default::default();
         {
             let mut hub = web.lock().unwrap();
@@ -435,6 +457,7 @@ impl Daemon {
             failures: HashMap::new(),
             retry_at: HashMap::new(),
             exhausted: ExhaustedMap::new(),
+            claims,
             rules: Default::default(),
             said: Default::default(),
             unseen: Default::default(),
@@ -714,6 +737,16 @@ impl Daemon {
                 self.web.lock().unwrap().queue.push_front(skip);
                 let _ = reply.send(Ok(json!({"ok": self.sitting.is_some()})));
             }
+            Cmd::UseReset {
+                account,
+                grant,
+                by,
+                reply,
+            } => {
+                let r = self.use_reset(&account, grant.as_deref(), &by);
+                self.publish();
+                let _ = reply.send(r.map_err(|e| format!("{e:#}")));
+            }
             Cmd::Update { version, reply } => {
                 let r = self.update_asked(version);
                 let _ = reply.send(r.map_err(|e| format!("{e:#}")));
@@ -906,7 +939,11 @@ impl Daemon {
             crate::update::on_stop(&self.paths);
         }
         self.finish_renewals();
-        self.step(turns::LAST, |d| d.publish_last());
+        self.step(turns::LAST, |d| {
+            // An answer that came meanwhile is not lost.
+            d.claims_tick();
+            d.publish_last();
+        });
         self.event("daemon.stop", json!({}));
         Ok(())
     }
