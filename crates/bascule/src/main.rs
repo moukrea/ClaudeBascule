@@ -43,8 +43,11 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
-    /// Sign an account in (or again), in its own vault directory.
+    /// Sign an account in (or again). Its new sign-in takes its place once it has worked.
     Login { name: String },
+    /// Sign in to claude.ai again, in one window of the browser, for the accounts whose Claude Code
+    /// sign-in ends within ten days or ended (`name` first, when given): Claude Bascule does the rest.
+    Renew { name: Option<String> },
     /// For a program in front of Claude Code (a proxy): report that the active account was
     /// refused for a usage limit; Claude Bascule switches as for a session's limit and prints
     /// its answer as JSON (docs/internals.md, « For other programs »).
@@ -171,6 +174,10 @@ fn main() {
     if bascule_core::login::take_url() {
         return;
     }
+    // Started by the service to put a question to the user and wait for the click.
+    if bascule_core::question::answer() {
+        return;
+    }
     // Started by a browser as its native messaging host: `bascule chrome-extension://<id>/ ...`.
     if std::env::args()
         .nth(1)
@@ -260,13 +267,64 @@ fn windows(u: &Usage) -> String {
     parts.join(" · ")
 }
 
-/// Why an account is signed out when its Claude Code sign-in ended (`store::sign_in_ended`).
-fn ended_note(name: &str, why: &str) -> String {
+/// Why an account is signed out when its Claude Code sign-in ended (`store::sign_in_ended`), and
+/// what happens next: its renewal, as the service sees it (`renew_note`), else what to run.
+fn ended_note(name: &str, why: &str, next: Option<&str>) -> String {
     let what = match why {
-        "time_limit" => "a Claude Code sign-in lasts 30 days".to_string(),
+        "time_limit" => "its time was up".to_string(),
         other => other.to_string(),
     };
-    format!("sign-in ended ({what}): bascule login {name}")
+    match next {
+        Some(n) => format!("sign-in ended ({what}): {n}"),
+        None => format!("sign-in ended ({what}): bascule login {name}"),
+    }
+}
+
+/// Where an account's next sign-in stands, from the service's state (`renew` in its view), in the
+/// words of the app's card. None when nothing is under way nor asked.
+fn renew_note(account: &serde_json::Value) -> Option<String> {
+    let r = &account["renew"];
+    if !r.is_object() {
+        return None;
+    }
+    let next = when(r["next_ms"].as_i64());
+    if r["sitting"] == true {
+        return Some("being signed in, in the browser's window".into());
+    }
+    if r["running"] == true {
+        return Some("being renewed in the browser now".into());
+    }
+    if r["hold"] == "check" {
+        return Some(format!(
+            "signed in again, being checked before it is used (next try at {next})"
+        ));
+    }
+    if r["asks"] == true {
+        let by = match account["renew_by"].as_i64() {
+            Some(t) => format!(" before {}", when(Some(t))),
+            None => String::new(),
+        };
+        let name = account["name"].as_str().unwrap_or("");
+        return Some(format!(
+            "sign in to claude.ai again{by}, one minute: bascule renew {name}"
+        ));
+    }
+    Some(format!(
+        "renews by itself (the last try failed, next one at {next})"
+    ))
+}
+
+/// Each account's `renew_note`, when the service runs.
+fn renew_notes(paths: &Paths) -> std::collections::HashMap<String, String> {
+    let Ok(state) = control::call(paths, "state", json!({})) else {
+        return Default::default();
+    };
+    state["accounts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| Some((a["name"].as_str()?.to_string(), renew_note(a)?)))
+        .collect()
 }
 
 /// The service's answer to what can be done without it too, started first when it is gone. None when
@@ -303,6 +361,11 @@ fn run() -> Result<()> {
     match cli.cmd {
         Cmd::Status { quotas, json } => {
             let (paths, list, settings) = load()?;
+            let next = if json {
+                Default::default()
+            } else {
+                renew_notes(&paths)
+            };
             if quotas {
                 let views = observe::read_accounts(&paths, &list, settings.read_resets)?;
                 if json {
@@ -316,7 +379,11 @@ fn run() -> Result<()> {
                         Where::SignedOut => "signed out",
                     };
                     let detail = match (&v.usage, &v.usage_error, &v.state.ended) {
-                        (_, _, Some(why)) => ended_note(&v.state.name, why),
+                        (_, _, Some(why)) => ended_note(
+                            &v.state.name,
+                            why,
+                            next.get(&v.state.name).map(String::as_str),
+                        ),
                         (Some(u), _, _) => windows(u),
                         (None, Some(e), _) => e.clone(),
                         _ => String::new(),
@@ -345,15 +412,18 @@ fn run() -> Result<()> {
                             s.name,
                             place,
                             s.email,
-                            ended_note(&s.name, why)
+                            ended_note(&s.name, why, next.get(&s.name).map(String::as_str))
                         ),
                         None => println!(
-                            "{:<8} {:<10} {:<24} token until {}  refresh until {}",
+                            "{:<8} {:<10} {:<24} token until {}  refresh until {}{}",
                             s.name,
                             place,
                             s.email,
                             when(t.and_then(|t| t.expires_at)),
-                            when(t.and_then(|t| t.refresh_expires_at))
+                            when(t.and_then(|t| t.refresh_expires_at)),
+                            next.get(&s.name)
+                                .map(|n| format!("  ({n})"))
+                                .unwrap_or_default()
                         ),
                     }
                 }
@@ -482,12 +552,12 @@ fn run() -> Result<()> {
             }
         }
         Cmd::Login { name } => {
-            let (paths, list, _) = load()?;
+            let (paths, list, settings) = load()?;
             let account = list
                 .by_name(&name)
                 .with_context(|| format!("unknown account '{name}'"))?
                 .clone();
-            let mut l = Login::start(&paths, &account)?;
+            let mut l = Login::start(&paths, &account, None, None, &Default::default())?;
             eprintln!("Signing in {} ({}). Claude Code opens your browser; if the page shows a code, paste it here.", account.name, account.email);
             let (tx, rx) = std::sync::mpsc::channel::<String>();
             std::thread::spawn(move || {
@@ -517,10 +587,31 @@ fn run() -> Result<()> {
                 }
                 std::thread::sleep(Duration::from_millis(150));
             }
-            login::verify(&paths, &account, &l.before)?;
-            observe::log(&paths, "login", json!({"name": account.name}));
-            println!("{} signed in.", account.name);
+            login::verify(&paths, &account)?;
+            observe::log(&paths, "login", json!({"account": account.name}));
+            // Its place is Claude Code's when it is the active account: the service puts it there, or
+            // this command when the service does not run.
+            let waits = if control::is_running(&paths) {
+                let r = control::call(&paths, "login.adopt", json!({"account": account.name}))?;
+                r["waits"].as_str().map(str::to_string)
+            } else {
+                match login::settle(&paths, &list, &account, &|s| {
+                    login::prove(s, settings.read_resets)
+                })? {
+                    login::Settled::Waits { why, .. } => Some(why),
+                    _ => None,
+                }
+            };
+            match waits {
+                None => println!("{} signed in.", account.name),
+                Some(why) => println!(
+                    "{} signed in, but the new sign-in could not be checked yet ({why}): the current one stays until then{}.",
+                    account.name,
+                    if control::is_running(&paths) { "" } else { "; run `bascule daemon`, which tries again" }
+                ),
+            }
         }
+        Cmd::Renew { name } => renew(name)?,
         Cmd::Refresh { name } => {
             let (paths, list, _) = load()?;
             let is_main = vault::active_account(&paths, &list)
@@ -539,7 +630,7 @@ fn run() -> Result<()> {
                 None => bail!("{name} is signed out of Claude Code: bascule login {name}"),
                 Some(o) => {
                     if let Some(why) = bascule_core::store::sign_in_ended(&o, now) {
-                        bail!("{name}: {}", ended_note(&name, &why));
+                        bail!("{name}: {}", ended_note(&name, &why, None));
                     }
                 }
             }
@@ -794,6 +885,100 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+/// `bascule renew`: start a sitting in the browser, and follow it.
+fn renew(name: Option<String>) -> Result<()> {
+    let paths = Paths::from_env();
+    let r = control::call(
+        &paths,
+        "renew.start",
+        json!({"account": name, "by": "command"}),
+    )?;
+    match r["mode"].as_str() {
+        Some("none") => {
+            println!("No sign-in ends within ten days.");
+            return Ok(());
+        }
+        Some("auto") => {}
+        _ => {
+            let account = r["account"].as_str().unwrap_or("?");
+            let why = match r["why"].as_str() {
+                Some("connector") => "Claude Bascule Connector is turned off in the browser",
+                Some("missing") => "no browser here has Claude Bascule Connector",
+                Some("no_session") => "there is no desktop here for a browser to open in",
+                _ => "the browser did not open",
+            };
+            bail!("{why}. Sign in by hand: bascule login {account}");
+        }
+    }
+    println!(
+        "Sign in to claude.ai in the window that opens in the browser ({} account(s)); closing it stops there.",
+        r["accounts"].as_u64().unwrap_or(1)
+    );
+    // Followed until it is over: the service says who was signed in.
+    let asked = chrono::Utc::now().timestamp_millis() - 5_000;
+    let mut said = None;
+    let mut lost = 0;
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let state = control::call(&paths, "state", json!({}))?;
+        let label = |n: &str| {
+            let all = state["accounts"].as_array().into_iter().flatten();
+            let a = all.into_iter().find(|a| a["name"] == n);
+            a.and_then(|a| a["label"].as_str()).unwrap_or(n).to_string()
+        };
+        let sitting = &state["sitting"];
+        if sitting.is_object() {
+            if let Some(a) = sitting["account"]
+                .as_str()
+                .filter(|a| said.as_deref() != Some(*a))
+            {
+                println!("  {} of {}: {}", sitting["n"], sitting["of"], label(a));
+                said = Some(a.to_string());
+            }
+            continue;
+        }
+        let end =
+            state["events"].as_array().into_iter().flatten().rfind(|e| {
+                e["kind"] == "sitting.end" && e["at"].as_i64().is_some_and(|t| t > asked)
+            });
+        let Some(end) = end else {
+            lost += 1;
+            if lost > 20 {
+                bail!("the service restarted meanwhile: `bascule status` says where each account stands");
+            }
+            continue;
+        };
+        let names = |k: &str| -> Vec<String> {
+            let all = end["data"][k].as_array().into_iter().flatten();
+            all.filter_map(|n| n.as_str().or(n["account"].as_str()))
+                .map(label)
+                .collect()
+        };
+        let (done, failed, left) = (names("done"), names("failed"), names("left"));
+        let skipped = names("skipped");
+        if !done.is_empty() {
+            println!("Signed in again: {}.", done.join(", "));
+        }
+        for f in end["data"]["failed"].as_array().into_iter().flatten() {
+            println!(
+                "{} was not signed in: {}",
+                label(f["account"].as_str().unwrap_or("?")),
+                f["error"].as_str().unwrap_or("?")
+            );
+        }
+        if !skipped.is_empty() {
+            println!("Skipped: {}.", skipped.join(", "));
+        }
+        if !left.is_empty() {
+            println!("Not done: {}.", left.join(", "));
+        }
+        if done.is_empty() || !failed.is_empty() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+}
+
 /// The conversations the sessions in the service's state show.
 fn conversations(state: &serde_json::Value) -> Vec<String> {
     state["sessions"]
@@ -976,6 +1161,34 @@ fn usage_view(state: &serde_json::Value, now_ms: i64) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_happens_next_to_a_sign_in_is_said_in_words() {
+        let by = 1_800_000_000_000i64;
+        let note = |renew: serde_json::Value| {
+            renew_note(&json!({"name": "a", "renew": renew, "renew_by": by})).unwrap_or_default()
+        };
+        assert_eq!(
+            note(json!({"running": false, "asks": true})),
+            format!(
+                "sign in to claude.ai again before {}, one minute: bascule renew a",
+                when(Some(by))
+            )
+        );
+        assert!(note(json!({"running": true, "sitting": false})).contains("now"));
+        assert!(note(json!({"running": true, "sitting": true})).contains("window"));
+        assert!(note(json!({"hold": "later", "next_ms": by})).contains("next one at"));
+        assert!(note(json!({"hold": "check", "next_ms": by})).contains("checked"));
+        assert_eq!(renew_note(&json!({"renew": null})), None);
+        assert_eq!(
+            ended_note("a", "time_limit", None),
+            "sign-in ended (its time was up): bascule login a"
+        );
+        assert_eq!(
+            ended_note("a", "revoked", Some("being renewed in the browser now")),
+            "sign-in ended (revoked): being renewed in the browser now"
+        );
+    }
 
     #[test]
     fn a_report_with_half_an_emoji_is_read() {

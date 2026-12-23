@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Claude Bascule</title>
+<link rel="stylesheet" href="popup.css">
+<style>
+  body { width: auto; max-height: none; height: 100vh; }
+  .note { flex: 1; display: grid; align-content: center; justify-items: center; gap: 14px; padding: 24px; text-align: center; }
+  .note .mark { width: 52px; height: 52px; }
+  .note h1 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -.01em; }
+  .note p { margin: 0; max-width: 46ch; color: var(--ink-2); }
+  .note ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; color: var(--go); font-weight: 500; }
+  .note ul:empty { display: none; }
+  .note .spinner { width: 18px; height: 18px; }
+</style>
+</head>
+<body>
+<main class="note">
+  <div class="mark" aria-hidden="true"><span class="glyph"></span></div>
+  <h1 id="title"></h1>
+  <ul id="done"></ul>
+  <span id="wait" class="spinner" aria-hidden="true"></span>
+  <p id="body"></p>
+</main>
+<script src="shared/i18n.js"></script>
+<script src="renew.js"></script>
+</body>
+</html>

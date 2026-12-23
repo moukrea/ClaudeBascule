@@ -265,7 +265,9 @@ fn a_read_a_renewal_and_a_sign_in_show_in_the_state_too() {
     let account = || "pro".to_string();
     let read = |reply| Cmd::Reread { reply };
     let renew = |reply| Cmd::Renew {
-        account: account(),
+        account: Some(account()),
+        only: true,
+        by: "test".into(),
         reply,
     };
     let adopt = |reply| Cmd::AdoptLogin {
@@ -291,11 +293,7 @@ fn a_read_a_renewal_and_a_sign_in_show_in_the_state_too() {
 fn a_notice_names_the_browser_it_is_about() {
     let (d, _t) = daemon("names", false);
     let lang = "en";
-    for key in [
-        "cic_sign_in_once_body",
-        "cic_sign_in_body",
-        "renew_sign_in_body",
-    ] {
+    for key in ["cic_sign_in_once_body", "cic_sign_in_body"] {
         let text = d.about_browser(&tr(lang, key), "pro");
         assert!(text.contains("pro") && !text.contains('{'), "{text}");
     }
@@ -370,10 +368,16 @@ fn the_state_has_every_field_the_window_reads() {
             ended_ms: None,
             by_user: true,
         });
-        let owed = crate::cic::Pending::new("pro", now_ms());
-        hub.renew_pending.insert("pro".into(), owed.clone());
-        hub.cic_pending = Some(owed);
+        hub.cic_pending = Some(crate::cic::Pending::new("pro", now_ms()));
     }
+    let asked = super::super::renewal::Stood {
+        stage: Some(crate::renew::Stage::Soon),
+        own: None,
+        asks: true,
+    };
+    d.stood.insert("pro".into(), asked);
+    d.sit(Some("pro"), true, "test", None, now_ms());
+    d.stood.insert("pro".into(), asked);
     d.publish();
     let mut v = d.shared.lock().unwrap().clone();
     v["login"] = crate::control::login_view(&Default::default());

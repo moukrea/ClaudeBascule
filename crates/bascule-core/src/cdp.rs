@@ -5,6 +5,7 @@
 //! Chrome asks the user to allow each new connection: one connection is kept open while the
 //! browser runs. Cookies only pass through and are never logged.
 
+use crate::a11y::{names, Named, NOBODY};
 use crate::sync::Mutex;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -937,7 +938,13 @@ impl Cdp {
         email: &str,
     ) -> Result<()> {
         let (tid, sid) = self.open(url)?;
-        let lower = email.to_lowercase();
+        // The page takes presses as if its window had the focus: minimized or covered, it would
+        // drop them.
+        let _ = self.call(
+            "Emulation.setFocusEmulationEnabled",
+            json!({"enabled": true}),
+            Some(&sid),
+        );
         let result = (|| -> Result<()> {
             let url_of = |c: &mut Self| {
                 c.pages()
@@ -955,6 +962,9 @@ impl Cdp {
                 if pages.is_code_consent(&u) && self.find(&sid, APPROVE).is_some() {
                     break;
                 }
+                if pages.is_reauth(&u) {
+                    bail!("{}", crate::renew::REAUTH);
+                }
                 if pages.is_login(&u) {
                     bail!("claude.ai is signed out in this browser: {email}'s saved session has expired");
                 }
@@ -965,9 +975,12 @@ impl Cdp {
                 std::thread::sleep(Duration::from_millis(300));
             }
             // The page names the account a moment after its buttons show.
-            if !self.until(Duration::from_secs(10), |c| {
-                c.text(&sid).to_lowercase().contains(&lower)
+            if !self.until(Duration::from_secs(15), |c| {
+                names(&c.text(&sid), email) == Named::Mine
             }) {
+                if names(&self.text(&sid), email) == Named::Nobody {
+                    bail!("{NOBODY}");
+                }
                 bail!("claude.ai is not signed in with {email} in this browser");
             }
             let _ = self.call("Page.bringToFront", json!({}), Some(&sid));

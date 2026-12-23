@@ -234,6 +234,19 @@ function paintBanner() {
   b.hidden = !text;
   b.className = "banner" + (down ? " bad" : "");
   if (text) draw(b, icon("alert"), el("span", { text }));
+  // The accounts to sign in again, all with one click: claude.ai's sign-in opens in this browser.
+  const ask = document.getElementById("ask"), q = !down && S && !S.sitting && S.sign_in;
+  ask.hidden = !q;
+  if (!q) return;
+  const day = q.before_ms && new Date(q.before_ms).toLocaleDateString(lang, { day: "numeric", month: "long" });
+  const mixed = day && q.ended && q.n > 1;
+  draw(ask, icon("key"), el("span", { text: mixed ? tr(q.ended === 1 ? "b_sign_in_mixed_one" : "b_sign_in_mixed_other", { n: q.n, e: q.ended, d: day })
+    : day ? trn("b_sign_in_by", q.n, { d: day }) : trn("b_sign_in", q.n) }),
+    el("button", { class: "btn ink", type: "button", disabled: busy.has("sign_in"), onclick: signIn }, tr("sign_in")));
+}
+// One window opens for all of them (the app's own when this browser cannot do it).
+function signIn() {
+  act(async () => { await call("sign_in"); window.close(); }, null, { key: "sign_in" });
 }
 
 function meter(name, w, offText) {
@@ -261,9 +274,11 @@ function card(a) {
   const sub = [];
   if (plan(a)) sub.push(el("span", { text: plan(a) }));
   if (active && S.sessions) sub.push(el("span", { text: trn("active", S.sessions) }));
-  // A Claude Code sign-in lasts 30 days: ended (a.ended), or to renew by a.renew_by. The app signs in.
+  // A Claude Code sign-in ended (a.ended), or ends by a.renew_by; it is being made again (a.renewing), or
+  // the user has to (a.asks), from the banner.
   if (a.place === "signed_out") sub.push(el("span", { class: "warn", text: tr(a.ended ? "signin_ended" : "signed_out") }));
-  else if (a.renew_by) sub.push(el("span", { class: "warn", text: tr("renew_short", { d: fmtWhen(a.renew_by) }) }));
+  if (a.renewing) sub.push(el("span", { text: tr("renew_running") }));
+  else if (a.renew_by && a.place !== "signed_out") sub.push(el("span", { class: "warn", text: tr("renew_short", { d: fmtWhen(a.renew_by) }) }));
   if (a.exhausted_until && a.exhausted_until > Date.now()) sub.push(el("span", { class: "warn", text: tr("until", { t: fmtWhen(a.exhausted_until) }) }));
   if (a.in_rotation === false) sub.push(el("span", { text: tr("out_rot") }));
   const sw = "switch:" + a.name;
@@ -273,7 +288,8 @@ function card(a) {
     action = el("button", { class: "btn go", type: "button", disabled: switching(), onclick: () => { confirming = confirming === a.name ? null : a.name; paint(); const q = page.querySelector(".confirm"); if (q) q.scrollIntoView({ block: "nearest" }); } },
       busy.has(sw) ? el("span", { class: "spinner" }) : icon("swap"), tr("switch_here"));
   } else if (a.place === "signed_out") { // else its place is not known yet: the service has just started
-    action = el("button", { class: "btn", type: "button", "data-tip": tr("popup_in_app"), onclick: openApp }, icon("key"), tr(a.ended ? "sign_in_again" : "sign_in"));
+    action = a.asks ? el("button", { class: "btn", type: "button", onclick: signIn }, icon("key"), tr("sign_in_again"))
+      : el("button", { class: "btn", type: "button", "data-tip": tr("popup_in_app"), onclick: openApp }, icon("key"), tr(a.ended ? "sign_in_again" : "sign_in"));
   }
   const web = S.web_account === a.name ? el("span", { class: "where", "data-tip": tr("where_web_on") }, icon("claude", CLAUDE, "brand")) : null;
   const head = el("div", { class: "c-head" }, avatar(a),

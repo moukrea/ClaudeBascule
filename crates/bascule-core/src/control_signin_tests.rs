@@ -1,0 +1,287 @@
+//! The endpoint's part in the sign-ins: what the Connector reports, whose browser it is, the sign-ins
+//! by hand. The tests play the service's loop: its commands come to `rx`.
+
+use super::*;
+use crate::renew::Back;
+use crate::web::SignIn;
+use std::sync::mpsc::Receiver;
+
+struct Lab {
+    ctx: Arc<Ctx>,
+    rx: Receiver<Cmd>,
+    root: PathBuf,
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Two accounts, a and b, with no sign-in.
+fn lab(tag: &str) -> Lab {
+    let root = std::env::temp_dir().join(format!("bascule-ctl-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut paths = Paths::from_env();
+    paths.home = root.join("home");
+    paths.state = root.join("state");
+    paths.vault = root.join("state/accounts");
+    paths.config_dir = root.join("config");
+    paths.files_only = true;
+    paths.main = crate::store::Slot::config_dir(root.join("main")).files_only();
+    std::fs::create_dir_all(&paths.vault).unwrap();
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    let mut list = AccountList::default();
+    for e in ["a@example.com", "b@example.com"] {
+        list.add(e).unwrap();
+    }
+    list.save(&paths.accounts_file()).unwrap();
+    let (tx, rx) = channel();
+    let ctx = Arc::new(Ctx {
+        paths,
+        shared: Default::default(),
+        tx: Mutex::new(tx),
+        login: Default::default(),
+        child: Default::default(),
+        touched: Mutex::new(std::time::Instant::now()),
+        patience: LOGIN_PATIENCE,
+        program: Default::default(),
+        key: None,
+        updates: Default::default(),
+        web: Default::default(),
+        mods: Default::default(),
+    });
+    Lab { ctx, rx, root }
+}
+
+impl Lab {
+    fn call(&self, method: &str, p: Value) -> Result<Value> {
+        dispatch(&self.ctx, method, &p)
+    }
+
+    /// What the Connector `client` sees of claude.ai: this account, on this session.
+    fn sees(&self, client: &str, who: &str, key: &str, more: Value) -> Value {
+        let cookie = |n: &str, v: &str| json!({"name": n, "value": v, "domain": ".claude.ai", "session": true});
+        let mut p = json!({"client": client, "email": format!("{who}@example.com"), "session": "valid",
+            "cookies": [cookie("sessionKey", key), cookie("lastActiveOrg", who)]});
+        for (k, v) in more.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        self.call("web.capture", p).unwrap()
+    }
+
+    fn hello(&self, client: &str) -> Value {
+        self.call(
+            "web.hello",
+            json!({"client": client, "version": "1", "can": ["sign_in"]}),
+        )
+        .unwrap()
+    }
+
+    fn sign_in(&self, who: &str) -> Option<SignIn> {
+        crate::web::load(&self.ctx.paths, who).map(|s| s.sign_in)
+    }
+
+    /// The accounts the user signed in to claude.ai, as noted for the service.
+    fn signed_in(&self) -> Vec<Value> {
+        let mut hub = self.ctx.web.lock().unwrap();
+        let notes = hub.notes.drain(..);
+        notes
+            .filter(|(k, _)| k == "web.signed_in")
+            .map(|(_, v)| v["account"].clone())
+            .collect()
+    }
+
+    fn goes_back(&self) -> Option<String> {
+        let hub = self.ctx.web.lock().unwrap();
+        hub.renew_back.as_ref().and_then(|b| b.account.clone())
+    }
+
+    /// A renewal of `who` has claude.ai, which was on `was`.
+    fn renews(&self, who: &str, was: &str, sitting: bool) {
+        let mut hub = self.ctx.web.lock().unwrap();
+        hub.renew_back = Some(Back {
+            account: Some(was.into()),
+            client: hub.client.clone(),
+            moved: false,
+        });
+        hub.renew_flow = Some(crate::renew::Flow {
+            id: 1,
+            account: who.into(),
+            stage: "working".into(),
+            sitting,
+            started_ms: now_ms(),
+            ended_ms: None,
+            error: None,
+            follow: None,
+        });
+    }
+}
+
+#[test]
+fn only_a_session_the_user_signed_in_to_counts_as_one() {
+    let l = lab("fresh");
+    l.hello("x");
+    // The first look at a session that was there; then claude.ai changes its key on its own.
+    l.sees("x", "a", "k1", json!({"signed_in": false}));
+    l.sees("x", "a", "k2", json!({"signed_in": false}));
+    assert!(l.signed_in().is_empty());
+    assert_eq!(l.sign_in("a"), Some(SignIn::default()));
+    // One of claude.ai's sign-in pages was open since: theirs, with the same account too.
+    l.sees("x", "a", "k3", json!({"signed_in": true}));
+    assert_eq!(l.signed_in(), ["a"]);
+    assert!(l.sign_in("a").unwrap().at_ms.is_some());
+    l.sees("x", "a", "k3", json!({"signed_in": true}));
+    assert!(l.signed_in().is_empty(), "once");
+}
+
+#[test]
+fn claude_ai_goes_back_to_where_they_last_put_it() {
+    let l = lab("choice");
+    l.hello("x");
+    l.sees("x", "a", "k1", json!({"signed_in": true}));
+    // While a is renewed, they sign in with b on a page of their own.
+    l.renews("a", "a", false);
+    l.sees("x", "b", "k2", json!({"signed_in": true, "ours": false}));
+    assert_eq!(l.goes_back().as_deref(), Some("b"));
+    // In a sitting: neither the account whose turn it is, nor one signed in to in its window.
+    l.renews("b", "a", true);
+    l.sees("x", "b", "k3", json!({"signed_in": true, "ours": false}));
+    l.sees("x", "a", "k4", json!({"signed_in": true, "ours": true}));
+    assert_eq!(l.goes_back().as_deref(), Some("a"));
+    // « Switch claude.ai here » in the meantime: it goes there afterwards, not at once.
+    l.call("web.switch", json!({"to": "b"})).unwrap();
+    assert_eq!(l.goes_back().as_deref(), Some("b"));
+    let hub = l.ctx.web.lock().unwrap();
+    assert!(hub.renew_back.as_ref().unwrap().moved && hub.queue.is_empty());
+}
+
+#[test]
+fn a_second_browser_waits_for_its_turn() {
+    let l = lab("two");
+    l.hello("x");
+    l.sees("x", "a", "k1", json!({"signed_in": false}));
+    assert_eq!(l.hello("y")["ok"], true);
+    // What it sees changes nothing here, and it gets no command.
+    assert_eq!(
+        l.sees("y", "a", "k9", json!({"signed_in": false}))["other"],
+        true
+    );
+    let key = |who: &str| crate::web::load(&l.ctx.paths, who).unwrap().cookies[0]["value"].clone();
+    assert_eq!(key("a"), "k1");
+    l.ctx
+        .web
+        .lock()
+        .unwrap()
+        .queue
+        .push_back(json!({"type": "switch"}));
+    let next = |client: &str| l.call("web.next", json!({"timeout_ms": 0, "client": client}));
+    assert_eq!(next("y").unwrap(), Value::Null);
+    assert_eq!(next("x").unwrap()["type"], "switch");
+    // The user signs in to claude.ai over there while something runs here: not in the middle.
+    l.renews("a", "a", false);
+    assert_eq!(
+        l.sees("y", "b", "k8", json!({"signed_in": true}))["other"],
+        true
+    );
+    {
+        let mut hub = l.ctx.web.lock().unwrap();
+        (hub.renew_back, hub.renew_flow) = (None, None);
+    }
+    // Then: that browser is the one from now on, and its sessions are its own.
+    assert_eq!(
+        l.sees("y", "b", "k8", json!({"signed_in": true}))["account"],
+        "b"
+    );
+    let hub = l.ctx.web.lock().unwrap();
+    assert_eq!(
+        (hub.client.as_deref(), hub.account.as_deref()),
+        (Some("y"), Some("b"))
+    );
+    drop(hub);
+    assert!(crate::web::has_for(&l.ctx.paths, "b", Some("y")));
+    assert!(!crate::web::has_for(&l.ctx.paths, "a", Some("y")));
+}
+
+#[test]
+fn a_browser_that_closed_takes_no_command() {
+    let l = lab("gone");
+    l.hello("x");
+    l.ctx
+        .web
+        .lock()
+        .unwrap()
+        .queue
+        .push_back(json!({"type": "x"}));
+    let p = json!({"timeout_ms": 0, "client": "x"});
+    assert_eq!(web_next(&l.ctx, &p, &|| true), Value::Null);
+    let hub = l.ctx.web.lock().unwrap();
+    assert!(!hub.connected(now_ms()) && hub.queue.len() == 1);
+}
+
+#[test]
+fn a_sign_in_made_in_a_terminal_reaches_the_service() {
+    let l = lab("adopt");
+    let there = l.ctx.clone();
+    let asked = std::thread::spawn(move || {
+        dispatch(&there, "login.adopt", &json!({"account": "a"})).unwrap()
+    });
+    let Cmd::AdoptLogin { account, reply } = l.rx.recv().unwrap() else {
+        panic!("not a sign-in")
+    };
+    assert_eq!(account, "a");
+    reply.send(Ok(json!({"adopted": "a"}))).unwrap();
+    assert_eq!(asked.join().unwrap()["adopted"], "a");
+}
+
+#[test]
+fn a_removed_account_takes_its_sign_in_folder_with_it() {
+    let l = lab("remove");
+    let aside = l.ctx.paths.signin_slot("b");
+    crate::store::private_dir(&aside.dir).unwrap();
+    aside
+        .set_oauth(Some(&json!({"refreshToken": "r"})))
+        .unwrap();
+    // Not while it is being signed in: Claude Code would write there afterwards.
+    let turn = l.ctx.web.lock().unwrap().signing.take("b").unwrap();
+    let remove = || l.call("accounts.remove", json!({"name": "b"}));
+    assert!(remove()
+        .unwrap_err()
+        .to_string()
+        .contains("being signed in"));
+    assert!(aside.dir.exists());
+    drop(turn);
+    remove().unwrap();
+    assert!(!aside.dir.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sign_in_by_hand_nobody_finishes_is_given_up() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut l = lab("patience");
+    let program = l.root.join("claude");
+    std::fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    {
+        let ctx = Arc::get_mut(&mut l.ctx).unwrap();
+        ctx.patience = Duration::from_millis(400);
+        ctx.program = login::Program(Some(program));
+    }
+    login_start(&l.ctx, "a").unwrap();
+    assert_eq!(
+        l.ctx.web.lock().unwrap().signing.busy().as_deref(),
+        Some("a")
+    );
+    for _ in 0..200 {
+        if l.ctx.login.lock().unwrap().status == "error" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let said = l.ctx.login.lock().unwrap().message.clone().unwrap();
+    assert!(said.contains("given up"), "{said}");
+    // The next one can start, and nothing is left of this one.
+    assert_eq!(l.ctx.web.lock().unwrap().signing.busy(), None);
+    assert!(!l.ctx.paths.signin_slot("a").dir.exists());
+}

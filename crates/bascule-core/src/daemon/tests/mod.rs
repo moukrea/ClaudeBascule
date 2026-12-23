@@ -98,6 +98,8 @@ fn start(p: Paths, list: AccountList, settings: Settings) -> Daemon {
         Arc::new(Mutex::new(json!({}))),
         rx,
     );
+    d.hands = quiet_hands();
+    d.quiet_start_ms = 0;
     d.handle(Cmd::Restate);
     for n in ["perso", "pro"] {
         d.read_at.insert(n.into(), Instant::now());
@@ -185,6 +187,37 @@ fn with_a_third(d: &mut Daemon) {
         .insert("third".into(), Instant::now() + Duration::from_secs(3600));
     d.accounts.get_mut("third").unwrap().usage =
         Some(usage(&[("five_hour", 50.0), ("seven_day", 50.0)]));
+}
+
+/// Hands that touch nothing: somebody is at the computer, the browser opens, Anthropic takes every
+/// sign-in.
+fn quiet_hands() -> Hands {
+    Hands {
+        here: Arc::new(|| true),
+        open: Arc::new(|_| Ok(())),
+        prove: Arc::new(|_, _| crate::login::Proof::Works(Box::default())),
+        // Without one, no sign-in starts at all (`login::Program`).
+        program: Default::default(),
+        run: Arc::new(|work| work()),
+    }
+}
+
+/// What `claude auth login` leaves in the account's sign-in folder.
+fn signs_in(d: &Daemon, name: &str, rt: &str) {
+    let slot = d.paths.signin_slot(name);
+    crate::store::private_dir(&slot.dir).unwrap();
+    slot.set_oauth(Some(&oauth(rt))).unwrap();
+    slot.set_account(Some(
+        &json!({"emailAddress": format!("{name}@example.com")}),
+    ))
+    .unwrap();
+}
+
+fn refresh_token(slot: &crate::store::Slot) -> String {
+    slot.oauth()
+        .unwrap()
+        .and_then(|o| o["refreshToken"].as_str().map(str::to_string))
+        .unwrap_or_default()
 }
 
 fn hello(d: &Daemon, id: &str, interactive: bool) {

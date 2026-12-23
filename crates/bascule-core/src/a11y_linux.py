@@ -11,7 +11,7 @@
 # The same steps as a11y_flow.rs (Windows, macOS). Tests point the pages at fixtures with
 # BASCULE_A11Y_OPTIONS and BASCULE_A11Y_CLAUDE, and keep to their browser with BASCULE_A11Y_PIDS
 # and BASCULE_BROWSER_ARGS.
-import json, os, subprocess, sys, time
+import json, os, re, subprocess, sys, time
 
 try:
     from gi.repository import Gio, GLib
@@ -34,6 +34,8 @@ MENU_ITEMS = ("menu item",)
 STATE_EXPANDABLE, STATE_HAS_POPUP = 9, 42
 OPTIONS = os.environ.get("BASCULE_A11Y_OPTIONS") or "chrome-extension://%s/options.html" % CIC
 CLAUDE = os.environ.get("BASCULE_A11Y_CLAUDE") or "https://claude.ai"
+# The `state` of the Claude Code sign-in under way: another consent page left open is not ours.
+STATE = os.environ.get("BASCULE_A11Y_STATE")
 PIDS = {int(p) for p in os.environ.get("BASCULE_A11Y_PIDS", "").split(",") if p}
 ROOT = "/org/a11y/atspi/accessible/root"
 ACC = "org.a11y.atspi.Accessible"
@@ -175,8 +177,35 @@ def is_consent(u):
 
 
 def is_code_consent(u):
-    # Claude Code's consent page on claude.ai, for a sign-in renewal.
-    return u.startswith(CLAUDE + "/oauth/authorize") and CC_CLIENT in u
+    # Claude Code's consent page on claude.ai, for the sign-in under way: the very page, asked by Claude
+    # Code itself (another client can name it elsewhere in its address).
+    page, _, query = u.partition("#")[0].partition("?")
+    q = dict(p.partition("=")[::2] for p in reversed(query.split("&")))
+    return page == CLAUDE + "/oauth/authorize" and q.get("client_id") == CC_CLIENT and STATE in (None, q.get("state"))
+
+
+ADDRESS = re.compile(r"[a-z0-9._%+'-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+")
+
+
+def look(doc, labels, email):
+    # `scan`, and whether the page shows other addresses than `email`: whole ones, `anne-bob@x.io`
+    # is not `bob@x.io`.
+    found = {"button": None, "named": False, "other": False}
+    odd = not ADDRESS.fullmatch(email)
+
+    def visit(node, r, nm, tx, path):
+        if found["button"] is None and r in BUTTONS and nm.strip() in labels:
+            found["button"] = node
+        text = (nm + " " + tx).lower()
+        shown = [a.strip(".-'") for a in ADDRESS.findall(text)]
+        if email in shown or (odd and email in text):
+            found["named"] = True
+        elif shown:
+            found["other"] = True
+        return "stop" if found["button"] and found["named"] else None
+
+    walk([doc], visit)
+    return found["button"], found["named"], found["other"]
 
 
 def scan(doc, labels, email=None, roles=BUTTONS):
@@ -339,6 +368,11 @@ def is_login(u):
     return u.startswith(CLAUDE + "/login") or u.startswith(CLAUDE + "/magic-link")
 
 
+def is_reauth(u):
+    # In Claude Code's place, for a session that works but comes from a sign-in Anthropic finds too old.
+    return is_login(u) and ("?reauth=" in u or "&reauth=" in u)
+
+
 def stage(name):
     # Progress for Claude Bascule, which reads every line.
     print(json.dumps({"stage": name}), flush=True)
@@ -403,7 +437,8 @@ def approve(email, login_secs):
 
 def authorize(email):
     # The same steps as Flow::authorize (a11y_flow.rs): Authorize only on a page that names the
-    # account; claude.ai's sign-in page there means the saved session expired (nobody waited for).
+    # account; claude.ai's sign-in page there means the saved session expired, or that Anthropic wants
+    # a more recent sign-in (nobody is waited for).
     email = email.lower()
     if not wait(browsers, 15):
         return "Chrome is not on the desktop's accessibility bus"
@@ -416,21 +451,28 @@ def authorize(email):
         docs = documents()
         consent = [d for d, u in docs if is_code_consent(u)]
         if consent:
-            button, named = scan(consent[0], APPROVE, email)
+            button, named, other = look(consent[0], APPROVE, email)
             if button and named:
                 break
             if button:
                 wrong_since = wrong_since or now
-                if now - wrong_since > 10:
+                if other and now - wrong_since > 10:
                     return "claude.ai is not signed in with %s in this browser" % email
+                # A page out of view keeps its button and never shows the address: that says
+                # nothing of the account.
+                if now - wrong_since > 25:
+                    return "claude.ai's page did not name its account"
+        elif any(is_reauth(u) for d, u in docs):
+            return "Anthropic asks to sign in to claude.ai again"
         elif any(is_login(u) and ("oauth" in u or now - start > 8) for d, u in docs):
             return "claude.ai is signed out in this browser: %s's saved session has expired" % email
         time.sleep(0.5)
     time.sleep(1.0)
     for _ in range(6):
+        # Looked at again right before each press: it names the account, whole.
         b, named = None, False
         for doc in page(is_code_consent):
-            b, named = scan(doc, APPROVE, email)
+            b, named, _ = look(doc, APPROVE, email)
             if b:
                 break
         if not b:

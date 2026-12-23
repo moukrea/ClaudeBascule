@@ -39,6 +39,8 @@ struct State {
     /// The accounts Claude Code was authorized for, and the times its own address was reached.
     code_approved: Vec<String>,
     callbacks: u32,
+    /// Claude Code is not let in with the claude.ai sign-in there is: too old.
+    too_old: bool,
 }
 
 struct Server {
@@ -88,6 +90,11 @@ fn serve(s: TcpStream, state: &Mutex<State>) {
         }
         ("GET", "/oauth/authorize") => {
             let code = target.contains(bascule_core::cdp::CC_CLIENT);
+            if code && state.lock().unwrap().too_old {
+                let to = "Location: /login?reauth=1&from=%2Foauth%2Fauthorize&email=bob%40example.com\r\n";
+                respond(s, "302 Found", html, to, "");
+                return;
+            }
             if state.lock().unwrap().claude.is_some() {
                 respond(s, "200 OK", html, "", if code { CODE_AUTHORIZE } else { AUTHORIZE })
             } else {
@@ -113,7 +120,9 @@ fn serve(s: TcpStream, state: &Mutex<State>) {
         ("GET", "/login") => respond(s, "200 OK", html, "", LOGIN),
         ("GET", "/state") => {
             let st = state.lock().unwrap();
-            let v = serde_json::json!({"cic": st.cic, "claude": st.claude});
+            // Its sign-in page goes back once the user signed in: not with the sign-in there was.
+            let claude = st.claude.as_ref().filter(|_| !st.too_old);
+            let v = serde_json::json!({"cic": st.cic, "claude": claude});
             respond(s, "200 OK", "application/json", "", &v.to_string())
         }
         ("POST", "/cic/logout") => {
@@ -370,6 +379,7 @@ fn run_with(
     let pages = Pages {
         options: format!("{}/options.html", server.origin()),
         claude: server.origin(),
+        ..Pages::default()
     };
     let chrome = Chrome::start_with(&format!("{}?lang={lang}", pages.options), &[], access);
     let mut stages = vec![];
@@ -412,6 +422,7 @@ fn run_cdp(lang: &str, cic: Option<&str>, claude: Option<&str>, target: &str) ->
     let pages = Pages {
         options: format!("{}/options.html?lang={lang}", server.origin()),
         claude: server.origin(),
+        ..Pages::default()
     };
     let chrome = Chrome::start("about:blank", &["--remote-debugging-port=0"]);
     // Chrome writes the port it chose, then its WebSocket path, in its profile.
@@ -459,13 +470,20 @@ fn code_url(server: &Server, lang: &str) -> String {
 /// A renewal's consent through the system's accessibility: Claude Bascule opened Claude Code's
 /// page (here, Chrome starts on it), claude.ai being on `claude`.
 fn renew(lang: &str, claude: Option<&str>, target: &str) -> Outcome {
+    renew_when(false, lang, claude, target)
+}
+
+/// `renew`, `too_old`: claude.ai asks to sign in again before it lets Claude Code in.
+fn renew_when(too_old: bool, lang: &str, claude: Option<&str>, target: &str) -> Outcome {
     let server = Server::start(State {
         claude: claude.map(str::to_string),
+        too_old,
         ..State::default()
     });
     let pages = Pages {
         options: format!("{}/options.html", server.origin()),
         claude: server.origin(),
+        state: Some("st".into()),
     };
     let chrome = Chrome::start(&code_url(&server, lang), &[]);
     let started = std::time::Instant::now();
@@ -486,13 +504,19 @@ fn renew(lang: &str, claude: Option<&str>, target: &str) -> Outcome {
 
 /// The same through Chrome's DevTools protocol: it opens the page itself.
 fn renew_cdp(lang: &str, claude: Option<&str>, target: &str) -> Outcome {
+    renew_cdp_when(false, lang, claude, target)
+}
+
+fn renew_cdp_when(too_old: bool, lang: &str, claude: Option<&str>, target: &str) -> Outcome {
     let server = Server::start(State {
         claude: claude.map(str::to_string),
+        too_old,
         ..State::default()
     });
     let pages = Pages {
         options: format!("{}/options.html", server.origin()),
         claude: server.origin(),
+        ..Pages::default()
     };
     let chrome = Chrome::start("about:blank", &["--remote-debugging-port=0"]);
     let (port, path) = devtools_endpoint(&chrome);
@@ -726,6 +750,7 @@ fn linux_a_chrome_off_the_bus_is_told_apart() {
     let pages = Pages {
         options: format!("{}/options.html", server.origin()),
         claude: server.origin(),
+        ..Pages::default()
     };
     let off = Chrome::start_with(&pages.options, &[], Access::Off);
     assert_eq!(bascule_core::a11y::on_bus(&off.browser.pids), Some(false));
@@ -821,4 +846,33 @@ fn devtools_renews_with_claude_ai_signed_out_needs_the_user() {
         "{e}"
     );
     assert!(o.state.code_approved.is_empty());
+}
+
+/// What claude.ai answers when the account's sign-in is too old for Claude Code: its sign-in page,
+/// though the session works. Reported as such at once, nothing pressed.
+fn asks_again(o: Outcome) {
+    let e = o.result.unwrap_err().to_string();
+    assert_eq!(
+        bascule_core::cic::cause(&e),
+        bascule_core::cic::Cause::Reauth,
+        "{e}"
+    );
+    assert!(o.state.code_approved.is_empty());
+    assert!(o.secs < 30.0, "took {:.1}s", o.secs);
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn renews_with_a_sign_in_too_old_says_so() {
+    if allowed() {
+        let bob = "bob@example.com";
+        asks_again(renew_when(true, "en", Some(bob), bob));
+    }
+}
+
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn devtools_renews_with_a_sign_in_too_old_says_so() {
+    let bob = "bob@example.com";
+    asks_again(renew_cdp_when(true, "en", Some(bob), bob));
 }

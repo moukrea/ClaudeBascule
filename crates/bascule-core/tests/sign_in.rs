@@ -57,7 +57,8 @@ fn a_sign_in_finds_claude_and_is_told_of_the_proxy() {
         ] {
             std::env::set_var("PATH", &path);
             let _ = std::fs::remove_file(&told);
-            let mut l = Login::start(&p, list.by_name("pro").unwrap())
+            let pro = list.by_name("pro").unwrap();
+            let mut l = Login::start(&p, pro, None, None, &Default::default())
                 .unwrap_or_else(|e| panic!("service {service}, PATH {path}: {e:#}"));
             l.child.wait().unwrap();
             let said = std::fs::read_to_string(&told).unwrap();
