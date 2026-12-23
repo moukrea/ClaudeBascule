@@ -659,6 +659,38 @@ pub(crate) fn runs(b: &crate::platform::Browser) -> bool {
     }
 }
 
+/// Whether the process `pid` has a window on the screen (Windows).
+pub(crate) fn has_a_window(pid: u32) -> bool {
+    #[cfg(windows)]
+    return win::has_a_window(pid);
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Whether the process `pid` is of the browser `b` (Linux, macOS).
+pub(crate) fn is_run_by(pid: u32, b: &crate::platform::Browser) -> bool {
+    #[cfg(target_os = "linux")]
+    return command_of(pid).is_some_and(|(program, _)| {
+        let its = |exe: std::path::PathBuf| exe == std::path::Path::new(&program);
+        is_program_of(&program, b) || b.exe.canonicalize().is_ok_and(its)
+    });
+    // In the same application, wherever its folder really is: another program may stand in for its own.
+    #[cfg(target_os = "macos")]
+    {
+        let folder = |p: &std::path::Path| p.parent()?.canonicalize().ok();
+        let its = mac::program(pid as i32).and_then(|p| folder(&p));
+        its.is_some() && its == folder(&b.exe)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pid, b);
+        false
+    }
+}
+
 /// Whether a browser's program (its path) is of this family: Chrome's is `chrome` in each package, and
 /// so is Chromium's in some. Another channel is another browser, which Claude Bascule does not know.
 #[cfg(target_os = "linux")]

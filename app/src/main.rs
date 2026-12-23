@@ -77,8 +77,8 @@ fn browsers() -> Vec<platform::Browser> {
 
 /// Open a browser on its extensions page.
 #[tauri::command]
-fn open_extensions_page(id: String) -> Result<(), String> {
-    platform::open_extensions_page(&id).map_err(|e| format!("{e:#}"))
+async fn open_extensions_page(id: String) -> Result<(), String> {
+    off_main(move || platform::open_extensions_page(&id)).await
 }
 
 /// Show a folder (the browser extension's) in the file manager.

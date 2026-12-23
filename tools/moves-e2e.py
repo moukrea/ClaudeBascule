@@ -93,6 +93,8 @@ class Lab(base.Lab):
         state = {"account": who and who + "@example.com", "signed": bool(who), "shortcuts": ["mine"], "known": [n + "@example.com" for n in cic.pop("known", [who] if who else [])], **cic}
         self.write(self.dir + "/claude-in-chrome/start.json", json.dumps(state))
         self.launcher("env", "ACCESSIBILITY_ENABLED=1", CHROME, "--force-renderer-accessibility")
+        # Each start of the browser by the service is written down (`started`).
+        self.write(self.bin + "/env", '#!/bin/sh\necho "env $*" >> "$LAB/calls"\nexec /usr/bin/env "$@"\n', 0o755)
         self.prepare(claude_ai or on)
         self.kept(used_ms=now() if used else None)
 
@@ -183,16 +185,20 @@ class Lab(base.Lab):
 OURS = f"chrome-extension://{CIC}/options.html?claude-bascule="
 
 
+def started(l, what=""):
+    """How the service started the browser's program, once more or not, with `what`."""
+    return [c for c in l.calls("env ACCESSIBILITY_ENABLED=1 ") if what in c]
+
+
 def windows(l, secs):
-    """How long each window of a move was there, in the next `secs`; None: it is still there."""
-    end, there, gone = time.time() + secs, {}, []
+    """The pages of a move seen in the next `secs`, by the end of their address, and for how long."""
+    end, last, seen = time.time() + secs, time.time(), {}
     while time.time() < end:
-        now_ = {p for p in l.pages() if p.startswith(OURS)}
-        for p in now_ - set(there):
-            there[p] = time.time()
-        gone += [round(time.time() - there.pop(p), 1) for p in set(there) - now_]
         time.sleep(0.3)
-    return gone + [None] * len(there)
+        t, last = time.time() - last, time.time()
+        for p in {p.rsplit("-", 1)[1] for p in l.pages() if p.startswith(OURS)}:
+            seen[p] = round(seen.get(p, 0) + t, 1)
+    return seen
 
 
 def another_profile(l, theirs, first=(EXT, CIC)):
@@ -318,11 +324,11 @@ def scenario_two_connectors(l):
     l.wait("the other Connector is there", lambda: l.state()["web"]["elsewhere"] == 1, 60, l.where)
     l.wait("the other profile is the one used last", lambda: last() == "Profile 1", 60, last)
     l.switch("b")
-    stays = windows(l, 40)
+    seen = windows(l, 40)
     journal(l)
-    print("   windows of ours seen, in seconds:", stays)
+    print("   our pages, in seconds:", seen)
     l.cic_on("b")
-    check(len(base.opened(l)) == 2 and sum(s is None or s > 5 for s in stays) == 1, "the one in the other profile closed at once")
+    check(len(started(l, OURS)) == 2 and seen.get("0.", 0) < 5, "the one in the other profile closed at once")
     that_one_alone(l)
 
 
@@ -338,7 +344,7 @@ def scenario_cic_elsewhere(l):
     l.wait("the other Connector is there", lambda: l.state()["web"]["elsewhere"] == 1, 60, l.where)
     l.switch("b")
     l.holds("Claude in Chrome", "not_installed")
-    check(windows(l, 90) == [] and len(base.opened(l)) == 1, "one window, and none since")
+    check(not windows(l, 90) and len(started(l)) == 1, "one window, and none since")
     journal(l)
     that_one_alone(l)
 
@@ -690,7 +696,7 @@ def scenario_consent_changed(l):
     l.holds("Claude in Chrome", "tried")
     l.back("S-a")
     l.tidy()
-    check(windows(l, 75) == [], "nothing is tried when a failed move would be")
+    check(not windows(l, 75), "nothing is tried when a failed move would be")
     s = l.web.cic
     check(s["signed"] and s["account"] == "a@example.com" and s["outs"] == 1, f"it is signed in again where it was {json.dumps(s)}")
     l.web.cic_changed = set()
@@ -724,11 +730,34 @@ def scenario_asked_then_signed_in(l):
     l.wait("the browser ends by itself", lambda: not l.chromes(), 60, l.where)
     time.sleep(8)
     journal(l)
-    check(len(base.opened(l)) == 1 and not l.chromes(), "it was opened once")
+    check(len(started(l)) == 1 and not l.chromes(), "it was opened once")
     l.holds("Claude in Chrome", "browser")
     l.stop()
     key, pages = l.browser_after()
     check((key, pages) == ("S-a", PAGES), f"claude.ai and their pages are as they were ({key} {pages})")
+
+
+def scenario_frozen(l):
+    """Their Chrome does not answer for half a minute (a computer out of memory), nobody is there, and Claude Code switches: it keeps its windows."""
+    l.computer("a", "b", on="a", cic={})
+    l.kept(account="a", used_ms=now())
+    l.idle(30)
+    l.go()
+    chrome, pages = l.chromes()[0], l.pages()
+    os.kill(chrome, signal.SIGSTOP)
+    try:
+        l.switch("b")
+        time.sleep(35)
+        with open(f"/proc/{chrome}/stat") as f:
+            how = f.read().rsplit(")", 1)[1].split()[0]
+    finally:
+        os.kill(chrome, signal.SIGCONT)
+    check(how == "T" and l.chromes() == [chrome] and not started(l), f"it is the same one, and nothing was started ({how})")
+    check(l.pages() == pages, "its windows are there")
+    l.cic_on("b", 200)
+    journal(l)
+    l.back("S-a")
+    l.tidy()
 
 
 def scenario_unlisted_slowly(l):

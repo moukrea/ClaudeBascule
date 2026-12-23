@@ -215,27 +215,14 @@ fn processes(browser: &Browser) -> Vec<i32> {
         )
     };
     pids.truncate(n.max(0) as usize);
-    let want = browser
-        .exe
-        .as_ref()
-        .map(|p| p.to_string_lossy().to_string());
+    let its = |path: std::path::PathBuf| match &browser.exe {
+        Some(exe) => path == *exe,
+        None => PROGRAMS
+            .iter()
+            .any(|p| path.ends_with(format!("{p}.app/Contents/MacOS/{p}"))),
+    };
     pids.into_iter()
-        .filter(|pid| {
-            let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-            let len = unsafe {
-                libc::proc_pidpath(*pid, buf.as_mut_ptr() as *mut c_void, buf.len() as u32)
-            };
-            if len <= 0 {
-                return false;
-            }
-            let path = String::from_utf8_lossy(&buf[..len as usize]).to_string();
-            match &want {
-                Some(w) => &path == w,
-                None => PROGRAMS
-                    .iter()
-                    .any(|p| path.ends_with(&format!("{p}.app/Contents/MacOS/{p}"))),
-            }
-        })
+        .filter(|pid| program(*pid).is_some_and(its))
         .collect()
 }
 

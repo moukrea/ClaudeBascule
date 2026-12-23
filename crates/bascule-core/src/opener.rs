@@ -13,7 +13,6 @@ use crate::platform::Browser;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Duration;
 
 /// The Connector's page the browser opens on.
@@ -283,6 +282,102 @@ fn window(profile: &str, page: &str) -> [String; 3] {
     ]
 }
 
+/// How long a page may take to be handed over to the browser that runs.
+const HANDED: Duration = Duration::from_secs(12);
+
+/// The browser runs and does not answer.
+#[derive(Clone, Copy, Debug)]
+struct Stuck;
+
+impl std::fmt::Display for Stuck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the browser did not answer in time")
+    }
+}
+
+impl std::error::Error for Stuck {}
+
+/// Have the browser that runs open something: its program, started once more, hands it over and ends at once.
+/// Without an answer for 20 seconds, that second start ends the browser and takes its place, all its windows lost
+/// (Chrome's own rule, for one that is stuck): ours is ended, with all it started, before.
+fn hand_over(b: &Browser, root: &Path, args: &[String]) -> Result<()> {
+    // There the second start does not wait for one that seems stuck: it asks them whether to end it, or ends it when it
+    // has no window.
+    #[cfg(windows)]
+    if !start::answers(root) {
+        return Err(Stuck.into());
+    }
+    let before = crate::place::main_process(b, root);
+    // It closed at that very moment, and ours is the browser now: that one is not ended either.
+    let took_over = |ours: u32| match before {
+        Some(pid) => crate::place::main_process(b, root) != Some(pid),
+        None => crate::a11y::has_a_window(ours),
+    };
+    bounded(start::once_more(b, args)?, HANDED, took_over)
+}
+
+fn bounded(
+    mut c: std::process::Command,
+    within: Duration,
+    took_over: impl Fn(u32) -> bool,
+) -> Result<()> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    let mut child = crate::platform::detach(&mut c)
+        .spawn()
+        .context("start the browser")?;
+    let id = child.id();
+    #[cfg(unix)]
+    let group = id as libc::pid_t;
+    // Its launcher may end before what it started.
+    #[cfg(unix)]
+    let left = || unsafe { libc::killpg(group, 0) } == 0;
+    #[cfg(not(unix))]
+    let left = || false;
+    let mut over = |within: Duration| {
+        let start = std::time::Instant::now();
+        loop {
+            if child.try_wait().is_ok_and(|how| how.is_some()) && !left() {
+                return true;
+            }
+            if start.elapsed() >= within {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    if over(within) {
+        return Ok(());
+    }
+    if took_over(id) {
+        // Whoever starts a program is told of its end.
+        let _ = std::thread::Builder::new().spawn(move || child.wait());
+        return Ok(());
+    }
+    // SAFETY: a signal to the group of processes made above, one of which is still there.
+    #[cfg(unix)]
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        unsafe { libc::killpg(group, signal) };
+        if over(Duration::from_secs(5)) {
+            break;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    Err(Stuck.into())
+}
+
+/// Have the browser open something, whether it runs or not.
+fn launch(b: &Browser, home: &Path, args: &[String]) -> Result<()> {
+    match root(b, home).filter(|r| crate::place::runs(b, r)) {
+        Some(r) => hand_over(b, &r, args),
+        None => start::open(b, args),
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod start {
     use super::*;
@@ -294,17 +389,17 @@ mod start {
         launcher::command(&launcher::exec(&Places::here(), b), args)
     }
 
-    pub fn open(b: &Browser, profile: &str, env: &[(String, String)]) -> Result<()> {
-        let args = [
-            format!("--profile-directory={profile}"),
-            format!("--app={}", page()),
-        ];
-        run(command(b, &args), env)
+    pub fn open(b: &Browser, args: &[String]) -> Result<()> {
+        run(command(b, args), &session_env().unwrap_or_default())
     }
 
-    pub fn show(b: &Browser, profile: &str, page: &str) -> Result<()> {
-        let env = session_env().unwrap_or_default();
-        run(command(b, &window(profile, page)), &env)
+    /// The same command, for the browser that runs (`hand_over`).
+    pub fn once_more(b: &Browser, args: &[String]) -> Result<Command> {
+        let argv = command(b, args);
+        let (program, args) = argv.split_first().context("no command")?;
+        let mut c = crate::platform::apart(program);
+        c.args(args).envs(session_env().unwrap_or_default());
+        Ok(c)
     }
 
     /// The process `pid`, as long as it is this one: when it started.
@@ -355,11 +450,7 @@ mod start {
         more.extend(root.as_deref().map(windows_back).unwrap_or_default());
         let gone = "the browser did not start again";
         run(command(b, &more), env).context(gone)?;
-        let runs = || match &root {
-            _ if b.id.ends_with("-flatpak") => crate::a11y::runs(b),
-            Some(r) => crate::place::in_use(r),
-            None => true,
-        };
+        let runs = || root.as_ref().is_none_or(|r| crate::place::runs(b, r));
         let start = std::time::Instant::now();
         while !runs() {
             if start.elapsed() > Duration::from_secs(60) {
@@ -417,28 +508,12 @@ mod start {
 mod start {
     use super::*;
 
-    pub fn open(b: &Browser, profile: &str) -> Result<()> {
+    pub fn open(b: &Browser, args: &[String]) -> Result<()> {
         // `<name>.app/Contents/MacOS/<program>`
         let app = b.exe.ancestors().nth(3).context("not an application")?;
-        // `-n`: for an application that runs already, `open` leaves the arguments out. The new one hands
-        // them over to the one that runs, and ends.
+        // `-n`: for an application that runs already, `open` leaves the arguments out.
         let mut c = std::process::Command::new("open");
-        c.args(["-n", "-a"]).arg(app).arg("--args").args([
-            format!("--profile-directory={profile}"),
-            format!("--app={}", page()),
-        ]);
-        run(c)
-    }
-
-    pub fn show(b: &Browser, profile: &str, page: &str) -> Result<()> {
-        let app = b.exe.ancestors().nth(3).context("not an application")?;
-        let mut c = std::process::Command::new("open");
-        c.args(["-n", "-a"]).arg(app).arg("--args");
-        c.args(window(profile, page));
-        run(c)
-    }
-
-    fn run(mut c: std::process::Command) -> Result<()> {
+        c.args(["-n", "-a"]).arg(app).arg("--args").args(args);
         crate::platform::output_within(&mut c, Duration::from_secs(20))
             .context("open the browser")?
             .status
@@ -446,42 +521,59 @@ mod start {
             .then_some(())
             .context("the browser did not open")
     }
+
+    /// The program itself, for the browser that runs (`hand_over`).
+    pub fn once_more(b: &Browser, args: &[String]) -> Result<std::process::Command> {
+        let mut c = crate::platform::apart(&b.exe);
+        c.args(args);
+        Ok(c)
+    }
 }
 
 #[cfg(windows)]
 mod start {
     use super::*;
 
-    pub fn open(b: &Browser, profile: &str) -> Result<()> {
-        let mut c = std::process::Command::new(&b.exe);
-        c.args([
-            format!("--profile-directory={profile}"),
-            format!("--app={}", page()),
-        ]);
-        run(c)
-    }
-
-    pub fn show(b: &Browser, profile: &str, page: &str) -> Result<()> {
-        let mut c = std::process::Command::new(&b.exe);
-        c.args(window(profile, page));
-        run(c)
-    }
-
-    fn run(mut c: std::process::Command) -> Result<()> {
-        crate::platform::detach(&mut c)
+    pub fn open(b: &Browser, args: &[String]) -> Result<()> {
+        crate::platform::detach(&mut once_more(b, args)?)
             .spawn()
             .map(|_| ())
             .context("start the browser")
+    }
+
+    /// The same command, for the browser that runs (`hand_over`).
+    pub fn once_more(b: &Browser, args: &[String]) -> Result<std::process::Command> {
+        let mut c = crate::platform::apart(&b.exe);
+        c.args(args);
+        Ok(c)
+    }
+
+    /// Whether the browser that runs on this folder answers, asked through the window by which its own second start finds
+    /// it. One that is not found counts as answering.
+    pub fn answers(root: &Path) -> bool {
+        use windows::core::{w, HSTRING};
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let (class, name) = (w!("Chrome_MessageWindow"), HSTRING::from(root));
+        // SAFETY: a message that says nothing, to a window that may have gone meanwhile.
+        unsafe {
+            let Ok(window) = FindWindowExW(Some(HWND_MESSAGE), None, class, &name) else {
+                return true;
+            };
+            let no = (WPARAM(0), LPARAM(0));
+            let r = SendMessageTimeoutW(window, WM_NULL, no.0, no.1, SMTO_ABORTIFHUNG, 5000, None);
+            r.0 != 0
+        }
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod start {
     use super::*;
-    pub fn open(_: &Browser, _: &str) -> Result<()> {
+    pub fn open(_: &Browser, _: &[String]) -> Result<()> {
         anyhow::bail!("not on this system")
     }
-    pub fn show(_: &Browser, _: &str, _: &str) -> Result<()> {
+    pub fn once_more(_: &Browser, _: &[String]) -> Result<std::process::Command> {
         anyhow::bail!("not on this system")
     }
 }
@@ -549,17 +641,15 @@ pub(crate) fn root(b: &Browser, home: &Path) -> Option<PathBuf> {
 
 /// Open `page` in a window of its own, in the profile `profile` of the browser that runs. The caller knows
 /// that it runs (its Connector answers): a closed one would be started.
-pub(crate) fn show(b: &Browser, profile: &str, page: &str) -> Result<()> {
+pub(crate) fn show(b: &Browser, root: &Path, profile: &str, page: &str) -> Result<()> {
     crate::platform::not_in_a_test()?;
-    start::show(b, profile, page)
+    hand_over(b, root, &window(profile, page))
 }
 
 /// Open `page` as the browser's own icon would, whether it runs or not.
-#[cfg(target_os = "linux")]
-pub(crate) fn open_page(b: &Browser, page: &str) -> Result<()> {
+pub(crate) fn open_page(b: &Browser, home: &Path, page: &str) -> Result<()> {
     crate::platform::not_in_a_test()?;
-    let env = session_env().unwrap_or_default();
-    start::run(start::command(b, &[page.to_string()]), &env)
+    launch(b, home, &[page.to_string()])
 }
 
 /// Open the browser on the Connector's page, in the profile that has it. One that runs only opens that
@@ -572,10 +662,17 @@ pub fn open(paths: &Paths) -> std::result::Result<(), Not> {
         Some((_, Connector::Missing)) | None => return Err(Not::Missing),
     };
     #[cfg(target_os = "linux")]
-    let r = start::open(&b, &profile, &session_env().ok_or(Not::NoSession)?);
-    #[cfg(not(target_os = "linux"))]
-    let r = start::open(&b, &profile);
-    r.map_err(|e| Not::Failed(format!("{e:#}")))
+    session_env().ok_or(Not::NoSession)?;
+    let args = [
+        format!("--profile-directory={profile}"),
+        format!("--app={}", page()),
+    ];
+    match launch(&b, &paths.home, &args) {
+        // The sign-in waits for it, as for one that takes its time to start. By hand, Claude Code would have its page
+        // opened by one more start, which nobody ends in time.
+        Err(e) if e.is::<Stuck>() => Ok(()),
+        r => r.map_err(|e| Not::Failed(format!("{e:#}"))),
+    }
 }
 
 /// This run of a browser, whatever its number becomes afterwards.
@@ -658,6 +755,45 @@ mod tests {
     fn with_connector(entry: Value, developer: bool) -> Value {
         json!({"extensions": {"ui": {"developer_mode": developer},
             "settings": {"aaaa": {"location": 1}, EXTENSION_ID: entry}}})
+    }
+
+    /// The browser is stuck, and its program, started once more, waits for it, behind a launcher that is done.
+    #[test]
+    fn a_second_start_goes_before_it_ends_the_browser() {
+        let t = profiles("hand-over");
+        let program = |unix: &str, windows: &str| {
+            let (shell, option, line) = if cfg!(windows) {
+                ("cmd", "/c", windows)
+            } else {
+                ("sh", "-c", unix)
+            };
+            let mut c = std::process::Command::new(shell);
+            c.arg(option).arg(line).current_dir(&t.0);
+            c
+        };
+        let soon = Duration::from_millis(600);
+        bounded(program("exit 0", "exit 0"), Duration::from_secs(20), |_| {
+            false
+        })
+        .unwrap();
+        let start = std::time::Instant::now();
+        let waits = || program("sleep 20 & echo $! > waits", "ping -n 20 127.0.0.1");
+        let e = bounded(waits(), soon, |_| false).unwrap_err().to_string();
+        assert!(e.contains("did not answer") && start.elapsed() < Duration::from_secs(8));
+        assert!(start.elapsed() >= soon);
+        #[cfg(unix)]
+        let runs = || {
+            let pid = std::fs::read_to_string(t.0.join("waits")).unwrap();
+            crate::platform::pid_alive(pid.trim().parse().unwrap())
+        };
+        #[cfg(target_os = "linux")]
+        assert!(!runs(), "it is over");
+        // The one it was for has closed, and it is the browser now.
+        bounded(waits(), soon, |_| true).unwrap();
+        #[cfg(unix)]
+        assert!(runs(), "it is left alone");
+        // Chrome's own time, less a margin: it begins once the program has started.
+        assert!(HANDED + Duration::from_secs(5) < Duration::from_secs(20));
     }
 
     #[test]

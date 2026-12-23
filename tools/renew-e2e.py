@@ -1053,6 +1053,34 @@ def scenario_profile(l):
     check(key == "S-active" and pages == PAGES, f"the Connector's profile is as they left it ({key} {pages})")
 
 
+def scenario_frozen(l):
+    """The same, and it does not answer for half a minute when they click (a computer out of memory): it keeps its windows, and the sign-in goes on once it does."""
+    l.settings(["active", "a1"])
+    l.account("active", l.dir + "/main", days=20)
+    l.account("a1", l.slot("a1"))
+    l.prepare("active")
+    p, call = l.pipe("--profile-directory=Profile 1", "https://claude.ai/three")
+    l.wait("it is open", lambda: l.open_pages(call) == ["https://claude.ai/three"], 60)
+    l.start()
+    answers(l)
+    chrome = l.chromes()
+    os.kill(chrome[0], signal.SIGSTOP)
+    try:
+        first = renew(l, "a1")
+        time.sleep(35)
+        with open(f"/proc/{chrome[0]}/stat") as f:
+            how = f.read().rsplit(")", 1)[1].split()[0]
+    finally:
+        os.kill(chrome[0], signal.SIGCONT)
+    check(how == "T" and l.chromes() == chrome, f"it is the same one ({how}, {l.chromes()})")
+    check(l.open_pages(call) == ["https://claude.ai/three"] and first.poll() is None, "its window is there, and the sign-in waits")
+    said(first)
+    journal(l)
+    renewed(l, ["a1"])
+    l.wait("our window is gone", lambda: l.open_pages(call) == ["https://claude.ai/three"], 30, lambda: l.open_pages(call))
+    l.quit(p, call)
+
+
 def scenario_offline(l):
     """Nobody is there and claude.ai does not answer: nothing of theirs is touched, and it is tried again."""
     l.settings(["active", "a1"])
@@ -1161,7 +1189,7 @@ def scenario_no_connector(l):
 
 SCENARIOS = {f.__name__[len("scenario_"):].replace("_", "-"): f for f in (
     scenario_sitting, scenario_fresh, scenario_again, scenario_closed, scenario_quit, scenario_other, scenario_refused, scenario_skip, scenario_mail,
-    scenario_too_soon, scenario_rapid, scenario_switched, scenario_unlisted, scenario_two_browsers, scenario_profile, scenario_offline, scenario_unsaved, scenario_unsaved_after,
+    scenario_too_soon, scenario_rapid, scenario_switched, scenario_unlisted, scenario_two_browsers, scenario_profile, scenario_frozen, scenario_offline, scenario_unsaved, scenario_unsaved_after,
     scenario_no_connector, scenario_click, scenario_real_press)}
 
 

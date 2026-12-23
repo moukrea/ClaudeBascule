@@ -61,24 +61,39 @@ fn in_browsers(all: Vec<(PathBuf, Browser)>) -> Vec<Place> {
     all.into_iter().flat_map(of).collect()
 }
 
-/// The main process of the browser that runs on this folder of profiles, which its own lock names (Linux,
-/// macOS).
-fn locked_by(root: &Path) -> Option<u32> {
+/// The main process of the browser `b` that runs on this folder of profiles, which its own lock names (Linux,
+/// macOS). None: closed, or not known (Windows, and a Flatpak browser, whose lock has the number it has in its
+/// sandbox).
+pub(crate) fn main_process(b: &Browser, root: &Path) -> Option<u32> {
+    if b.id.ends_with("-flatpak") {
+        return None;
+    }
     let lock = std::fs::read_link(root.join("SingletonLock")).ok()?;
     let pid = lock.to_str()?.rsplit_once('-')?.1.parse().ok()?;
-    // One that ended is no more, even when its parent has not looked. The lock may stay.
+    // One that ended is no more, even when its parent has not looked. The lock may stay: after a power cut, its
+    // number is another program's.
     let runs = crate::platform::pid_alive(pid) && crate::opener::run_of(pid).is_some();
-    runs.then_some(pid)
+    (runs && crate::a11y::is_run_by(pid, b)).then_some(pid)
 }
 
-/// Whether a browser runs on this folder of profiles. Windows: its lock is there for as long as it does, and
-/// the system removes it with the browser, however that ends.
-pub fn in_use(root: &Path) -> bool {
-    if cfg!(windows) {
-        root.join("lockfile").exists()
-    } else {
-        locked_by(root).is_some()
+/// Whether the browser `b` runs on this folder of profiles. A Flatpak browser's programs say it.
+pub fn runs(b: &Browser, root: &Path) -> bool {
+    if b.id.ends_with("-flatpak") {
+        return crate::a11y::runs(b);
     }
+    #[cfg(windows)]
+    return held(&root.join("lockfile"));
+    #[cfg(not(windows))]
+    main_process(b, root).is_some()
+}
+
+/// Whether a browser has its lock (Windows): it lets nobody else write in it for as long as it runs, however it
+/// ends. The file goes with it, unless the computer stopped at once.
+#[cfg(windows)]
+fn held(lock: &Path) -> bool {
+    const SHARING_VIOLATION: i32 = 32;
+    let r = std::fs::OpenOptions::new().write(true).open(lock);
+    r.is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION))
 }
 
 impl Place {
@@ -93,22 +108,12 @@ impl Place {
         all.iter().any(|(p, on)| *p == self.profile && *on)
     }
 
-    /// A Flatpak browser's lock says the number it has in its sandbox.
-    fn sandboxed(&self) -> bool {
-        self.browser.id.ends_with("-flatpak")
-    }
-
-    /// The browser's main process. None: closed, or not known.
     pub fn pid(&self) -> Option<u32> {
-        locked_by(&self.root).filter(|_| !self.sandboxed())
+        main_process(&self.browser, &self.root)
     }
 
     pub fn runs(&self) -> bool {
-        if self.sandboxed() {
-            crate::a11y::runs(&self.browser)
-        } else {
-            in_use(&self.root)
-        }
+        runs(&self.browser, &self.root)
     }
 
     /// Open `page` in a window of its own there, in the browser that runs: one that has just closed is not
@@ -117,7 +122,7 @@ impl Place {
         if !self.runs() {
             bail!("not connected to Chrome: the browser closed");
         }
-        show(&self.browser, &self.profile, page)
+        show(&self.browser, &self.root, &self.profile, page)
     }
 }
 
@@ -133,11 +138,12 @@ mod tests {
         }
     }
 
+    /// A browser whose program is this test's.
     fn browser(id: &str) -> Browser {
         Browser {
             id: id.into(),
             name: id.into(),
-            exe: "/nowhere/chrome".into(),
+            exe: std::env::current_exe().unwrap(),
             page: String::new(),
             extension_dir: None,
             works: true,
@@ -203,6 +209,17 @@ mod tests {
             let lock = t.0.join("chrome/SingletonLock");
             std::os::unix::fs::symlink(format!("a-computer-{me}"), &lock).unwrap();
             assert_eq!(all[0].pid(), Some(me));
+            // The computer stopped at once, and that number is another program's since.
+            let mut other = std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            let lock = t.0.join("edge/SingletonLock");
+            std::os::unix::fs::symlink(format!("a-computer-{}", other.id()), &lock).unwrap();
+            assert_eq!(all[1].pid(), None);
+            other.kill().unwrap();
+            other.wait().unwrap();
+            std::fs::remove_file(lock).unwrap();
         }
         #[cfg(target_os = "linux")]
         {
@@ -216,7 +233,15 @@ mod tests {
             ended.wait().unwrap();
         }
         #[cfg(windows)]
-        std::fs::write(t.0.join("chrome/lockfile"), "").unwrap();
+        let _held = {
+            // As Chrome has it, then as a power cut leaves it.
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::write(t.0.join("edge/lockfile"), "").unwrap();
+            let mut o = std::fs::OpenOptions::new();
+            (o.write(true).create(true).truncate(true).share_mode(1))
+                .open(t.0.join("chrome/lockfile"))
+                .unwrap()
+        };
         assert!(all[0].runs() && closed(&all[1]));
         // A Flatpak browser's number means nothing out of its sandbox: its programs say it.
         let mut sandboxed = all[0].clone();

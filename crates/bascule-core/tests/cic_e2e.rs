@@ -696,9 +696,17 @@ fn linux_a_chrome_off_the_bus_is_told_apart() {
 fn says_by_its_lock_whether_it_runs() {
     let mut chrome = Chrome::start("about:blank", &[]);
     let profile = chrome.profile.clone();
+    let its = bascule_core::platform::Browser {
+        id: "chrome".into(),
+        name: "Google Chrome".into(),
+        exe: chrome.browser.exe.clone().unwrap(),
+        page: String::new(),
+        extension_dir: None,
+        works: true,
+    };
     let says = |runs: bool| {
         let end = std::time::Instant::now() + Duration::from_secs(20);
-        while bascule_core::place::in_use(&profile) != runs {
+        while bascule_core::place::runs(&its, &profile) != runs {
             assert!(std::time::Instant::now() < end, "runs: {runs}");
             std::thread::sleep(Duration::from_millis(200));
         }

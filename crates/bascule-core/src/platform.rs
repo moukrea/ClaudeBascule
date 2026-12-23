@@ -1725,16 +1725,7 @@ pub fn open_in_browser(id: &str, url: &str) -> Result<()> {
         url.to_string()
     };
     // As its icon does, with its accessibility on: this may be what starts it.
-    #[cfg(target_os = "linux")]
-    return crate::opener::open_page(b, &url);
-    #[cfg(not(target_os = "linux"))]
-    {
-        let mut c = apart(&b.exe);
-        with_desktop(detach(c.arg(url)))
-            .spawn()
-            .map(|_| ())
-            .context("start the browser")
-    }
+    crate::opener::open_page(b, &crate::paths::home_dir(), &url)
 }
 
 #[cfg(test)]
@@ -1760,9 +1751,8 @@ mod tests {
             open_url("nowhere"),
             open_folder(Path::new("/nowhere")),
             open_in_browser("nowhere", "nowhere"),
-            opener::show(&b, "Default", "nowhere"),
-            #[cfg(target_os = "linux")]
-            opener::open_page(&b, "nowhere"),
+            opener::show(&b, Path::new("/nowhere"), "Default", "nowhere"),
+            opener::open_page(&b, Path::new("/nowhere"), "nowhere"),
             not(opener::open(&paths)),
             not(opener::restart(&paths, None)),
             a11y::Hand::new(a11y::Pages::for_sign_in(""), &Default::default()).map(|_| ()),

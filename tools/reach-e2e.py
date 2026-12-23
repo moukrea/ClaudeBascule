@@ -239,8 +239,7 @@ def scenario_restart(l):
     l.reached()
     l.cic_on("b")
     journal(l)
-    # The other windows opened that way are the pages of the move.
-    run = [c for c in l.calls("systemd-run --user --collect --quiet --unit claude-bascule-browser-") if "--new-window" not in c]
+    run = base.opened(l)
     check(len(run) == 1 and "ACCESSIBILITY_ENABLED=1" in run[0], "through their launcher, out of the service's unit")
 
 

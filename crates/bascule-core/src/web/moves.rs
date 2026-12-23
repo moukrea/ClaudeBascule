@@ -303,13 +303,12 @@ impl Job {
         if self.plan.calm && person.idle_ms.is_some_and(|i| i < pause) {
             return waits(Wait::InUse);
         }
-        // claude.ai in front of an empty chair is in nobody's use. Seen before anything opens.
+        // Seen before anything opens. A browser that does not answer is stuck, and left alone.
+        let look = self.command(json!({"type": "move_look"}), 15)?;
+        // claude.ai in front of an empty chair is in nobody's use.
         let calm = self.plan.calm && person.here();
-        if calm {
-            let look = self.command(json!({"type": "move_look"}), 15)?;
-            if look["in_use"] == true {
-                return waits(Wait::InUse);
-            }
+        if calm && look["in_use"] == true {
+            return waits(Wait::InUse);
         }
         let mut page = self.opened()?;
         match page.show() {

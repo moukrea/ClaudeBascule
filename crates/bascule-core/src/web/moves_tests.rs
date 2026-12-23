@@ -23,6 +23,8 @@ struct Room {
     busy: bool,
     unknown: bool,
     panics: bool,
+    /// The browser does not answer.
+    stuck: bool,
     /// How claude.ai answers.
     refuses: Vec<String>,
     offline: bool,
@@ -127,6 +129,7 @@ fn test(tag: &str) -> Test {
 fn connector(room: &mut Room, c: &Value) -> Option<Value> {
     let to = c["to"].as_str().unwrap_or("").to_string();
     match c["type"].as_str().unwrap() {
+        "move_look" if room.stuck => None,
         "move_look" => Some(json!({"ok": true, "in_use": room.in_use})),
         // It sees the pages of its own profile.
         "move_page" => {
@@ -307,7 +310,7 @@ impl Test {
             hub.cic_pending = Some(owed.unwrap_or_else(new));
         }
         start(&self.web, &self.paths, plan, now_ms()).unwrap();
-        for _ in 0..1000 {
+        for _ in 0..2000 {
             std::thread::sleep(Duration::from_millis(10));
             if !self
                 .web
@@ -536,6 +539,21 @@ fn what_nobody_looks_at_is_not_in_use() {
     });
     t.moves(plan);
     assert_eq!(t.cic().account.as_deref(), Some("b"));
+}
+
+/// Memory is exhausted, say. The page is opened by starting the browser's program again, and a second start that gets no
+/// answer ends the first one, with all its windows. They asked for it, or nobody is there: the same.
+#[test]
+fn a_browser_that_does_not_answer_is_left_alone() {
+    let t = test("stuck");
+    t.set(|r| r.stuck = true);
+    t.moves(Plan {
+        calm: false,
+        ..t.plan("b")
+    });
+    assert_eq!(t.did(), Vec::<String>::new());
+    let p = t.owes();
+    assert_eq!((p.cause, p.failures), (Some(Cause::Slow), 1));
 }
 
 /// Several profiles have both extensions, and the likeliest one is not the Connector's.
