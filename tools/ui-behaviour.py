@@ -284,13 +284,15 @@ async def reset_not_used(p):
     await p.evaluate("Object.assign(STATE.accounts[0].usage.resets.grants[0], { usable_now: true })")
     await p.wait_for_timeout(POLL)
     await p.click(".card[data-k=alex] .resets")
+    offers = await p.evaluate("document.querySelector('.modal .grant').innerText")
     await p.click(".modal .grant .btn")
     asks = await p.inner_text(".modal")
     await p.click(".modal .btn.ink")
     await p.evaluate((RESET_ENDS % ("reset.failed", "ineligible")).replace("'lab'", "'alex'"))
     await p.wait_for_timeout(POLL)
     line = await p.evaluate("(document.querySelector('.toast.bad') || {}).innerText || ''")
-    return "29 % is still to use" in asks and "nothing was used" in line and "ineligible" not in line, f"{asks!r}, {line!r}"
+    names = "refills: week\n" in offers.lower() and not any(w in offers + asks for w in ("oauth", "cowork"))
+    return names and "29 % is still to use" in asks and "nothing was used" in line and "ineligible" not in line, f"{offers!r}, {asks!r}, {line!r}"
 
 
 @check("one reset at a time: while one is used, no other can be asked for; one kept for a limit is not offered before it")

@@ -59,7 +59,8 @@ def win(name, pct, days):
 
 
 def grants(left, now=False, clears=("seven_day",)):
-    return [{"id": "weekly-1", "clears": list(clears), "ends_at": iso(NOW + 20 * DAY), "kind": "weekly", "label": "One full limit reset", "paused": False,
+    # Anthropic lists the week of other programs too, which has no name here.
+    return [{"id": "weekly-1", "clears": [*clears, "seven_day_oauth_apps", "seven_day_cowork"], "ends_at": iso(NOW + 20 * DAY), "kind": "weekly", "label": "One full limit reset", "paused": False,
              "resets_left": left, "resets_total": max(1, left), "usable_now": now, "use_requires_limit": not now},
             {"id": "promo-1", "clears": ["five_hour", "seven_day_overage_included"], "ends_at": iso(NOW + 9 * DAY), "kind": "promo", "label": "Model week and 5-hour refill",
              "paused": False, "resets_left": 0, "resets_total": 1, "usable_now": False, "use_requires_limit": True}]

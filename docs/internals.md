@@ -532,22 +532,26 @@ reset. The lab's `offered-reset` compares the two requests, with each new versio
 
 **The life of a claim** (`resets::Claim`, in `resets.json`; `daemon/resets.rs` applies it). One at a time.
 
-1. What is asked is written on the disk, with its id. Then the account's quotas are read.
-2. On numbers read since then only, it goes, noted first on the disk. It does not when the offer is gone,
+1. What is asked is written on the disk, with its id. Then the account's quotas are read, unless they were in
+   the last five seconds (read twice in a row, Anthropic may refuse the account for minutes).
+2. On those numbers only, it goes, noted first on the disk. It does not when the offer is gone,
    paused, over, cooling down or not usable now, nor when what it refills is emptier than when it was asked for
    (ten points): the window began again by itself, and the reset would be wasted. Nor at a limit it does not
    refill, as in Claude Code, unless it is about to be lost. Numbers that do not come within
    three minutes end it; nothing was used.
 3. `reset`: the account has room at once, its marks go, the stopped sessions go on. For two minutes, a read
    that does not show it yet is of before, and is made again ten seconds later.
-4. No clear answer: the quotas are read again, and one reset less of that offer says that it went through.
+4. Refused (`already_used`, `cooldown`…): the quotas are read again at once, then after 15 s. One reset less of
+   that offer says that the account was refilled at the same moment by another computer signed in with it: the
+   sessions go on there. Else nothing was used, and why is told.
+5. No clear answer: the quotas are read again, and one reset less of that offer says that it went through.
    Otherwise the same request goes again after 15 s, 1 and 5 minutes, each time on numbers of then. A refusal
    of a request sent again proves nothing (« Another reset was just started » can be this very one): the numbers
    decide there too.
-5. After four tries the person is told that nobody knows, and nothing more is asked. The claim is kept: the same
+6. After four tries the person is told that nobody knows, and nothing more is asked. The claim is kept: the same
    offer asked for once more goes with the id it had, and a read that shows it used ends the doubt.
 
-A service that starts finds the claim on the disk: one that may have gone goes on at 4, one that had not goes on
+A service that starts finds the claim on the disk: one that may have gone goes on at 5, one that had not goes on
 at 2 within ten minutes. The service does not end between a request and its answer, and an update waits for a claim
 to be over.
 
@@ -567,6 +571,13 @@ hour. An offer about to end is used rather than lost, in both, on any account of
 
 An offer that says nothing of what it refills is for the person only. One that came to nothing is left out for
 five minutes, or six hours when Anthropic does not have it any more.
+
+**The same accounts on several computers.** Their sessions stop at the same moment, and each may use a reset by
+itself. Before one is used because nobody has room, every account is read, all together, a few seconds at most
+(`read_together`): one that another computer refilled has room, and the sessions go there. With the same numbers
+both choose the same offer; whoever comes second is told `already_used`, and goes on at 4. What is left are the
+seconds between that look and the request, when two computers that chose two accounts each use a reset; Anthropic
+allows no second one on the same account right after a first (`cooldown_until`).
 
 The sessions wait for a reset under way, a minute at most, rather than go elsewhere; the limit's answer to
 their mod says so (`switching`, with `reset`). Each use by itself is told (`reset.used`: which account, what

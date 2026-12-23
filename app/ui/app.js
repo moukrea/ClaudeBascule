@@ -1241,6 +1241,11 @@ const misses = (a, g) => limitsMet(a).length > 0 && !limitsMet(a).some((w) => re
 const canUse = (a, g) => !!g.id && g.resets_left > 0 && !g.paused && endOf(g) > Date.now() && !["signed_out", "unknown"].includes(a.place)
   && !misses(a, g) && (g.usable_now || (g.use_requires_limit && limitsMet(a).length > 0));
 const clearName = (c) => ({ five_hour: tr("clear_five_hour"), seven_day: tr("clear_seven_day"), [MODELS_WEEK]: tr("clear_model_week") })[c] || winName(c);
+// Those with a name people know: an offer also lists limits of other programs, by their technical names.
+const clearNames = (cs) => {
+  const named = cs.filter((c) => c === MODELS_WEEK || c.startsWith("model:") || I18N.en["w_" + c]);
+  return [...new Set((named.length ? named : cs).map(clearName))];
+};
 const usingReset = () => runs("reset") || S.accounts.some((x) => x.reset && x.reset.running);
 const useButton = (a, g, cls) => el("button", { class: "btn" + cls, type: "button", disabled: usingReset(), onclick: () => confirmReset(a, g) }, icon("gift"), tr("reset_use"));
 // On the card of an account at its limit, or about to be: the reset that gives it room for everything,
@@ -1264,7 +1269,7 @@ function openResets(a) {
       const when = used ? tr("r_used") : g.paused ? tr("r_paused") : misses(now, g) ? tr("r_misses") : g.usable_now ? tr("r_now") : g.use_requires_limit ? tr("r_at_limit") : tr("r_later");
       list.append(el("div", { class: "grant" + (g.usable_now && !used ? " now" : "") + (used ? " used" : ""), "data-k": g.id || g.label },
         el("span", { class: "gn", text: `${g.resets_left}/${g.resets_total}` }),
-        el("div", {}, el("div", { class: "gl", text: g.clears && g.clears.length ? tr("r_clears", { c: g.clears.map(clearName).join(", ") }) : g.label, "data-tip": g.label || null }),
+        el("div", {}, el("div", { class: "gl", text: g.clears && g.clears.length ? tr("r_clears", { c: clearNames(g.clears).join(", ") }) : g.label, "data-tip": g.label || null }),
           el("div", { class: "gd", text: [when, g.ends_at ? tr("r_until", { d: fmtDate(g.ends_at) }) : null].filter(Boolean).join(" · ") })),
         canUse(now, g) ? useButton(now, g, " ink") : null));
     }
@@ -1278,7 +1283,7 @@ function openResets(a) {
 function confirmReset(a, g) {
   for (const m of [...modals]) m.close();
   const its = refilled(a, g), left = 100 - fullest(a, g);
-  const what = its.length ? its.map((w) => `${winName(w.name)} (${Math.round(w.percent)} %)`) : g.clears.map(clearName);
+  const what = its.length ? its.map((w) => `${winName(w.name)} (${Math.round(w.percent)} %)`) : clearNames(g.clears);
   modal({ title: tr("reset_title", { a: a.label }), about: a.name,
     body: el("div", { class: "form" }, el("p", { text: tr("reset_body", { c: what.join(", ") || g.label }) }),
       left > 0 ? el("p", { class: "caution", text: tr("reset_waste", { p: left }) }) : null,
@@ -1474,7 +1479,7 @@ function evLinks(e) {
     onclick: (ev) => { ev.preventDefault(); invoke("open_url", { url: i.url }).catch(complain); } }, i.title || i.url)));
 }
 // Why a reset was used by itself, and what it refilled.
-const resetWhy = (d) => [d.by && known("by_", d.by) !== d.by ? known("by_", d.by) : null, (d.clears || []).map(clearName).join(", ")].filter(Boolean).map((t) => " · " + t).join("");
+const resetWhy = (d) => [d.by && known("by_", d.by) !== d.by ? known("by_", d.by) : null, clearNames(d.clears || []).join(", ")].filter(Boolean).map((t) => " · " + t).join("");
 // What an event says; null when it is not for the person (the journal's file has them all).
 function evText(e) {
   const d = e.data || {};

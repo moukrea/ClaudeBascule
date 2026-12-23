@@ -442,6 +442,7 @@ impl Daemon {
         let started = Instant::now();
         let mut checked: Vec<String> = vec![];
         let mut failed: Vec<(String, String)> = vec![];
+        let mut all_read = false;
         loop {
             let need = self.need(named);
             let own = self.candidate(&active, true);
@@ -487,6 +488,18 @@ impl Daemon {
                 },
             });
             if let Some(r) = d.refill.take() {
+                // Another computer of these accounts may have used a reset since they were read: nobody
+                // has room on numbers of now, or none is used.
+                let left = self.reader.patience.saturating_sub(started.elapsed());
+                if r.why == engine::NONE_LEFT && !all_read && !left.is_zero() {
+                    all_read = true;
+                    let all = others.iter().filter(|c| c.available);
+                    let mut all: Vec<String> = all.map(|c| c.name.clone()).collect();
+                    all.push(active.clone());
+                    if self.read_together(all, left) {
+                        continue;
+                    }
+                }
                 let begun = self.use_by_itself(&r);
                 if r.why != engine::WOULD_BE_LOST {
                     // One that could not begin is left out: what else is there?

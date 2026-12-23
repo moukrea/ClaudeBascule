@@ -452,9 +452,29 @@ impl Daemon {
         self.usage_of(name).filter(|u| u.fetched_at >= since)
     }
 
+    /// Read these accounts now, all together, unless that was done a moment ago, and wait for their
+    /// numbers like `read_within`. Whether there was one to read.
+    pub(super) fn read_together(&mut self, mut names: Vec<String>, wait: Duration) -> bool {
+        let since = now_ms() - crate::resets::JUST_MS;
+        let old = |u: Option<&Usage>| u.is_none_or(|u| u.fetched_at < since);
+        names.retain(|n| old(self.usage_of(n)) && !self.read_held(n));
+        for name in &names {
+            self.read_at.remove(name);
+            self.start_read(name, HURRY_MS);
+        }
+        let until = Instant::now() + wait;
+        for name in &names {
+            self.wait_for(name, until);
+        }
+        !names.is_empty()
+    }
+
     pub(super) fn read_within(&mut self, name: &str, wait: Duration) {
         self.start_read(name, HURRY_MS);
-        let until = Instant::now() + wait;
+        self.wait_for(name, Instant::now() + wait);
+    }
+
+    fn wait_for(&mut self, name: &str, until: Instant) {
         while self.reader.running.contains_key(name) {
             let left = until.saturating_duration_since(Instant::now());
             match self.reader.rx.recv_timeout(left) {
