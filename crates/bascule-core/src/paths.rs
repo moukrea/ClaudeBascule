@@ -24,6 +24,9 @@ pub struct Paths {
     pub claude_config: Option<PathBuf>,
     /// Vault entries use files only (tests), never the macOS keychain.
     pub files_only: bool,
+    /// A second service in the user's own home (a state folder of its own, `BASCULE_STATE`): it sets
+    /// nothing up there (the Flatpak browsers' folders, Chrome's launchers), which the first one uses.
+    pub isolated: bool,
 }
 
 pub fn home_dir() -> PathBuf {
@@ -92,6 +95,37 @@ fn used_folders(
     }
 }
 
+/// Whether `home` is the home folder the system knows for this user, and not one `HOME` was given for a
+/// test.
+fn is_the_users_home(home: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut buf = vec![0; 16 << 10];
+        let mut found = std::ptr::null_mut();
+        // SAFETY: a plain struct of C, filled by the call below or left as it is.
+        let mut record: libc::passwd = unsafe { std::mem::zeroed() };
+        // SAFETY: every pointer is to a value of this function, `buf` with its own length; what
+        // `found` leads to is in them, and read before they go.
+        let known = unsafe {
+            let uid = libc::getuid();
+            let r = libc::getpwuid_r(uid, &mut record, buf.as_mut_ptr(), buf.len(), &mut found);
+            (r == 0 && !found.is_null() && !record.pw_dir.is_null()).then(|| {
+                let dir = std::ffi::CStr::from_ptr(record.pw_dir);
+                PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()))
+            })
+        };
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        // Unknown to the system: taken as the user's, where nothing is set up.
+        known.is_none_or(|k| real(&k) == real(home))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = home;
+        true
+    }
+}
+
 impl Paths {
     /// Defaults, with test overrides: `BASCULE_STATE`, `BASCULE_VAULT`, `BASCULE_CONFIG`, `BASCULE_CLAUDE_DIR`
     /// (a `CLAUDE_CONFIG_DIR`-style directory used instead of `~/.claude`, files only).
@@ -113,6 +147,7 @@ impl Paths {
         Paths {
             vault: env("BASCULE_VAULT").unwrap_or_else(|| state.join("accounts")),
             claude_config,
+            isolated: env("BASCULE_STATE").is_some() && is_the_users_home(&home),
             home,
             state,
             config_dir,
@@ -161,6 +196,12 @@ impl Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_home_given_for_a_test_is_not_the_users() {
+        assert!(!is_the_users_home(&std::env::temp_dir()));
+    }
 
     #[test]
     fn a_shells_own_folders_do_not_cut_it_from_the_service() {

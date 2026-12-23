@@ -404,6 +404,29 @@ pub fn error_kind(e: &str) -> &'static str {
     }
 }
 
+/// The address of the account a token is for, as Anthropic says it (Claude Code asks the same at each
+/// start).
+pub fn whose(access_token: &str) -> Result<String> {
+    let url = "https://api.anthropic.com/api/oauth/profile";
+    let resp = crate::net::agent()
+        .get(url)
+        .set("Authorization", &format!("Bearer {access_token}"))
+        .set("anthropic-beta", "oauth-2025-04-20")
+        .set("Accept", "application/json")
+        .set("User-Agent", "bascule")
+        .timeout(std::time::Duration::from_secs(20))
+        .call();
+    let body: Value = match resp {
+        Ok(r) => r.into_json().context("profile: bad JSON")?,
+        Err(ureq::Error::Status(code, _)) => anyhow::bail!("profile: HTTP {code}"),
+        Err(e) => return Err(e).context("profile: request failed"),
+    };
+    body.pointer("/account/email")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .context("profile: no address")
+}
+
 /// Seconds to wait after a 429 from the usage API, read from the error message.
 pub fn retry_after(err: &str) -> Option<u64> {
     let i = err.find("HTTP 429")?;

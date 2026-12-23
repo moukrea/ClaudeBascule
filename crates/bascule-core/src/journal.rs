@@ -11,6 +11,10 @@ use std::path::Path;
 /// Kinds the Log has no words for: what sessions do all day, and what another line says already.
 /// Every other kind has some (`evText` in app/ui/app.js; tools/strings-check.js reads this list).
 const LEFT_OUT: &[&str] = &[
+    "account.changed",
+    "artifacts.none",
+    "artifacts.waits",
+    "browser.no_socket",
     "claude_mod.status",
     "clock.set",
     "daemon.stop",

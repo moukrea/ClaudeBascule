@@ -184,6 +184,16 @@ impl Settings {
         self.read_resets || crate::resets::Mode::of(self) != crate::resets::Mode::Never
     }
 
+    /// Forget what is kept about an account that is removed. Returns whether anything was. A rotation
+    /// that held only this one is every account again.
+    pub fn forget(&mut self, name: &str) -> bool {
+        let n = self.rotation.len();
+        self.rotation.retain(|r| r != name);
+        let called = self.display_names.remove(name).is_some();
+        let icon = self.avatar_icons.remove(name).is_some();
+        called || icon || self.rotation.len() != n
+    }
+
     pub fn threshold_for(&self, window: &str) -> f64 {
         self.thresholds
             .get(window)
@@ -318,6 +328,24 @@ pub fn default_resume_message(lang: &str) -> String {
     .into()
 }
 
+/// Whether this is an address. It is given to Claude Code on its command line, which on Windows may go
+/// through cmd.exe: what that one reads as its own is refused there.
+pub fn is_email(s: &str) -> bool {
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    let fits = |c: char| {
+        let own = cfg!(windows) && "&|^%".contains(c);
+        (c.is_alphanumeric() || "@.!#$%&'*+-/=?^_`{|}~".contains(c)) && !own
+    };
+    s.len() <= 254
+        && !local.is_empty()
+        && !local.starts_with('-')
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && s.chars().all(fits)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Account {
     pub name: String,
@@ -363,8 +391,14 @@ impl AccountList {
     /// Add an account by email; its id comes from the email (`some.one@example.com` → `some-one`, then
     /// `some-one-2`...). Returns the id; an email already listed returns the existing id.
     pub fn add(&mut self, email: &str) -> Result<String> {
+        self.add_where(email, |_| true)
+    }
+
+    /// `add`, with an id that `free` says yes to: an account's folder is named after its id, and may
+    /// still hold what another one left (`vault::folder_free`).
+    pub fn add_where(&mut self, email: &str, free: impl Fn(&str) -> bool) -> Result<String> {
         let email = email.trim();
-        if !email.contains('@') || email.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        if !is_email(email) {
             anyhow::bail!("not an email address: {email}");
         }
         if let Some(a) = self.by_email(email) {
@@ -390,7 +424,13 @@ impl AccountList {
         };
         let mut name = base.clone();
         let mut i = 2;
-        while self.by_name(&name).is_some() {
+        // Names of Windows' own, which no folder can have.
+        let device = |n: &str| {
+            let port = ["com", "lpt"].iter().find_map(|p| n.strip_prefix(p));
+            matches!(n, "con" | "prn" | "aux" | "nul")
+                || port.is_some_and(|d| d.len() == 1 && d.as_bytes()[0].is_ascii_digit())
+        };
+        while self.by_name(&name).is_some() || device(&name) || !free(&name) {
             name = format!("{base}-{i}");
             i += 1;
         }
@@ -526,13 +566,48 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_account_leaves_nothing_to_the_next_one() {
+        let mut s = Settings {
+            rotation: vec!["contact".into()],
+            ..Default::default()
+        };
+        s.display_names.insert("contact".into(), "Work".into());
+        s.avatar_icons.insert("contact".into(), "briefcase".into());
+        s.avatar_icons.insert("other".into(), "cat".into());
+        assert!(s.forget("contact"));
+        assert!(s.rotation.is_empty() && s.display_names.is_empty());
+        assert_eq!(s.avatar_icons.len(), 1);
+        assert!(!s.forget("contact"));
+    }
+
+    #[test]
     fn add_and_remove_accounts() {
         let mut l = AccountList::default();
         assert_eq!(l.add("Some.One@example.com").unwrap(), "some-one");
         assert_eq!(l.add("some.one@other.org").unwrap(), "some-one-2");
         assert_eq!(l.add("Some.One@example.com").unwrap(), "some-one");
-        assert!(l.add("not an email").is_err());
-        assert!(l.add("a\u{1b}[2J@example.com").is_err());
+        for bad in [
+            "not an email",
+            "-x@y.io",
+            "@y.io",
+            "a@",
+            "a@b@c",
+            "a\"b@y.io",
+            "a@b\nc",
+            "a\u{1b}[2J@example.com",
+        ] {
+            assert!(l.add(bad).is_err(), "{bad}");
+        }
+        assert_eq!(l.add("r&d@y.io").is_err(), cfg!(windows));
+        l.remove("r-d");
+        assert_eq!(l.add("com1@y.io").unwrap(), "com1-2");
+        l.remove("com1-2");
+        assert!(l.add("o'neil+claude_1@sub.example.com").is_ok());
+        assert!(l.remove("o-neil-claude-1"));
+        // An id whose folder is somebody else's is left alone.
+        let free = |n: &str| n != "pro";
+        assert_eq!(l.add_where("pro@example.com", free).unwrap(), "pro-2");
+        assert!(l.remove("pro-2"));
         assert!(l.remove("some-one"));
         assert_eq!(l.accounts.len(), 1);
     }

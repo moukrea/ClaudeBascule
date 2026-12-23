@@ -39,6 +39,7 @@ windows = { version = "0.62", features = [
 core-foundation = "0.10"
 
 # The signal that asks the service to end (stop.rs), what outlives a program (platform.rs), a rename
-# that replaces nothing (claude_locks.rs), the Accessibility API (a11y_mac.rs).
+# that replaces nothing (claude_locks.rs), the folders of Flatpak browsers (flatpak.rs), the
+# Accessibility API (a11y_mac.rs).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

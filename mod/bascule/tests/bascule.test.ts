@@ -9,6 +9,8 @@ type Opts = {
   link?: string[]
   /** The lines the second `bascule mod link` prints (the link starts again after 10 s). */
   later?: string[]
+  /** `bascule mod link` goes on after its lines, as it does while the service is there. */
+  stays?: boolean
   /** What `bascule mod report` prints for a limit. */
   answer?: string
   /** What Claude Code answers to `$.prompt.submit`, in turn (the last one stays). */
@@ -108,6 +110,7 @@ function stubs(on: any, o: Opts = {}, engine: any = null) {
     spawns.push(e)
     const lines = spawns.length === 1 ? o.link : spawns.length === 2 ? o.later : []
     for (const line of lines ?? []) yield { stream: 'stdout', text: line + '\n' }
+    if (o.stays) await deferred().promise
     return { value: { code: 0, signal: null } }
   })
   call('prompt.read', () => ({ value: { text: o.draft ? o.draft() : '', cursor: 0 } }))
@@ -1329,6 +1332,112 @@ test('without figures (an API key), a report has none', async ($, on) => {
 })
 
 // ---- the service's other commands -----------------------------------------------------------
+
+// A page with a link on two accounts: `one` is the account the session published it on.
+const ONE = 'https://claude.ai/code/artifact/a0000000-0000-4000-8000-000000000001'
+const TWO = 'https://claude.ai/code/artifact/a0000000-0000-4000-8000-000000000002'
+const PLAN = { title: 'Plan', file: '/work/project/plan.html', last: ONE, last_ms: 900 }
+const onTwo = { ...PLAN, to: TWO, version: 'v7', others: [ONE] }
+const onOne = { ...PLAN, to: ONE, version: null, others: [TWO] }
+const pagesLine = (pages: object[], conversation = 'conv-1') => line('pages', { conversation, pages })
+const typing = (text: string, more: object = {}) => ({ text, wait: false as const, origin: { kind: 'composer' as const }, ...more })
+
+test('the model learns the links its pages have on another account with the next prompt, once', async ($, on) => {
+  const other = { ...onTwo, title: 'Report', last: TWO }
+  const s = stubs(on, { link: [pagesLine([]), pagesLine([onTwo, other])], later: [pagesLine([onOne])] })
+  await start($, s.clock)
+  // A command goes to no model.
+  await $.prompt.submit(typing('/usage', { command: 'usage' }))
+  await $.prompt.submit(typing('Go on', { context: ['mine'] }))
+  await $.prompt.submit(typing('And then'))
+  // Back on the first account: the page's own link is the good one again.
+  await s.clock.advance(10000)
+  await $.prompt.submit(typing('At last'))
+  await $.prompt.submit(typing('Once more'))
+  const said = s.prompts.map((p) => p.context ?? [])
+  expect(said.map((c) => c.length)).toEqual([0, 2, 0, 1, 0])
+  expect(said[1][0]).toBe('mine')
+  expect(said[1][1]).toContain(`- Plan: ${TWO} (version v7), before: ${ONE}`)
+  expect(said[1][1]).not.toContain('Report')
+  expect(said[3][0]).toContain(`- Plan: ${ONE}, before: ${TWO}`)
+})
+
+test('what is known of another conversation is kept to it', async ($, on) => {
+  // A service that starts again says what it knows once the session introduced itself.
+  const s = stubs(on, { link: [pagesLine([onTwo]), line('hello'), pagesLine([onTwo], 'conv-0')] })
+  const calls = artifactTools(on)
+  await start($, s.clock)
+  await $.prompt.submit(typing('Go on'))
+  expect(s.prompts[0].context ?? []).toEqual([])
+  expect((await $.tool.call({ tool: 'Artifact', file_path: '/work/project/plan.html' } as any)).deny).toBeUndefined()
+  expect(calls).toHaveLength(1)
+})
+
+/** What stands for the artifact tools: each call that reaches them, and an answer. */
+function artifactTools(on: any, answer: () => object = () => ({ result: 'done' })) {
+  const calls: any[] = []
+  on('tool.call', ($: any, e: any) => {
+    calls.push(e)
+    return answer()
+  })
+  return calls
+}
+
+test('a call that names a page by its link on another account is not made', async ($, on) => {
+  const s = stubs(on, { link: [pagesLine([onTwo])], stays: true })
+  const calls = artifactTools(on)
+  await start($, s.clock)
+  const call = async (tool: string, more: object) => (await $.tool.call({ tool, ...more } as any)).deny ?? null
+  const connector = 'mcp__claude-artifacts__publish_files'
+  // By its id, as the connector takes it; it says where the page is.
+  expect(await call(connector, { slug: ONE.split('/').pop(), files: [] })).toContain(`${TWO} (version v7)`)
+  expect(calls).toHaveLength(0)
+  // The model knows now: the next prompt says nothing. One that insists is not held up.
+  await $.prompt.submit(typing('Go on'))
+  expect(s.prompts[0].context ?? []).toEqual([])
+  expect(await call(connector, { slug: ONE, files: [] })).toBeNull()
+  await s.clock.advance(6 * 60000)
+  // The same id in base 58.
+  expect(await call('mcp__claude-artifacts__read_artifact', { slug: 'LkwArLszcuhTqGrCN11vF2' })).toContain(TWO)
+  // The right link, another page, another tool.
+  await s.clock.advance(6 * 60000)
+  expect(await call(connector, { slug: TWO, files: [] })).toBeNull()
+  expect(await call(connector, { files: [] })).toBeNull()
+  expect(await call('WebFetch', { url: ONE })).toBeNull()
+})
+
+test("Claude Code's own tool, given the file only, would publish to the link of the account before", async ($, on) => {
+  const s = stubs(on, { link: [pagesLine([onTwo])], stays: true })
+  let answer: object = { result: 'done' }
+  const calls = artifactTools(on, () => answer)
+  await start($, s.clock)
+  const publish = async (more: object) => (await $.tool.call({ tool: 'Artifact', ...more } as any)).deny ?? null
+  const minutes = () => s.clock.advance(6 * 60000)
+  expect(await publish({ file_path: 'plan.html' })).toContain(TWO)
+  expect(await publish({ file_path: 'other.html' })).toBeNull()
+  // It could not go there: nothing changed.
+  await minutes()
+  answer = { result: 'read it first', isError: true }
+  expect(await publish({ file_path: 'plan.html', url: TWO })).toBeNull()
+  expect(await publish({ file_path: '/work/project/plan.html' })).toContain(TWO)
+  // Published there: the tool has that link for the file from now on.
+  await minutes()
+  answer = { result: 'done' }
+  expect(await publish({ file_path: 'plan.html', url: TWO })).toBeNull()
+  expect(await publish({ file_path: 'plan.html' })).toBeNull()
+  expect(calls).toHaveLength(4)
+})
+
+test('a page published anew all the same keeps the link its session gave it', async ($, on) => {
+  const s = stubs(on, { link: [pagesLine([onTwo])], stays: true })
+  artifactTools(on)
+  await start($, s.clock)
+  const publish = async () => (await $.tool.call({ tool: 'Artifact', file_path: 'plan.html' } as any)).deny ?? null
+  expect(await publish()).toContain(TWO)
+  expect(await publish()).toBeNull()
+  await s.clock.advance(6 * 60000)
+  expect(await publish()).toBeNull()
+})
 
 test('takes a newer mod while the session is idle', async ($, on) => {
   const s = stubs(on, { link: [line('reload')] })

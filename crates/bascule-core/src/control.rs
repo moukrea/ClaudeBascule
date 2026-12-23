@@ -3,9 +3,9 @@
 //! Methods: state (with `rev` and `wait_ms`: once something changed), journal, switch, reread,
 //! limit.report, resume.add, resume.send, resume.dismiss, settings.get, settings.set, renew.start,
 //! renew.skip, reset.use, login.start, login.adopt, login.code, login.cancel, accounts.add, accounts.remove,
-//! accounts.export, accounts.import, update.check, update.install, window.used; the browser's
-//! (`BROWSER_METHODS`) and its popup's (`POPUP_METHODS`); the Claude Code mod's mod.* (its sessions'
-//! reports and polls; install, remove, status); ping (`answers`).
+//! accounts.export, accounts.import, artifacts.list, artifacts.publish, update.check, update.install,
+//! window.used; the browser's (`BROWSER_METHODS`) and its popup's (`POPUP_METHODS`); the Claude Code
+//! mod's mod.* (its sessions' reports and polls; install, remove, status); ping (`answers`).
 
 use crate::alive;
 use crate::claude_mod;
@@ -189,18 +189,15 @@ pub fn serve(
         let listener = std::os::unix::net::UnixListener::bind(&path)
             .with_context(|| format!("bind {}", path.display()))?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        // Flatpak browsers reach the service through a socket in their own folder, which answers
-        // the browser's requests only.
-        if let Ok(exe) = std::env::current_exe() {
-            let ext = platform::extension_dir();
-            for sock in crate::flatpak::setup(&paths.home, &exe, ext.as_deref()) {
-                let _ = std::fs::remove_file(&sock);
-                let Ok(l) = std::os::unix::net::UnixListener::bind(&sock) else {
-                    continue;
-                };
-                let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
-                endpoint(&ctx, true, move || Ok(Stream::Unix(l.accept()?.0)))?;
-            }
+        #[cfg(target_os = "linux")]
+        if !paths.isolated {
+            let ctx = ctx.clone();
+            let mut browsers = Browsers::default();
+            browsers.look(&ctx);
+            alive::spawn("browsers", move || loop {
+                std::thread::sleep(BROWSERS_LOOK);
+                browsers.look(&ctx);
+            })?;
         }
         endpoint(&ctx, false, move || Ok(Stream::Unix(listener.accept()?.0)))?;
     }
@@ -350,6 +347,58 @@ pub(crate) fn read_line(
             let text = String::from_utf8(line)
                 .map_err(|e| Error::new(ErrorKind::InvalidData, format!("not UTF-8 text: {e}")))?;
             return Ok(Some(text));
+        }
+    }
+}
+
+/// How often a Flatpak browser installed (or installed again) since the last look is looked for.
+#[cfg(target_os = "linux")]
+const BROWSERS_LOOK: Duration = Duration::from_secs(10);
+
+/// Flatpak browsers reach the service through a socket in their own folder, which answers the
+/// browser's requests only (`flatpak.rs`).
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Browsers {
+    /// The socket listened on in each one's folder (its inode).
+    served: BTreeMap<&'static str, Option<u64>>,
+    /// What stood in the way, said once.
+    said: BTreeMap<&'static str, String>,
+}
+
+#[cfg(target_os = "linux")]
+impl Browsers {
+    /// Set up each browser that is there and has no socket of ours, or has it no more.
+    fn look(&mut self, ctx: &Arc<Ctx>) {
+        use crate::flatpak;
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let home = &ctx.paths.home;
+        for app in flatpak::APPS {
+            let there = flatpak::on_disk(home, app);
+            let served = self.served.get(app.id).is_some_and(|s| *s == there);
+            if (served && there.is_some()) || flatpak::launcher(home, app).is_none() {
+                continue;
+            }
+            let ext = platform::extension_dir();
+            match flatpak::listen(home, app, &exe, ext.as_deref()) {
+                Ok(l) => {
+                    self.said.remove(app.id);
+                    let there = flatpak::on_disk(home, app);
+                    if endpoint(ctx, true, move || Ok(Stream::Unix(l.accept()?.0))).is_ok() {
+                        self.served.insert(app.id, there);
+                    }
+                }
+                Err(e) => {
+                    let e = format!("{e:#}");
+                    if self.said.get(app.id) != Some(&e) {
+                        let data = json!({"browser": app.name, "error": e});
+                        log(&ctx.paths, "browser.no_socket", data);
+                        self.said.insert(app.id, e);
+                    }
+                }
+            }
         }
     }
 }
@@ -855,7 +904,8 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 .context("accounts.add needs 'email'")?;
             let _one = editing();
             let mut list = AccountList::load(&ctx.paths.accounts_file())?;
-            let name = list.add(email)?;
+            let free = |n: &str| crate::vault::folder_free(&ctx.paths, n, email.trim());
+            let name = list.add_where(email, free)?;
             list.save(&ctx.paths.accounts_file())?;
             // In the rotation the person made too: they add it to use it.
             rotation(ctx, |all| {
@@ -869,7 +919,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
         }
         "accounts.export" => {
             // A backup file in the downloads folder (or `out`): identity, preferences, claude.ai
-            // session; never Claude Code's tokens (see backup.rs).
+            // session and Claude Code's live sign-in (see backup.rs). To be kept like a password.
             let names: Vec<String> = p
                 .get("names")
                 .and_then(Value::as_array)
@@ -917,17 +967,40 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 .get("data")
                 .and_then(Value::as_str)
                 .context("accounts.import needs 'data'")?;
-            let backup = crate::backup::parse(text)?;
-            let report = {
+            use crate::backup;
+            let backup = backup::parse(text)?;
+            let nobody = backup::nobody_signed_in(&ctx.paths);
+            let mut report = {
                 let _one = editing();
-                crate::backup::import(&ctx.paths, &backup)?
+                backup::import(&ctx.paths, &backup)?
             };
+            // The accounts show at once; their sign-ins are tried, then told.
+            let _ = ctx.tx.lock().unwrap().send(Cmd::Restate);
+            let usages = backup::settle(&ctx.paths, Some(&backup), &mut report, &backup::check)?;
+            let names: Vec<String> = report
+                .accounts
+                .iter()
+                .filter(|i| i.cli.brought())
+                .map(|i| i.name.clone())
+                .collect();
+            let answer = ask(
+                ctx,
+                |reply| Cmd::Imported {
+                    names,
+                    usages,
+                    reply,
+                },
+                long,
+            );
+            report.active = answer
+                .ok()
+                .filter(|_| nobody)
+                .and_then(|v| v["active"].as_str().map(str::to_string));
             log(
                 &ctx.paths,
                 "accounts.import",
                 serde_json::to_value(&report)?,
             );
-            let _ = ctx.tx.lock().unwrap().send(Cmd::Restate);
             Ok(serde_json::to_value(report)?)
         }
         "accounts.remove" => {
@@ -947,11 +1020,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             }
             // Its tokens on this machine go with it (Claude Code itself is not touched).
             let slot = ctx.paths.account_slot(name);
-            let _ = slot.set_oauth(None);
-            if let Some((service, acc)) = &slot.keychain {
-                crate::platform::keychain_delete(service, acc);
-            }
-            let _ = std::fs::remove_dir_all(&slot.dir);
+            login::forget(&slot);
             // One that could not be deleted would stay on the disk with nothing to show it.
             if slot.dir.exists() || slot.oauth().ok().flatten().is_some() {
                 bail!(
@@ -961,11 +1030,38 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             login::forget(&ctx.paths.signin_slot(name));
             list.remove(name);
             list.save(&ctx.paths.accounts_file())?;
-            rotation(ctx, |all| all.retain(|n| n != name))?;
+            // So do its name, its icon and its place: the next account may have the same id.
+            let kept::Found { mut value, wrong } = settings(ctx);
+            if value.forget(name) {
+                save_settings(ctx, wrong, &value)?;
+            }
             log(&ctx.paths, "accounts.remove", json!({"name": name}));
             let _ = ctx.tx.lock().unwrap().send(Cmd::Restate);
             Ok(json!({"ok": true}))
         }
+        // What the active account lacks of the open sessions' pages (artifacts.rs).
+        "artifacts.list" => {
+            let list = AccountList::load(&ctx.paths.accounts_file())?;
+            let to = crate::vault::active_account(&ctx.paths, &list)
+                .map(|a| a.name.clone())
+                .context("no active account")?;
+            let conversations: Vec<String> = {
+                let hub = ctx.mods.lock().unwrap();
+                let all = hub.sessions.values();
+                all.map(|s| s.conversation().to_string()).collect()
+            };
+            let registry = crate::artifacts::Registry::load(&ctx.paths);
+            let (pages, plan) = crate::artifacts::look(&ctx.paths, &registry, &conversations, &to);
+            let lacks: Vec<Value> = plan
+                .jobs
+                .iter()
+                .map(|j| json!({"url": j.from_url, "update": j.update.is_some()}))
+                .collect();
+            Ok(
+                json!({"account": to, "sessions": conversations.len(), "pages": pages, "lacks": lacks, "left": plan.left}),
+            )
+        }
+        "artifacts.publish" => request(ctx, |reply| Cmd::Pages { reply }, COME),
         // The Claude Code mod, from a session: where it stands, `limit` (a usage limit stopped its
         // turn), `resume` (its answer to a resume request). Answered at once, whatever the
         // service's loop is at.

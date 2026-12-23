@@ -1061,29 +1061,29 @@ function importBackup() {
     if (!f) return;
     const r = await act(async () => call("accounts.import", { data: await f.text() }), null, { key: "import", doing: tr("doing_import") });
     if (!r) return;
-    // The service lists new accounts (and their restored sign-ins) at its next turn.
-    const ready = () => r.accounts.every((x) => acct(x.name) && (!x.cli.startsWith("restored") || acct(x.name).place !== "signed_out"));
-    for (let i = 0; i < 20 && !ready(); i++) { await refresh(); await new Promise((ok) => setTimeout(ok, 250)); }
+    await refresh();
     showImport(r);
   }, { once: true });
   document.body.append(input);
   input.click();
 }
+// What the import found: a sign-in is told as restored once Anthropic answered it. An account that has none
+// now (none in the file, one that ended or was renewed since) can be signed in from here.
 function showImport(r) {
   let m = null;
+  const signedOut = (x) => (acct(x.name) || {}).place === "signed_out";
   const rows = r.accounts.map((x) => {
     const a = acct(x.name) || { name: x.name, label: x.name };
-    // A restored sign-in may take a moment to show on the account: no sign-in button for it.
-    const toSign = a.place === "signed_out" && !x.cli.startsWith("restored");
+    const said = x.status === "refused" ? [tr("import_bad_entry")] : [known("imp_cli_", x.cli), known("imp_web_", x.web)];
     return el("div", { class: "acct-item imp-item" }, avatar(a, "sm"),
-      el("div", { class: "imp-text" }, el("span", { class: "em ellipsis", text: a.label, "data-tip": a.email || "" }),
-        el("span", { class: "muted small", text: known("imp_cli_", x.cli) }), el("span", { class: "muted small", text: known("imp_web_", x.web) })),
-      el("span", { class: "chip" + (x.status === "added" ? " live" : ""), text: tr("import_" + x.status) }),
-      toSign ? el("button", { class: "btn ink", type: "button", onclick: () => { m.close(); signIn(a, { by: "import" }); } }, icon("key"), tr("sign_in")) : el("span"));
+      el("div", { class: "imp-text" }, el("span", { class: "em ellipsis", text: a.label, "data-tip": a.email || "", "data-tip-sub": x.error || null }),
+        said.map((text) => el("span", { class: "muted small", text }))),
+      el("span", { class: "chip" + (x.status === "added" ? " live" : ""), text: known("import_", x.status) }),
+      signedOut(x) ? el("button", { class: "btn ink", type: "button", onclick: () => { m.close(); signIn(a, { by: "import" }); } }, icon("key"), tr("sign_in")) : el("span"));
   });
-  const toSign = r.accounts.some((x) => (acct(x.name) || {}).place === "signed_out" && !x.cli.startsWith("restored"));
   const body = rows.length
-    ? el("div", { class: "form" }, el("div", { class: "acct-list" }, rows), toSign ? el("p", { class: "muted small", text: tr("import_login_note") }) : null)
+    ? el("div", { class: "form" }, r.active ? el("p", { text: tr("import_active", { a: lab(r.active) }) }) : null, el("div", { class: "acct-list" }, rows),
+      r.accounts.some(signedOut) ? el("p", { class: "muted small", text: tr("import_login_note") }) : null)
     : el("p", { text: tr("import_none") });
   m = modal({ title: tr("import_title"), body, actions: [{ label: tr("close"), primary: true, onClick: (mm) => mm.close() }] });
 }
@@ -1471,12 +1471,21 @@ const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "se
   "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim", "update.error": "lim", "update.waits": "warn", "update.repaired": "ok", "update.went_back": "lim", "update.check_failed": "warn", "claude.missing": "lim", "renew.done": "ok", "renew.failed": "lim", "renew.again": "warn", "renew.ask": "warn", "sitting.end": "ok", "login.failed": "lim",
   "notify.failed": "warn", "file.unreadable": "warn", "accounts.rebuilt": "warn", "service.revived": "warn", keychain: "warn", credential_manager: "warn", "step.failing": "lim", error: "lim" };
 const group = (k) => (k.startsWith("switch") ? "switch" : k.includes("limit") || k.startsWith("all_exhausted") || k.startsWith("anticipate.") || k.startsWith("reset.") ? "limit" : k.startsWith("resume") ? "resume" : "system");
-// The pages an event names (artifacts published again), as links opened in the browser.
+// The pages an event names (artifacts published again), as links opened in the browser, and how many
+// could not follow.
 function evLinks(e) {
-  const items = e.kind === "artifacts.republished" ? (e.data && e.data.items) || [] : [];
+  const d = (e.kind === "artifacts.republished" && e.data) || {}, items = d.items || [], left = artLeft(d.left);
   if (!items.length) return null;
   return el("span", { class: "ev-links" }, items.map((i) => el("a", { href: "#", "data-tip": i.url,
-    onclick: (ev) => { ev.preventDefault(); invoke("open_url", { url: i.url }).catch(complain); } }, i.title || i.url)));
+    onclick: (ev) => { ev.preventDefault(); invoke("open_url", { url: i.url }).catch(complain); } }, i.title || i.url)),
+  left ? el("span", { class: "muted", "data-tip": d.left.map((l) => (l.title || l.url) + (l.said ? ` (${l.said})` : "")).join(", "), text: left }) : null);
+}
+// Why pages stay on the account they were published under: the two most frequent reasons.
+function artLeft(left) {
+  if (!left || !left.length) return "";
+  const n = {};
+  for (const l of left) { const y = known("art_", l.why); n[y] = (n[y] || 0) + 1; }
+  return trn("art_left", left.length, { why: Object.keys(n).sort((a, b) => n[b] - n[a]).slice(0, 2).join(", ") });
 }
 // Why a reset was used by itself, and what it refilled.
 const resetWhy = (d) => [d.by && known("by_", d.by) !== d.by ? known("by_", d.by) : null, clearNames(d.clears || []).join(", ")].filter(Boolean).map((t) => " · " + t).join("");
@@ -1532,7 +1541,7 @@ function evText(e) {
     case "cic.failed": return tr("ev_cic_failed", { a: lab(d.account) });
     case "web.no_session": return tr("ev_web_no_session", { a: lab(d.account) });
     case "artifacts.republished": return trn("ev_art_republished", (d.items || []).length, { a: lab(d.to) });
-    case "artifacts.failed": return tr("ev_art_failed", { a: lab(d.to) });
+    case "artifacts.failed": return tr("ev_art_failed", { a: lab(d.to) }) + (d.error || !(d.left || []).length ? "" : ` · ${artLeft(d.left)}`);
     case "web.session_expired": return tr("ev_web_session_expired", { a: lab(d.account) });
     case "cic.sign_in": return tr("ev_cic_sign_in", { a: lab(d.account) });
     case "cic.prepared": return tr(d.error ? "ev_cic_not_prepared" : "ev_cic_prepared");
@@ -1553,6 +1562,7 @@ function evText(e) {
     case "accounts.remove": return tr("ev_account_removed", { a: d.name });
     case "accounts.export": return trn("ev_exported", d.accounts || 0);
     case "accounts.import": return trn("ev_imported", (d.accounts || []).length);
+    case "accounts.settled": return `${tr("ev_settled")} · ${(d.accounts || []).map((i) => `${lab(i.name)}, ${known("imp_cli_", i.cli)}`).join(" · ")}`;
     case "mod.install": return tr(d.ok === false ? "ev_mod_not_installed" : "ev_mod_installed");
     case "mod.remove": return tr(d.ok === false ? "ev_mod_not_removed" : "mod_removed");
     case "accounts.rebuilt": return tr("ev_accounts_rebuilt", { n: d.accounts });

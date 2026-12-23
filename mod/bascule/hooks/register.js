@@ -15,6 +15,8 @@
 //   service's message, until Claude answers a turn: the menu can come behind a resumed turn that
 //   failed. One typed by hand opens. A menu that is open (opened by hand, or with the service
 //   gone) is never answered for the person: the resume waits for it to close, then goes.
+// - Tells the model the links its pages (artifacts) have on the account in use after a switch, when
+//   it needs them (pages.js): nothing is sent for it.
 //
 // - Says when the session is about to use Claude in Chrome, which the service then takes to Claude
 //   Code's account, and holds that call until it is there.
@@ -22,6 +24,7 @@
 // It never reads credentials: the service and `bascule` own them, and no token passes here. The
 // prompt box is read only to see whether its text changes (someone is typing), or that Enter
 // emptied it; the text is not sent anywhere.
+import * as pages from './pages.js'
 import { BASCULE, CODE, STATE, VERSION } from './where.js'
 
 /** What the reports say (docs/internals.md): since 2, each one says where the session stands. */
@@ -159,7 +162,10 @@ export function register(on) {
   on('prompt.submit', async ($, e, next) => {
     const late = await maybe(() => lateContinue($, e), null)
     if (late) return { drop: late }
-    const result = await next(e)
+    // A command goes to no model.
+    const news = me && !e.command ? pages.news(me.conversation) : null
+    const result = await next(news ? { ...e, context: [...(e.context ?? []), news.text] } : e)
+    if (news && result && typeof result.drop !== 'string') pages.given(news, await now($))
     await quietly(() => prompted($, e, result))
     return result
   })
@@ -169,6 +175,16 @@ export function register(on) {
   on('prompt.change', ($, e, next) => {
     if (e.origin && e.origin.kind === 'clear') emptied = now($)
     return next(e)
+  })
+
+  // A page of the session called by its link on another account: that call could only fail.
+  on('tool.call', { tool: pages.TOOLS }, async ($, e, next) => {
+    if (!me) return next(e)
+    const deny = pages.elsewhere(e, me.conversation, me.cwd, await now($))
+    if (deny) return { deny }
+    const result = await next(e)
+    if (result && !result.deny && !result.isError) pages.done(e, me.conversation, me.cwd, await now($))
+    return result
   })
 
   // A turn of the main loop is what ends a limit: a command (/usage, Claude Code's own
@@ -819,6 +835,7 @@ async function order($, line) {
   switch (c.type) {
     // The service does not know the session (it started again): introduce it again.
     case 'hello':
+      pages.are(null)
       await follow($)
       return report($, { kind: 'hello' })
     // Its first outcome is reported before the next command is read.
@@ -835,6 +852,9 @@ async function order($, line) {
       return
     case 'reload':
       return void reload($).catch(() => {})
+    // The links the session's pages have on the account in use.
+    case 'pages':
+      return pages.are(c)
     // From the link: the service has not answered for a while.
     case 'service':
       return serviceGone($)

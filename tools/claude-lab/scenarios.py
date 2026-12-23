@@ -12,12 +12,13 @@ unseen.
 
 import json
 import os
+import shutil
 import signal
 import time
 
 import browser
 from api import DAY, HOUR, Account
-from sandbox import HOME, RESUME, ROOT, Failed, write
+from sandbox import HOME, RESUME, ROOT, STATE, WORK, Failed, write
 
 SCENARIOS, LONG = {}, set()
 
@@ -60,11 +61,12 @@ def config_names(w, account):
 # ---- the mod -----------------------------------------------------------------------------------------
 
 
-@scenario("Claude Code accepts the mod, and the mod's own tests pass")
+@scenario("Claude Code accepts the mod and the pages' module, and their own tests pass")
 def mod_tests(w):
     # One event name this Claude Code does not know and it refuses the whole mod, in silence.
-    w.run("claude", "plugin", "validate", f"{ROOT}/mod/bascule")
-    w.run("claude", "plugin", "test", cwd=f"{ROOT}/mod/bascule", timeout=120)
+    for mod in ("bascule", "pages"):
+        w.run("claude", "plugin", "validate", f"{ROOT}/mod/{mod}")
+        w.run("claude", "plugin", "test", cwd=f"{ROOT}/mod/{mod}", timeout=120)
 
 
 @scenario("The mod installs through Claude Code's own commands, connects the sessions (one already open too), and goes")
@@ -953,13 +955,192 @@ def stopped_in_a_refresh(w):
     each_in_its_place(w, w.one, but=[w.three])
 
 
-@scenario("A headless run with the options Claude Bascule publishes pages with has the Artifact tool")
-def headless(w):
-    w.sign_in(w.one)
-    out = w.run("claude", "-p", "Say done.", "--model", "sonnet", "--setting-sources", "project", "--allowedTools",
-                "Read,Artifact", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
-                env={"CLAUDE_CODE_ARTIFACT": "1"}).stdout
-    lines = [json.loads(x) for x in out.splitlines() if x.startswith("{")]
-    tools = next((x["tools"] for x in lines if x.get("subtype") == "init"), [])
-    if lines[-1].get("subtype") != "success" or "Artifact" not in tools:
-        raise Failed(f"it ended with {lines[-1]}, its tools were {tools}")
+# ---- the open sessions' pages -----------------------------------------------------------------------------
+
+
+# In place of the built-in Artifact tool in a session whose connector answers.
+CONNECTOR = "mcp__claude-artifacts__publish_files"
+
+
+def may_publish(w):
+    """The person lets their sessions publish without being asked."""
+    write(f"{HOME}/.claude/settings.json", {"permissions": {"defaultMode": "default", "allow": ["Artifact", "mcp__claude-artifacts"]}})
+
+
+def publish(w, session, name, tool, given):
+    """The session's model publishes a page with this tool, the person having allowed it."""
+    w.api.acts = {f"Publish {name}.": (tool, given)}
+    before = len(w.api.artifacts.of("one"))
+    session.type(f"Publish {name}.")
+    w.wait(f"{name} is published", lambda: len(w.api.artifacts.of("one")) > before, 30)
+    session.rests()
+
+
+@scenario("The open sessions' pages are under the next account after a switch, once, with no model asked, and an"
+          " account's own link gets what changed")
+def pages(w):
+    w.set(republish_artifacts=True)
+    may_publish(w)
+    w.api.artifacts.connects = False
+    own = w.ready()  # it has Claude Code's own tool, the next one the connector's in its place
+    w.api.artifacts.connects = True
+    s = w.open()
+    write(f"{WORK}/plan.html", "<title>Plan</title><p>First.</p>")
+    write(f"{WORK}/report.html", "<title>Report</title><link rel=stylesheet href=a.css>")
+    write(f"{WORK}/a.css", "p { color: red }")
+    publish(w, own, "the report", "Artifact", {"file_path": f"{WORK}/report.html", "icon": "chart",
+                                               "files": {"a.css": f"{WORK}/a.css"}})
+    publish(w, s, "the plan", CONNECTOR, {"title": "Plan", "icon": "map", "files": [
+        {"as": "index.html", "path": f"{WORK}/plan.html"}]})
+    w.run("bascule", "switch", "two", "--yes")
+    w.wait("both pages are account two's too", lambda: len(w.api.artifacts.of("two")) == 2, 60)
+
+    def page(account, title):
+        """The account's artifact with that title: its link, its versions."""
+        return next(((url, texts) for url, t, texts in w.api.artifacts.of(account) if t == title), (None, []))
+
+    if "First." not in "".join(page("two", "Plan")[1]) or not page("two", "Report")[1]:
+        raise Failed(f"account two has {w.api.artifacts.of('two')}")
+    w.wait("the service is done with them", lambda: not w.state()["pages"]["to"], 20)
+    # The sessions rest since long: a request to a model would be this run's.
+    began = next(c["at"] for c in w.api.calls if c["account"] == "two" and c["path"].startswith("/api/frame/deploy"))
+    if asked := [c["text"] for c in w.api.calls if c["path"] == "/v1/messages" and c["at"] > began - 8]:
+        raise Failed(f"a model was asked: {asked}")
+    # The sessions go on with the links of this account.
+    first, plan, report = page("one", "Plan")[0], page("two", "Plan")[0], page("two", "Report")[0]
+    write(f"{WORK}/plan.html", "<title>Plan</title><p>Second.</p>")
+    changes = lambda link: (CONNECTOR, {"title": "Plan", "slug": link.split("/")[-1], "files": [
+        {"as": "index.html", "path": f"{WORK}/plan.html"}]})
+    w.api.acts = {"Change the plan.": changes(first), "Change it there.": changes(plan)}
+    s.type("Change the plan.")
+    w.wait("the call with account one's link is not made", lambda: refused(w, plan), 30)
+    s.rests()
+    told = w.api.prompts("Change the plan.", "two")[0]["told"]
+    if f"- Plan: {plan}" not in told or f"before: {first}" not in told or "Report" in told:
+        raise Failed(f"the session is told: {told[-900:]}")
+    s.type("Change it there.")
+    w.wait("it is changed there", lambda: len(page("two", "Plan")[1]) == 2, 30)
+    s.rests()
+    # Claude Code's own tool would publish the file again to the link it has for it.
+    given = {"file_path": f"{WORK}/report.html", "files": {"a.css": f"{WORK}/a.css"}}
+    w.api.acts = {"Change the report.": ("Artifact", given),
+                  "Read it there.": ("Artifact", {"action": "read", "url": report}),
+                  "Change it there.": ("Artifact", {**given, "url": report})}
+    own.type("Change the report.")
+    w.wait("nor is the one that gives the file only", lambda: refused(w, report), 30)
+    for text in ("Read it there.", "Change it there."):
+        own.rests()
+        own.type(text)
+    w.wait("the report is changed there", lambda: len(page("two", "Report")[1]) == 2, 30)
+    own.rests()
+    # The person shared account one's report meanwhile: what others see there is theirs to change.
+    w.api.artifacts.share(page("one", "Report")[0])
+    # Back on the first account: its own links get the changes.
+    w.run("bascule", "switch", "one", "--yes")
+    w.wait("account one's own plan has the change", lambda: "Second." in page("one", "Plan")[1][-1], 60)
+    w.wait("the service is done with them", lambda: not w.state()["pages"]["to"], 20)
+    counts = {a.name: len(w.api.artifacts.of(a.name)) for a in w.accounts}
+    if counts != {"one": 2, "two": 2, "three": 0}:
+        raise Failed(f"the accounts have {counts} artifacts")
+    left = [(p["title"], p["why"]) for _, kind, d in w.journal() if kind.startswith("artifacts.") for p in d.get("left", [])]
+    if left != [("Report", "shared")] or len(page("one", "Report")[1]) != 1:
+        raise Failed(f"left alone: {left}; account one's report has {len(page('one', 'Report')[1])} versions")
+
+
+def refused(w, link):
+    """A call was not made, and its answer says the page's link on this account."""
+    return any("Make the call again with that link" in c.get("told", "") and link in c["told"] for c in w.api.calls)
+
+
+@scenario("A second switch, then the service's end, in the middle of a run: no page is there twice, none is forgotten")
+def pages_cut(w):
+    w.set(republish_artifacts=True)
+    may_publish(w)
+    s = w.ready()
+    titles = [f"Page {n}" for n in range(4)]
+    for n, title in enumerate(titles):
+        write(f"{WORK}/{n}.html", f"<title>{title}</title>")
+        publish(w, s, title, CONNECTOR, {"title": title, "files": [{"as": "index.html", "path": f"{WORK}/{n}.html"}]})
+    there = lambda: sorted(t for _, t, _ in w.api.artifacts.of("two"))
+    w.api.artifacts.slow = 1.5
+    w.run("bascule", "switch", "two", "--yes")
+    w.wait("the run is under way", there, 90)
+    w.run("bascule", "switch", "one", "--yes")
+    w.run("bascule", "switch", "two", "--yes")
+    before = len(there())
+    w.wait("the next one too", lambda: len(there()) > before, 60)
+    w.say("lab", "the service is asked to end")
+    w.service.terminate()
+    w.service.wait(70)
+    w.start_service()
+    w.wait("every page is account two's too", lambda: set(there()) == set(titles), 120)
+    w.wait("the service is done with them", lambda: not w.state()["pages"]["to"], 20)
+    if there() != titles:
+        raise Failed(f"account two has {there()}")
+
+
+@scenario("A page claude.ai refuses for a while is tried again; what stands in the way is in the journal")
+def pages_refused(w):
+    w.set(republish_artifacts=True)
+    may_publish(w)
+    s = w.ready()
+    write(f"{WORK}/plan.html", "<title>Plan</title>")
+    publish(w, s, "the plan", CONNECTOR, {"title": "Plan", "files": [
+        {"as": "index.html", "path": f"{WORK}/plan.html"}]})
+    w.api.artifacts.refuses = 503
+    w.run("bascule", "switch", "two", "--yes")
+    waits = lambda: [d for _, kind, d in w.journal() if kind == "artifacts.waits"]
+    said = w.wait("the service will try again", waits, 60)[0]
+    if "503" not in said["error"] or w.api.artifacts.of("two"):
+        raise Failed(f"the journal says {said}; account two has {w.api.artifacts.of('two')}")
+    w.api.artifacts.refuses = 0
+    w.run("bascule", "artifacts", "--publish")
+    if len(w.api.artifacts.of("two")) != 1:
+        raise Failed(f"account two has {w.api.artifacts.of('two')}")
+
+
+# ---- backups ---------------------------------------------------------------------------------------------
+
+
+@scenario("A backup puts a new computer to work with nothing else to do: the accounts are signed in, tried, and"
+          " Claude Code uses one; a sign-in renewed since says so")
+def backup(w):
+    for a in w.accounts:
+        w.sign_in(a)
+    w.start_service()
+    file = f"{WORK}/backup.json"
+    w.run("bascule", "export", "--out", file)
+    # A new computer: Claude Code was never signed in, Claude Bascule knows nobody.
+    w.service.kill()
+    w.service.wait()
+    for path in (f"{HOME}/.claude", STATE):
+        shutil.rmtree(path)
+    for path in (f"{HOME}/.claude.json", f"{HOME}/.config/bascule/accounts.toml"):
+        os.remove(path)
+    made = json.load(open(file))
+    write(file, {**made, "machine": "another"})
+    w.one.serial += 1  # it was renewed over there since
+    w.service = w.start("bascule", "daemon", cwd=HOME)
+    w.wait("the service answers", w.state, 20)
+
+    def imported(**words):
+        said = w.run("bascule", "import", file).stdout
+        lines = {line.split()[1]: line for line in said.splitlines() if line[:1].strip()}
+        for name, text in words.items():
+            if text not in lines.get(name, ""):
+                raise Failed(f"the import says of {name}: {said}")
+
+    imported(one="renewed since the backup, sign in again", two="restored from another computer",
+             three="restored from another computer")
+    each_in_its_place(w, w.two, but=[w.one])  # the least used
+    status = json.loads(w.run("claude", "auth", "status").stdout)
+    if not status["loggedIn"] or status["email"] != w.two.email:
+        raise Failed(f"claude auth status says {status}")
+    # On the computer that made it, a token that is still good says nothing of a renewal made since: it is tried.
+    shutil.rmtree(w.place(w.three))
+    write(file, made)
+    before = w.three.serial
+    imported(one="renewed since the backup, sign in again", two="already signed in", three="Claude Code restored;")
+    each_in_its_place(w, w.two, but=[w.one])
+    if w.three.serial != before + 1:
+        raise Failed("account three's sign-in was told as restored without a renewal")

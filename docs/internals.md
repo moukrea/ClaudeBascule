@@ -860,6 +860,9 @@ when it is opened again. The journal has a line for each step (`session.limit`, 
 what the person typed, which only the app shows, with its folder. `resume.send` and `resume.dismiss`
 answer which sessions they found on the list (`sent`, `dismissed`) and which had left it (`unknown`).
 
+**Pages.** After a switch the mod knows the links the session's artifacts have on the new account
+(`{"type": "pages"}`, `hooks/pages.js`): see « Artifacts after a switch ».
+
 **The usage-limit menu** (Claude Code 2.1.352, observed with a throwaway `CLAUDE_CONFIG_DIR` and
 `HOME`, fake credentials and a local stand-in for the Messages API answering 429 with the
 `anthropic-ratelimit-unified-*` headers of a reached limit, in a network namespace with loopback
@@ -1058,9 +1061,14 @@ running the code it loaded, so:
 A browser installed with Flatpak (`com.google.Chrome`, `org.chromium.Chromium`,
 `com.brave.Browser`, `com.microsoft.Edge`, `com.vivaldi.Vivaldi`) sees neither `~/.local` nor
 the service's socket, but its sandbox shares its own folder `~/.var/app/<id>` at the same path.
-At start, the service puts in `~/.var/app/<id>/data/claude-bascule/` a copy of `bascule` (the
+The service puts in `~/.var/app/<id>/data/claude-bascule/` a copy of `bascule` (the
 native messaging host), a copy of the extension (the folder to load in that browser) and a
-socket, and writes the host's manifest in `~/.var/app/<id>/config/<browser>/NativeMessagingHosts`.
+socket, and writes the host's manifest in `~/.var/app/<id>/config/<browser>/NativeMessagingHosts`:
+at its start, and within ten seconds of a browser being installed, or installed again after its data
+was removed. The sandbox can write in those folders and the service runs outside it, so nothing there
+is followed: each folder is opened without following a link, and everything in it is done through that
+open folder (`flatpak.rs`). A second service in the user's home, with a state folder of its own (`BASCULE_STATE`),
+sets none of this up: the browsers belong to the first one.
 The host uses the socket next to itself when there is one; that socket answers the browser's
 methods only (`web.hello`, `web.next`, `web.capture`, `web.result`, `web.cic_done`, and the
 popup's `popup.*`: `control::browser_may`). No Flatpak permission is changed. The browser Claude Bascule works with is the setting `browser`
@@ -1252,24 +1260,81 @@ was asked to leave alone stays where it is. A switch made during a move takes it
 
 An artifact belongs to the account that published it: once Claude Code works for another account,
 the open sessions can no longer update their pages, and claude.ai in the browser (which follows
-the switch) cannot open them. With `republish_artifacts` on, after each switch Claude Bascule
-publishes those pages again under the new account (`crates/bascule-core/src/artifacts.rs`):
+the switch) cannot open them. With `republish_artifacts` on, after each switch Claude Bascule has
+those pages published again under the new account (`crates/bascule-core/src/artifacts.rs`):
 
-1. It reads the transcripts of the sessions the mod connected (`<claude dir>/projects/*/<conversation>.jsonl`)
-   for successful publishes: the `Artifact` tool (`file_path`, `files`, `icon`, the link in its
-   result) and the claude-artifacts connector's `publish_files` / `publish_version`. The last
-   publish of each link counts; closed sessions are left out.
-2. A page belongs to the account that was active when it was published (the `switch` events of
-   `events.jsonl`), or to the account of Claude Bascule's copy (`artifacts.json` in the state
-   folder: each copy, its account and the page's first link). Pages the new account owns or
-   already has a copy of, at least as recent, are skipped; so are pages whose files are gone.
-3. The files are copied into `republish/` in the state folder, and one headless Claude Code run
-   publishes them: `claude -p` with `CLAUDE_CODE_ARTIFACT=1` (the Artifact tool is off in `-p`
-   otherwise), `--setting-sources project`, `--allowedTools Read,Artifact`, `--no-session-persistence`.
-   The new links are read from its `stream-json` output. Claude Bascule calls no artifact API
-   itself and passes no token: Claude Code publishes as the account it is signed in with.
-4. The journal lists the new links; a notification says how many pages moved. The sessions are
-   not told: a session that later updates its page under the new account publishes it anew.
+1. **What the sessions published** (`artifacts/scan.rs`). It reads the transcripts of the sessions the
+   mod connected (`<claude dir>/projects/*/<conversation>.jsonl`, and `<conversation>/subagents/*.jsonl`
+   for their agents): the calls of the `Artifact` tool and of the claude-artifacts connector
+   (`mcp__claude-artifacts__…`) that succeeded. Each page is put together from all of them, as Claude
+   Code does: a publish adds to the one before (files it leaves out are kept, `null` or `remove` takes
+   one out), an `edit_version` changes the text, a deletion ends it. Closed sessions are left out.
+2. **What the new account lacks** (`plan`). A page belongs to the account that was active when it was
+   first published (the `switch` and `account.changed` events of `events.jsonl`: the second one says
+   that another account came into Claude Code's place without Claude Bascule, by a `/login`). A page is
+   known by its file, whatever its links, so each account has it once: an account that lacks it gets a
+   new artifact; one whose own link is older than the session's last publish gets that link updated,
+   unless it was changed or deleted on claude.ai since, or others may see it there: that change is the
+   person's to make, and the session, which has the link, asks them. Claude Code itself tells which, by
+   what it would say before the change (`$.tool.check`: « It stays private to you until you share it »,
+   « It's shared with your organization… », « Its share status couldn't be confirmed »); anything but the
+   first one leaves the page as it is. A page counts from the answer to the call that made it: the person may
+   have allowed it later, under another account. `artifacts.json` (state folder) holds the links
+   Claude Bascule made, one per page and account.
+3. **The run** (`artifacts/run.rs`), 20 s after the switch: the pages are copied into `republish/` in the
+   state folder and Claude Code publishes them itself, **with no model asked**. `claude -p
+   --input-format stream-json` is started with nothing on its input, so no prompt exists; it loads one
+   module of ours (`mod/pages`, `--plugin-dir`), which gives each page to Claude Code's own tool with
+   `$.tool.call({ tool: "Artifact", … })` as the session starts, and writes each answer to a file;
+   Claude Bascule then closes the input and the run ends. It takes a second or two, costs the
+   account nothing of its usage (each copy counts in its artifacts of the day), and no model reads the
+   pages. Claude Bascule calls no artifact API and passes no token: Claude Code publishes as the account it
+   is signed in with. A copy has the name of the page: the one its call gave, which claude.ai writes in the
+   page, is written in the copy too, since Claude Code's own tool goes by the file's `<title>`.
+4. **After it.** Each page is noted as soon as it is there, the ones the sessions worked on last first. A
+   switch, and the service's end, stop a run under way: a file named `stop` in its folder lets the page it is
+   at finish (2.5 s at most, or it would be published once more later), and no other goes. A service that has
+   just started waits 45 s for all its sessions to introduce themselves. What may pass by
+   itself (the network, a 429, a 5xx, a plan's daily limit of new artifacts) is tried again after 5, 15
+   and 60 minutes, or after midnight UTC for that limit, by the next service too if this one ends; then it
+   is given up until the next switch. A run ends at that limit, and after three such refusals in a row. The
+   journal lists the links (`artifacts.republished`), what stays behind and why (`left`), a run that
+   published nothing (`artifacts.failed`) and one to be tried again (`artifacts.waits`); a notification
+   says how many pages moved, and once for each page and reason, that one could not follow.
+5. **The sessions go on with the links of this account.** A session whose model goes on with the link of
+   another account can neither open nor change its page, and publishes it once more. The service gives the
+   mod of each session the links its pages have on the account in use (`{"type": "pages", "conversation",
+   "pages"}`: after each run, when the session introduces itself, and none as soon as Claude Code is on
+   another account; `artifacts.json` keeps them). The mod (`mod/bascule/hooks/pages.js`) adds the new ones to
+   the context of the person's next prompt, once. A call of an artifact tool that names a page's link on
+   another account is not made (`tool.call`, `deny`): its answer says the link to use, which is how a session
+   that Claude Bascule resumed right after the switch learns it. The same call made again within five
+   minutes goes through. Claude Code's own tool, given a file and no link, publishes to the link it last had
+   for that file: the mod stops that one too.
+
+A copy is a new private artifact: it has its own link, and none of the first one's comments, versions
+or sharing. A page made from an Artifact type (slides, a design, a document), one that keeps data (a
+database, uploads) and one whose files are gone or were never on this computer stay behind, and are
+named.
+
+What this rests on in Claude Code, checked with 2.1.347 and 2.1.352 against a stand-in for its servers
+(`tools/claude-lab`, scenarios `pages` and `pages-refused`; not against claude.ai):
+
+- The Artifact tool is off in `-p` without `CLAUDE_CODE_ARTIFACT=1`. A session that connects to
+  Anthropic's claude-artifacts server (Claude Code does it by itself, in `-p` too) has that server's
+  tools **in place of** it: « No such tool available: Artifact. In this session the built-in Artifact
+  tools were replaced by the tools of the MCP server 'claude-artifacts' ». `--strict-mcp-config` with no
+  `--mcp-config` keeps the server out and the tool in. (Until 0.18.1 the run asked a model to call the
+  Artifact tool without that option: it never published anything.)
+- `$.tool.call` needs a session: it is there once Claude Code read its input or while the input stays
+  open, not when the input is closed at once. The tool reads only what is under the working directory,
+  and nothing when `--tools` leaves `Read` out. An error comes back as `isError` with the text the model
+  would read (`deploy 429: …`), a refusal as `deny`.
+- An artifact the run did not publish is updated with `url`, once the run read it (`action: "read"`),
+  which names the live version.
+- With settings that keep add-ons from running (`disableAllHooks`, `allowManagedHooksOnly`), the module
+  is not loaded; the reason is in the run's debug log, which the service reads before it goes.
+- `/artifact/<22 characters>` is the uuid of `/code/artifact/<uuid>` in base 58.
 
 `bascule artifacts` shows what the active account lacks; `--publish` publishes it now.
 
@@ -1286,17 +1351,40 @@ publishes those pages again under the new account (`crates/bascule-core/src/arti
     "claude_code": {"oauth": {"refreshToken": "…", "…": "…"}, "account": {"emailAddress": "…"}}}]}
 ```
 
-`claude_code` is the account's `claudeAiOauth` and `oauthAccount` (Claude Code's own place for the
-active account, its vault entry otherwise). An import puts it back when the account has no
-usable sign-in here and the backup's has not ended; a usable sign-in already here is never
-replaced. A sign-in that ended is not exported.
+The file holds live sign-ins: whoever has it can use these accounts. `claude_code` is the account's
+`claudeAiOauth` and `oauthAccount` (Claude Code's own place for the active account, its vault entry
+otherwise). A sign-in that ended is not exported. `machine` (hash of the machine id and home folder)
+tells the import that it comes from another computer, and keeps the claude.ai session on the computer
+that made it (claude.ai refuses a session copied into another browser).
+
+An import adds the missing accounts, keeps the rotation membership and only fills what an existing
+account lacks (sign-in, session, display name, icon); a usable sign-in already here is never replaced.
 Each refresh returns a new refresh token (observed on 2026-11-21 with Claude Code 2.1.330: the
-fingerprint changed, the refresh expiry stayed), so a backup's sign-in works until the original
-is renewed, and two computers holding the same one end with one signed out at the first renewal.
-`machine` (hash of the machine id and home folder) tells the report that it came from another
-computer, and keeps the claude.ai session on the computer that made it (claude.ai refuses a
-session copied into another browser). An import adds missing accounts, keeps the rotation membership and only fills
-what an existing account lacks (sign-in, session, display name, icon).
+fingerprint changed, the refresh expiry stayed), so a backup's sign-in works until the original is
+renewed, and two computers holding the same one end with one signed out at the first renewal. So an
+import has two halves (`backup.rs`):
+
+1. `import` writes the account list first (nothing of an account is on the disk before it is listed),
+   then each account's name, icon and claude.ai session, and its sign-in **aside**, in a folder of the
+   vault that is no account's (`.import-<id>`). An entry that is damaged, or whose tokens, account and
+   address do not say the same account, is left out and named; the others go on. An account never takes
+   an id whose folder still holds another address (`vault::folder_free`).
+   One that an earlier import set aside, and that was cut before its place, is kept and tried first: Claude
+   Code may have renewed it, which ended the file's.
+2. `settle` **tries** each sign-in set aside, four at a time, before anything is said of it: Claude Code renews its token
+   when it is over, Anthropic says whose it is (`/api/oauth/profile`, as Claude Code asks it at each
+   start) and what its quotas are. One that works takes its account's place (`vault::place`), unless the
+   account was given a sign-in meanwhile; one renewed since the backup, or of somebody else, is not kept.
+   When nobody can say (no network), it is put back all the same, since the account has none, and the
+   report says so, and that two computers hold it when it comes from another one. On the computer that made the
+   backup, the token is always renewed first: nobody else holds that sign-in, and nothing else tells that
+   it was renewed since. From another computer, it is only renewed when it is over: this one would take
+   the sign-in from there.
+
+When Claude Code has no sign-in at all (a new computer), it uses the best of the accounts brought, whatever
+the automatic switch says (`first_sign_in` in `daemon/rules.rs`, as for a first account signed in here). An
+import cut short is finished by the service ten minutes later (`imports_tick`). `bascule import` goes
+through the service when it runs.
 
 ## Updates
 

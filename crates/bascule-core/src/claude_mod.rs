@@ -56,6 +56,10 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../../../mod/bascule/hooks/hooks.json"),
     ),
     (
+        "bascule/hooks/pages.js",
+        include_str!("../../../mod/bascule/hooks/pages.js"),
+    ),
+    (
         "bascule/hooks/register.js",
         include_str!("../../../mod/bascule/hooks/register.js"),
     ),
@@ -74,7 +78,7 @@ pub fn code() -> String {
 }
 
 /// The files to write, with this app's version and this machine's `bascule`. `where.js` comes
-/// first: a session that starts in between finds what the other files read from it.
+/// first, `register.js` last: a session that starts in between finds what it reads from the others.
 fn files(paths: &Paths, version: &str, cli: Option<&Path>) -> Vec<(String, String)> {
     let lit = |v: Option<String>| v.map(|s| json!(s).to_string()).unwrap_or("null".into());
     // The mod reaches the service that installed it, whatever folders the session's shell names
@@ -672,6 +676,8 @@ pub struct ModHub {
     pub help: String,
     /// What a look at the mod has to say, for the daemon's journal and notifications.
     pub notes: Vec<(&'static str, Value)>,
+    /// The sessions that introduced themselves since the daemon last looked.
+    pub hellos: Vec<String>,
 }
 
 /// The mod is being installed, removed or looked at: one at a time, and over whatever happens.
@@ -719,6 +725,9 @@ impl ModHub {
         };
         let protocol = r.get("protocol").and_then(Value::as_u64).unwrap_or(1) as u32;
         let kind = r.get("kind").and_then(Value::as_str).unwrap_or("");
+        if kind == "hello" && !self.hellos.contains(&id) {
+            self.hellos.push(id.clone());
+        }
         // Since protocol 2, every report says it all: none depends on one that was lost.
         if protocol >= 2 || kind == "hello" {
             self.stands(&id, r, protocol, now);

@@ -1207,8 +1207,9 @@ pub fn open_folder(path: &Path) -> Result<()> {
         .context("open the folder")
 }
 
-/// This computer and user, as a short hash (the system's machine id and the home folder): account
-/// backups put Claude Code sign-ins back only where they were made. Empty when unknown.
+/// This computer and user, as a short hash (the system's machine id and the home folder): an account
+/// backup puts a claude.ai session back only where it was made, and tells a Claude Code sign-in that
+/// comes from another computer. Empty when unknown.
 pub fn machine_key(home: &Path) -> String {
     let id = machine_id().unwrap_or_default();
     if id.trim().is_empty() {

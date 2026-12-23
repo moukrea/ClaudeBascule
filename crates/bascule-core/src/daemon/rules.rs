@@ -740,6 +740,8 @@ impl Daemon {
             self.said.forget("unlisted");
             let before = self.rules.seen.replace(active.clone());
             if before.as_ref().is_some_and(|b| *b != active) {
+                // The pages published from now on are its own (`artifacts::timeline`).
+                self.event("account.changed", json!({"from": before, "to": active}));
                 self.after_switch(before, &active, &Why::InClaudeCode, true);
             }
             return;
@@ -814,7 +816,7 @@ impl Daemon {
     /// Nobody is signed in to Claude Code, and an account was just signed in or imported here: Claude
     /// Code uses it. The person has just asked for it, whatever the automatic switch says. After a
     /// sign-out made in Claude Code, a renewal that ends by itself is not the person's word.
-    fn first_sign_in(&mut self) {
+    pub(super) fn first_sign_in(&mut self) {
         let mut arrived = std::mem::take(&mut self.rules.arrived);
         if self.said.has("logged_out") {
             let hub = self.web.lock().unwrap();
@@ -899,8 +901,11 @@ impl Daemon {
         }
         self.said.forget("no switch");
         self.web_follow(to);
-        if self.settings.republish_artifacts && from.as_deref() != Some(to) {
-            self.queue_artifacts(from.clone(), to);
+        self.account_is(to);
+        if self.settings.republish_artifacts {
+            self.pages_owed(from, to, false);
+        } else {
+            self.pages_forget();
         }
         // The sessions that wait for an account go on this one.
         self.collect_after_switch(now);

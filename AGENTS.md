@@ -17,9 +17,9 @@
   A change there runs `vault/sim.rs` with many orders
   (`BASCULE_SIM_RUNS=50000 cargo test -p bascule-core --lib vault::sim`).
 - **Backups** (`backup.rs`, written 0600 on the user's request) carry the claude.ai session and
-  Claude Code's sign-in. An import never overwrites what a machine already has; restoring a
-  sign-in on another computer makes a second holder, which the import report says (the owner
-  chose this: the first to renew keeps it).
+  Claude Code's live sign-in. An import never overwrites what a machine already has, and tries a
+  sign-in before it says that it is restored; restoring one on another computer makes a second holder,
+  which the import report says (the owner chose this: the first to renew keeps it).
 - **A claude.ai session stays in the browser that signed in.** claude.ai refuses a session copied
   into another browser (`account_session_invalid`, seen on 2026-11-24) and that browser ends up
   signed out. Backups restore it only on the computer that made them; never copy one elsewhere.
@@ -64,9 +64,10 @@
   `$XDG_RUNTIME_DIR/at-spi/bus` in any session: started with the desktop's runtime folder, it
   takes the place of the desktop's own bus and breaks every app's accessibility until the user
   logs in again.
-- **Artifacts are published by Claude Code, never by Claude Bascule** (`artifacts.rs`): a headless
-  `claude -p` with `CLAUDE_CODE_ARTIFACT=1` and only Read and Artifact allowed. Never call an
-  artifact API or the claude.ai connectors with an account's token.
+- **Artifacts are published by Claude Code, never by Claude Bascule** (`artifacts.rs`): a `claude -p`
+  given no prompt, whose only add-on is `mod/pages`, calls Claude Code's own Artifact tool. No model is
+  asked, so it costs the account no usage: keep it that way (the lab's `pages` scenario checks it).
+  Never call an artifact API or the claude.ai connectors with an account's token.
 - **An offered reset is the person's, and cannot be given back.** One is used on their word only: a click
   they confirmed, `bascule reset`, or the setting `use_resets` they chose (`ask`, never by itself, unless
   they did). Every use goes through `resets::Claim`: its id on the disk before the request leaves, the
