@@ -155,9 +155,11 @@ mod fake {
             let _ = input.read_to_string(&mut script);
             match args.get(2).map(String::as_str) {
                 Some("bus") => {
-                    let pid = std::fs::read_to_string(dir().join("browser")).unwrap_or_default();
-                    let pid: u32 = pid.trim().parse().unwrap_or(0);
-                    println!("{}", json!({"bus": true, "on": true, "pids": [pid]}))
+                    // Every process is on it: a browser somebody has open on this computer too.
+                    let all = std::fs::read_dir("/proc").unwrap().flatten();
+                    let pid = |e: std::fs::DirEntry| e.file_name().to_str()?.parse::<u32>().ok();
+                    let pids: Vec<u32> = all.filter_map(pid).collect();
+                    println!("{}", json!({"bus": true, "on": true, "pids": pids}))
                 }
                 _ => println!("{}", json!({"ok": false, "error": "not in this test"})),
             }
@@ -2196,9 +2198,6 @@ fn prepared_chrome(w: &World) {
     // Whole: another entry is looked for otherwise, down to the computer's own Chrome.
     let exec = "[Desktop Entry]\nExec=env ACCESSIBILITY_ENABLED=1 google-chrome %U\n";
     std::fs::write(apps.join("google-chrome.desktop"), exec).unwrap();
-    // The browser is what started the program that speaks for its Connector: here, this one.
-    let browser = std::os::unix::process::parent_id().to_string();
-    std::fs::write(w.root.join("fake/browser"), browser).unwrap();
 }
 
 /// claude.ai alone follows a switch when only that is asked.
