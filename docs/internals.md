@@ -1276,7 +1276,7 @@ pages; `tests/cic_e2e.rs` drives them in a real Chrome with a throwaway profile,
 French and Japanese, signed in, signed out, with claude.ai on another account (never approved)
 with claude.ai signed out, and following claude.ai by itself, at once or slowly. The CI job "Claude in Chrome move" runs
 it on ubuntu-22.04 (through `tools/cic-e2e-linux.sh`, a session of its own that never touches the
-desktop's accessibility bus), windows-latest and macos-latest: GitHub's macOS runners already allow the
+desktop's accessibility bus), windows-latest and macos-15-intel: GitHub's macOS runners already allow the
 runner's shell in Privacy & Security → Accessibility, so the test program, started from it, is
 allowed too. `BASCULE_A11Y_DEBUG=1` traces what each platform sees and presses, and what the
 fixture page receives.
