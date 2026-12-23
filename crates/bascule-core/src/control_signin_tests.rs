@@ -441,10 +441,21 @@ fn a_flatpak_browser_gets_no_session_meant_for_another_one() {
     let bin = p.home.join(".local/share/flatpak/exports/bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(bin.join("org.chromium.Chromium"), "").unwrap();
-    let key = vec![json!({"name": "sessionKey", "domain": ".claude.ai", "value": "k"})];
-    // One an older version saved, and one of the user's own browser.
-    crate::web::keep(&p, "a", "a@x.io".into(), key.clone(), None, false, 1).unwrap();
-    crate::web::keep(&p, "b", "b@x.io".into(), key, Some("x"), false, 1).unwrap();
+    let key = |v: &str| vec![json!({"name": "sessionKey", "domain": ".claude.ai", "value": v})];
+    // One an older version saved, one of the user's own browser, and two of this one's, as up to 0.20.0.
+    let mut list = AccountList::default();
+    for (n, client) in [
+        ("a", None),
+        ("b", Some("x")),
+        ("c", Some("u")),
+        ("d", Some("u")),
+    ] {
+        let email = format!("{n}@x.io");
+        list.add(&email).unwrap();
+        crate::web::keep(&p, n, email, key(n), client, false, 1).unwrap();
+    }
+    std::fs::create_dir_all(&p.config_dir).unwrap();
+    list.save(&p.accounts_file()).unwrap();
     let web: Arc<Mutex<crate::web::WebHub>> = Default::default();
     let (tx, _rx) = channel();
     serve(
@@ -464,9 +475,17 @@ fn a_flatpak_browser_gets_no_session_meant_for_another_one() {
     call_socket(&sock, "web.hello", hello).unwrap();
     let client = web.lock().unwrap().client.clone();
     assert_eq!(client.as_deref(), Some("org.chromium.Chromium/x"));
-    for n in ["a", "b"] {
-        assert!(!crate::web::has_for(&p, n, client.as_deref()), "{n}");
-    }
+    let served = |client: &str| -> Vec<&str> {
+        let all = ["a", "b", "c", "d"].into_iter();
+        all.filter(|n| crate::web::has_for(&p, n, Some(client)))
+            .collect()
+    };
+    assert!(served("org.chromium.Chromium/x").is_empty());
     assert!(call_socket(&sock, "accounts.export", json!({})).is_err());
+    // Its own Connector shows one of those it saved before: they serve in it again, and only they.
+    web.lock().unwrap().left();
+    let seen = json!({"client": "u", "email": "c@x.io", "session": "valid", "cookies": key("c")});
+    call_socket(&sock, "web.capture", seen).unwrap();
+    assert_eq!(served("org.chromium.Chromium/u"), ["a", "c", "d"]);
     let _ = std::fs::remove_dir_all(&root);
 }

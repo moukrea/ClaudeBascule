@@ -81,12 +81,15 @@ fn theirs(saved: Option<&str>, client: Option<&str>) -> bool {
     }
 }
 
-/// The browser of the Connector `client` has shown a saved session nobody had noted the browser of: those
-/// that were saved the same way, before browsers had a name, are its own.
+/// The browser of the Connector `client` has shown a saved session: those that were saved the same way, before
+/// browsers had a name, are its own. So are, for a Flatpak browser's, those up to 0.20.0 saved under the id it
+/// gives itself, without its app's name.
 pub fn adopt(paths: &Paths, list: &AccountList, client: &str) {
+    let bare = client.split_once('/').map(|(_, id)| id);
+    let its = |s: &WebSession| s.client.is_none() || s.client.as_deref() == bare;
     let _one = CHANGES.lock().unwrap();
     for a in &list.accounts {
-        if let Some(mut s) = load(paths, &a.name).filter(|s| s.client.is_none()) {
+        if let Some(mut s) = load(paths, &a.name).filter(its) {
             s.client = Some(client.to_string());
             let _ = save(paths, &a.name, &s);
         }
