@@ -695,6 +695,48 @@ fn the_notice_has_the_button_that_uses_the_reset() {
     assert_eq!(heard(&server).len(), 1);
 }
 
+/// The question about an offered reset is on the screen for as long as a click on it would help, and no
+/// longer; one that an older version put, whose subject is not known, too.
+#[test]
+fn a_question_about_a_reset_goes_with_its_reason() {
+    type Later = (&'static str, fn(&mut Daemon));
+    fn has(d: &mut Daemon, name: &str, u: Usage) {
+        d.accounts.get_mut(name).unwrap().usage = Some(u);
+    }
+    let over: &[Later] = &[
+        ("used by hand", |d| has(d, "pro", with_weekly(week(0.0), 0))),
+        ("the limit has passed", |d| {
+            has(d, "pro", with_weekly(week(0.0), 1))
+        }),
+        ("lost", |d| has(d, "pro", week(100.0))),
+        ("another has room", |d| has(d, "third", week(5.0))),
+        ("used by itself now", |d| {
+            d.settings.use_resets = "none_left".into()
+        }),
+    ];
+    for (i, percent) in [100.0, 97.0].into_iter().enumerate() {
+        for (j, (what, later)) in over.iter().enumerate() {
+            let pro = with_weekly(week(100.0), 1);
+            let all = [week(percent), pro, week(100.0)];
+            let (mut d, _t, _server) = world(&format!("goes-{i}-{j}"), "ask", all);
+            d.review();
+            assert_eq!(told(&d).len(), 1, "{what}, {percent} %");
+            let old = crate::question::Open {
+                file: d.paths.state.join("question-1.json"),
+                asks: None,
+            };
+            d.questions.lock().unwrap().push(old.into());
+            d.renew_drive_at(now_ms());
+            d.review();
+            assert_eq!(on_screen(&mut d), 2, "it stands: {what}, {percent} %");
+            later(&mut d);
+            // It may have moved the sessions: that is looked at again a moment later.
+            at_once(|| (d.review(), d.review()));
+            assert_eq!(on_screen(&mut d), 0, "{what}, {percent} %");
+        }
+    }
+}
+
 /// With a reset used by itself, the notice says so and has no button.
 #[test]
 fn a_notice_does_not_ask_for_what_is_done_by_itself() {

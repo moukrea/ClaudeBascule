@@ -1598,6 +1598,30 @@ fn a_click_on_the_notification_starts_the_sitting() {
 }
 
 #[test]
+fn a_question_goes_once_its_accounts_are_signed_in_again() {
+    let mut l = lab("question-goes");
+    let now = now_ms();
+    for n in ["pro", "work"] {
+        l.set(n, &ends_in(&format!("RT-{n}"), 2.5));
+    }
+    l.turn(now);
+    assert_eq!(l.told().len(), 1);
+    assert_eq!(on_screen(&mut l.d), 1);
+    // On the last day, a newer one takes its place.
+    let last = now + 2 * DAY;
+    l.turn(last);
+    assert_eq!(l.told().len(), 1);
+    assert_eq!(l.d.questions.lock().unwrap().len(), 2);
+    assert_eq!(on_screen(&mut l.d), 1);
+    l.set("work", &ends_in("RT-work-new", 30.0));
+    l.turn(last);
+    assert_eq!(on_screen(&mut l.d), 1, "pro is still to be signed in");
+    l.set("pro", &ends_in("RT-pro-new", 30.0));
+    l.turn(last);
+    assert_eq!(on_screen(&mut l.d), 0);
+}
+
+#[test]
 fn a_renewal_that_never_ends_is_given_up() {
     let mut l = lab("never-ends");
     let now = now_ms();

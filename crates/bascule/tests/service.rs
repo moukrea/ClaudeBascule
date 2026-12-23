@@ -177,6 +177,30 @@ mod fake {
                 false => println!("LockedHint={}", if away { "yes" } else { "no" }),
             }
         }
+        // A question stays until its program takes it back, as on GNOME.
+        #[cfg(target_os = "linux")]
+        if name == "notify-send"
+            && args.iter().any(|a| a == "--wait")
+            && dir().join("asks").exists()
+        {
+            use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+            static BACK: AtomicBool = AtomicBool::new(false);
+            extern "C" fn back(_: i32) {
+                BACK.store(true, SeqCst)
+            }
+            extern "C" {
+                fn signal(signal: i32, answer: extern "C" fn(i32)) -> usize;
+            }
+            // SAFETY: SIGINT's answer writes one atomic, nothing else.
+            unsafe { signal(2, back) };
+            // Not for longer than its test.
+            while !BACK.load(SeqCst) && dir().exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if dir().exists() {
+                record("taken back", args);
+            }
+        }
         // No systemd here, unless the test says so: what it would have started is started directly.
         if name == "systemd-run" {
             let scope = args.iter().position(|a| a == "--");
@@ -1955,6 +1979,70 @@ fn an_offered_reset_is_used_once() {
     assert_eq!(w.events("reset.used").len(), 2);
 }
 
+/// A question about an offered reset is on the screen; an update restarts the service, which finds it there,
+/// with one that an older version put. Once the account has room again both leave the screen, and nothing waits
+/// behind them.
+#[cfg(target_os = "linux")]
+fn a_question_leaves_the_screen_with_its_reason() {
+    let w = World::new("question", &["perso", "pro"]);
+    std::fs::write(w.root.join("fake/asks"), "").unwrap();
+    let settings = SETTINGS.replace("read_resets = false", "read_resets = true");
+    std::fs::write(w.paths.settings_file(), settings).unwrap();
+    let set = |percent: f64| {
+        for name in ["perso", "pro"] {
+            let windows = [("five_hour", 10.0, HOUR), ("seven_day", percent, 3 * DAY)];
+            w.usage(name, &windows);
+        }
+    };
+    set(50.0);
+    w.answers.lock().unwrap().offers.insert("pro".into(), 1);
+    w.start();
+    w.wait("the offer", 15, |s| {
+        let all = s["accounts"].as_array().unwrap();
+        let grants = |a: &Value| a["usage"]["resets"]["grants"][0]["resets_left"] == 1;
+        read(s) && all.iter().any(grants)
+    });
+    set(100.0);
+    w.reread();
+    let shown = || w.calls("notify-send").len();
+    w.wait("the question", 30, |_| shown() == 1);
+    let asks = w.calls("notify-send")[0]["args"].to_string();
+    assert!(asks.contains("--action=open=Use the reset"), "{asks}");
+    // What waits for its answer, known by the file it was given.
+    let named = format!("BASCULE_QUESTION={}", w.paths.state.display());
+    let waiting = || {
+        let its = |e: &std::fs::DirEntry| {
+            let read = |f: &str| std::fs::read_to_string(e.path().join(f)).unwrap_or_default();
+            ["notify-send", "bascule"].contains(&read("comm").trim())
+                && read("environ").contains(&named)
+        };
+        let all = std::fs::read_dir("/proc").unwrap().flatten();
+        all.filter(its).count()
+    };
+    assert_eq!(
+        waiting(),
+        2,
+        "Claude Bascule's program, and the notification"
+    );
+    let mut old = Command::new(w.root.join("bin/notify-send"));
+    old.args(["--action=open=Use the reset", "--wait", "title", "body"])
+        .env_clear()
+        .env("FAKE_DIR", w.root.join("fake"))
+        .env("BASCULE_QUESTION", w.paths.state.join("question-1.json"));
+    w.children.lock().unwrap().push(old.spawn().unwrap());
+    w.wait("the older one", 10, |_| shown() == 2);
+    w.kill();
+    w.start();
+    // They stand: neither goes, and nothing is asked twice.
+    std::thread::sleep(Duration::from_secs(13));
+    assert_eq!((waiting(), shown()), (3, 2), "{}", w.log());
+    set(3.0);
+    w.reread();
+    w.wait("nothing waits any more", 40, |_| waiting() == 0);
+    assert_eq!(w.calls("taken back").len(), 2);
+    assert_eq!(w.events("question.over").len(), 2);
+}
+
 /// The service has its place and nobody answers here (a home two computers share, the service on the
 /// other one): the command line does the switch itself, and says so.
 #[cfg(target_os = "linux")]
@@ -2411,6 +2499,11 @@ fn main() {
         (
             "an_offered_reset_is_used_once",
             an_offered_reset_is_used_once,
+        ),
+        #[cfg(target_os = "linux")]
+        (
+            "a_question_leaves_the_screen_with_its_reason",
+            a_question_leaves_the_screen_with_its_reason,
         ),
         #[cfg(target_os = "linux")]
         (
