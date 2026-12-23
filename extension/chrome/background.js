@@ -315,7 +315,9 @@ async function switchTo(cmd) {
 async function keepSession() {
   const now = await capture(true);
   if (now && now.session === "offline") return { stop: { ok: false, offline: true, error: "claude.ai did not answer" } };
-  if (!now && keyOf(await sessionCookies())) return { stop: { ok: false, error: "claude.ai's session could not be saved: nothing was changed" } };
+  // claude.ai did not say whose it is, and the service saves no guess over another session: this one is new.
+  const unsaved = !now || (now.account === null && now.checked === false);
+  if (unsaved && keyOf(await sessionCookies())) return { stop: { ok: false, error: "claude.ai's session could not be saved: nothing was changed" } };
   return { now };
 }
 
