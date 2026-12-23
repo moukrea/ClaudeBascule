@@ -197,6 +197,7 @@ impl Daemon {
         }
         self.misnamed_at = None;
         self.custody_clean = self.custody_clean || vault::clean(&self.paths);
+        let mut whole = true;
         let (mut healed, error) = match vault::heal(&self.paths, &self.list) {
             Ok(mut healed) => {
                 let misnamed = healed.misnamed.take();
@@ -207,7 +208,10 @@ impl Daemon {
                 self.custody_at = Some(now + Duration::from_secs(2));
                 return;
             }
-            Err(e) => (Default::default(), Some(format!("{e:#}"))),
+            Err(e) => {
+                whole = false;
+                (Default::default(), Some(format!("{e:#}")))
+            }
         };
         // What is in the way is said once, and holds nothing of what comes next.
         if error != self.custody_error {
@@ -232,7 +236,51 @@ impl Daemon {
             self.handle(Cmd::Restate);
         }
         self.look_at_addresses();
+        if whole {
+            self.the_one_left();
+        }
         self.adopt_waiting();
+    }
+
+    /// Another sign-in than this account's is in Claude Code's place since, and no switch put it there: what
+    /// became of its own is looked at once every sign-in is in its place.
+    pub(super) fn look_for(&mut self, name: Option<String>) {
+        if name.is_some() {
+            self.rules.left = name;
+            self.custody_at = None;
+        }
+    }
+
+    /// The account that was in use when somebody typed `/login` and signed in as another one: Claude Code
+    /// wrote over its sign-in, which was nowhere else. It is renewed or asked for like one that ended.
+    fn the_one_left(&mut self) {
+        let new = |n: &String| !self.kept.replaced.contains(n);
+        let Some(name) = self.rules.left.take().filter(new) else {
+            return;
+        };
+        self.restate();
+        let state = self.accounts.get(&name).map(|v| &v.state);
+        let there = self.paths.main.oauth();
+        if there.is_err() || state.is_some_and(|s| s.error.is_some()) {
+            // Nothing is known of it just now.
+            self.rules.left = Some(name);
+            return;
+        }
+        let lost = state.is_some_and(|s| s.place == vault::Where::SignedOut && s.ended.is_none());
+        let now = crate::observe::now_ms();
+        let usable = |o: Value| crate::store::sign_in_ended(&o, now).is_none();
+        // After a /logout nobody's is there: the person meant it.
+        let another = there.ok().flatten().is_some_and(usable);
+        if !(lost && another) {
+            return;
+        }
+        self.event(
+            "claude.replaced",
+            json!({"account": name, "by": self.active()}),
+        );
+        self.kept.told.remove(&name);
+        self.kept.replaced.insert(name);
+        self.keep();
     }
 
     /// Claude Code's own config gives an account another address than the list: it changed at Anthropic, and

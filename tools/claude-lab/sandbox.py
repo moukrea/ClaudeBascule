@@ -69,7 +69,7 @@ class Session:
         self.id = str(uuid.uuid4()) if fork or not resume else resume.id
         world.say("lab", f"{name} opens" + (f" {'a copy of ' if fork else ''}the conversation of {resume.name}" if resume else ""))
         opens = ["--resume", resume.id, *(["--fork-session", "--session-id", self.id] if fork else [])] if resume else ["--session-id", self.id]
-        world.tmux("new-window", "-d", "-n", name, "-c", WORK, shlex.join(
+        world.tmux("new-window", "-d", "-n", name, "-c", WORK, "-e", f"BROWSER={ROOT}/lab/browser.py", shlex.join(
             ["claude", *opens, "--debug-file", f"{ROOT}/logs/{name}.debug"]))
 
     def screen(self):
@@ -119,6 +119,15 @@ class Session:
         self.world.say("lab", f"{self.name} is closed")
         self.world.tmux("kill-window", "-t", f"lab:{self.name}")
         self.world.sessions.remove(self)
+
+    def login(self, account):
+        """`/login`, and this account chosen on claude.ai's page."""
+        write(f"{ROOT}/run/person", account.email)
+        self.type("/login")
+        self.world.wait(f"{self.name} shows the ways to sign in", lambda: self.shows("Select login method"), 15)
+        self.key("Enter")
+        self.world.wait(f"{self.name} is signed in", lambda: self.shows("Login successful. Press Enter"), 30)
+        self.key("Enter")
 
     def ask(self, text, account):
         """A prompt that this account answers."""

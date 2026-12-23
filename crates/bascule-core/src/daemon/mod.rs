@@ -833,6 +833,9 @@ impl Daemon {
                 }
                 let before = self.accounts.get(&st.name).map(|v| v.state.place.clone());
                 self.place_changed(&st.name, before, &st.place);
+                if st.place != Where::SignedOut {
+                    self.kept.replaced.remove(&st.name);
+                }
                 let name = st.name.clone();
                 match self.accounts.get_mut(&name) {
                     Some(v) => {

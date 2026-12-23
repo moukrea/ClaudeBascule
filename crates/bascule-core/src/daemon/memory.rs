@@ -22,7 +22,8 @@ pub(super) struct Memory {
     permission_asked: Option<String>,
     /// Windows: Claude Code's sign-in is out of reach, and the user was told.
     credman: Option<Credman>,
-    /// The folder of the Claude Code that is switched, and the account in use there.
+    /// The folder of the Claude Code that is switched, and the account in use there: another one may be
+    /// signed in while no service runs.
     folder: Option<String>,
     in_use: Option<String>,
 }
@@ -48,6 +49,11 @@ impl Daemon {
         self.sign_in_asked = m.sign_in_asked.into_iter().filter(here).collect();
         self.permission_asked = m.permission_asked;
         self.credman = m.credman;
+        // In another folder, it is where it was in the former one (`look_at_folder`).
+        let here = self.paths.main.dir.display().to_string();
+        if m.folder == Some(here) && m.in_use != self.active() {
+            self.look_for(m.in_use);
+        }
     }
 
     /// At the start, once each account's place is known: the folder of the Claude Code to switch was changed

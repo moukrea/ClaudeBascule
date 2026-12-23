@@ -1589,6 +1589,10 @@ fn an_account_signed_in_from_claude_code_joins_the_list() {
     assert!(said[0].contains("other@example.com added"), "{said:?}");
     let kept = AccountList::load(&d.paths.accounts_file()).unwrap();
     assert!(kept.by_name("other").is_some());
+    // Whose place it took is known.
+    d.custody_tick();
+    let lost = &events_of(&d, "claude.replaced")[0]["data"];
+    assert_eq!(lost, &json!({"account": "perso", "by": "other"}));
     // The open sessions follow it with no question.
     let conf = std::fs::read(&d.paths.main.conf).unwrap();
     let conf: Value = serde_json::from_slice(&conf).unwrap();
@@ -1644,6 +1648,7 @@ fn a_sign_in_that_cannot_be_read_is_no_sign_out() {
 #[test]
 fn a_listed_name_over_somebody_elses_sign_in_is_said_once() {
     let (mut d, _t) = three("other-org", roomy(), roomy(), roomy());
+    d.accounts_tick();
     let pro = d.paths.account_slot("pro");
     pro.set_account(Some(&who("pro"))).unwrap();
     let mut tokens = oauth("RT-else");
@@ -1669,6 +1674,15 @@ fn a_listed_name_over_somebody_elses_sign_in_is_said_once() {
     );
     assert!(events_of(&d, "accounts.adopted").is_empty());
     assert_eq!(d.list.accounts.len(), 3);
+    // It took the place of the one in use, which is known once, a restart included.
+    d.custody_tick();
+    let mut d = restarted(d);
+    d.custody_tick();
+    let lost = events_of(&d, "claude.replaced");
+    assert!(
+        lost.is_empty() && d.kept.replaced.contains("perso"),
+        "{lost:?}"
+    );
     // A switch would lose that sign-in: it is refused, and both say what to do.
     let e = d.do_switch("perso", "manual", true).unwrap_err();
     assert!(e

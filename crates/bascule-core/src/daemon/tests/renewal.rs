@@ -484,6 +484,141 @@ fn another_organizations_sign_in_is_not_taken_after_a_restart() {
     assert!(!l.d.on_its_way("pro"));
 }
 
+impl Lab {
+    /// `/login` in Claude Code, with this account.
+    fn logs_in(&mut self, name: &str, rt: &str) {
+        let main = self.d.paths.main.clone();
+        let object = json!({"emailAddress": format!("{name}@example.com")});
+        main.set_account(Some(&object)).unwrap();
+        main.set_oauth(Some(&ends_in(rt, 29.9))).unwrap();
+    }
+
+    /// A few turns of the service's loop, which switches nothing by itself.
+    fn turns(&mut self) {
+        self.d.settings.auto_switch = false;
+        for _ in 0..4 {
+            self.d.custody_tick();
+            self.turn(now_ms());
+            self.d.accounts_tick();
+        }
+    }
+
+    fn replaced(&self) -> Vec<Value> {
+        let all = events_of(&self.d, "claude.replaced");
+        all.into_iter().map(|e| e["data"].clone()).collect()
+    }
+}
+
+/// Somebody types `/login` in Claude Code and signs in as another account. What the one in use had was
+/// nowhere else: it is asked for once, like one that ended, and says why, until it has a sign-in again.
+#[test]
+fn an_account_whose_sign_in_a_login_replaced_is_asked_for() {
+    let mut l = lab("replaced");
+    l.turns();
+    l.logs_in("pro", "RT-pro-2");
+    l.turns();
+    assert_eq!(l.replaced(), [json!({"account": "perso", "by": "pro"})]);
+    let one = |t: &&String| t.starts_with("1 account to sign in again") && t.contains("a /login");
+    let asked = |l: &Lab| l.told().iter().filter(one).count();
+    assert_eq!(asked(&l), 1);
+    for _ in 0..2 {
+        let p = published(&l.d, "perso");
+        assert_eq!(
+            (&p["place"], &p["ended"]),
+            (&json!("signed_out"), &json!("replaced"))
+        );
+        assert_eq!(p["renew"]["asks"], true);
+        // An update restarts the service.
+        l.restarts();
+        l.turns();
+    }
+    assert_eq!((l.replaced().len(), asked(&l)), (0, 0), "said once");
+    // It is renewed by itself where claude.ai's sign-in is recent enough.
+    save_session(&l.d, "perso", Some(2));
+    let own = |l: &Lab| l.d.stand(now_ms())["perso"].own;
+    l.d.kept.done.get_mut("perso").unwrap().at_ms = now_ms() - DAY;
+    assert_eq!(own(&l), Some(renew::Try::Due));
+    signs_in(&l.d, "perso", "RT-perso-2");
+    adopt(&mut l.d, "perso");
+    let p = published(&l.d, "perso");
+    assert_eq!(
+        (&p["place"], &p["ended"]),
+        (&json!("resting"), &Value::Null)
+    );
+    assert!(l.d.kept.replaced.is_empty());
+}
+
+/// The same while no service runs: it is seen at the next start.
+#[test]
+fn a_login_made_while_no_service_ran_is_seen() {
+    let mut l = lab("replaced-away");
+    l.turns();
+    l.d.remember();
+    l.logs_in("pro", "RT-pro-2");
+    l.restarts();
+    l.d.recall();
+    l.turns();
+    assert_eq!(l.replaced(), [json!({"account": "perso", "by": "pro"})]);
+    // It goes on with the account it finds.
+    l.d.remember();
+    l.restarts();
+    l.d.recall();
+    l.turns();
+    assert!(l.replaced().is_empty());
+    // Nor is one that stays signed in in another folder, which is no longer the one: it is there still.
+    let mut l = lab("replaced-elsewhere");
+    l.turns();
+    l.d.remember();
+    let dir = l.d.paths.main.dir.with_file_name("another");
+    l.d.paths.main = crate::store::Slot::config_dir(&dir).files_only();
+    l.logs_in("pro", "RT-pro-2");
+    l.restarts();
+    l.d.recall();
+    l.turns();
+    assert_eq!(l.d.active().as_deref(), Some("pro"));
+    assert!(l.replaced().is_empty() && l.d.kept.replaced.is_empty());
+}
+
+/// A sign-in that is still somewhere is put back, never asked for; and a `/logout` is the person's word.
+#[test]
+fn a_sign_in_that_is_not_lost_is_not_asked_for() {
+    // A move cut short left a second copy in the account's entry.
+    let mut l = lab("not-lost");
+    l.turns();
+    let copy = l.d.paths.main.oauth().unwrap();
+    l.d.paths
+        .account_slot("perso")
+        .set_oauth(copy.as_ref())
+        .unwrap();
+    l.logs_in("pro", "RT-pro-2");
+    l.turns();
+    assert_eq!(published(&l.d, "perso")["place"], "resting");
+    // An older version left it in another one's.
+    let mut l = lab("not-lost-2");
+    let main = l.d.paths.main.clone();
+    ids(&main, "perso", "max");
+    l.turns();
+    let own = main.oauth().unwrap();
+    l.logs_in("pro", "RT-pro-2");
+    let work = l.d.paths.account_slot("work");
+    work.set_oauth(own.as_ref()).unwrap();
+    l.turns();
+    assert_eq!(refresh_token(&work), "", "it was not work's");
+    assert_eq!(refresh_token(&l.d.paths.account_slot("perso")), "RT-perso");
+    assert!(l.replaced().is_empty());
+    // Signed out, then in as another one.
+    let mut l = lab("logged-out");
+    l.turns();
+    l.d.paths.main.set_oauth(None).unwrap();
+    l.d.paths.main.set_account(None).unwrap();
+    l.turns();
+    assert_eq!(events_of(&l.d, "claude.signed_out").len(), 1);
+    l.logs_in("pro", "RT-pro-2");
+    l.turns();
+    assert_eq!(l.d.active().as_deref(), Some("pro"));
+    assert!(l.replaced().is_empty() && published(&l.d, "perso")["ended"].is_null());
+}
+
 #[test]
 fn a_removed_account_leaves_no_sign_in_behind() {
     let mut l = lab("removed");

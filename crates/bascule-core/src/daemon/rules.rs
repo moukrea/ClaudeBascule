@@ -58,6 +58,9 @@ pub(super) struct Rules {
     /// The account in use at the last turn, and for how many turns nobody has been.
     pub seen: Option<String>,
     nobody: u32,
+    /// The one that was in use when another sign-in came in Claude Code's place, not by a switch: what
+    /// became of its own is looked at (`the_one_left`).
+    pub left: Option<String>,
     /// The accounts signed in or imported here since the last look (after the start).
     pub started: Option<Instant>,
     pub arrived: Vec<String>,
@@ -802,6 +805,7 @@ impl Daemon {
             if before.as_ref().is_some_and(|b| *b != active) {
                 // The pages published from now on are its own (`artifacts::timeline`).
                 self.event("account.changed", json!({"from": before, "to": active}));
+                self.look_for(before.clone());
                 self.after_switch(before, &active, &Why::InClaudeCode, true);
             }
             return;
@@ -840,6 +844,7 @@ impl Daemon {
             if self.rules.nobody > UNLISTED && self.said.first("unlisted", &name, 0) {
                 self.event("claude.unlisted", json!({"name": name}));
                 self.tell_unlisted(&name);
+                self.look_for(self.rules.seen.clone());
             }
             return;
         }
@@ -857,7 +862,8 @@ impl Daemon {
                     json!({"name": name, "in_rotation": !out}),
                 );
                 self.tell_adopted(&name, out);
-                self.rules.seen = Some(name);
+                let before = self.rules.seen.replace(name);
+                self.look_for(before);
                 self.restate();
                 // The open sessions go on with it, at their next message.
                 let _ = self.approve_moves(true);

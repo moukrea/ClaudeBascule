@@ -149,8 +149,15 @@ impl Daemon {
         st.token.as_ref()?.refresh_expires_at
     }
 
-    pub(super) fn standing(&self, name: &str, now: i64) -> Option<Standing<'_>> {
+    /// Why the account's sign-in ended: by what is left of it, or as it was seen.
+    pub(super) fn ended(&self, name: &str) -> Option<&str> {
         let v = self.accounts.get(name)?;
+        let replaced = || self.kept.replaced.contains(name).then_some(renew::REPLACED);
+        v.state.ended.as_deref().or_else(replaced)
+    }
+
+    pub(super) fn standing(&self, name: &str, now: i64) -> Option<Standing<'_>> {
+        self.accounts.get(name)?;
         let (placing, client) = {
             let hub = self.web.lock().unwrap();
             // Just renewed: its new sign-in is on its way to its place.
@@ -166,7 +173,9 @@ impl Daemon {
             days: self.settings.refresh_days_before,
             ends_ms: self.ends_ms(name),
             // One Anthropic refuses for good has ended, whatever its own date says.
-            ended: (v.state.ended.as_deref()).or(self.is_refused(name).then_some("refused")),
+            ended: self
+                .ended(name)
+                .or(self.is_refused(name).then_some("refused")),
             web: crate::web::has_for(&self.paths, name, client.as_deref())
                 .then(|| self.web_sign_in(name))
                 .flatten(),
@@ -550,7 +559,9 @@ impl Daemon {
         self.event("renew.ask", json!({"accounts": all, "stage": worst}));
         let lang = self.lang();
         let labels: Vec<String> = all.iter().map(|n| self.label(n)).collect();
-        let body = tr(&lang, "ask_body").replace("{a}", &labels.join(", "));
+        let replaced = all.iter().all(|n| self.kept.replaced.contains(n));
+        let key = if replaced { "ask_replaced" } else { "ask_body" };
+        let body = tr(&lang, key).replace("{a}", &labels.join(", "));
         self.put_question(Question {
             title: self.ask_title(&all, now),
             // Only Linux's notifications take a click here.

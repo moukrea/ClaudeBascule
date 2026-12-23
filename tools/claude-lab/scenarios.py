@@ -1002,6 +1002,21 @@ def sign_in(w):
         raise Failed(f"claude auth login ended with {login.returncode}; Claude Bascule sees {three}")
 
 
+@scenario("`/login` typed in a session with another account: the one it replaced is asked for, until it is signed in again")
+def login_in_a_session(w):
+    s = w.ready()
+    one = lambda: next(a for a in w.state()["accounts"] if a["name"] == "one")
+    s.login(w.three)
+    w.wait("the service sees that one's sign-in was replaced", lambda: one()["ended"] == "replaced", 20)
+    s.ask("Go on.", "three")
+    w.restart_service()
+    if one()["ended"] != "replaced":
+        raise Failed("the service that starts next forgets it")
+    w.run("bascule", "login", "one", env={"BROWSER": f"{ROOT}/lab/browser.py"})
+    w.wait("one has a sign-in again", lambda: one()["place"] == "resting" and not one()["ended"], 20)
+    each_in_its_place(w, w.three)
+
+
 @scenario("`/login` with a listed address in another of its organizations: it is not taken for the one kept here, and /login again ends it")
 def other_organization(w):
     for a in w.accounts:
