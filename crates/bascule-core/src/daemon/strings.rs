@@ -1,7 +1,7 @@
 //! Notification strings in the six languages, and the time as they show it.
 
 /// Notification strings in the six languages; {n}, {a}, {t} are filled by the caller.
-pub(super) fn tr(lang: &str, key: &str) -> String {
+pub(crate) fn tr(lang: &str, key: &str) -> String {
     let row: [&str; 6] = match key {
         "switched" => [
             "Claude account switched",
@@ -21,12 +21,12 @@ pub(super) fn tr(lang: &str, key: &str) -> String {
         ],
         "open" => ["Open", "Ouvrir", "Öffnen", "Abrir", "Apri", "Abrir"],
         "cic_sign_in_once_body" => [
-            "Sign {a} in to claude.ai once in Chrome (its saved session is missing or no longer accepted). Claude Bascule then moves Claude in Chrome by itself.",
-            "Connectez {a} une fois à claude.ai dans Chrome (sa session enregistrée manque ou n'est plus acceptée). Claude Bascule bascule ensuite Claude in Chrome tout seul.",
-            "Melden Sie {a} einmal in Chrome bei claude.ai an (die gespeicherte Sitzung fehlt oder wird nicht mehr akzeptiert). Danach wechselt Claude Bascule Claude in Chrome selbst.",
-            "Inicia sesión con {a} una vez en claude.ai en Chrome (su sesión guardada falta o ya no se acepta). Después Claude Bascule cambia Claude in Chrome solo.",
-            "Accedi con {a} una volta a claude.ai in Chrome (la sessione salvata manca o non è più accettata). Poi Claude Bascule sposta da solo Claude in Chrome.",
-            "Inicie sessão com {a} uma vez no claude.ai no Chrome (a sessão guardada falta ou já não é aceite). Depois o Claude Bascule muda o Claude in Chrome sozinho.",
+            "Sign {a} in to claude.ai once in {b} (its saved session is missing or no longer accepted). Claude Bascule then moves Claude in Chrome by itself.",
+            "Connectez {a} une fois à claude.ai dans {b} (sa session enregistrée manque ou n'est plus acceptée). Claude Bascule bascule ensuite Claude in Chrome tout seul.",
+            "Melden Sie {a} einmal in {b} bei claude.ai an (die gespeicherte Sitzung fehlt oder wird nicht mehr akzeptiert). Danach wechselt Claude Bascule Claude in Chrome selbst.",
+            "Inicia sesión con {a} una vez en claude.ai en {b} (su sesión guardada falta o ya no se acepta). Después Claude Bascule cambia Claude in Chrome solo.",
+            "Accedi con {a} una volta a claude.ai in {b} (la sessione salvata manca o non è più accettata). Poi Claude Bascule sposta da solo Claude in Chrome.",
+            "Inicie sessão com {a} uma vez no claude.ai no {b} (a sessão guardada falta ou já não é aceite). Depois o Claude Bascule muda o Claude in Chrome sozinho.",
         ],
         "renew_sign_in_title" => [
             "claude.ai: sign in once",
@@ -37,12 +37,12 @@ pub(super) fn tr(lang: &str, key: &str) -> String {
             "claude.ai: inicie sessão uma vez",
         ],
         "renew_sign_in_body" => [
-            "Sign {a} in to claude.ai once in Chrome (its saved session is missing or no longer accepted). Claude Bascule then renews its Claude Code sign-in by itself.",
-            "Connectez {a} une fois à claude.ai dans Chrome (sa session enregistrée manque ou n'est plus acceptée). Claude Bascule renouvelle ensuite sa connexion Claude Code tout seul.",
-            "Melden Sie {a} einmal in Chrome bei claude.ai an (die gespeicherte Sitzung fehlt oder wird nicht mehr akzeptiert). Danach erneuert Claude Bascule seine Claude-Code-Anmeldung selbst.",
-            "Inicia sesión con {a} una vez en claude.ai en Chrome (su sesión guardada falta o ya no se acepta). Después Claude Bascule renueva solo su sesión de Claude Code.",
-            "Accedi con {a} una volta a claude.ai in Chrome (la sessione salvata manca o non è più accettata). Poi Claude Bascule rinnova da solo il suo accesso a Claude Code.",
-            "Inicie sessão com {a} uma vez no claude.ai no Chrome (a sessão guardada falta ou já não é aceite). Depois o Claude Bascule renova sozinho a sessão do Claude Code.",
+            "Sign {a} in to claude.ai once in {b} (its saved session is missing or no longer accepted). Claude Bascule then renews its Claude Code sign-in by itself.",
+            "Connectez {a} une fois à claude.ai dans {b} (sa session enregistrée manque ou n'est plus acceptée). Claude Bascule renouvelle ensuite sa connexion Claude Code tout seul.",
+            "Melden Sie {a} einmal in {b} bei claude.ai an (die gespeicherte Sitzung fehlt oder wird nicht mehr akzeptiert). Danach erneuert Claude Bascule seine Claude-Code-Anmeldung selbst.",
+            "Inicia sesión con {a} una vez en claude.ai en {b} (su sesión guardada falta o ya no se acepta). Después Claude Bascule renueva solo su sesión de Claude Code.",
+            "Accedi con {a} una volta a claude.ai in {b} (la sessione salvata manca o non è più accettata). Poi Claude Bascule rinnova da solo il suo accesso a Claude Code.",
+            "Inicie sessão com {a} uma vez no claude.ai no {b} (a sessão guardada falta ou já não é aceite). Depois o Claude Bascule renova sozinho a sessão do Claude Code.",
         ],
         "cic_permission_title" => [
             "Claude in Chrome: one permission",
@@ -69,12 +69,12 @@ pub(super) fn tr(lang: &str, key: &str) -> String {
             "claude.ai: inicie sessão para terminar",
         ],
         "cic_sign_in_body" => [
-            "claude.ai is signed out in Chrome: sign in to {a} in the tab that opened. Claude Bascule then moves Claude in Chrome by itself.",
-            "claude.ai est déconnecté dans Chrome : connectez {a} dans l'onglet ouvert. Claude Bascule bascule ensuite Claude in Chrome tout seul.",
-            "claude.ai ist in Chrome abgemeldet: Melden Sie {a} im geöffneten Tab an. Danach wechselt Claude Bascule Claude in Chrome selbst.",
-            "claude.ai no tiene sesión en Chrome: inicia sesión con {a} en la pestaña abierta. Claude Bascule cambia después Claude in Chrome solo.",
-            "claude.ai è disconnesso in Chrome: accedi con {a} nella scheda aperta. Poi Claude Bascule sposta da solo Claude in Chrome.",
-            "O claude.ai está sem sessão no Chrome: inicie sessão com {a} no separador aberto. Depois o Claude Bascule muda o Claude in Chrome sozinho.",
+            "claude.ai is signed out in {b}: sign in to {a} in the tab that opened. Claude Bascule then moves Claude in Chrome by itself.",
+            "claude.ai est déconnecté dans {b} : connectez {a} dans l'onglet ouvert. Claude Bascule bascule ensuite Claude in Chrome tout seul.",
+            "claude.ai ist in {b} abgemeldet: Melden Sie {a} im geöffneten Tab an. Danach wechselt Claude Bascule Claude in Chrome selbst.",
+            "claude.ai no tiene sesión en {b}: inicia sesión con {a} en la pestaña abierta. Claude Bascule cambia después Claude in Chrome solo.",
+            "claude.ai è disconnesso in {b}: accedi con {a} nella scheda aperta. Poi Claude Bascule sposta da solo Claude in Chrome.",
+            "O claude.ai está sem sessão no {b}: inicie sessão com {a} no separador aberto. Depois o Claude Bascule muda o Claude in Chrome sozinho.",
         ],
         "credman_title" => [
             "Claude Bascule cannot switch accounts here",
@@ -108,8 +108,16 @@ pub(super) fn tr(lang: &str, key: &str) -> String {
             "Artefatti ripubblicati",
             "Artefactos republicados",
         ],
-        "art_body" => [
-            "{n} of the open sessions' pages are now on {a} too.",
+        "art_body_one" => [
+            "{n} page of the open sessions is now on {a} too.",
+            "{n} page des sessions ouvertes est aussi sur {a}.",
+            "{n} Seite der offenen Sitzungen ist jetzt auch auf {a}.",
+            "{n} página de las sesiones abiertas está ahora también en {a}.",
+            "{n} pagina delle sessioni aperte è ora anche su {a}.",
+            "{n} página das sessões abertas está agora também em {a}.",
+        ],
+        "art_body_other" => [
+            "{n} pages of the open sessions are now on {a} too.",
             "{n} pages des sessions ouvertes sont aussi sur {a}.",
             "{n} Seiten der offenen Sitzungen sind jetzt auch auf {a}.",
             "{n} páginas de las sesiones abiertas están ahora también en {a}.",
@@ -149,28 +157,20 @@ pub(super) fn tr(lang: &str, key: &str) -> String {
             "Nenhuma conta disponível.",
         ],
         "back_at" => [
-            "Next back: {a} at {t}.",
-            "Retour prévu : {a} à {t}.",
-            "Zurück: {a} um {t}.",
-            "Vuelta prevista: {a} a las {t}.",
-            "Ritorno previsto: {a} alle {t}.",
-            "Regresso previsto: {a} às {t}.",
+            "Next back: {a}, {t}.",
+            "Prochain retour : {a}, {t}.",
+            "Als Nächstes zurück: {a}, {t}.",
+            "Próxima vuelta: {a}, {t}.",
+            "Prossimo ritorno: {a}, {t}.",
+            "Próximo regresso: {a}, {t}.",
         ],
         "offered" => [
             "Offered reset available: {a}.",
-            "Reset offert disponible : {a}.",
+            "Remise à zéro offerte disponible : {a}.",
             "Angebotener Reset verfügbar: {a}.",
             "Reinicio ofrecido disponible: {a}.",
             "Reset offerto disponibile: {a}.",
             "Reposição oferecida disponível: {a}.",
-        ],
-        "not_connected" => [
-            "the session is no longer connected",
-            "la session n'est plus connectée",
-            "die Sitzung ist nicht mehr verbunden",
-            "la sesión ya no está conectada",
-            "la sessione non è più collegata",
-            "a sessão já não está ligada",
         ],
         "limit_switched" => [
             "Usage limit: Claude Bascule switched to {a}.",
@@ -203,6 +203,198 @@ pub(super) fn tr(lang: &str, key: &str) -> String {
             "la sesión no se reanudó",
             "la sessione non è ripartita",
             "a sessão não retomou",
+        ],
+        "limit_taken_auto" => [
+            "Usage limit: Claude Bascule takes it on. This session resumes on its own once an account has room.",
+            "Limite d'usage : Claude Bascule s'en occupe. Cette session repart toute seule dès qu'un compte a de la place.",
+            "Nutzungslimit: Claude Bascule kümmert sich darum. Diese Sitzung läuft von selbst weiter, sobald ein Konto Platz hat.",
+            "Límite de uso: Claude Bascule se ocupa. Esta sesión se reanuda sola en cuanto una cuenta tenga margen.",
+            "Limite di utilizzo: se ne occupa Claude Bascule. Questa sessione riprende da sola appena un account ha spazio.",
+            "Limite de utilização: o Claude Bascule trata disso. Esta sessão retoma sozinha assim que uma conta tenha margem.",
+        ],
+        "limit_taken_app" => [
+            "Usage limit: Claude Bascule takes it on. It offers this session for resuming once an account has room.",
+            "Limite d'usage : Claude Bascule s'en occupe. Il propose de relancer cette session dès qu'un compte a de la place.",
+            "Nutzungslimit: Claude Bascule kümmert sich darum. Es bietet diese Sitzung zum Fortsetzen an, sobald ein Konto Platz hat.",
+            "Límite de uso: Claude Bascule se ocupa. Propone reanudar esta sesión en cuanto una cuenta tenga margen.",
+            "Limite di utilizzo: se ne occupa Claude Bascule. Propone di riprendere questa sessione appena un account ha spazio.",
+            "Limite de utilização: o Claude Bascule trata disso. Propõe retomar esta sessão assim que uma conta tenha margem.",
+        ],
+        "service_away" => [
+            "Claude Bascule is not running on this computer any more: this session will not resume on its own.",
+            "Claude Bascule ne tourne plus sur cet ordinateur : cette session ne repartira pas toute seule.",
+            "Claude Bascule läuft auf diesem Computer nicht mehr: Diese Sitzung läuft nicht von selbst weiter.",
+            "Claude Bascule ya no se está ejecutando en este ordenador: esta sesión no se reanudará sola.",
+            "Claude Bascule non è più in esecuzione su questo computer: questa sessione non riprenderà da sola.",
+            "O Claude Bascule já não está em execução neste computador: esta sessão não retoma sozinha.",
+        ],
+        "held_busy" => [
+            "the session is busy: the message goes once it is free",
+            "la session est occupée : le message part dès qu'elle est libre",
+            "die Sitzung ist beschäftigt: die Nachricht geht, sobald sie frei ist",
+            "la sesión está ocupada: el mensaje se envía en cuanto quede libre",
+            "la sessione è occupata: il messaggio parte appena è libera",
+            "a sessão está ocupada: a mensagem segue assim que ficar livre",
+        ],
+        "held_typing" => [
+            "someone is typing in the session: the message goes after them",
+            "quelqu'un écrit dans la session : le message part ensuite",
+            "in der Sitzung tippt jemand: die Nachricht geht danach",
+            "alguien está escribiendo en la sesión: el mensaje se envía después",
+            "qualcuno sta scrivendo nella sessione: il messaggio parte dopo",
+            "alguém está a escrever na sessão: a mensagem segue depois",
+        ],
+        "again_at" => [
+            "next try: {t}",
+            "prochain essai : {t}",
+            "nächster Versuch: {t}",
+            "próximo intento: {t}",
+            "prossimo tentativo: {t}",
+            "próxima tentativa: {t}",
+        ],
+        "no_answer" => [
+            "the session does not answer",
+            "la session ne répond pas",
+            "die Sitzung antwortet nicht",
+            "la sesión no responde",
+            "la sessione non risponde",
+            "a sessão não responde",
+        ],
+        "api_error" => [
+            "the turn stopped on an API error",
+            "le tour s'est arrêté sur une erreur de l'API",
+            "der Durchgang endete mit einem API-Fehler",
+            "el turno se detuvo por un error de la API",
+            "il turno si è fermato per un errore dell'API",
+            "o turno parou com um erro da API",
+        ],
+        "refused_with_room" => [
+            "refused, although the account has room",
+            "refusé, alors que le compte a de la marge",
+            "abgelehnt, obwohl das Konto noch Spielraum hat",
+            "rechazado, aunque la cuenta tiene margen",
+            "rifiutato, anche se l'account ha margine",
+            "recusado, embora a conta tenha margem",
+        ],
+        "cannot_go_on" => [
+            "Claude Code cannot go on from there: open the session",
+            "Claude Code ne peut pas continuer de là : ouvrez la session",
+            "Claude Code kann von dort nicht fortfahren: Öffnen Sie die Sitzung",
+            "Claude Code no puede continuar desde ahí: abre la sesión",
+            "Claude Code non può continuare da lì: apri la sessione",
+            "O Claude Code não consegue continuar a partir daí: abra a sessão",
+        ],
+        "shown_old" => [
+            "stopped more than a day ago",
+            "arrêtée il y a plus d'un jour",
+            "vor mehr als einem Tag gestoppt",
+            "detenida hace más de un día",
+            "fermata più di un giorno fa",
+            "parada há mais de um dia",
+        ],
+        "shown_cancelled" => [
+            "you cancelled its automatic continue",
+            "vous avez annulé sa reprise automatique",
+            "Sie haben die automatische Fortsetzung abgebrochen",
+            "cancelaste su continuación automática",
+            "hai annullato la ripresa automatica",
+            "cancelou a continuação automática",
+        ],
+        "shown_copy" => [
+            "a copy of another stopped session",
+            "une copie d'une autre session arrêtée",
+            "eine Kopie einer anderen gestoppten Sitzung",
+            "una copia de otra sesión detenida",
+            "una copia di un'altra sessione fermata",
+            "uma cópia de outra sessão parada",
+        ],
+        "shown_unsure" => [
+            "what happened in it since is not known",
+            "on ne sait pas ce qui s'y est passé depuis",
+            "was seitdem darin geschah, ist nicht bekannt",
+            "no se sabe qué pasó en ella desde entonces",
+            "non si sa che cosa vi è successo da allora",
+            "não se sabe o que aconteceu nela desde então",
+        ],
+        "limit_with_room" => [
+            "The account still has room: Claude Bascule tries this session again in a moment.",
+            "Le compte a encore de la marge : Claude Bascule réessaie cette session dans un instant.",
+            "Das Konto hat noch Spielraum: Claude Bascule versucht diese Sitzung gleich noch einmal.",
+            "La cuenta aún tiene margen: Claude Bascule vuelve a intentar esta sesión en un momento.",
+            "L'account ha ancora margine: Claude Bascule riprova questa sessione tra un attimo.",
+            "A conta ainda tem margem: o Claude Bascule tenta de novo esta sessão dentro de momentos.",
+        ],
+        "auto_send_title" => [
+            "Stopped sessions now resume on their own",
+            "Les sessions arrêtées repartent maintenant toutes seules",
+            "Gestoppte Sitzungen laufen jetzt von selbst weiter",
+            "Las sesiones detenidas ahora se reanudan solas",
+            "Le sessioni fermate ora riprendono da sole",
+            "As sessões paradas agora retomam sozinhas",
+        ],
+        "auto_send_body" => [
+            "After a usage limit, Claude Bascule sends them the resume message without asking. To be asked again: Settings → Resume.",
+            "Après une limite d'usage, Claude Bascule leur envoie le message de reprise sans demander. Pour qu'il demande : Réglages → Reprise.",
+            "Nach einem Nutzungslimit sendet Claude Bascule ihnen die Nachricht zum Fortsetzen ohne Rückfrage. Wieder fragen lassen: Einstellungen → Fortsetzen.",
+            "Tras un límite de uso, Claude Bascule les envía el mensaje de reanudación sin preguntar. Para que pregunte: Ajustes → Reanudación.",
+            "Dopo un limite di utilizzo, Claude Bascule invia loro il messaggio di ripresa senza chiedere. Per farlo chiedere: Impostazioni → Ripresa.",
+            "Após um limite de utilização, o Claude Bascule envia-lhes a mensagem de retoma sem perguntar. Para que pergunte: Definições → Retoma.",
+        ],
+        "resume_stuck" => [
+            "Sessions that did not resume: {n}",
+            "Sessions qui ne sont pas reparties : {n}",
+            "Nicht fortgesetzte Sitzungen: {n}",
+            "Sesiones que no se reanudaron: {n}",
+            "Sessioni che non sono ripartite: {n}",
+            "Sessões que não retomaram: {n}",
+        ],
+        "mod_installed_title" => [
+            "Claude Bascule now sees your Claude Code sessions",
+            "Claude Bascule voit maintenant vos sessions Claude Code",
+            "Claude Bascule sieht jetzt Ihre Claude-Code-Sitzungen",
+            "Claude Bascule ya ve tus sesiones de Claude Code",
+            "Claude Bascule ora vede le tue sessioni di Claude Code",
+            "O Claude Bascule já vê as suas sessões do Claude Code",
+        ],
+        "mod_installed_body" => [
+            "It installed its mod in Claude Code, to resume a session a usage limit stopped. A session its usage-limit menu holds connects once you close that menu. To remove it: Settings → Claude Code.",
+            "Il a installé son mod dans Claude Code, pour relancer une session arrêtée par une limite d'usage. Une session tenue par son menu de limite se connecte dès que vous fermez ce menu. Pour le retirer : Réglages → Claude Code.",
+            "Es hat seinen Mod in Claude Code installiert, um eine vom Nutzungslimit gestoppte Sitzung fortzusetzen. Eine Sitzung, die ihr Limit-Menü offen hält, verbindet sich, sobald Sie das Menü schließen. Entfernen: Einstellungen → Claude Code.",
+            "Ha instalado su mod en Claude Code para reanudar una sesión detenida por un límite de uso. Una sesión retenida por su menú de límite se conecta cuando cierras ese menú. Para quitarlo: Ajustes → Claude Code.",
+            "Ha installato il suo mod in Claude Code, per riprendere una sessione fermata da un limite di utilizzo. Una sessione bloccata dal menu del limite si collega appena chiudi quel menu. Per rimuoverlo: Impostazioni → Claude Code.",
+            "Instalou o seu mod no Claude Code, para retomar uma sessão parada por um limite de utilização. Uma sessão presa no menu do limite liga-se assim que fechar esse menu. Para o remover: Definições → Claude Code.",
+        ],
+        "mod_refused_title" => [
+            "Claude Bascule cannot see your Claude Code sessions",
+            "Claude Bascule ne peut pas voir vos sessions Claude Code",
+            "Claude Bascule kann Ihre Claude-Code-Sitzungen nicht sehen",
+            "Claude Bascule no puede ver tus sesiones de Claude Code",
+            "Claude Bascule non può vedere le tue sessioni di Claude Code",
+            "O Claude Bascule não consegue ver as suas sessões do Claude Code",
+        ],
+        "mod_refused_body" => [
+            "Claude Code refused its mod: {e}. A session a usage limit stops will not resume on its own.",
+            "Claude Code a refusé son mod : {e}. Une session arrêtée par une limite d'usage ne repartira pas toute seule.",
+            "Claude Code hat seinen Mod abgelehnt: {e}. Eine vom Nutzungslimit gestoppte Sitzung läuft nicht von selbst weiter.",
+            "Claude Code ha rechazado su mod: {e}. Una sesión detenida por un límite de uso no se reanudará sola.",
+            "Claude Code ha rifiutato il suo mod: {e}. Una sessione fermata da un limite di utilizzo non riprenderà da sola.",
+            "O Claude Code recusou o seu mod: {e}. Uma sessão parada por um limite de utilização não retoma sozinha.",
+        ],
+        "mod_broken_title" => [
+            "Claude Code cannot load Claude Bascule's mod",
+            "Claude Code ne peut pas charger le mod de Claude Bascule",
+            "Claude Code kann den Mod von Claude Bascule nicht laden",
+            "Claude Code no puede cargar el mod de Claude Bascule",
+            "Claude Code non può caricare il mod di Claude Bascule",
+            "O Claude Code não consegue carregar o mod do Claude Bascule",
+        ],
+        "mod_broken_body" => [
+            "New sessions are not seen, nor resumed after a usage limit, until an update of Claude Bascule: {e}",
+            "Les nouvelles sessions ne sont ni vues ni relancées après une limite d'usage, jusqu'à une mise à jour de Claude Bascule : {e}",
+            "Neue Sitzungen werden bis zu einem Update von Claude Bascule weder gesehen noch nach einem Nutzungslimit fortgesetzt: {e}",
+            "Las sesiones nuevas no se ven ni se reanudan tras un límite de uso hasta que se actualice Claude Bascule: {e}",
+            "Le nuove sessioni non sono viste né riprese dopo un limite di utilizzo, fino a un aggiornamento di Claude Bascule: {e}",
+            "As novas sessões não são vistas nem retomadas após um limite de utilização, até uma atualização do Claude Bascule: {e}",
         ],
         "update_failed_title" => [
             "Claude Bascule {v} is not installed",
@@ -341,7 +533,21 @@ pub(super) fn tr(lang: &str, key: &str) -> String {
     row[i].to_string()
 }
 
-pub(super) fn hhmm(ms: i64) -> String {
+/// What a limit Claude Bascule takes on is answered with before it is known how: the message, and
+/// the text for Claude Code's usage-limit menu.
+pub(crate) fn limit_taken(s: &crate::config::Settings) -> (String, String) {
+    let lang = s.lang();
+    let next = if s.auto_send {
+        "limit_taken_auto"
+    } else {
+        "limit_taken_app"
+    };
+    let text = tr(&lang, next);
+    let menu = format!("{text} {}", tr(&lang, "limit_menu_hint"));
+    (text, menu)
+}
+
+pub(crate) fn hhmm(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
         .map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string())
         .unwrap_or_default()

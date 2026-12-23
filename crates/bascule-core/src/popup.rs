@@ -41,15 +41,21 @@ pub fn call(
             dispatch("switch", &json!({ "to": to }))?;
             Ok(ok)
         }
+        // How each account's read went, by its name: an error's text may hold an address.
         "popup.reread" => {
-            dispatch("reread", &json!({}))?;
-            Ok(ok)
+            let r = dispatch("reread", &json!({}))?;
+            let names = |k: &str| -> Vec<Value> {
+                let all = r[k].as_array().into_iter().flatten();
+                all.map(|x| json!({"account": x["account"], "until_ms": x["until_ms"]}))
+                    .collect()
+            };
+            Ok(json!({"ok": true, "failed": names("failed"), "held": names("held")}))
         }
         // Sessions already offered for resuming, with the message the user chose in the app:
         // the popup cannot write to a session.
         "popup.resume" => {
-            dispatch("resume.send", &json!({ "sessions": sessions(p)? }))?;
-            Ok(ok)
+            let r = dispatch("resume.send", &json!({ "sessions": sessions(p)? }))?;
+            Ok(json!({"ok": true, "unknown": r["unknown"]}))
         }
         "popup.dismiss" => {
             dispatch("resume.dismiss", &json!({ "sessions": sessions(p)? }))?;
@@ -59,10 +65,7 @@ pub fn call(
             dispatch("settings.set", &json!({ "settings": settings(p)? }))?;
             Ok(ok)
         }
-        "popup.open" => {
-            crate::daemon::launch_app(paths);
-            Ok(ok)
-        }
+        "popup.open" => Ok(json!({"ok": true, "opened": crate::daemon::launch_app(paths)})),
         _ => bail!("unknown method '{method}'"),
     }
 }
@@ -99,18 +102,28 @@ fn settings(p: &Value) -> Result<Map<String, Value>> {
     Ok(asked.clone())
 }
 
-/// A quota read's failure, as the app words it (`usageError` in app/ui/app.js).
+/// A quota read's failure, as the app words it (`USAGE_ERRORS` in app/ui/i18n.js).
 fn error_kind(e: &str) -> &'static str {
+    let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
     if e.starts_with("refresh:") {
         "refresh"
     } else if e.starts_with("states:") {
         "unread"
-    } else if e.contains("429") {
+    } else if has(&["429"]) {
         "rate_limited"
-    } else if e.contains("HTTP 401") || e.contains("HTTP 403") || e.contains("no token") {
+    } else if has(&["refused (HTTP", "HTTP 401", "no token"]) {
         "auth"
-    } else {
+    } else if has(&["blocked", "HTTP 403"]) {
+        "blocked"
+    } else if e.starts_with("run claude") || (e.starts_with("claude ") && has(&["did not finish"]))
+    {
+        "claude"
+    } else if has(&["HTTP 5", "bad JSON"]) {
+        "server"
+    } else if has(&["request failed"]) {
         "network"
+    } else {
+        "other"
     }
 }
 
@@ -207,6 +220,7 @@ pub fn view(state: &Value) -> Value {
         }),
         "resume": resume,
         "web_account": state["web"]["account"],
+        "browser_name": state["web"]["browser_name"],
         "update": if update["available"] == true { update["latest"].clone() } else { Value::Null },
     })
 }
@@ -338,6 +352,31 @@ mod tests {
         assert!(call("popup.resume", &json!({"sessions": []}), &paths, dispatch).is_err());
         assert!(call("accounts.export", &json!({}), &paths, dispatch).is_err());
         assert_eq!(asked.borrow().len(), 3);
+    }
+
+    /// An error's text may hold an address: the popup gets names, and whether the window opened.
+    #[test]
+    fn a_re_read_and_a_resume_say_what_was_not_done_without_raw_errors() {
+        let paths = crate::paths::Paths::from_env();
+        let dispatch = |m: &str, _: &Value| {
+            Ok(match m {
+                "reread" => json!({"failed": [{"account": "a", "error": "x@example.com refused"}],
+                    "held": [{"account": "b", "until_ms": 5}]}),
+                _ => json!({"sent": [], "unknown": ["s1"]}),
+            })
+        };
+        let r = call("popup.reread", &json!({}), &paths, dispatch).unwrap();
+        assert_eq!(r["failed"][0]["account"], "a");
+        assert_eq!(r["held"][0]["until_ms"], 5);
+        assert!(!r.to_string().contains("example.com"), "{r}");
+        let r = call(
+            "popup.resume",
+            &json!({"sessions": ["s1"]}),
+            &paths,
+            dispatch,
+        )
+        .unwrap();
+        assert_eq!(r["unknown"], json!(["s1"]));
     }
 
     #[test]

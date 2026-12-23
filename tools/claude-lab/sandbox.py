@@ -63,11 +63,14 @@ def isolate(real_home, claude, claude_here):
 class Session:
     """An interactive Claude Code, at a terminal of its own (a tmux window)."""
 
-    def __init__(self, world, name):
-        self.world, self.name, self.id = world, name, str(uuid.uuid4())
-        world.say("lab", f"{name} opens")
+    def __init__(self, world, name, resume=None, fork=False):
+        self.world, self.name, self.known = world, name, None
+        self.others = {s["session"] for s in world.state().get("sessions", [])}  # one of them may show the same conversation
+        self.id = str(uuid.uuid4()) if fork or not resume else resume.id
+        world.say("lab", f"{name} opens" + (f" {'a copy of ' if fork else ''}the conversation of {resume.name}" if resume else ""))
+        opens = ["--resume", resume.id, *(["--fork-session", "--session-id", self.id] if fork else [])] if resume else ["--session-id", self.id]
         world.tmux("new-window", "-d", "-n", name, "-c", WORK, shlex.join(
-            ["claude", "--session-id", self.id, "--debug-file", f"{ROOT}/logs/{name}.debug"]))
+            ["claude", *opens, "--debug-file", f"{ROOT}/logs/{name}.debug"]))
 
     def screen(self):
         text = self.world.tmux("capture-pane", "-p", "-t", f"lab:{self.name}", check=False)
@@ -79,7 +82,11 @@ class Session:
     def info(self):
         """The session as the service knows it from the mod (by the id of its conversation, whatever it puts after
         it); None while it is not connected."""
-        return next((s for s in self.world.state().get("sessions", []) if s["session"].startswith(self.id)), None)
+        all = self.world.state().get("sessions", [])
+        mine = next((s for s in all if s["session"] == self.known or (
+            not self.known and s["session"].startswith(self.id) and s["session"] not in self.others)), None)
+        self.known = mine["session"] if mine else self.known
+        return mine
 
     def open_dialog(self):
         """The dialog that waits for the person, if one is open."""
@@ -92,6 +99,26 @@ class Session:
         self.world.tmux("send-keys", "-t", f"lab:{self.name}", "-l", "--", text)
         self.world.wait(f"{self.name} shows what was typed", lambda: self.shows(text), 15)
         self.world.tmux("send-keys", "-t", f"lab:{self.name}", "Enter")
+
+    def write(self, text, enter=False):
+        """Keys, whatever the session is doing."""
+        self.world.tmux("send-keys", "-t", f"lab:{self.name}", "-l", "--", text)
+        if enter:
+            time.sleep(0.5)
+            self.key("Enter")
+
+    def key(self, name):
+        self.world.tmux("send-keys", "-t", f"lab:{self.name}", name)
+
+    def escape(self):
+        self.world.say("lab", f"{self.name}: Escape")
+        self.key("Escape")
+
+    def close(self):
+        """The person closes the terminal."""
+        self.world.say("lab", f"{self.name} is closed")
+        self.world.tmux("kill-window", "-t", f"lab:{self.name}")
+        self.world.sessions.remove(self)
 
     def ask(self, text, account):
         """A prompt that this account answers."""
@@ -149,7 +176,7 @@ class World:
     trace of what happened."""
 
     def __init__(self, flags):
-        self.lines, self.sessions, self.service = [], [], None
+        self.lines, self.sessions, self.opened, self.service = [], [], 0, None
         # The second is the least used: the one Claude Bascule picks after the first.
         self.accounts = [api.Account("one", "1", 50), api.Account("two", "3", 10), api.Account("three", "5", 30)]
         self.one, self.two, self.three = self.accounts
@@ -227,9 +254,10 @@ class World:
         self.wait("the mod is installed", lambda: self.run("bascule", "mod", "install", check=False).returncode == 0, 60)
         self.say("lab", "the mod is installed")
 
-    def open(self, connected=True):
-        """A new session; the mod connects it."""
-        s = Session(self, f"s{len(self.sessions) + 1}")
+    def open(self, connected=True, resume=None, fork=False):
+        """A new session, the conversation of another one, or a copy of it; the mod connects it."""
+        self.opened += 1
+        s = Session(self, f"s{self.opened}", resume, fork)
         self.sessions.append(s)
         if connected:
             self.wait(f"{s.name} is connected to the service", s.info, 60)
@@ -260,6 +288,16 @@ class World:
         """What the service shows (`bascule state`); empty while it does not answer."""
         r = self.run("bascule", "state", check=False)
         return json.loads(r.stdout) if r.returncode == 0 else {}
+
+    def call(self, method, params):
+        """Ask the service as its window does."""
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(f"{STATE}/bascule.sock")
+            s.sendall((json.dumps({"id": 1, "method": method, "params": params}) + "\n").encode())
+            answer = json.loads(s.makefile().readline())
+        if not answer.get("ok"):
+            raise Failed(f"{method}: {answer.get('error')}")
+        return answer.get("result")
 
     def wait(self, what, happened, seconds):
         """Wait for `happened()`; the scenario fails when it does not come in time."""

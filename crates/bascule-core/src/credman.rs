@@ -6,7 +6,7 @@
 
 use crate::store::Slot;
 use anyhow::{bail, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 
@@ -16,7 +16,7 @@ const FORCED: &str = "CLAUDE_CODE_FORCE_WINDOWS_CREDMAN";
 const FLAG: &str = "tengu_windows_credman";
 
 /// Who turned it on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Credman {
     Person,

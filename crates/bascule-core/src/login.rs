@@ -42,6 +42,38 @@ pub fn url_from_args(args: &[String]) -> Option<String> {
     (url.starts_with("https://") && !url.contains(char::is_whitespace)).then(|| url.to_string())
 }
 
+/// Whether Claude Code opens its sign-in page by itself when this program runs it: on Linux only with
+/// a display (`xdg-open`), which a service started before the desktop does not have.
+pub fn opens_browser() -> bool {
+    let set = |k| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    !cfg!(target_os = "linux") || set("BROWSER") || set("DISPLAY")
+}
+
+/// What Claude Code said after its prompt (a code it did not take, a sign-in it refuses), for the
+/// window to show: its last lines, short, without the address and the prompt it always prints.
+pub fn said(lines: &[String]) -> Option<String> {
+    const USUAL: &[&str] = &[
+        "Opening browser to sign in",
+        "If the browser didn't open",
+        "https://",
+        "Login successful",
+        "Logged in",
+    ];
+    let own = lines.iter().map(|l| {
+        // The prompt has no line end: what comes next is on its line.
+        l.rsplit("Paste code here if prompted >")
+            .next()
+            .unwrap_or("")
+            .trim()
+    });
+    let own: Vec<&str> = own
+        .filter(|l| !l.is_empty() && !USUAL.iter().any(|u| l.contains(u)))
+        .collect();
+    let last = own[own.len().saturating_sub(3)..].join(" ");
+    let short: String = last.chars().take(300).collect();
+    (!short.is_empty()).then_some(short)
+}
+
 /// Called first by each of Claude Bascule's programs: when Claude Code started it to open its
 /// sign-in page during a renewal (`URL_TO` set, the address as the only argument), the address is
 /// written to that file (private) and nothing else runs. Returns whether it did so.
@@ -212,6 +244,32 @@ pub fn verify(paths: &Paths, account: &Account, before: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_claude_code_says_of_a_sign_in_is_told_without_its_usual_lines() {
+        let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let usual = [
+            "Opening browser to sign in…",
+            "If the browser didn't open, visit: https://claude.ai/oauth/authorize?z-1&login_hint=a%40b.io",
+        ];
+        assert_eq!(said(&lines(&usual)), None);
+        let mut refused = usual.to_vec();
+        refused.push("Paste code here if prompted > That doesn't look like the full code.");
+        assert_eq!(
+            said(&lines(&refused)).unwrap(),
+            "That doesn't look like the full code."
+        );
+        refused.extend([
+            "one",
+            "two",
+            "This account's organization asks for another sign-in.",
+        ]);
+        let told = said(&lines(&refused)).unwrap();
+        assert!(
+            told.starts_with("one two") && told.ends_with("sign-in."),
+            "{told}"
+        );
+    }
     use crate::store::Slot;
     use serde_json::json;
 
@@ -254,8 +312,8 @@ mod tests {
             // b's own folder is not concerned: its sign-in is kept for when a switch is possible again.
             assert!(refused("a") && !refused("b"));
             // Not moved yet: a's would go in the file, which is read.
-            let there = json!({"accessToken": "A1", "refreshToken": "AR"});
-            p.main.set_oauth(Some(&there)).unwrap();
+            let there = json!({"claudeAiOauth": {"accessToken": "A1", "refreshToken": "AR"}});
+            crate::store::atomic_write(&p.main.creds, &there).unwrap();
             assert!(!refused("a"));
         });
         // The folder it would be made in.

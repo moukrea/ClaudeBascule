@@ -92,7 +92,7 @@ pub fn now(paths: &Paths, by: &str) -> bool {
         return false;
     };
     let _ = crate::kept::write_cache(&file, &json!({"at_ms": now_ms(), "times": times}));
-    let how = start(paths);
+    let how = start(paths, false);
     let until = Instant::now() + START;
     while how.is_ok() && !is_there(paths) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(100));
@@ -105,6 +105,25 @@ pub fn now(paths: &Paths, by: &str) -> bool {
             "error": how.as_ref().err().map(|e| format!("{e:#}"))}),
     );
     up
+}
+
+/// Start the service because a person asks for it (the window's button): one they had stopped or turned
+/// off, too.
+pub fn asked(paths: &Paths) -> Result<()> {
+    if is_there(paths) {
+        return Ok(());
+    }
+    if updating(paths) {
+        bail!("an update is being installed");
+    }
+    let how = start(paths, true);
+    log(
+        paths,
+        "service.revived",
+        json!({"by": "button", "how": how.as_ref().ok(), "up": how.is_ok(),
+            "error": how.as_ref().err().map(|e| format!("{e:#}"))}),
+    );
+    how.map(|_| ())
 }
 
 /// Whether a start is due, and the how manieth in a row it is: at once the first time, then a
@@ -135,20 +154,21 @@ fn updating(paths: &Paths) -> bool {
                 .is_some_and(|a| a.failed.is_none() && recent(now_ms() - a.at_ms)))
 }
 
-/// Start the service the way this system does. Returns that way's name.
-fn start(paths: &Paths) -> Result<&'static str> {
+/// Start the service the way this system does. Returns that way's name. `asked`: a person wants it, also
+/// when they had stopped it.
+fn start(paths: &Paths, asked: bool) -> Result<&'static str> {
     // The system knows one service, this user's: not the one of a test's folders.
     if paths.state != crate::paths::default_folders(&paths.home).0 {
         bail!("its state folder is not the usual one");
     }
     #[cfg(target_os = "linux")]
-    return linux::start();
+    return linux::start(asked);
     #[cfg(target_os = "macos")]
-    return mac::start();
+    return mac::start(asked);
     #[cfg(windows)]
-    return win::start();
+    return win::start(asked);
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    bail!("no way to start it on this system");
+    bail!("no way to start it on this system ({asked})");
 }
 
 #[cfg(target_os = "linux")]
@@ -164,7 +184,7 @@ mod linux {
             .unwrap_or_else(|| crate::paths::home_dir().join(".config"))
     }
 
-    pub fn start() -> Result<&'static str> {
+    pub fn start(asked: bool) -> Result<&'static str> {
         let home = crate::paths::home_dir().join(".config");
         let there = |f: &str| {
             [config(), home.clone()]
@@ -174,14 +194,23 @@ mod linux {
         };
         let unit = there("systemd/user/claude-bascule.service").is_some();
         if unit && systemd_runs(Path::new("/run")) {
-            bail!("systemd looks after it, and it was stopped there");
+            if !asked {
+                bail!("systemd looks after it, and it was stopped there");
+            }
+            let mut c = Command::new("systemctl");
+            c.args(["--user", "start", "claude-bascule.service"]);
+            let done = crate::platform::output_within(&mut c, Duration::from_secs(20))?;
+            if !done.status.success() {
+                bail!("systemd did not start it");
+            }
+            return Ok("systemd");
         }
         // No systemd session when it was installed: the desktop's entry says how to start it.
         let Some(entry) = there("autostart/claude-bascule-service.desktop") else {
             bail!("it is not installed here");
         };
         let text = std::fs::read_to_string(entry)?;
-        if turned_off(&text) {
+        if !asked && turned_off(&text) {
             bail!("it was turned off in the desktop's startup programs");
         }
         let Some((program, args)) = exec_line(&text) else {
@@ -243,7 +272,7 @@ mod mac {
     use crate::platform::output_within;
     use std::process::Command;
 
-    pub fn start() -> Result<&'static str> {
+    pub fn start(asked: bool) -> Result<&'static str> {
         let plist = crate::paths::home_dir().join(format!("Library/LaunchAgents/{AGENT}.plist"));
         if !plist.is_file() {
             bail!("it is not installed here");
@@ -256,6 +285,9 @@ mod mac {
                 .success())
         };
         let agent = format!("{gui}/{AGENT}");
+        if asked {
+            let _ = launchctl(&["enable", &agent]);
+        }
         // Loaded: launchd starts it. Not loaded: an installer that stopped halfway left it so.
         if launchctl(&["print", &agent])? {
             if !launchctl(&["kickstart", &agent])? {
@@ -274,12 +306,12 @@ mod win {
     use crate::platform::{output_within, quiet, start_apart};
     use std::process::Command;
 
-    pub fn start() -> Result<&'static str> {
+    pub fn start(asked: bool) -> Result<&'static str> {
         let app = crate::platform::app_path().filter(|_| crate::update::installed_copy());
         let Some(app) = app else {
             bail!("it is not installed here");
         };
-        if turned_off() {
+        if !asked && turned_off() {
             bail!("it was turned off in Windows' startup programs");
         }
         // Claude Code ends what a session's programs started, from parent to child: started by a

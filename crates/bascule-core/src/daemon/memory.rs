@@ -2,6 +2,7 @@
 //! said once, or learned of an account, must not be said or found out again each time.
 
 use super::Daemon;
+use crate::credman::Credman;
 use crate::engine::ExhaustedMap;
 use crate::observe::now_ms;
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,8 @@ pub(super) struct Memory {
     sign_in_asked: BTreeSet<String>,
     /// macOS: the version the Accessibility permission was asked for.
     permission_asked: Option<String>,
+    /// Windows: Claude Code's sign-in is out of reach, and the user was told.
+    credman: Option<Credman>,
 }
 
 impl Daemon {
@@ -43,6 +46,7 @@ impl Daemon {
         self.waiting_return = m.waiting_return.filter(|(n, _)| here(n));
         self.sign_in_asked = m.sign_in_asked.into_iter().filter(here).collect();
         self.permission_asked = m.permission_asked;
+        self.credman = m.credman;
     }
 
     /// At each turn of the loop: written when it changed.
@@ -52,6 +56,7 @@ impl Daemon {
             waiting_return: self.waiting_return.clone(),
             sign_in_asked: self.sign_in_asked.iter().cloned().collect(),
             permission_asked: self.permission_asked.clone(),
+            credman: self.credman,
         };
         if !self.observe_only && m != self.remembered {
             let _ = crate::store::atomic_write(&self.paths.state_file(), &json!(m));

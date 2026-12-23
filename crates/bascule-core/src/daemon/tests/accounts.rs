@@ -66,6 +66,11 @@ fn nothing_switches_while_claude_code_keeps_its_sign_in_out_of_reach() {
     d.look_at_credman(Some(Credman::Anthropic));
     d.look_at_credman(Some(Credman::Anthropic));
     assert_eq!(events_of(&d, "credential_manager").len(), 1);
+    let said = told(&d);
+    assert!(
+        said.len() == 1 && said[0].contains("Credential Manager"),
+        "{said:?}"
+    );
     let r = limit(&mut d, "s1", now_ms());
     assert_eq!(r["switched"], false, "{r}");
     assert_eq!(d.active().as_deref(), Some("perso"));

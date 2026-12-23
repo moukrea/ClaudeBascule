@@ -8,19 +8,22 @@ mod browser;
 mod custody;
 mod limits;
 mod memory;
+mod mods;
 mod reads;
 mod renewal;
 mod resume;
-mod strings;
+pub(crate) mod strings;
 mod turns;
 mod updates;
 mod view;
+
+pub use crate::resume::{Entry, EntryState};
 
 use self::artifacts::ArtQueue;
 use self::strings::tr;
 pub use self::updates::update_words;
 use crate::alive;
-use crate::claude_mod::{ModHub, Session};
+use crate::claude_mod::{LastTurn, ModHub, Session};
 use crate::config::{AccountList, Settings};
 use crate::engine::ExhaustedMap;
 use crate::kept::{self, Stamp};
@@ -31,11 +34,12 @@ use crate::vault::{self, Where};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub type Reply = Sender<Result<Value, String>>;
 
@@ -61,9 +65,12 @@ pub enum Cmd {
         reply: Reply,
     },
     /// The Claude Code mod saw a usage limit stop a session's turn: `claim` is the full window
-    /// the session saw (`five_hour`, `seven_day`), `at_ms` when the turn stopped.
+    /// the session saw (`five_hour`, `seven_day`), `at_ms` when the turn stopped. The control
+    /// endpoint answers the mod itself when this takes too long (`control::take_limit`).
     ModLimit {
         session: String,
+        /// A subagent met it: the session itself goes on.
+        agent: bool,
         claim: Option<String>,
         resets_at_ms: Option<i64>,
         at_ms: i64,
@@ -149,51 +156,6 @@ impl Wish {
     }
 }
 
-/// An automatic update waits at most this long for a session to resume that waits on the person
-/// (« Send », a dialog) or on an account coming back: the resume is then withdrawn, as « Dismiss »
-/// does, and the update installs. The list lives in the service's memory, which the update ends.
-const UPDATE_HOLD_MS: i64 = 24 * 3600 * 1000;
-
-#[derive(Clone, Debug, Serialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum EntryState {
-    /// Every account is at its wall: waits for a return.
-    Waiting,
-    /// Collecting: other sessions may still fail on the old account, or it may restart alone.
-    Pending,
-    /// Ready to be sent the resume message (the user confirms, unless auto-send).
-    Ready,
-    Sending,
-    Sent,
-    Resumed,
-    /// A dialog Bascule must not answer covers the prompt.
-    NeedsYou,
-    Failed,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct Entry {
-    pub session: String,
-    pub title: String,
-    pub cwd: Option<String>,
-    pub blocked_at_ms: i64,
-    pub limit_kind: Option<String>,
-    pub state: EntryState,
-    pub text: Option<String>,
-    pub ready_at_ms: i64,
-    pub updated_ms: i64,
-    pub note: Option<String>,
-    /// How many times the resume message was asked for, and the last request's id (the mod
-    /// submits each id once).
-    #[serde(skip)]
-    pub sends: u32,
-    #[serde(skip)]
-    pub request: Option<String>,
-    /// The account in use when the limit stopped the session.
-    #[serde(skip)]
-    pub account: Option<String>,
-}
-
 #[derive(Clone, Debug, Serialize)]
 pub struct SwitchInfo {
     pub at_ms: i64,
@@ -265,7 +227,10 @@ pub struct Daemon {
     /// The sessions the Claude Code mod registered, as of the last `mod_tick`.
     sessions: BTreeMap<String, Session>,
     seen: HashMap<String, String>,
+    /// The stop of each session handled last (`take_stop`), and the sessions of older mods whose
+    /// transcript was read as they came.
     handled_limits: HashMap<String, i64>,
+    looked_at: HashSet<String>,
     /// Last known plan tier per account.
     tiers: HashMap<String, String>,
     /// Model each conversation last answered with (from its transcript): (file mtime, model id).
@@ -273,13 +238,16 @@ pub struct Daemon {
     /// Each conversation's transcript, once found.
     transcripts: HashMap<String, std::path::PathBuf>,
     anticipation_idle_logged: Option<Instant>,
+    /// The sessions to resume (`crate::resume`), and the list as last written to disk.
     resume: BTreeMap<String, Entry>,
+    resume_saved: Value,
+    /// When the sessions were last looked at (`mod_tick`): a gap is a sleep.
+    ticked_ms: i64,
     waiting_return: Option<(String, i64)>,
     events: VecDeque<Value>,
     /// When the sessions' models were last read from their transcripts.
     models_read: Option<Instant>,
     anticipation_miss_logged: Option<Instant>,
-    notified_ready: usize,
     shared: Arc<Mutex<Value>>,
     rx: Receiver<Cmd>,
     /// Latest release check, shared with the control endpoint (`update.check`).
@@ -288,6 +256,15 @@ pub struct Daemon {
     pub web: Arc<Mutex<crate::web::WebHub>>,
     /// The Claude Code mod's sessions and status, shared with the control endpoint.
     pub mods: Arc<Mutex<ModHub>>,
+    /// When the mod was last looked at (`mods.rs`), and with which `claude`.
+    mod_looked: Option<(i64, Option<(PathBuf, SystemTime)>)>,
+    claude_checked: Option<Instant>,
+    /// « Resume without asking » was turned on, and the person does not know yet.
+    say_auto_send: bool,
+    /// The moment the last request to a session is named after.
+    last_asked: i64,
+    /// The mod's code each open session was last asked to load, and when.
+    mod_asked: HashMap<String, (String, i64)>,
     /// Artifacts to publish again after a switch, one run at a time.
     art: Arc<Mutex<ArtQueue>>,
     /// The service's own updates (`updates.rs`).
@@ -315,6 +292,9 @@ pub struct Daemon {
     /// Windows: Claude Code keeps its sign-in in the Credential Manager, as last looked at: nothing
     /// is switched any more (`credman.rs`).
     credman: Option<crate::credman::Credman>,
+    /// What the user was told, for the tests.
+    #[cfg(test)]
+    told: std::cell::RefCell<Vec<crate::platform::Notice>>,
 }
 
 impl Daemon {
@@ -326,6 +306,13 @@ impl Daemon {
         shared: Arc<Mutex<Value>>,
         rx: Receiver<Cmd>,
     ) -> Self {
+        // The sessions that waited when the service last stopped, and the account it had left.
+        let resume = if observe_only {
+            BTreeMap::new()
+        } else {
+            crate::resume::load(&paths, now_ms())
+        };
+        let last_switch = last_switch(&paths);
         Daemon {
             settings_seen: Some(kept::stamp(&paths.settings_file())),
             paths,
@@ -349,7 +336,7 @@ impl Daemon {
             failures: HashMap::new(),
             retry_at: HashMap::new(),
             exhausted: ExhaustedMap::new(),
-            last_switch: None,
+            last_switch,
             rechecks: vec![],
             held_switch: None,
             switch_error: None,
@@ -362,22 +349,29 @@ impl Daemon {
             sessions: BTreeMap::new(),
             seen: HashMap::new(),
             handled_limits: HashMap::new(),
+            looked_at: HashSet::new(),
             tiers: HashMap::new(),
             models: HashMap::new(),
             transcripts: HashMap::new(),
             anticipation_idle_logged: None,
-            resume: BTreeMap::new(),
+            resume_saved: crate::resume::to_disk(&resume),
+            ticked_ms: 0,
+            resume,
             waiting_return: None,
             events: VecDeque::new(),
             models_read: None,
             anticipation_miss_logged: None,
-            notified_ready: 0,
             shared,
             rx,
             upd: Default::default(),
             remembered: Default::default(),
             web: Default::default(),
             mods: Default::default(),
+            mod_looked: None,
+            claude_checked: None,
+            say_auto_send: false,
+            last_asked: 0,
+            mod_asked: HashMap::new(),
             login: Default::default(),
             a11y_checked_ms: 0,
             a11y_busy: Default::default(),
@@ -389,6 +383,8 @@ impl Daemon {
             was_connected: false,
             web_tried: None,
             credman: None,
+            #[cfg(test)]
+            told: Default::default(),
             updates: Arc::new(Mutex::new(crate::update::UpdateState {
                 current: env!("CARGO_PKG_VERSION").into(),
                 ..Default::default()
@@ -402,6 +398,29 @@ impl Daemon {
 
     fn event(&mut self, kind: &str, data: Value) {
         log(&self.paths, kind, data.clone());
+        self.show_event(kind, data);
+    }
+
+    /// An event of a session. The journal's file names it by its id: its title is the first line
+    /// of what the person typed, which only the window shows, with its folder.
+    fn session_event(&mut self, kind: &str, session: &str, mut data: Value) {
+        data["session"] = json!(session);
+        log(&self.paths, kind, data.clone());
+        let listed = self.resume.values().find(|e| e.session == session);
+        let listed = listed.map(|e| (e.title.clone(), e.cwd.clone()));
+        let open = || {
+            let s = self.sessions.get(session)?;
+            Some((s.title.clone(), s.cwd.clone()))
+        };
+        if let Some((title, cwd)) = listed.or_else(open) {
+            data["title"] = json!(title);
+            data["cwd"] = json!(cwd);
+        }
+        self.show_event(kind, data);
+    }
+
+    /// The window's log keeps the last events.
+    fn show_event(&mut self, kind: &str, data: Value) {
         self.events
             .push_back(json!({"at": now_ms(), "kind": kind, "data": data}));
         while self.events.len() > 60 {
@@ -409,18 +428,44 @@ impl Daemon {
         }
     }
 
+    /// Tell the user what Claude Bascule did. They may turn these notices off.
     fn notify(&self, title: &str, body: &str, open_app: bool) {
-        if !self.settings.notify {
-            return;
+        if self.settings.notify {
+            self.tell(title, body, open_app, false);
         }
-        let (title, body) = (title.to_string(), body.to_string());
-        let open_label = tr(&self.lang(), "open");
-        let paths = self.paths.clone();
-        let _ = alive::spawn("notification", move || {
-            if crate::platform::notify(&title, &body, open_app.then_some(open_label.as_str())) {
-                launch_app(&paths);
+    }
+
+    /// Tell the user what only they can do (a sign-in, a permission, a session to resume): always,
+    /// and until they close it. What waits for them would otherwise wait unseen.
+    fn notify_you(&self, title: &str, body: &str, open_app: bool) {
+        self.tell(title, body, open_app, true);
+    }
+
+    fn tell(&self, title: &str, body: &str, open_app: bool, for_you: bool) {
+        let hide = |t: &str| {
+            if self.settings.hide_emails {
+                crate::config::mask_emails(t)
+            } else {
+                t.to_string()
             }
-        });
+        };
+        let notice = crate::platform::Notice {
+            title: hide(title),
+            body: hide(body),
+            action: open_app.then(|| tr(&self.lang(), "open")),
+            for_you,
+        };
+        // The tests look at what would be shown; nothing of theirs reaches a desktop.
+        #[cfg(test)]
+        self.told.borrow_mut().push(notice);
+        #[cfg(not(test))]
+        {
+            let (paths, web) = (self.paths.clone(), self.web.clone());
+            let _ = alive::spawn("notification", move || {
+                let minute = Duration::from_secs(60);
+                deliver(&notice, &paths, &web, crate::platform::notify, minute)
+            });
+        }
     }
 
     /// An account as the user wants it shown (display name, email, or masked email).
@@ -449,6 +494,8 @@ impl Daemon {
                 self.follow_override = follow;
                 let r = self.do_switch(&to, "manual", true);
                 self.follow_override = None;
+                // Who asked looks at the state as soon as it has the answer.
+                self.publish();
                 match (&r, self.held_switch.as_mut()) {
                     // Answered once Claude Code lets it go on (`held_switch_tick`).
                     (Err(e), Some(h)) if crate::claude_locks::busy(e) => {
@@ -469,6 +516,8 @@ impl Daemon {
             }
             Cmd::Wake => {}
             Cmd::Restate => {
+                // Settings may have changed too: the state shown next has them.
+                self.reload_settings();
                 self.restate();
                 self.publish();
             }
@@ -484,46 +533,14 @@ impl Daemon {
             }
             Cmd::ModLimit {
                 session,
+                agent,
                 claim,
                 resets_at_ms,
                 at_ms,
                 reply,
             } => {
-                // The same stop reported twice: no turn started since the last limit.
-                let again = self
-                    .mods
-                    .lock()
-                    .unwrap()
-                    .sessions
-                    .get(&session)
-                    .is_some_and(|s| s.hit_limit());
-                if again || self.handled_limits.get(&session) == Some(&at_ms) {
-                    let _ = reply.send(Ok(json!({"switched": false, "reason": "duplicate"})));
-                    return;
-                }
-                self.handled_limits.insert(session.clone(), at_ms);
-                let known = {
-                    let mut hub = self.mods.lock().unwrap();
-                    hub.limit(&session, claim.clone(), resets_at_ms, at_ms);
-                    hub.sessions.get(&session).cloned()
-                };
-                // A session the mod did not register (it started before the service): the
-                // account is handled all the same; nothing to resume.
-                let s = known.clone().unwrap_or_else(|| Session {
-                    session: session.clone(),
-                    last_turn: crate::claude_mod::LastTurn {
-                        reason: Some("limit".into()),
-                        limit_kind: claim,
-                        resets_at_ms,
-                        ended_at_ms: Some(at_ms),
-                    },
-                    ..Default::default()
-                });
-                if known.is_some() {
-                    self.sessions.insert(session, s.clone());
-                }
-                let r = self.on_limit(&s);
-                let _ = reply.send(Ok(r));
+                let by = LastTurn::limit(claim, resets_at_ms, at_ms);
+                let _ = reply.send(Ok(self.mod_limit(&session, by, agent)));
             }
             Cmd::Reread { reply } => {
                 // Answered once they are read (`take_reads`).
@@ -535,51 +552,67 @@ impl Daemon {
                 texts,
                 reply,
             } => {
-                for s in &sessions {
-                    if let Some(e) = self.resume.get_mut(s) {
-                        if let Some(t) = texts.get(s) {
-                            e.text = Some(t.clone());
-                        }
-                        e.state = EntryState::Sending;
-                        e.note = None;
-                    }
-                }
+                let (sent, unknown): (Vec<_>, Vec<_>) = sessions
+                    .into_iter()
+                    .partition(|s| self.send_now(s, texts.get(s).cloned()));
                 self.process_resume();
-                let _ = reply.send(Ok(json!({"ok": true})));
+                self.save_resume();
+                self.publish();
+                let _ = reply.send(Ok(json!({"ok": true, "sent": sent, "unknown": unknown})));
             }
             Cmd::Add { sessions, reply } => {
-                let now = now_ms();
                 let mut added = vec![];
                 for id in &sessions {
-                    if let Some(s) = self.sessions.get(id).filter(|s| s.interactive).cloned() {
-                        self.add_entry(&s, now);
-                        if let Some(e) = self.resume.get_mut(id) {
-                            e.state = EntryState::Ready;
-                            e.blocked_at_ms = now;
-                        }
+                    if self.offer_by_hand(id) {
                         added.push(id.clone());
                     }
                 }
+                self.save_resume();
+                self.publish();
                 let _ = reply.send(Ok(json!({"added": added})));
             }
             Cmd::Dismiss { sessions, reply } => {
-                for s in &sessions {
-                    self.withdraw_resume(s);
-                }
-                let _ = reply.send(Ok(json!({"ok": true})));
+                let (gone, unknown): (Vec<_>, Vec<_>) =
+                    sessions.into_iter().partition(|s| self.dismiss_resume(s));
+                self.save_resume();
+                self.publish();
+                let answer = json!({"ok": true, "dismissed": gone, "unknown": unknown});
+                let _ = reply.send(Ok(answer));
             }
             Cmd::AdoptLogin { account, reply } => {
                 let r = self.adopt_login(&account);
+                self.publish();
                 let _ = reply.send(r.map_err(|e| format!("{e:#}")));
             }
             Cmd::Renew { account, reply } => {
                 let r = self.renew_now(&account);
+                self.publish();
                 let _ = reply.send(r.map_err(|e| format!("{e:#}")));
             }
             Cmd::Update { version, reply } => {
                 let r = self.update_asked(version);
                 let _ = reply.send(r.map_err(|e| format!("{e:#}")));
             }
+        }
+    }
+
+    /// « Resume without asking » is on unless the person turned it off. A settings file written by
+    /// a version up to 0.18.1 holds every setting, this one off with nobody having chosen it: it
+    /// is turned on once, and said once the mod is there to do it (`mod_is_there`).
+    pub(super) fn resume_by_default(&mut self) {
+        let file = self.paths.settings_file();
+        if self.observe_only || self.settings.auto_send || self.settings.auto_send_chosen {
+            return;
+        }
+        // One that cannot be read may say otherwise, and is not written over.
+        if Settings::load(&file).is_err() {
+            return;
+        }
+        let _one = crate::config::editing();
+        self.settings.auto_send = true;
+        if self.settings.save(&file).is_ok() {
+            self.event("settings.auto_send", json!({"auto_send": true}));
+            self.say_auto_send = true;
         }
     }
 
@@ -699,7 +732,7 @@ impl Daemon {
             None => wrong.to_string(),
         };
         let body = tr(&lang, "settings_unreadable").replace("{k}", &place);
-        self.notify("Claude Bascule", &body, true);
+        self.notify_you("Claude Bascule", &body, true);
     }
 
     pub fn run(&mut self, stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
@@ -734,6 +767,7 @@ impl Daemon {
                 d.take_reads();
                 let _ = d.read_due(false);
             });
+            self.step("mod", |d| d.look_after_mod());
             self.step("sessions", |d| d.mod_tick());
             self.step("return", |d| d.account_back());
             self.step("resume", |d| d.process_resume());
@@ -755,6 +789,21 @@ impl Daemon {
     }
 }
 
+/// The last switch, from the journal: what a session stopped before it is the previous account's
+/// limit, also for a service that just started.
+fn last_switch(paths: &Paths) -> Option<SwitchInfo> {
+    let e = crate::observe::last_event(paths, &["switch"])?;
+    let at = chrono::DateTime::parse_from_rfc3339(e["at"].as_str()?).ok()?;
+    let d = &e["data"];
+    Some(SwitchInfo {
+        at_ms: at.timestamp_millis(),
+        from: d["from"].as_str().map(str::to_string),
+        to: d["to"].as_str()?.to_string(),
+        reason: d["reason"].as_str().unwrap_or("").to_string(),
+        manual: d["manual"] == true,
+    })
+}
+
 /// Whether a file of ours that is gone or empty is left alone for now: `since`, for a few seconds only,
 /// somebody may be writing it. `held`: the service has what it said.
 fn left_alone(file: &std::path::Path, since: &mut Option<Instant>, held: bool) -> bool {
@@ -765,20 +814,57 @@ fn left_alone(file: &std::path::Path, since: &mut Option<Instant>, held: bool) -
     since.get_or_insert_with(Instant::now).elapsed() < kept::LEFT
 }
 
-/// The mini-app writes its pid here while it runs.
+/// Whether the mini-app's window runs.
 pub fn app_running(paths: &Paths) -> bool {
-    std::fs::read_to_string(paths.state.join("app.pid"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .map(crate::platform::pid_alive)
-        .unwrap_or(false)
+    crate::window::running(paths)
 }
 
-/// Start the mini-app on its own, unless it already runs.
-pub fn launch_app(paths: &Paths) {
-    if !app_running(paths) && turns::may_open_window() {
-        // systemd is asked first, and may take a moment to answer.
-        let _ = alive::spawn("window", crate::platform::launch_app);
+/// Open the mini-app's window, or bring the one that runs forward. Whether either was possible. Not
+/// from the loop: systemd is asked first, and may take a moment to answer.
+pub fn launch_app(paths: &Paths) -> bool {
+    let on_its_way = !app_running(paths) && !turns::may_open_window();
+    on_its_way || crate::window::open(paths)
+}
+
+/// Show a notice (`show`), and open the window when it is clicked. The desktop may not be there yet
+/// (the service starts before it at login): a notice that could not be shown is tried again every
+/// minute (`pause`), for an hour when it waits for the user, a few minutes when it is only news. The
+/// first failure is journaled, and what was shown too: nobody could tell later otherwise.
+fn deliver(
+    notice: &crate::platform::Notice,
+    paths: &Paths,
+    web: &Arc<Mutex<crate::web::WebHub>>,
+    show: impl Fn(&crate::platform::Notice) -> anyhow::Result<bool>,
+    pause: Duration,
+) {
+    static FAILED: Mutex<Option<String>> = Mutex::new(None);
+    let last = || FAILED.lock().unwrap();
+    for _ in 0..if notice.for_you { 60 } else { 5 } {
+        match show(notice) {
+            Ok(clicked) => {
+                *last() = None;
+                log(
+                    paths,
+                    "notified",
+                    json!({"title": notice.title, "for_you": notice.for_you}),
+                );
+                if clicked {
+                    launch_app(paths);
+                }
+                return;
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                let new = last().as_deref() != Some(e.as_str());
+                if new {
+                    let note = json!({"error": e.clone(), "title": notice.title});
+                    let mut hub = web.lock().unwrap();
+                    hub.notes.push_back(("notify.failed".into(), note));
+                    *last() = Some(e);
+                }
+                std::thread::sleep(pause);
+            }
+        }
     }
 }
 

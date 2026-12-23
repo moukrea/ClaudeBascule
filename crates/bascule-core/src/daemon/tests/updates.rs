@@ -2,37 +2,6 @@
 
 use super::*;
 
-#[test]
-fn an_update_withdraws_a_resume_that_waited_a_day_and_keeps_the_others() {
-    let (mut d, _t) = daemon("upd-stale", false);
-    let old = now_ms() - UPDATE_HOLD_MS - 1000;
-    d.resume
-        .insert("ready".into(), entry("ready", EntryState::Ready, old));
-    // Held behind a dialog in the session: its request is withdrawn from the mod too.
-    let mut held = entry("held", EntryState::NeedsYou, old);
-    held.request = Some("held.1".into());
-    d.resume.insert("held".into(), held);
-    d.resume
-        .insert("waiting".into(), entry("waiting", EntryState::Waiting, old));
-    d.resume
-        .insert("fresh".into(), entry("fresh", EntryState::Ready, now_ms()));
-    d.resume
-        .insert("sent".into(), entry("sent", EntryState::Sent, old));
-    d.withdraw_stale_resumes("0.99.0");
-    let left: Vec<&str> = d.resume.keys().map(String::as_str).collect();
-    assert_eq!(left, vec!["fresh", "sent"]);
-    let ev = events_of(&d, "resume.withdrawn");
-    assert_eq!(ev.len(), 3);
-    assert!(ev
-        .iter()
-        .all(|e| e["data"]["why"] == "update" && e["data"]["to"] == "0.99.0"));
-    let hub = d.mods.lock().unwrap();
-    assert_eq!(
-        hub.queue["held"].back().unwrap(),
-        &json!({"type": "cancel", "id": "held.1"})
-    );
-}
-
 /// An update recorded as the last service left it.
 fn under_way(d: &Daemon, from: &str, to: &str) {
     let a = crate::update::Attempt {
@@ -240,6 +209,8 @@ fn a_restart_forgets_nothing_that_was_said_once() {
     d.waiting_return = Some(("perso".into(), later));
     d.ask_web_sign_in("pro");
     d.permission_asked = Some("0.0.0".into());
+    let person = Some(crate::credman::Credman::Person);
+    d.look_at_credman(person);
     d.remember();
     let again = |d: &Daemon| {
         let (_tx, rx) = std::sync::mpsc::channel();
@@ -254,7 +225,9 @@ fn a_restart_forgets_nothing_that_was_said_once() {
         n.recall();
         n
     };
-    let n = again(&d);
+    let mut n = again(&d);
+    n.look_at_credman(person);
+    assert_eq!(told(&n), [""; 0], "said already");
     assert_eq!(n.exhausted.keys().collect::<Vec<_>>(), ["perso"]);
     assert_eq!(n.waiting_return, Some(("perso".into(), later)));
     assert!(n.sign_in_asked.contains("pro"));
@@ -265,7 +238,7 @@ fn a_restart_forgets_nothing_that_was_said_once() {
 }
 
 #[test]
-fn an_update_waits_for_a_switch_a_resume_a_move_or_the_mod() {
+fn an_update_waits_for_a_switch_a_move_or_the_mod_not_for_a_resume() {
     let (mut d, _t) = daemon("upd-waits", false);
     assert_eq!(d.update_blocker(), None);
     d.last_switch = Some(SwitchInfo {
@@ -278,10 +251,9 @@ fn an_update_waits_for_a_switch_a_resume_a_move_or_the_mod() {
     assert_eq!(d.update_blocker(), Some("switch"));
     d.last_switch.as_mut().unwrap().at_ms = now_ms() - 10 * 60_000;
     assert_eq!(d.update_blocker(), None);
-    // A session to resume, even one waiting for the person to send it.
+    // The sessions to resume outlive the service: none holds it back.
     for state in [
         EntryState::Waiting,
-        EntryState::Pending,
         EntryState::Ready,
         EntryState::Sending,
         EntryState::Sent,
@@ -289,24 +261,8 @@ fn an_update_waits_for_a_switch_a_resume_a_move_or_the_mod() {
     ] {
         d.resume
             .insert("s1".into(), entry("s1", state.clone(), now_ms()));
-        assert_eq!(d.update_blocker(), Some("resume"));
-        // One waiting on the person or on an account for a day no longer holds it; one
-        // under way does.
-        d.resume.get_mut("s1").unwrap().updated_ms = now_ms() - UPDATE_HOLD_MS;
-        let waits = matches!(
-            state,
-            EntryState::Waiting | EntryState::Ready | EntryState::NeedsYou
-        );
-        assert_eq!(
-            d.update_blocker(),
-            if waits { None } else { Some("resume") },
-            "{state:?}"
-        );
+        assert_eq!(d.update_blocker(), None, "{state:?}");
     }
-    d.resume.get_mut("s1").unwrap().state = EntryState::Resumed;
-    assert_eq!(d.update_blocker(), None);
-    d.resume.get_mut("s1").unwrap().state = EntryState::Failed;
-    assert_eq!(d.update_blocker(), None);
     let flow = |stage: &str| crate::web::CicFlow {
         id: 1,
         to: "pro".into(),

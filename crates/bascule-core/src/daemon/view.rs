@@ -52,7 +52,8 @@ impl Daemon {
                     // Plan tier (e.g. default_claude_max_20x): the mini-app greys the 5 h row on Max 20x.
                     "tier": v.and_then(|v| v.state.token.as_ref()).and_then(|t| t.tier.clone()).or_else(|| self.tiers.get(&a.name).cloned()),
                     "subscription": v.and_then(|v| v.state.token.as_ref()).and_then(|t| t.subscription.clone()),
-                    "usage": v.and_then(|v| v.usage.clone()),
+                    // A window whose reset has passed is empty, whenever it was read.
+                    "usage": v.and_then(|v| v.usage.clone()).map(|mut u| { u.expire_resets(now_ms()); u }),
                     "usage_error": v.and_then(|v| v.usage_error.clone()),
                     "exhausted": self.exhausted.get(&a.name),
                     "in_rotation": engine::rotation(&self.settings, &self.list.accounts.iter().map(|x| x.name.clone()).collect::<Vec<_>>()).contains(&a.name),
@@ -68,9 +69,10 @@ impl Daemon {
             .sessions
             .values()
             .map(|s| {
-                let model = models.get(&s.session).cloned();
-                json!({"session": s.session, "title": s.title, "cwd": s.cwd, "status": s.status, "lastTurn": s.last_turn,
-                    "dialog": s.waiting_for, "model": model, "interactive": s.interactive, "mod_version": s.mod_version})
+                let model = models.get(s.conversation()).cloned();
+                json!({"session": s.session, "conversation": s.conversation(), "title": s.title, "cwd": s.cwd, "status": s.status,
+                    "lastTurn": s.last_turn, "dialog": s.waiting_for, "model": model, "interactive": s.interactive,
+                    "mod_version": s.mod_version, "old_mod": s.older_mod()})
             })
             .collect();
         let claude_mod = {
@@ -78,15 +80,29 @@ impl Daemon {
             json!({"status": hub.status, "working": hub.working, "sessions": hub.sessions.len(),
                 "version": env!("CARGO_PKG_VERSION"), "min_claude": crate::claude_mod::MIN_CLAUDE})
         };
-        let v = json!({
+        let resume = self.resume.values().filter(|e| !e.dismissed());
+        let resume: Vec<Value> = resume.map(|e| e.view()).collect();
+        let mut v = json!({
             "at": now_ms(), "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "observe_only": self.observe_only,
             "language": self.lang(), "system_language": crate::config::system_language(), "default_message": self.settings.resume_text(),
             "settings": self.settings, "active": active, "last_switch": self.last_switch,
+            // What only the file has (a sign-in, an account added) is news for the Log too.
+            "journal": crate::journal::size(&self.paths),
             "waiting_return": self.waiting_return, "accounts": accounts, "sessions": sessions,
-            "resume": self.resume.values().collect::<Vec<_>>(), "events": self.events, "claude_mod": claude_mod,
+            "resume": resume, "events": self.events, "claude_mod": claude_mod,
             "update": *self.updates.lock().unwrap(), "platform": std::env::consts::OS, "web": self.web_view(),
         });
-        *self.shared.lock().unwrap() = v.clone();
+        // In demo mode no address leaves the service, in whatever text it is (an error, a title);
+        // the settings go as they are: the window sends them back.
+        if self.settings.hide_emails {
+            for (k, part) in v.as_object_mut().into_iter().flatten() {
+                if k != "settings" {
+                    crate::config::mask_value(part);
+                }
+            }
+        }
+        crate::live::put(&mut self.shared.lock().unwrap(), v.clone());
+        crate::live::wake();
         self.save_snapshot(v);
     }
 
@@ -94,7 +110,8 @@ impl Daemon {
     /// service itself answers from memory. Written when something changed, every 30 s at most (new
     /// settings at once, and at the end of the service), and not flushed to the disk.
     fn save_snapshot(&self, mut state: Value) {
-        let at = state["at"].take();
+        // What tells the time or a new line of the journal is no reason to write it.
+        let (at, journal) = (state["at"].take(), state["journal"].take());
         let mut saved = self.saved.borrow_mut();
         let later = |t: &Instant, old: &Value| {
             t.elapsed() < Duration::from_secs(30) && old["settings"] == state["settings"]
@@ -106,7 +123,7 @@ impl Daemon {
             return;
         }
         *saved = Some((Instant::now(), state.clone()));
-        state["at"] = at;
+        (state["at"], state["journal"]) = (at, journal);
         // Settings nobody chose are not made again as if somebody had.
         state["settings_file"] = json!(self.paths.settings_file().exists());
         let _ = crate::kept::write_cache(&self.paths.snapshot_file(), &state);
@@ -117,5 +134,29 @@ impl Daemon {
         self.remember();
         *self.saved.borrow_mut() = None;
         self.publish();
+    }
+
+    /// How a re-read of every account went: the ones that could not be read and why, and the ones
+    /// Anthropic refuses for now, with when they are tried again.
+    pub(super) fn read_report(&self) -> Value {
+        let (mut failed, mut held) = (vec![], vec![]);
+        for a in &self.list.accounts {
+            let until = self
+                .backoff
+                .get(&a.name)
+                .map(|t| t.saturating_duration_since(Instant::now()).as_millis() as i64)
+                .filter(|ms| *ms > 0);
+            let error = self
+                .accounts
+                .get(&a.name)
+                .and_then(|v| v.usage_error.clone())
+                .filter(|e| e != "signed out");
+            if let Some(ms) = until {
+                held.push(json!({"account": a.name, "until_ms": now_ms() + ms}));
+            } else if let Some(e) = error {
+                failed.push(json!({"account": a.name, "error": e}));
+            }
+        }
+        json!({"ok": true, "failed": failed, "held": held})
     }
 }

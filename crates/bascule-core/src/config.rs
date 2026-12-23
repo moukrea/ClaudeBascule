@@ -46,12 +46,14 @@ pub struct Settings {
     pub next_account_rule: String,
     /// Accounts the automatic switch may use, in order. Empty = every account.
     pub rotation: Vec<String>,
-    /// Send the resume message without asking.
+    /// Send the resume message without asking. On by default.
     pub auto_send: bool,
+    /// The person set `auto_send` themselves: it is left as it is.
+    pub auto_send_chosen: bool,
     /// Custom resume message; empty = the default for the system language.
     pub resume_message: String,
-    /// When the window opens, offer to install the Claude Code mod while it is not installed
-    /// (off after « Don't ask again »).
+    /// Install the Claude Code mod by itself. On by default; off once the person removes the mod
+    /// (or said « Don't ask again » up to 0.18.1).
     pub offer_claude_mod: bool,
     /// Read the active account's quotas from the usage API this often (the only numbers used:
     /// a session's status line lags behind the account, docs/internals.md).
@@ -118,7 +120,8 @@ impl Default for Settings {
             refresh_days_before: 3,
             next_account_rule: "headroom".into(),
             rotation: vec![],
-            auto_send: false,
+            auto_send: true,
+            auto_send_chosen: false,
             resume_message: String::new(),
             offer_claude_mod: true,
             active_poll_seconds: 300,
@@ -220,6 +223,43 @@ pub fn mask_email(email: &str) -> String {
     format!("{}•••@{}•••{}", first(local), first(host), tld)
 }
 
+/// `mask_email` on every address in a text.
+pub fn mask_emails(text: &str) -> String {
+    let local = |c: char| c.is_alphanumeric() || "._%+-".contains(c);
+    let host = |c: char| c.is_alphanumeric() || ".-".contains(c);
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(at) = rest.find('@') {
+        let start = rest[..at]
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| local(*c))
+            .last()
+            .map_or(at, |(i, _)| i);
+        let after = &rest[at + 1..];
+        let len = after.find(|c| !host(c)).unwrap_or(after.len());
+        let domain = after[..len].trim_end_matches(['.', '-']);
+        let end = at + 1 + domain.len();
+        if start < at && domain.contains('.') {
+            out += &rest[..start];
+            out += &mask_email(&rest[start..end]);
+        } else {
+            out += &rest[..end];
+        }
+        rest = &rest[end..];
+    }
+    out + rest
+}
+
+/// `mask_emails` on every text of a value.
+pub fn mask_value(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) if s.contains('@') => *s = mask_emails(s),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(mask_value),
+        serde_json::Value::Object(o) => o.values_mut().for_each(mask_value),
+        _ => {}
+    }
+}
+
 /// The person's language (`fr`): from the usual locale variables (`fr_FR.UTF-8`), else from the system
 /// itself (Windows and macOS give the service none of them), else English.
 pub fn system_language() -> String {
@@ -249,14 +289,16 @@ fn language_of(variables: impl Iterator<Item = String>, chosen: &[String]) -> St
         .unwrap_or_else(|| "en".into())
 }
 
+/// What a stopped session is told, as if its user had typed it: true after a switch and after a
+/// return, and that its last turn was cut. It speaks to Claude: the familiar form.
 pub fn default_resume_message(lang: &str) -> String {
     match lang {
-        "fr" => "Continue, limites réinitialisées.",
-        "de" => "Mach weiter, die Limits wurden zurückgesetzt.",
-        "es" => "Continúa, los límites se han restablecido.",
-        "it" => "Continua, i limiti sono stati reimpostati.",
-        "pt" => "Continua, os limites foram redefinidos.",
-        _ => "Continue, the limits have been reset.",
+        "fr" => "Reprends là où tu t'étais arrêté : une limite d'utilisation t'a interrompu. Vérifie d'abord ce qui est resté à moitié fait.",
+        "de" => "Mach dort weiter, wo du aufgehört hast: Ein Nutzungslimit hat dich unterbrochen. Prüfe zuerst, was halb fertig geblieben ist.",
+        "es" => "Continúa donde lo dejaste: un límite de uso te interrumpió. Comprueba primero qué quedó a medias.",
+        "it" => "Riprendi da dove ti eri fermato: un limite di utilizzo ti ha interrotto. Controlla prima che cosa è rimasto a metà.",
+        "pt" => "Continua onde paraste: um limite de utilização interrompeu-te. Verifica primeiro o que ficou a meio.",
+        _ => "Continue where you stopped: a usage limit cut you off. First check what was left half done.",
     }
     .into()
 }
@@ -355,6 +397,53 @@ impl AccountList {
 mod tests {
     use super::*;
 
+    /// True whichever way the session goes on: nothing was reset when the account changed.
+    #[test]
+    fn the_resume_message_says_what_happened_and_no_more() {
+        for (lang, limit) in LANGUAGES
+            .iter()
+            .zip(["limit", "limite", "limit", "límite", "limite", "limite"])
+        {
+            let m = default_resume_message(lang).to_lowercase();
+            assert!(m.contains(limit), "{lang}: {m}");
+            for untrue in [
+                "reset",
+                "réinitialis",
+                "zurückgesetzt",
+                "restablecid",
+                "reimpostat",
+                "redefinid",
+            ] {
+                assert!(!m.contains(untrue), "{lang}: {m}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_address_in_a_text_is_hidden() {
+        for (text, shown) in [
+            (
+                "claude.ai is not signed in with some.one+x@mail.example.com.",
+                "claude.ai is not signed in with s•••@m•••.com.",
+            ),
+            (
+                "(a@b.io, c@d.org) said",
+                "(a•••@b•••.io, c•••@d•••.org) said",
+            ),
+            (
+                "plugin bascule@bascule, @x/node, 5 @ 6, end@",
+                "plugin bascule@bascule, @x/node, 5 @ 6, end@",
+            ),
+            ("é@ü.de", "é•••@ü•••.de"),
+            ("", ""),
+        ] {
+            assert_eq!(mask_emails(text), shown);
+        }
+        let mut v = serde_json::json!({"a": ["x@y.io", {"b": "to z@y.io"}], "n": 1});
+        mask_value(&mut v);
+        assert_eq!(v.to_string().matches("•••@y•••.io").count(), 2, "{v}");
+    }
+
     #[test]
     fn partial_file_keeps_defaults() {
         let s: Settings =
@@ -375,7 +464,7 @@ mod tests {
         assert_eq!(s.resume_text(), "Go on, quotas are back.");
         assert_eq!(
             default_resume_message("fr"),
-            "Continue, limites réinitialisées."
+            "Reprends là où tu t'étais arrêté : une limite d'utilisation t'a interrompu. Vérifie d'abord ce qui est resté à moitié fait."
         );
     }
 
@@ -386,10 +475,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(s.lang(), "de");
-        assert_eq!(
-            s.resume_text(),
-            "Mach weiter, die Limits wurden zurückgesetzt."
-        );
+        assert_eq!(s.resume_text(), default_resume_message("de"));
         let s = Settings {
             language: "xx".into(),
             ..Default::default()

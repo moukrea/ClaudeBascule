@@ -666,6 +666,16 @@ pub fn end_process(pid: u32) {
     }
 }
 
+/// Which `claude` runs: the file behind PATH's entry and its time. It changes when Claude Code is
+/// installed or updates itself; None when there is none.
+pub fn claude_file() -> Option<(PathBuf, std::time::SystemTime)> {
+    let names = ["claude", "claude.exe", "claude.cmd"];
+    let file = names.iter().find_map(|n| which(n))?;
+    let file = std::fs::canonicalize(&file).unwrap_or(file);
+    let time = std::fs::metadata(&file).ok()?.modified().ok()?;
+    Some((file, time))
+}
+
 /// Rename a file or a folder to a name nobody has: an error of the kind `AlreadyExists` when it is taken,
 /// even by an empty folder. Some disks have no such rename: another error.
 pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -733,8 +743,8 @@ pub fn cli_path() -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-/// Start the mini-app on its own (it outlives the service).
-pub fn launch_app() {
+/// Start the mini-app on its own (it outlives the service). Whether it was started.
+pub fn launch_app() -> bool {
     #[cfg(target_os = "macos")]
     {
         // Our binaries live in `Claude Bascule.app/Contents/MacOS/`.
@@ -747,32 +757,38 @@ pub fn launch_app() {
             Some(b) => c.arg(b),
             None => c.args(["-a", "Claude Bascule"]),
         };
-        let _ = detach(&mut c).spawn();
+        detach(&mut c).spawn().is_ok()
     }
     #[cfg(target_os = "linux")]
     {
-        let Some(app) = app_path() else { return };
+        let Some(app) = app_path() else { return false };
         // Outside the service's cgroup, so restarting the service does not close the window.
-        let unit = format!(
-            "claude-bascule-app-{}",
-            std::process::id() as u64 * 1000
-                + (chrono::Utc::now().timestamp_millis() % 1000) as u64
-        );
         // Its answer says whether there is a systemd session to start it (not on every machine that
         // has the program: a container, WSL).
-        let mut c = Command::new("systemd-run");
-        c.args(["--user", "--collect", "--quiet", "--unit", &unit]);
-        let ok = output_within(c.arg(&app), Duration::from_secs(20));
-        if !ok.is_ok_and(|o| o.status.success()) {
-            let _ = with_desktop(detach(&mut Command::new(app))).spawn();
-        }
+        let ok = output_within(window_unit().arg(&app), Duration::from_secs(20));
+        ok.is_ok_and(|o| o.status.success())
+            || with_desktop(detach(&mut Command::new(app))).spawn().is_ok()
     }
     #[cfg(windows)]
     {
-        if let Some(app) = app_path() {
-            let _ = detach(&mut Command::new(app)).spawn();
-        }
+        app_path().is_some_and(|app| detach(&mut Command::new(app)).spawn().is_ok())
     }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    false
+}
+
+/// `systemd-run` for a window in a unit of its own. systemd ends a unit with everything it started,
+/// but for `KillMode=process`: a browser that a link of the window opened stays when the window goes.
+#[cfg(target_os = "linux")]
+fn window_unit() -> Command {
+    let unit = format!(
+        "claude-bascule-app-{}",
+        std::process::id() as u64 * 1000 + (chrono::Utc::now().timestamp_millis() % 1000) as u64
+    );
+    let mut c = Command::new("systemd-run");
+    c.args(["--user", "--collect", "--quiet", "--unit", &unit])
+        .args(["-p", "KillMode=process"]);
+    c
 }
 
 /// The bytes free on the disk of `dir`, when the system says.
@@ -825,54 +841,81 @@ pub fn swap_folders(a: &Path, b: &Path) -> Result<()> {
     }
 }
 
-/// A desktop notification. On Linux, with an action button: returns true when it was clicked.
-pub fn notify(title: &str, body: &str, action: Option<&str>) -> bool {
+/// A desktop notification.
+pub struct Notice {
+    pub title: String,
+    pub body: String,
+    /// The text of its button (Linux).
+    pub action: Option<String>,
+    /// It waits for the user: it stays until they close it.
+    pub for_you: bool,
+}
+
+/// Show a notification. Whether its button was clicked; an error when it was not shown.
+pub fn notify(n: &Notice) -> Result<bool> {
+    notify_with("notify-send", n)
+}
+
+/// `linux`: what shows it there.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+fn notify_with(linux: &str, n: &Notice) -> Result<bool> {
+    let run = |c: &mut Command| -> Result<String> {
+        let out = c.stdin(Stdio::null()).output()?;
+        if !out.status.success() {
+            let said = String::from_utf8_lossy(&out.stderr);
+            let said: String = said.trim().chars().take(300).collect();
+            bail!("the desktop did not show the notification ({said})");
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
     #[cfg(target_os = "linux")]
     {
-        let mut cmd = Command::new("notify-send");
-        cmd.args(["-a", "Claude Bascule", "-i", "system-switch-user"]);
-        if let Some(label) = action {
-            cmd.arg(format!("--action=open={label}")).arg("--wait");
+        let base = || {
+            let mut c = Command::new(linux);
+            c.args(["-a", "Claude Bascule", "-i", "system-switch-user"]);
+            // GNOME shows no low one: it only files it under the clock.
+            c.args(["-u", if n.for_you { "critical" } else { "normal" }]);
+            c
+        };
+        if let Some(label) = &n.action {
+            let mut c = base();
+            c.arg(format!("--action=open={label}")).arg("--wait");
+            // An older notify-send has no buttons and shows nothing when asked for one: without, then.
+            if let Ok(said) = run(c.arg(&n.title).arg(&n.body)) {
+                return Ok(said == "open");
+            }
         }
-        cmd.arg(title).arg(body);
-        return cmd
-            .output()
-            .map(|o| action.is_some() && String::from_utf8_lossy(&o.stdout).trim() == "open")
-            .unwrap_or(false);
+        run(base().arg(&n.title).arg(&n.body)).map(|_| false)
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = action;
         let script = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run";
-        let _ = Command::new("osascript")
-            .arg("-e")
-            .arg(script)
-            .arg(title)
-            .arg(body)
-            .output();
-        return false;
+        let mut c = Command::new("osascript");
+        run(c.arg("-e").arg(script).arg(&n.title).arg(&n.body)).map(|_| false)
     }
     #[cfg(windows)]
     {
-        let _ = action;
         // A toast through PowerShell's registered app id; texts pass through the environment.
-        let script = r#"[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
+        let script = r#"$ErrorActionPreference = 'Stop'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
 $x = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
 $t = $x.GetElementsByTagName('text'); $t.Item(0).AppendChild($x.CreateTextNode($env:CB_TITLE)) > $null; $t.Item(1).AppendChild($x.CreateTextNode($env:CB_BODY)) > $null
 $id = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id).Show([Windows.UI.Notifications.ToastNotification]::new($x))"#;
         let mut c = Command::new("powershell");
         c.args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env("CB_TITLE", title)
-            .env("CB_BODY", body)
+            .env("CB_TITLE", &n.title)
+            .env("CB_BODY", &n.body)
             // PowerShell 7's, when the service was started from it: this one cannot load them.
             .env_remove("PSModulePath");
         quiet(&mut c);
-        let _ = c.output();
-        return false;
+        run(&mut c).map(|_| false)
     }
-    #[allow(unreachable_code)]
-    false
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = (n, run);
+        bail!("no notifications on this system")
+    }
 }
 
 /// The languages the person chose for this computer (`fr-FR`), the preferred one first, as the system
@@ -1219,6 +1262,22 @@ pub struct Browser {
     pub page: String,
     /// The Connector's folder this browser loads (a Flatpak browser has its own copy).
     pub extension_dir: Option<PathBuf>,
+    /// Its extensions can reach the service. A Snap's cannot: its sandbox starts no program outside.
+    pub works: bool,
+}
+
+/// Whether this program is a Snap's: its launcher, a link to it, or Ubuntu's script that runs it.
+#[cfg(target_os = "linux")]
+fn is_snap(exe: &Path) -> bool {
+    let real = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let script = || {
+        let mut start = [0u8; 4096];
+        let n = std::fs::File::open(&real)
+            .and_then(|mut f| f.read(&mut start))
+            .unwrap_or(0);
+        start.starts_with(b"#!") && String::from_utf8_lossy(&start[..n]).contains("/snap/bin/")
+    };
+    exe.starts_with("/snap") || real.starts_with("/snap") || real.ends_with("bin/snap") || script()
 }
 
 impl Browser {
@@ -1241,6 +1300,7 @@ pub fn browsers() -> Vec<Browser> {
                 exe,
                 page: page.into(),
                 extension_dir: ext.clone(),
+                works: true,
             });
         }
     };
@@ -1293,8 +1353,12 @@ pub fn browsers() -> Vec<Browser> {
                     exe,
                     page: page.into(),
                     extension_dir: dir.join("manifest.json").is_file().then_some(dir),
+                    works: true,
                 });
             }
+        }
+        for b in &mut out {
+            b.works = !is_snap(&b.exe);
         }
         // Chrome first, whichever way it is installed.
         out.sort_by_key(|b| b.family() != "chrome");
@@ -1413,6 +1477,7 @@ pub fn chosen_browser(paths: &crate::paths::Paths) -> Option<Browser> {
     all.iter()
         .find(|b| b.id == id)
         .or_else(|| all.iter().find(|b| !id.is_empty() && b.family() == family))
+        .or(all.iter().find(|b| b.works))
         .or(all.first())
         .cloned()
 }
@@ -1445,6 +1510,66 @@ pub fn open_in_browser(id: &str, url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_notice_shows_without_its_button_where_the_desktop_has_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("bascule-notice-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        // Stands in for notify-send: keeps what it was given, then runs `then`.
+        let stub = |name: &str, then: &str| {
+            let (file, said) = (d.join(name), d.join(format!("{name}.said")));
+            let text = format!("#!/bin/sh\necho \"$*\" >>'{}'\n{then}\n", said.display());
+            std::fs::write(&file, text).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let said = move || std::fs::read_to_string(&said).unwrap_or_default();
+            (file.display().to_string(), said)
+        };
+        let mut n = Notice {
+            title: "Title".into(),
+            body: "Body".into(),
+            action: Some("Open".into()),
+            for_you: false,
+        };
+        let (new, news) = stub("new", "echo open");
+        assert!(notify_with(&new, &n).unwrap(), "clicked");
+        // Never `low`: GNOME files such a one without showing it.
+        assert!(news().contains("-u normal"), "{}", news());
+        n.for_you = true;
+        let (old, said) = stub("old", r#"case "$*" in *--action*) exit 1;; esac"#);
+        assert!(!notify_with(&old, &n).unwrap());
+        let said = said();
+        let shown = said.lines().last().unwrap();
+        assert!(
+            shown.contains("-u critical") && shown.ends_with("Title Body"),
+            "{said}"
+        );
+        let (none, _) = stub("none", "echo 'no notification service' >&2; exit 1");
+        let why = notify_with(&none, &n).unwrap_err().to_string();
+        assert!(why.contains("no notification service"), "{why}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_snap_is_known_by_its_launcher_or_by_the_script_that_runs_it() {
+        let d = std::env::temp_dir().join(format!("bascule-snap-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let file = |name: &str, text: &str| {
+            std::fs::write(d.join(name), text).unwrap();
+            d.join(name)
+        };
+        assert!(is_snap(Path::new("/snap/bin/chromium")));
+        let ubuntu = "#!/bin/sh\nif ! [ -x /snap/bin/chromium ]; then exit 10; fi\nexec /snap/bin/chromium \"$@\"\n";
+        assert!(is_snap(&file("chromium-browser", ubuntu)));
+        assert!(!is_snap(&file(
+            "google-chrome",
+            "#!/bin/bash\nexec /opt/google/chrome/chrome \"$@\"\n"
+        )));
+        assert!(!is_snap(&file("brave", "\u{7f}ELF … /snap/bin/")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn the_program_behind_an_npm_script() {

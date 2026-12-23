@@ -477,6 +477,19 @@ fn the_snapshot_is_written_when_something_changed() {
     std::thread::sleep(Duration::from_millis(5));
     d.publish();
     assert_eq!(read(&d), one, "only the time changed");
+    // Nor is a line of the journal a reason, however long it was: the state only says its size.
+    let long_ago = || {
+        let then = Instant::now().checked_sub(Duration::from_secs(31));
+        d.saved.borrow_mut().as_mut().unwrap().0 = then.unwrap();
+    };
+    long_ago();
+    d.publish();
+    let one = read(&d);
+    long_ago();
+    log(&d.paths, "accounts.add", json!({"name": "new"}));
+    std::thread::sleep(Duration::from_millis(5));
+    d.publish();
+    assert_eq!(read(&d), one, "only the journal grew");
     // The state itself is of now: it says that the loop turns.
     assert!(
         d.shared.lock().unwrap()["at"].as_i64()

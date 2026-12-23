@@ -69,7 +69,12 @@ impl Daemon {
 
     /// It is over, one way or the other: all who asked for it hear it.
     pub(super) fn end_held_switch(&mut self, answer: Result<Value, String>) {
-        for reply in self.held_switch.take().map_or(vec![], |h| h.replies) {
+        let replies = self.held_switch.take().map_or(vec![], |h| h.replies);
+        if !replies.is_empty() {
+            // Who asked looks at the state as soon as it has the answer.
+            self.publish();
+        }
+        for reply in replies {
             let _ = reply.send(answer.clone());
         }
     }

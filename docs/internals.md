@@ -357,72 +357,171 @@ nothing else in the file changes. A dialog that was already open stays for the p
 
 Claude Bascule sees the Claude Code sessions through its own mod for Claude Code (`mod/`, a
 [mod](https://code.claude.com/docs/en/plugins/mods/overview) is a plugin whose hooks are a
-JavaScript module). Observed with Claude Code 2.1.337 and 2.1.352; the mod needs 2.1.304 or later.
+JavaScript module). Observed with Claude Code 2.1.337 and 2.1.352; the mod needs 2.1.333 or later
+(2.1.332 has no `session.state` event, and refuses the whole module).
 
 **Install.** The mod's files are embedded in the binary. The service writes them as a local
 marketplace in `<state>/claude-mod` (`.claude-plugin/marketplace.json` and the plugin `bascule/`,
 with a `hooks/where.js` naming this machine's `bascule` and the app's version), then runs Claude
 Code's own CLI: `claude plugin marketplace add <state>/claude-mod --scope user` and `claude plugin
 install bascule@bascule --scope user` (`claude plugin uninstall` and `claude plugin marketplace
-remove bascule` to remove it). The app offers this when it opens, the mod is missing and `claude
---version` is new enough (« Don't ask again » sets `offer_claude_mod = false`); Settings → Claude
-Code shows `claude plugin list --json`'s entry and installs, updates or removes it.
+remove bascule` to remove it). Each command has a minute to answer, and runs with
+`CLAUDE_CODE_SIMPLE=1`: without it (Claude Code 2.1.352), one that started up to half a second before
+a switch writes the previous account's name back into `.claude.json`.
+
+The service does it by itself (`claude_mod::look_after`): it looks at `claude plugin list --json`
+at its start, when the file behind `claude` changes (looked at every minute) and once a day, and
+installs the mod when Claude Code can run it. It says so in one notification. Off with the setting
+`offer_claude_mod` (« Install the mod by itself »), which « Remove » turns off as it is pressed. That
+is the only removal there is: a list without the mod may have been lost, or the Claude Code folder
+made anew, and the mod is installed again. (« Remove » in a version up to 0.18.1 is read once from
+the journal.) A refusal (an organization's policy) is said once, and tried again when Claude Code's
+or the app's version changes (`<state>/mod-refused.json`). An entry of the list with `errors` runs in
+no new session, although it reads `enabled` and has its version (seen with its folder deleted: the
+files are then written again). `claude plugin validate` says whether Claude Code would load the
+module: one event name it does not know, and it loads none of it, which otherwise only a session's
+debug log says.
 
 **Updates.** Claude Code loads a local marketplace's plugin in place, from the folder. When the app
-updates, the service rewrites the files at its start and runs `claude plugin update`; each session
-runs the new mod from its next start or `/reload-plugins`.
+updates, the service rewrites the files at its start and runs `claude plugin update`. An open
+session goes on with the mod it loaded until `/reload-plugins`: the service asks its mod to run it
+(`{"type": "reload"}`, `$.command.run`) when the mod's code changed (`claude_mod::code`, in
+`where.js` and in every report: most releases do not touch it), once the session has been idle for a
+minute with nothing to resume, and only when Claude Code would load the files. A session opened with
+a mod up to 0.18.1 ignores that request: the app shows « older mod » on it until it is started again.
 
 **Transport.** The mod reaches the service through the `bascule` command, never over the network
 and without reading the endpoint's key: `$.process.spawn` keeps one `bascule mod link` child per
 session, which long-polls `mod.next` on the local endpoint (Unix socket, or the Windows port and
 key it reads itself) and prints each command as a JSON line; `$.process.run` of `bascule mod
-report` sends a report (JSON on stdin) to `mod.report`. The link ends with its Claude Code process
-(its parent, or `CLAUDE_PID`); a session whose link stops polling for a minute is dropped. The
-children inherit the session's environment, where a shell can name other folders (`XDG_STATE_HOME`):
-the service writes its own state folder into `where.js`, and the mod passes it on (`BASCULE_STATE`).
+report` sends a report (JSON on stdin) to `mod.report`. Both start in `/`: a child starts in the
+session's folder otherwise, and fails to once that folder is deleted (a worktree). The link ends
+with its Claude Code process (its parent, or `CLAUDE_PID`); a session whose link stops polling for
+a minute is dropped, a sleep of the computer aside. The children inherit the session's environment,
+where a shell can name other folders (`XDG_STATE_HOME`): the service writes its own state folder into
+`where.js`, and the mod passes it on (`BASCULE_STATE`).
 
-**What the mod reports** (`mod.report`, one JSON object with `session`, the conversation's id):
+**What the mod reports** (`mod.report`, one JSON object). Every report since protocol 2 (`protocol`,
+after 0.18.1) says where the session stands, so that none depends on one that was lost: `session`
+(its own name: the conversation it started with and its process), `conversation` (the one it shows
+now: `/clear` and `/resume` change it with no `session.start`), title (the first prompt's first line,
+else the folder), folder, `interactive` (a `claude -p` run is not offered for resume), status,
+`busy_at_ms`, `turn_at_ms` and `turn_end` (the last turn of the main loop, and how it ended), Claude
+Code's and the mod's versions, `stop` (the limit that stopped it, until a turn starts) and `request`
+(what became of the last resume request). `kind` says why it reports: `hello` (at `session.start`,
+and when the service asks: it restarted), `state`, `title`, `turn` (a turn the service waits for
+started or ended), `limit`, `resume`. A report the service does not hear is followed by a `hello`
+until it does. A report up to 0.18.1 says what its kind names only, and no turn.
 
-- `hello`: at `session.start`, and again when the service asks (it restarted): title (the first
-  prompt's first line, else the folder), folder, `interactive` (a `claude -p` run is not offered
-  for resume), status, Claude Code's and the mod's versions.
-- `state`: each `session.state` (`busy`, `waiting` with what it waits on, `idle`).
 - `limit`: a turn stopped by a usage limit, once per turn. Where settings hooks run,
   `classic.StopFailure` with `error: "rate_limit"`. Where they do not (an organization's built-in
   guard skips `classic.*` hooks in a person's mods), a main-loop `turn.complete` with `reason:
-  "error"` while one of `$.session.usage().rateLimits` is at 100 %. Both can arrive for one turn,
-  together: the mod checks one at a time, and the service drops a second report when no turn
-  started since. `claim` is the full window (`five_hour`, `seven_day`), `resets_at_ms` its reset:
-  Claude Code fills the session's rate limits from the response's
-  `anthropic-ratelimit-unified-5h-*` and `-7d-*` headers (`-utilization`, `-reset`, `-status`), on a
-  subscription only (an API key leaves them empty). Model-scoped weekly windows are not in a
-  session's rate limits: without a claim, the service reads the active account and takes the
-  windows at their wall. The report takes `limit.report`'s path (mark the account exhausted, switch
-  as `switch_on_limit` says) and the session joins the resume list as below; the answer carries a
-  message the mod shows as a toast, and `menu`, the text it answers Claude Code's usage-limit menu
-  with (below), when Claude Bascule takes the session on: it switched (or had just switched), or
-  it resumes the session when an account comes back. `menu` is null for a `claude -p` run and when
-  automatic switching or `switch_on_limit` is off: the menu is then Claude Code's as usual.
-- `resume`: its answer to a resume request: `sent`, `busy` (the session went on by itself),
-  `needs_you` (a prompt waits on the person; `limit_menu` when it is Claude Code's usage-limit
-  menu), `refused` (Claude Code's reason, after three tries ten seconds apart) or `duplicate`.
-  `needs_you` for a dialog between turns (the usage-limit menu, `dialog open`) is followed by
-  `sent` once the dialog closed and the mod sent the request (or `busy` when the session went on by
-  itself meanwhile).
+  "error"` while one of `$.session.usage().rateLimits` is at 100 % and not reset yet, unless
+  `StopFailure` named another error: those numbers are the last answer's that carried them, so
+  after a switch they are the previous account's until the new one answers. `claim` is the full
+  window (`five_hour`, `seven_day`), `resets_at_ms` its reset: Claude Code fills the session's rate
+  limits from the response's `anthropic-ratelimit-unified-5h-*` and `-7d-*` headers
+  (`-utilization`, `-reset`, `-status`), on a subscription only (an API key leaves them empty).
+  Model-scoped weekly windows are not in a session's rate limits: without a claim, the service
+  reads the active account and takes the windows at their wall.
+- `StopFailure` comes for a subagent too (`agent_id`): the report says `agent`, the account is
+  handled, and the session is left alone, since its main loop works on.
+- A process that comes to show a stopped conversation (`claude --resume`, `/resume`, the agents view,
+  which moves it to a new process under a new id, a reload of the mod) knows it from
+  `$.session.messages()`: the last answer is « You've hit your … limit ». Its stop says
+  `how: "start"`, and the service reads the rest in the transcript.
 
-**Resume.** After a switch, the sessions a limit stopped are collected (`collect_seconds`), then
-sent the resume message: at once with `auto_send`, else when the user clicks Send. With no account
-left they wait; when the first account comes back (a return after its reset, or the active
-account's own reset), they are resumed then. To send, the service queues `{"type": "resume", "id",
-"text"}` for the session's link; the mod submits the text as the user's own (`$.prompt.submit({
-text, asUser: true })`) only while the session is idle, never twice for one id, and never over a
-prompt that waits on the person. The next turn's `busy` confirms it (`confirm_seconds`).
+The answer to a limit comes at once, whatever the service's loop is at (`control::take_limit`: a
+quota read can hold it for minutes): what the loop did when it is quick, else what stands. It
+carries a message the mod shows as a toast, and `menu`, the text it answers Claude Code's
+usage-limit menu with (below), when Claude Bascule takes the session on. `menu` is null for a
+`claude -p` run, for a session that is only shown, and when automatic switching or `switch_on_limit`
+is off: the menu is then Claude Code's as usual. A mod that hears nothing (the service restarts) asks
+again every second, for as long as the menu can wait. Every answer has the same as `standing`, for a limit that comes while the service
+restarts; when it stays away for two minutes the link says so (`{"type": "service", "up": false}`)
+and the mod drops that promise, with a toast in a stopped session.
 
-A request the mod cannot send at once does not fail silently: the card shows why (`needs_you`
-with the dialog, `refused` with Claude Code's reason, "the session did not restart" when no turn
-followed a `sent` within `confirm_seconds`, "not connected" when the session's link is gone) and
-the journal has a `resume.needs_you` or `resume.failed` event. Dismissing a held request in the
-app sends the mod `{"type": "cancel", "id"}`, so it is not sent when the dialog closes.
+**The account.** A session's word marks no account as out (`limits.rs`): a refusal can pass (« Server
+is temporarily limiting requests (not your usage limit) »), be told late, or be another account's.
+The account's own numbers decide: those read since the refusal, or less than a minute before when they
+show the full window already, else new ones. It is out on the windows they show, until they say; a
+model's week counts for the model the refusal names (« You've hit your Fable limit », after a `/model`),
+else for the one of the session's last answer. When the numbers cannot be had, the account is left for
+ten minutes. When it has room, the session is tried again on it, later each time. A limit met before
+the last switch, or within two minutes after it with the window and the reset of the account just left,
+is that account's: a session goes on for a moment with the sign-in it had (30 seconds with macOS's
+keychain, 2.1.337: the message waits as long there), and a dozen agents' reports go one at a time. Two
+accounts can reset at the same minute: after the switch, it is the account in use's when its own
+numbers show that window full.
+
+**The transcript** (`transcript.rs`). Claude Code writes each row in
+`<claude dir>/projects/*/<conversation>.jsonl` as it happens, whatever mod the session runs. The end of
+it says what became of a stop (rows of 2.1.352; the marks are in 2.1.333 to 2.1.355 too):
+
+- the limit: an `assistant` row with `error: "rate_limit"` and, for a usage limit,
+  `apiErrorParams.rate_limit_info` (window, reset). Its `uuid` is the same in every copy of the
+  conversation;
+- a prompt: a `user` row, with `origin.kind`: `human`, `plugin` (Claude Bascule's), or
+  `auto-continuation` (Claude Code's own). Commands and shell lines are `rowSource: "local"`; Escape
+  leaves « [Request interrupted by user] »;
+- « Automatic continue cancelled · /rate-limit-options to wait again »: a `system` row, when the person
+  presses Escape on the countdown. Claude Code says the same, with other words after it, as it exits,
+  starts again, or moves the conversation to the background;
+- an API error: `isApiErrorMessage`, with its name in `error`;
+- `continued-in`, with `continuedInSessionId`: the agents view moved the conversation there. The new
+  transcript can come much later. A fork (`--fork-session`) leaves nothing in the original.
+
+**Resume** (`resume.rs` decides, `daemon/resume.rs` applies). There is one entry per conversation,
+whatever the number of sessions that show it: the one that told the stop answers for it, and once it
+is closed, the oldest of the others. Its stop ends with an answer of Claude's (a text, or a tool call
+that came back), and nothing less: not a turn that starts, nor one that lasts (Claude Code tries a
+failing request again for about three minutes), nor `busy` (`/usage`, Claude Code's own
+`/rate-limit-options`, background agents). It also ends by the person's hand, for good: a prompt of
+theirs, Escape on the turn that followed, « Dismiss » (kept in the list, unseen, for as long as Claude
+Code keeps a transcript). The transcript is read before anything is sent: the person may have gone on
+from another session. Only what is later than the stop counts: the mod tells a limit before Claude Code
+has written it, and the transcript then still ends on the prompt that was refused. A conversation the
+person took back to before that prompt (Escape twice) leaves no row: the mod sees that it ended on the
+refusal and does not any more. Where the refusal never showed, the message goes.
+
+- With an account free, the message goes as soon as Claude Code moved to it; with none, the session
+  waits for the account in use to have room, whether by a switch, its reset or a change by hand.
+  When the account it stopped on comes back with no switch, Claude Code may continue the session by
+  itself (below): the message then waits 5 minutes for that turn.
+- With `auto_send` (on by default) it goes by itself, else when the user clicks Send. A settings
+  file up to 0.18.1 has it off with nobody having chosen it: it is turned on once, with a
+  notification once the mod is there, unless `auto_send_chosen`.
+- In doubt, nothing is sent: the session is shown as ready, with the reason. So it is when the person
+  cancelled Claude Code's own continue, for a copy whose original is open, for a conversation opened
+  again more than a day after its limit, and for a mod up to 0.18.1 whose transcript cannot be read.
+- The service queues `{"type": "resume", "id", "text", "at_ms", "conversation"}` for the session's
+  link and gives it again every 5 seconds until the mod says something of it. The mod submits the
+  text as the user's own (`$.prompt.submit({ text, asUser: true })`), one message per stop, whatever
+  the number of requests. It holds the request, and says so, while a turn of the main loop runs, a
+  dialog is open (`needs_you`; `limit_menu` when it is Claude Code's usage-limit menu) or someone
+  types (`$.prompt.read()`: the text of the prompt box changed in the last 20 seconds; what is in
+  the box stays there), and sends it 1.5 s after that is over. A background agent does not hold it.
+- Then: `sent`; `busy` (a turn started by itself, nothing sent); `refused` (Claude Code's reason,
+  after three tries ten seconds apart); `gone` (« no session is bound in this process »: the
+  conversation went on in another one, whose mod says its stop; or the person took it back).
+- A try that came to nothing (no word of the mod for a minute, a refusal, no turn within
+  `confirm_seconds`, a turn the API failed, a refusal although the account has room) is made again
+  after 15 seconds, then 1, 5, 15, 30 and 60 minutes. Tries made with no account left do not count.
+  Then the session is given up: the card, the journal and one notification say why; at once when no
+  try can help (`invalid_request`, `billing_error`). A dialog that holds a session for 30 seconds is
+  told too.
+- Dismissing a session sends its mod `{"type": "cancel", "id", "at_ms"}`: it drops the message it
+  may hold, and that stop.
+
+The list is in `<state>/resume.json` and in the mods: a restart, an update, a crash or a sleep loses
+nothing. A session whose mod is up to 0.18.1 told its stop once, to the service that was there: as it
+comes, its transcript is read, so an update finds the sessions the version before left stopped. A
+session silent for two minutes is closed and leaves the list; its transcript is all there is to know
+when it is opened again. The journal has a line for each step (`session.limit`, `resume.asked`,
+`resume.sent`, `resume.resumed` with `by`, `resume.needs_you`, `resume.retry`, `resume.moved`,
+`resume.dropped` with `why`, `resume.failed`), with the session's id: its title is the first line of
+what the person typed, which only the app shows, with its folder. `resume.send` and `resume.dismiss`
+answer which sessions they found on the list (`sent`, `dismissed`) and which had left it (`unknown`).
 
 **The usage-limit menu** (Claude Code 2.1.352, observed with a throwaway `CLAUDE_CONFIG_DIR` and
 `HOME`, fake credentials and a local stand-in for the Messages API answering 429 with the
@@ -434,7 +533,9 @@ limit" (or "weekly limit") and then either:
   reset less than a day away: "set to continue automatically at <time>" and a footer with a
   countdown; the session is `idle` and a `$.prompt.submit` lands at once;
 - otherwise (that setting off, or a limit that resets more than a day later, such as a weekly
-  one): Claude Code runs `/rate-limit-options` by itself about 10 ms after the turn ends. The menu
+  one): Claude Code runs `/rate-limit-options` by itself about 10 ms after the turn ends, at the
+  first limit with a given reset time in a process (and at times after a subagent's limit, once the
+  main loop is idle). The menu
   ("What do you want to do?": stop and wait for the reset, wait here and continue automatically at
   the reset, switch to usage credits) holds the session: `session.state` goes `busy`, then
   `waiting` with `waitingFor: "dialog open"`, and back to `idle` only once someone answers it or
@@ -450,22 +551,20 @@ the menu comes through `command.run` (`command: "rate-limit-options"`, `origin.k
 the same as when typed), and a hook that answers `{ text }` without calling `next(e)` runs no
 command: no menu opens, the text shows as the command's output under the mod's name, and the
 session goes back to `idle`. So the mod, for the first `rate-limit-options` run after a main-loop
-turn that stopped on a limit, waits for the service's answer to its limit report (10 s at most)
-and, when it carries `menu`, answers with that text (`isTextDisplayOnly`: it goes in no request).
-Any other run, a later one or one with no `menu`, opens the menu as usual. A resume request that
-finds the menu open (or another dialog between turns) is held: the mod answers `needs_you` and
-sends it once the session has been `idle` for 1.5 s with no turn started since. Outside the
-terminal (`claude -p`, the SDK stream that IDE and desktop hosts use) no menu opens: the host gets
-a `rate_limit_event` and the session is `idle`.
+turn that stopped on a limit, waits for the service's answer to its limit report (8 s at most: a
+hook has 10) and, when it carries `menu`, answers with that text (`isTextDisplayOnly`: it goes in no
+request). Any other run, a later one or one with no `menu`, opens the menu as usual. `claude
+--resume` of a stopped conversation runs it too, 40 ms after `session.start`: the mod waits for its
+own start, which told the stop, then for the same answer. Outside the terminal (`claude -p`, the SDK
+stream that IDE and desktop hosts use) no menu opens: the host gets a `rate_limit_event` and the
+session is `idle`.
 
-**Claude Code's own continue** (Claude Code 2.1.337). After a usage limit, an interactive session
-shows « set to continue automatically » and continues by itself once the window resets, after a
-random delay (50 s and 92 s in two tries). It drops that continue when the login changed (« your login
-changed or ended »), which is what a switch does, and when the person types a prompt; a mod's
-`$.prompt.submit({ asUser: true })` does not cancel it. So after a switch Claude Bascule resumes as
-above, but when the account the session stopped on comes back with no switch, it waits up to 5
-minutes for Claude Code's own turn (which marks the session resumed) and sends its message only if
-none came.
+**Claude Code's own continue** (Claude Code 2.1.337 and 2.1.352). After a usage limit that resets
+less than a day later, an interactive session shows « set to continue automatically » and continues
+by itself once the window resets, after a random delay (50 to 93 s in four tries). It drops that
+continue when the login changed (« your login changed or ended »), which is what a switch does, when
+its menu ran, and when the person types a prompt; a mod's `$.prompt.submit({ asUser: true })` does
+not cancel it.
 
 ## The lab
 
@@ -560,14 +659,14 @@ switch does not hold the Connector's reports) to the service. The service allows
 | --- | --- | --- |
 | `popup.state` | the view the popup shows (`popup::view`) | no token, fingerprint, email behind a display name, path, raw error or resume text |
 | `popup.switch` `{to}` | `switch`, following the settings for claude.ai and Claude in Chrome | moves tokens inside the machine; the report (fingerprints) is not returned |
-| `popup.reread` | `reread` | reads quotas as the service would |
+| `popup.reread` | `reread`; answers which accounts could not be read, by name | reads quotas as the service would; no error text |
 | `popup.resume` `{sessions}` | `resume.send` without texts | only sessions already offered, with the user's own message: the popup cannot write to a session |
 | `popup.dismiss` `{sessions}` | `resume.dismiss` | forgets an offer |
 | `popup.settings` `{settings}` | `settings.set` for `popup::SETTINGS` (`auto_switch`), booleans only | the automatic switch, as the window's toggle |
-| `popup.open` | starts the app's window when it is closed | nothing leaves the service |
+| `popup.open` | opens the app's window, or brings it forward; answers whether it could (`opened`) | nothing leaves the service |
 
-Its strings, account icons, logo and fonts are the app's: `tools/sync-extension.sh` copies them
-into `extension/chrome/shared` (the extension has no build step) and CI fails when the copies
+Its strings, drawing (`dom.js`), account icons, logo and fonts are the app's: `tools/sync-extension.sh`
+copies them into `extension/chrome/shared` (the extension has no build step) and CI fails when the copies
 differ (`--check`).
 
 ### Updating the Connector
@@ -818,19 +917,10 @@ newer release (`update::due`) when:
   The network does not count as a failure: 5, 15, then 60 minutes later it is tried again; a full
   disk, an hour later;
 - nothing an update would cut short is under way: a switch (until `collect_seconds` + 60 s after
-  it, its quota re-reads and the artifacts published again), a session to resume, a Claude in
-  Chrome move, a sign-in, the Claude Code mod's install, or someone using the window (until it is
-  left alone for five minutes, an hour at most). Something that has been under way for a day is
-  stuck, and no longer waited for.
-
-A session to resume holds the update because the list lives in the service's memory, which the
-update ends. One being collected, sent or confirmed (`pending`, `sending`, `sent`) always holds
-it; these last minutes at most. One waiting on the person (`ready`: « Send » not clicked;
-`needs_you`: a dialog open) or on an account coming back (`waiting`) holds it for a day at most
-since its last change: nothing else ends such an entry until the session starts a turn (typed,
-or continued by Claude Code), is closed (its mod stops polling for a minute), or is dismissed.
-After that day the update withdraws it as « Dismiss » does (a request the mod holds is
-cancelled), journals `resume.withdrawn`, and installs.
+  it, its quota re-reads and the artifacts published again), a Claude in Chrome move, a sign-in, the
+  Claude Code mod's install, or someone using the window (until it is left alone for five minutes,
+  an hour at most). Something that has been under way for a day is stuck, and no longer waited for.
+  A session to resume holds nothing back: the list outlives the service.
 
 The service downloads everything first, while it works as usual (`update::fetch`: that version's
 `SHA256SUMS`, installer and archive, in `<state>/update`), and installs only files whose checksum is
@@ -845,7 +935,8 @@ runs no script file, whatever `-ExecutionPolicy` says.
 
 **The « Update » button** (`update.install` on the local endpoint) takes the same way, without the
 waits: no turn, no day after a failure, and a version that did not work here is given another
-chance. Without a service that answers, the window does it itself.
+chance. Without a service that answers, the window does it itself. A
+failure stays on screen with its reason, and Settings → About keeps it.
 
 ### The installers
 
@@ -980,7 +1071,8 @@ of them.
 `place` is `active` or `rest`; window names are `five_hour`, `seven_day`, `seven_day_opus`,
 `seven_day_sonnet` and `model:<name>`; a window whose reset time has passed shows 0. No name,
 address, token or fingerprint, and no network request (it asks the local service). When the
-service does not run, it exits with a non-zero code and prints nothing on stdout.
+service does not run, or has just started and has not looked at its accounts yet, it exits with a
+non-zero code and prints nothing on stdout.
 
 ### Reporting a usage limit
 
@@ -1018,6 +1110,80 @@ come back, and when), `switching` (`to`: Claude Code holds the switch up, which 
 session uses the new account from its next request: the proxy replays nothing and reads no
 credentials. A session that stopped on the limit is offered for resume as usual (the Claude Code mod).
 
+## The window
+
+`app/src/main.rs` is a frame around the page in `app/ui`; the page asks the service for everything
+(`call`, one request per connection).
+
+**It follows the service.** `state` with `{rev, wait_ms}` is answered once the state is another one than
+`rev`, or with `null` after `wait_ms` (`live.rs`: `rev` changes when something else than the time does):
+each change shows at once, and at rest the window asks three times a minute. A service without `rev`
+answers at once, and is asked every 1.5 s. A sign-in under way and a line of the journal move `rev` too
+(`live::wake` after each change of what it is made of). After a command (`switch`, `resume.send`, `reread`…) the
+service publishes its state before it answers. The page reads the fields listed in
+`tools/state-fields.txt`: a test of the service publishes every one, a check of the page reads no other.
+
+**It is drawn by change** (`dom.js`). The page is described anew from each state, then only what
+differs from that description is changed in what is on screen: the focus, the caret, a text being
+typed, an open menu and a button held down survive. `data-k` names an element among its siblings; a
+handler takes its element from `ev.currentTarget`.
+
+**Every action says how it ends** (`act`): its button waits, a line says that it runs when it takes
+longer than a moment, an error stays until it is closed, in words (`ERRORS` in `i18n.js`: the first
+pattern that matches the service's text; that text is in the tooltip).
+
+**Without the service**, the page keeps the last numbers, greyed (they can be scrolled, not used), and
+says since when. A service that takes a question and does not answer it within 10 s counts as one that is
+away. One that is gone comes back by itself, or the window's program starts it (`revive`, below). After
+25 s (2 minutes during an update) the banner says that it is not running and has a button: that one also
+starts a service the person had stopped or turned off (`revive::asked`).
+
+**The browser**: `web-seen.json` keeps when the Connector was last there, and in which browser. Without it,
+the window says that the browser is closed or its extension is off: it cannot tell. On Linux, where the
+browser's processes can be seen, one that has been open for three minutes without a word from the
+Connector (`web.silent`) is something to repair: an orange lamp, and the guide. One that a test or a tool
+runs (without a window, or with a profile of its own) is not the person's, and does not count.
+
+**One window per state folder** (`window.rs`). It holds a lock on `app.lock` for as long as it lives;
+whoever wants it in front (a notification, the popup, a second start of the app) touches `app.show`,
+which it looks at every second. Its size and place are kept in `window.json` and used again unless no
+screen shows them. `app.pid` is written for the services from before the lock. The page it shows and
+the messages being typed are in its `localStorage`: the next window has them. While someone uses it (a
+key, a click, an open dialog) it says so every half minute at most (`window.used`), for a service whose
+updates wait for a pause.
+
+**A page that died comes back.** WebKit and WebView2 run the page in a process of its own: when it
+ends (no memory left, a crash) the window keeps its last picture, with dead buttons. The page is
+loaded again when the system says that its process ended (Linux, macOS), not twice within 10 s (one that
+ends as soon as it starts would end the whole program), or when it has asked for nothing for 90 s (on
+Linux its process is killed first: one that hangs hears of nothing). The program starts itself again at
+150 s, once. The journal has `window.reloaded`. A window older than its service (an update that could
+not close it) starts again on the program that is there, once per version, when nobody has used it for a
+minute. On Linux it does so in the same process (`exec`): the service and the installers open the window
+in a systemd unit of its own, which ends with its process and everything that process started. That unit
+has `KillMode=process`: a browser opened by a link of the window stays when the window goes.
+
+**The Log** reads the journal's files (`journal`, newest first, `{limit, before, group}`): the state only
+has the last events since the service started. The same event over and over is one line, with its count
+and its first time (`first`), before which the next page starts. A filter is asked of the service, which
+looks through the whole journal for it. The state has the size of the file (`journal`): another size,
+another line. Kinds the Log has no words for are left out there (`journal.rs`, `LEFT_OUT`). A session is in
+the file by its id: the page names it from the sessions and the events it holds, or says that it is closed.
+
+**Notices.** News (a switch, nobody left, artifacts) can be turned off (**Settings → Advanced**).
+What only the person can do (a sign-in, a permission, a session to resume) is always said, and stays
+until it is closed (`Daemon::notify_you`). A notice the desktop could not show is tried again every
+minute, for an hour when it waits for the person; the first failure is journaled (`notify.failed`).
+
+**Hidden addresses** (`hide_emails`) are masked in the published state and in every answer, errors
+included (`control::answered`); only the settings, which the window sends back, and what the Connector and
+the mod need go as they are.
+
+What runs without a desktop: `tools/ui-check.py` (nothing overflows, in every language and size),
+`tools/ui-behaviour.py` (what the page does while the service moves, waits, fails or restarts),
+`tools/strings-check.js` (the texts), `tools/window-e2e.py` (the program itself, on Linux: one window,
+a page that comes back).
+
 ## The service: one at a time, always there
 
 Everything here depends on one process that runs day and night (`daemon::run_service`). It is
@@ -1042,7 +1208,7 @@ the service on the other one), `bascule switch` does the switch itself and says 
 
 **Started again by whoever finds it gone** (`revive.rs`). The mod's link of each session, the
 browser's host, the window and the command line start the service when nobody holds its lock and
-nobody answers for 20 s (at once for a command a person typed): through launchd, Windows' parent, or
+nobody answers for 20 s (5 s for the window, at once for a command a person typed): through launchd, Windows' parent, or
 the command of the desktop's autostart entry the installer wrote where there is no systemd session.
 Where systemd runs and has the unit it is left to it, which starts it again for ever: one that is
 stopped was stopped by somebody. One start at a time (`revive.lock`), then not again for 1, 5, 15
