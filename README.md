@@ -141,10 +141,15 @@ small Claude Bascule, even with the window closed: your accounts and their quota
 the sessions to resume, and the automatic switch.
 
 The Claude in Chrome extension keeps its own sign-in, and Claude Code's browser tools only reach
-it when it is signed in with the same account. Claude Bascule signs it out and in again by itself
-at each switch, pressing its buttons through your system's accessibility like a screen reader (or
-through Chrome's DevTools, when you already allowed Chrome's remote debugging). Nothing to do at a
-switch:
+it when it is signed in with the same account. Claude Bascule moves it to the new account by itself, when
+one of your sessions uses it (it did in the last day, or is about to: its call then waits a few seconds). It
+presses the extension's buttons through your system's accessibility like a screen reader (or
+through Chrome's DevTools, when you already allowed Chrome's remote debugging).
+
+Signing Claude in Chrome out also removes the shortcuts and scheduled tasks saved in it. So
+Claude Bascule does not do it for nothing: a Claude in Chrome that follows claude.ai's account by itself, as its
+recent versions can, is not signed out, and one no session uses stays where it is until one does, or until
+you press **Move it now** in **Settings → Browser**. Nothing to set up at a switch:
 
 - **Windows**: nothing to set up.
 - **Linux**: nothing to set up either. Claude Bascule prepares Chrome's launchers by itself (they

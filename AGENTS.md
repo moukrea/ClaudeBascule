@@ -41,6 +41,10 @@
   window they asked for; it goes back to what it was, or where they put it since (`renew::finish_batch`),
   and their pages are not loaded again for a renewal. Claude Code's consent is pressed only when the page
   names the account; claude.ai's own sign-in is theirs alone, never worked around.
+- **Claude in Chrome's Log out wipes what the person saved in it** (shortcuts, scheduled tasks). A move
+  looks first whom it is signed in with and lets it follow claude.ai by itself; it presses Log out only when
+  they asked, or when a session needs it (`cic::Kept::used`), and reads whom it is on again right before.
+  Never write in its storage, never give a site permission back.
 - **The accessibility helper (`a11y_linux.py`) makes plain D-Bus calls** and walks only the pages
   it needs. libatspi loads a whole application's tree first and hangs on a browser with many tabs.
   On Windows and macOS (`a11y_win.rs`, `a11y_mac.rs`) too, only the browser's windows are walked,
