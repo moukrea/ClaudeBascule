@@ -134,16 +134,35 @@ pub fn quiet(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-/// `claude`, found on PATH (on Windows also npm's `claude.cmd`).
+/// `claude`, found on PATH (on Windows also npm's `claude.cmd`), else where Claude Code is usually
+/// installed: the service keeps the PATH it was started with, which an install run from ssh, or made
+/// before Claude Code's, leaves without it. It is told of the proxy the service found.
 pub fn claude() -> Command {
-    #[cfg(windows)]
-    if which("claude.exe").is_none() {
-        if let Some(script) = which("claude.cmd") {
-            return npm_command(&script);
+    let names: &[&str] = if cfg!(windows) {
+        &["claude.exe", "claude.cmd"]
+    } else {
+        &["claude"]
+    };
+    let there = names.iter().find_map(|n| which(n));
+    let elsewhere = match there {
+        Some(_) => None,
+        None => claude_folders()
+            .into_iter()
+            .find_map(|d| find_in(&d, names)),
+    };
+    let script = there.as_ref().or(elsewhere.as_ref());
+    let script = script.filter(|p| p.extension().is_some_and(|e| e == "cmd"));
+    let mut c = script.map_or_else(|| Command::new("claude"), |s| npm_command(s));
+    quiet(&mut c);
+    // Its folder also holds the `node` some installs of it need.
+    if let Some(dir) = elsewhere.as_deref().and_then(Path::parent) {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let all = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path));
+        if let Ok(all) = std::env::join_paths(all) {
+            c.env("PATH", all);
         }
     }
-    let mut c = Command::new("claude");
-    quiet(&mut c);
+    c.envs(crate::proxy::for_claude());
     c
 }
 
@@ -151,20 +170,16 @@ pub fn claude() -> Command {
 /// directly. Started through `cmd`, giving up on it would end `cmd` alone, with Claude Code going on
 /// behind. A script that starts something else is run by its full path: each argument is then
 /// escaped for it (never `cmd /C claude …`, where an address with `&` in it runs a command).
-#[cfg(windows)]
 fn npm_command(script: &Path) -> Command {
     let program = std::fs::read_to_string(script)
         .ok()
         .and_then(|text| npm_program(&text, script.parent()?))
         .filter(|p| p.is_file());
-    let mut c = Command::new(program.as_deref().unwrap_or(script));
-    quiet(&mut c);
-    c
+    Command::new(program.as_deref().unwrap_or(script))
 }
 
 /// The program the script of an npm command starts, `dir` being the script's folder: its last line is
 /// `"%dp0%\node_modules\…\claude.exe"   %*`. None when it starts it through another one (`node`).
-#[cfg_attr(not(windows), allow(dead_code))]
 fn npm_program(script: &str, dir: &Path) -> Option<PathBuf> {
     let line = script.lines().rev().find(|l| l.contains("%*"))?;
     let named = line.split('"').nth(1)?;
@@ -179,6 +194,19 @@ fn npm_program(script: &str, dir: &Path) -> Option<PathBuf> {
     })
 }
 
+/// Whether Claude Code is on this computer, as far as the service can tell.
+pub fn has_claude() -> bool {
+    let names = ["claude", "claude.exe", "claude.cmd"];
+    names.iter().any(|n| which(n).is_some())
+        || claude_folders()
+            .iter()
+            .any(|d| find_in(d, &names).is_some())
+}
+
+fn find_in(dir: &Path, names: &[&str]) -> Option<PathBuf> {
+    names.iter().map(|n| dir.join(n)).find(|p| p.is_file())
+}
+
 /// `claude`, in a process that outlives this program: in a group of its own (launchd ends a
 /// service's group, a terminal's Ctrl-C its own), and out of the service's systemd unit, whose
 /// processes a restart ends all together. What it has begun it finishes.
@@ -186,8 +214,14 @@ pub fn claude_apart() -> Command {
     #[cfg(target_os = "linux")]
     if std::env::var_os("INVOCATION_ID").is_some() && scopes() {
         use std::os::unix::process::CommandExt;
+        // systemd-run becomes the program it starts: what `claude` is given in its environment comes too.
+        let plain = claude();
         let mut c = Command::new("systemd-run");
-        c.args(SCOPE).arg("claude").process_group(0);
+        c.args(SCOPE)
+            .arg(plain.get_program())
+            .args(plain.get_args());
+        c.envs(plain.get_envs().filter_map(|(k, v)| Some((k, v?))));
+        c.process_group(0);
         return c;
     }
     #[allow(unused_mut)]
@@ -264,6 +298,75 @@ pub fn end(child: &mut std::process::Child) {
     ask_to_end(child.id());
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Where Claude Code's installers put it, and the folders npm, nvm, Volta, Bun and Homebrew use.
+fn claude_folders() -> Vec<PathBuf> {
+    let home = crate::paths::home_dir();
+    let mut out = vec![home.join(".local").join("bin")];
+    #[cfg(windows)]
+    {
+        if let Some(d) = std::env::var_os("APPDATA") {
+            out.push(PathBuf::from(d).join("npm"));
+        }
+        // The PATH a program started now would get.
+        for key in [
+            r"HKCU\Environment",
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ] {
+            let said = quiet(Command::new("reg").args(["query", key, "/v", "Path"])).output();
+            let said = said.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+            out.extend(registry_path(&said.unwrap_or_default(), |k| {
+                std::env::var(k).ok()
+            }));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        out.push(home.join(".claude/local"));
+        out.push(home.join(".npm-global/bin"));
+        // Of nvm's versions of Node.js, the one Claude Code was last installed with.
+        let nvm = std::fs::read_dir(home.join(".nvm/versions/node"));
+        out.extend(
+            nvm.into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path().join("bin"))
+                .max_by_key(|d| {
+                    let m = std::fs::metadata(d.join("claude"));
+                    m.and_then(|m| m.modified()).ok()
+                }),
+        );
+        out.push(home.join(".volta/bin"));
+        out.push(home.join(".bun/bin"));
+        out.push("/opt/homebrew/bin".into());
+        out.push("/usr/local/bin".into());
+    }
+    out
+}
+
+/// The folders in `reg query … /v Path`'s answer, `%NAME%` filled in.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn registry_path(said: &str, env: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    let value = said.lines().find_map(|l| {
+        let (_, v) = l.split_once("REG_EXPAND_SZ").or(l.split_once("REG_SZ"))?;
+        Some(v.trim())
+    });
+    value
+        .unwrap_or_default()
+        .split(';')
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(|d| {
+            let mut parts = d.split('%');
+            let mut out = parts.next().unwrap_or_default().to_string();
+            while let (Some(name), Some(rest)) = (parts.next(), parts.next()) {
+                out.push_str(&env(name).unwrap_or_default());
+                out.push_str(rest);
+            }
+            PathBuf::from(out)
+        })
+        .collect()
 }
 
 pub fn which(file: &str) -> Option<PathBuf> {
@@ -410,6 +513,56 @@ pub fn launch_app() {
     }
 }
 
+/// The bytes free on the disk of `dir`, when the system says.
+pub fn free_room(dir: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let name: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let mut free = 0u64;
+        let name = windows::core::PCWSTR(name.as_ptr());
+        unsafe { GetDiskFreeSpaceExW(name, Some(&mut free), None, None) }.ok()?;
+        Some(free)
+    }
+    #[cfg(not(windows))]
+    {
+        let out = Command::new("df").arg("-Pk").arg(dir).output().ok()?;
+        free_kb(&String::from_utf8_lossy(&out.stdout)).map(|kb| kb * 1024)
+    }
+}
+
+/// The free KB `df -Pk` says: the column before the one in percents.
+#[cfg_attr(windows, allow(dead_code))]
+fn free_kb(said: &str) -> Option<u64> {
+    let line: Vec<&str> = said.lines().nth(1)?.split_whitespace().collect();
+    let percents = line.iter().position(|w| {
+        w.strip_suffix('%')
+            .is_some_and(|n| n.parse::<u32>().is_ok())
+    })?;
+    line.get(percents.checked_sub(1)?)?.parse().ok()
+}
+
+/// Swap two folders of one disk in a single step: at any moment each name has a whole one. (macOS:
+/// the app and the one that replaces it. Elsewhere, programs are replaced file by file.)
+pub fn swap_folders(a: &Path, b: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+        let (a, b) = (c(a)?, c(b)?);
+        if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("swap the folders");
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (a, b);
+        bail!("not on this system")
+    }
+}
+
 /// A desktop notification. On Linux, with an action button: returns true when it was clicked.
 pub fn notify(title: &str, body: &str, action: Option<&str>) -> bool {
     #[cfg(target_os = "linux")]
@@ -449,7 +602,9 @@ $id = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.
         let mut c = Command::new("powershell");
         c.args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env("CB_TITLE", title)
-            .env("CB_BODY", body);
+            .env("CB_BODY", body)
+            // PowerShell 7's, when the service was started from it: this one cannot load them.
+            .env_remove("PSModulePath");
         quiet(&mut c);
         let _ = c.output();
         return false;
@@ -1010,6 +1165,30 @@ mod tests {
                 "{all:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_room_a_disk_has() {
+        let linux = "Filesystem     1024-blocks      Used Available Capacity Mounted on\n\
+                     /dev/nvme0n1p3   498426880 301234567 195432100      61% /home\n";
+        assert_eq!(free_kb(linux), Some(195_432_100));
+        let mac = "Filesystem   1024-blocks      Used Available Capacity  Mounted on\n\
+                   map auto_home 0 0 0   100%    /System/Volumes/Data/home\n";
+        assert_eq!(free_kb(mac), Some(0));
+        assert_eq!(free_kb("Filesystem\n"), None);
+        assert_eq!(free_kb(""), None);
+        assert!(free_room(&std::env::temp_dir()).is_some_and(|b| b > 0));
+    }
+
+    #[test]
+    fn the_path_a_new_program_gets_on_windows() {
+        let said = "\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    %USERPROFILE%\\.local\\bin;C:\\a b\\bin;;%NONE%x\r\n\r\n";
+        let env = |k: &str| (k == "USERPROFILE").then(|| r"C:\Users\u".to_string());
+        assert_eq!(
+            registry_path(said, env),
+            [r"C:\Users\u\.local\bin", r"C:\a b\bin", "x"].map(PathBuf::from)
+        );
+        assert!(registry_path("", env).is_empty());
     }
 
     #[test]

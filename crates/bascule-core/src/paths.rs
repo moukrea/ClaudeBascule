@@ -6,7 +6,7 @@
 //! | settings, accounts | `~/.config/bascule` | same as state | `%APPDATA%\ClaudeBascule` |
 
 use crate::store::Slot;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct Paths {
@@ -35,6 +35,35 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// The state and config folders of this user's service, whatever `BASCULE_*` says.
+pub fn default_folders(home: &Path) -> (PathBuf, PathBuf) {
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if cfg!(windows) {
+        let local = env("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"));
+        let roaming = env("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
+        (local.join("ClaudeBascule"), roaming.join("ClaudeBascule"))
+    } else if cfg!(target_os = "macos") {
+        let d = home
+            .join("Library")
+            .join("Application Support")
+            .join("ClaudeBascule");
+        (d.clone(), d)
+    } else {
+        (
+            env("XDG_STATE_HOME")
+                .unwrap_or_else(|| home.join(".local").join("state"))
+                .join("bascule"),
+            env("XDG_CONFIG_HOME")
+                .unwrap_or_else(|| home.join(".config"))
+                .join("bascule"),
+        )
+    }
+}
+
 impl Paths {
     /// Defaults, with test overrides: `BASCULE_STATE`, `BASCULE_VAULT`, `BASCULE_CONFIG`, `BASCULE_CLAUDE_DIR`
     /// (a `CLAUDE_CONFIG_DIR`-style directory used instead of `~/.claude`, files only).
@@ -45,26 +74,7 @@ impl Paths {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
         };
-        let (state_default, config_default) = if cfg!(windows) {
-            let local = env("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"));
-            let roaming = env("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
-            (local.join("ClaudeBascule"), roaming.join("ClaudeBascule"))
-        } else if cfg!(target_os = "macos") {
-            let d = home
-                .join("Library")
-                .join("Application Support")
-                .join("ClaudeBascule");
-            (d.clone(), d)
-        } else {
-            (
-                env("XDG_STATE_HOME")
-                    .unwrap_or_else(|| home.join(".local").join("state"))
-                    .join("bascule"),
-                env("XDG_CONFIG_HOME")
-                    .unwrap_or_else(|| home.join(".config"))
-                    .join("bascule"),
-            )
-        };
+        let (state_default, config_default) = default_folders(&home);
         let state = env("BASCULE_STATE").unwrap_or(state_default);
         let config_dir = env("BASCULE_CONFIG").unwrap_or(config_default);
         let claude_config = env("BASCULE_CLAUDE_DIR");

@@ -58,12 +58,89 @@ jobs:
             if (m.version !== "0.0.0") { bad = 1; console.log("extension/chrome/manifest.json: the version stays 0.0.0, the release sets it"); }
             process.exit(bad);'
 
+  release-scripts:
+    name: Installers and release rules
+    runs-on: ubuntu-latest
+    outputs:
+      updates: ${{ steps.touched.outputs.updates }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The installers read
+        run: |
+          shellcheck -s sh -S warning -e SC3067 dist/install.sh
+          shellcheck -S warning dist/package.sh tools/*.sh
+          pwsh -NoProfile -Command '
+            foreach ($f in "dist/install.ps1", "dist/package.ps1") {
+              $errors = $null
+              $null = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$errors)
+              $errors | ForEach-Object { Write-Output "::error file=$f,line=$($_.Extent.StartLineNumber)::$($_.Message)" }
+              # Windows PowerShell reads a script without a mark as the computer'"'"'s own code page.
+              if ([IO.File]::ReadAllBytes((Resolve-Path $f)) | Where-Object { $_ -gt 127 }) { Write-Output "::error file=$f::not plain ASCII"; $errors = 1 }
+              if ($errors) { exit 1 }
+            }'
+      - name: What is released, and what starts again by itself
+        run: tools/test-release.sh
+      - name: Whether this change touches the updates
+        id: touched
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -z "$BASE" ] || ! git diff --quiet "$BASE...HEAD" -- dist tools/update-lab.py .github/workflows app/src crates/bascule/src \
+            crates/bascule-core/src/{update,update.rs,daemon/updates.rs,daemon/mod.rs,control.rs,platform.rs,paths.rs,net.rs,proxy.rs}; then
+            echo "updates=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+  # A machine that updates itself, for real (tools/update-lab.py says what is tried). The release
+  # workflow does it again with the packages it is about to publish.
+  updates:
+    name: Updates (${{ matrix.os }})
+    needs: release-scripts
+    if: needs.release-scripts.outputs.updates == 'yes'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev
+      - name: Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-updates-${{ hashFiles('Cargo.lock') }}
+      - name: Build
+        shell: bash
+        run: |
+          perl -0pi -e 's/(\[workspace\.package\]\r?\nversion = ")[^"]*"/${1}90.0.0"/' Cargo.toml
+          cargo build -p bascule -p bascule-app
+      - name: The life of a machine through its updates
+        shell: bash
+        run: |
+          python=python3; command -v python3 >/dev/null || python=python
+          $python -u tools/update-lab.py --bin target/debug --version 90.0.0
+
   test:
     name: Test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-latest, windows-latest]
+        # macOS on Intel: its runners are there at once, those of Apple silicon sometimes not at all.
+        os: [ubuntu-22.04, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

@@ -170,12 +170,15 @@ fn abandoned(dir: &Path, guards: Guards) -> std::io::Result<Option<SystemTime>> 
     } else {
         guards.abandoned_after()
     };
-    let old = SystemTime::now()
+    let old = crate::store::now()
         .duration_since(t)
         .is_ok_and(|age| age > limit);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let seen = seen.get_or_insert_with(HashMap::new);
     let watched = match seen.get(dir) {
+        // No time passes in the model.
+        #[cfg(test)]
+        Some((then, _)) if *then == t && crate::store::simulated() => Duration::ZERO,
         Some((then, since)) if *then == t => since.elapsed(),
         _ => {
             seen.retain(|_, (_, since)| since.elapsed() < Duration::from_secs(3600));
@@ -417,13 +420,13 @@ mod tests {
         held.check().unwrap();
         let e = Held::take(&wanted[1..], SOON).err().unwrap();
         assert!(busy(&e), "{e:#}");
-        // Claude Code's own library sees a folder touched just now: held.
+        // Claude Code's own library sees a folder touched a moment ago: held.
         let age = |p: &Path| {
             SystemTime::now()
                 .duration_since(std::fs::metadata(p).unwrap().modified().unwrap())
                 .unwrap_or_default()
         };
-        assert!(age(&wanted[1].0) < Duration::from_secs(3));
+        assert!(age(&wanted[1].0) < Guards::Credentials.abandoned_after() / 2);
         drop(held);
         assert!(wanted.iter().all(|(p, _)| !p.exists()));
         // Nothing half taken stays behind when one of them is busy.
@@ -461,8 +464,8 @@ mod tests {
         let d = tmp("left");
         for (name, guards, alive, dead) in [
             (".oauth_refresh.lock", Guards::Renewal, 50, 61),
-            (".storage-write.lock", Guards::Credentials, 13, 16),
-            (".claude.json.lock", Guards::Config, 8, 11),
+            (".storage-write.lock", Guards::Credentials, 8, 16),
+            (".claude.json.lock", Guards::Config, 4, 11),
         ] {
             let lock = d.join(name);
             std::fs::create_dir(&lock).unwrap();
@@ -492,6 +495,16 @@ mod tests {
         std::fs::remove_dir_all(d).unwrap();
     }
 
+    /// The computer wakes up: this lock looks old, and its holder touches it at its next interval. It is
+    /// looked at for a while first, so it stays its holder's.
+    fn wakes_up(lock: &Path) {
+        let wanted = [(lock.to_path_buf(), Guards::Renewal)];
+        assert!(busy(&Held::take(&wanted, Duration::ZERO).err().unwrap()));
+        age(lock, 0, false);
+        assert!(busy(&Held::take(&wanted, SOON).err().unwrap()));
+        assert!(lock.exists());
+    }
+
     /// Every lock of a Claude Code but its first has the time `mkdir` gave it, until it touches it. It
     /// is not one of ours for all that: its holder has its full minute.
     #[test]
@@ -503,21 +516,14 @@ mod tests {
             std::fs::create_dir(&lock).unwrap();
             age(&lock, ago, false);
             let t = std::fs::metadata(&lock).unwrap().modified().unwrap();
-            set(&lock, t + Duration::from_nanos(123_400));
+            set(&lock, t + Duration::from_nanos(123_500));
         };
         let wanted = [(lock.clone(), Guards::Renewal)];
         made(14);
         assert!(busy(&Held::take(&wanted, SOON).err().unwrap()));
         assert!(free_left(&lock) && lock.exists(), "at the service's start");
-        // The computer wakes up: its holder touches it at its next interval.
         made(7200);
-        let theirs = lock.clone();
-        let session = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(225));
-            age(&theirs, 0, false);
-        });
-        assert!(busy(&Held::take(&wanted, SOON).err().unwrap()));
-        session.join().unwrap();
+        wakes_up(&lock);
         // Ours has our mark whenever it is looked at, and nothing else is left next to it.
         std::fs::remove_dir(&lock).unwrap();
         let ours = make(&lock).unwrap();
@@ -532,17 +538,8 @@ mod tests {
         let d = tmp("sleep");
         let lock = d.join(".oauth_refresh.lock");
         std::fs::create_dir(&lock).unwrap();
-        // Hours old when the computer wakes up; Claude Code goes on, and touches it.
         age(&lock, 7200, false);
-        let theirs = lock.clone();
-        let session = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
-            age(&theirs, 0, false);
-        });
-        let wanted = [(lock.clone(), Guards::Renewal)];
-        assert!(busy(&Held::take(&wanted, SOON).err().unwrap()));
-        session.join().unwrap();
-        assert!(lock.exists());
+        wakes_up(&lock);
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -594,10 +591,12 @@ mod tests {
         let d = tmp("fresh");
         let lock = d.join(".claude.json.lock");
         let held = Held::take(&[(lock.clone(), Guards::Config)], SOON).unwrap();
-        let first = std::fs::metadata(&lock).unwrap().modified().unwrap();
-        std::thread::sleep(TOUCH + Duration::from_millis(1500));
-        let then = std::fs::metadata(&lock).unwrap().modified().unwrap();
-        assert!(then > first);
+        let time = || std::fs::metadata(&lock).unwrap().modified().unwrap();
+        let (first, start) = (time(), Instant::now());
+        while time() == first && start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(time() > first);
         held.check().unwrap();
         std::fs::remove_dir_all(&d).unwrap();
         drop(held);

@@ -1,0 +1,92 @@
+name: Apple silicon
+
+# The other half of the universal programs. Its runners can take hours to come, which must hold neither
+# a release nor the next one: a Mac a version does not work on goes back by itself, and machines take a
+# release over three hours. So a release is tried here once it is out; one that fails twice is made a
+# pre-release, which no machine installs any more. The packages of a run that published nothing are
+# tried too.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  what:
+    name: What was built
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    outputs:
+      packages: ${{ steps.look.outputs.packages }}
+      published: ${{ steps.look.outputs.published }}
+    steps:
+      - id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts?per_page=100" -q '.artifacts[].name')
+          echo "$names"
+          # A merge that releases nothing builds nothing.
+          if grep -qx build-macos <<<"$names"; then echo "packages=yes" >> "$GITHUB_OUTPUT"; fi
+          if grep -qx published <<<"$names"; then
+            gh run download "$RUN" --name published --repo "$GITHUB_REPOSITORY"
+            echo "published=$(cat published)" >> "$GITHUB_OUTPUT"
+          fi
+
+  # It runs the release's programs: with no right to write anything.
+  life:
+    name: The life of a Mac through this release
+    needs: what
+    if: needs.what.outputs.packages == 'yes'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    outputs:
+      works: ${{ steps.lab.outputs.works }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-macos
+          path: dl/new
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: next-macos
+          path: dl/next
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - id: lab
+        run: |
+          lab() { python3 -u tools/update-lab.py --new dl/new --next dl/next --only scratch,bad-first,later,next; }
+          if lab || { echo "A second try, in case the runner or the network was at fault"; lab; }; then
+            echo "works=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "works=no" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+  # Only when the trial said no: a runner that never came says nothing (rerun.yml asks for another).
+  take-back:
+    name: Take the release back
+    needs: [what, life]
+    if: ${{ !cancelled() && needs.life.outputs.works == 'no' && needs.what.outputs.published != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - env:
+          VERSION: ${{ needs.what.outputs.published }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # GitHub lets no workflow change a release whose commit has other workflows than `main`; its tag
+          # is there, so the target only serves to say so.
+          gh release edit "v$VERSION" --prerelease --target main --repo "$GITHUB_REPOSITORY"
+          echo "::error::$VERSION does not live through its updates on Apple silicon: it is a pre-release now, no machine installs it any more"

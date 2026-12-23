@@ -1,19 +1,43 @@
-//! Self-update: the latest GitHub release, compared with this build's version.
+//! Self-update: the latest GitHub release, compared with this build's version, and its install.
 //!
-//! An update runs the release's own installer (`install.sh`, `install.ps1`), which checks the
-//! archive against the release's `SHA256SUMS`, replaces the binaries and restarts the service and
-//! the window. The « Update » button starts it from the window; the service starts it on its own
-//! (automatic updates), from the installer of the exact version it found, which it first checks
-//! against the same `SHA256SUMS`. Either way `update.json` in the state folder says which update
-//! runs, and the next service says whether it installed.
+//! An update runs the release's own installer (`install.sh`, `install.ps1`), which tries what it
+//! installs, replaces each program in one step, asks the new service whether it is well, and puts
+//! the previous programs back when it is not (docs/internals.md, « Updates »). The service
+//! downloads and checks everything first (`fetch`), then starts the installer (`run`), on its own
+//! or from the « Update » button. `update.json` in the state folder says which update runs and,
+//! once it failed, why and when it may be tried again; `trial` watches over a version just
+//! installed, and keeps the list of those that did not work here.
+
+mod fetch;
+mod run;
+mod trial;
+
+pub use fetch::{clear, fetch, Package};
+pub use run::{install, installer_command, installer_runs, spawn_detached};
+pub use trial::{bad_versions, end_trial, on_start, on_stop, proved, went_back, KEPT, PROVEN};
 
 use crate::paths::Paths;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const REPO: &str = "moukrea/ClaudeBascule";
+
+/// This platform's installer and archive, as the release names them.
+pub const INSTALLER: &str = if cfg!(windows) {
+    "install.ps1"
+} else {
+    "install.sh"
+};
+pub const ARCHIVE: &str = if cfg!(windows) {
+    "claude-bascule-windows-x86_64.zip"
+} else if cfg!(target_os = "macos") {
+    "claude-bascule-macos-universal.tar.gz"
+} else {
+    "claude-bascule-linux-x86_64.tar.gz"
+};
 
 #[derive(Clone, Debug, Serialize, Default)]
 pub struct UpdateState {
@@ -22,23 +46,70 @@ pub struct UpdateState {
     pub available: bool,
     pub notes: Option<String>,
     pub url: Option<String>,
+    /// When the latest release was published (Unix ms), when GitHub said it.
+    pub published_at: Option<i64>,
+    /// When GitHub was last asked, and when it last answered.
     pub checked_at: Option<i64>,
+    pub answered_at: Option<i64>,
     pub error: Option<String>,
-    /// The version the service is installing on its own, while it does.
+    /// The version the service is installing, while it does.
     pub installing: Option<String>,
     /// The last update this service started on: shown once by the app (« updated to X »).
     pub installed: Option<Attempt>,
+    /// The last update that did not install, and why, until a newer version runs.
+    pub failed: Option<Attempt>,
+    /// What the update that is due waits for.
+    pub waits: Option<Waits>,
+    /// A build from source (0.0.0): it never updates itself.
+    pub source: bool,
+    /// Checks in a row GitHub did not answer.
+    #[serde(skip)]
+    pub silent: u32,
+    /// When someone last used the window (`window.used`).
+    #[serde(skip)]
+    pub used: Option<std::time::Instant>,
+    /// When this service first heard of `latest`: what its turn is counted from when GitHub does
+    /// not say when it was published.
+    #[serde(skip)]
+    pub heard_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Waits {
+    pub to: String,
+    pub r#for: &'static str,
+    pub since_ms: i64,
 }
 
 impl UpdateState {
-    /// A new check's result, keeping what this service knows of its own updates.
+    /// A new check's result, keeping what this service knows of its own updates, and what it knew
+    /// of the releases when GitHub did not answer.
     pub fn refresh(&mut self, checked: UpdateState) {
-        let (installing, installed) = (self.installing.take(), self.installed.take());
+        let known = std::mem::take(self);
         *self = UpdateState {
-            installing,
-            installed,
+            installing: known.installing,
+            installed: known.installed,
+            failed: known.failed,
+            waits: known.waits,
+            used: known.used,
+            silent: 0,
             ..checked
         };
+        if self.answered_at.is_none() {
+            self.silent = known.silent + 1;
+            self.latest = known.latest;
+            self.available = known.available;
+            self.notes = known.notes;
+            self.url = known.url;
+            self.published_at = known.published_at;
+            self.answered_at = known.answered_at;
+            self.heard_at = known.heard_at;
+        } else if self.latest == known.latest {
+            self.published_at = self.published_at.or(known.published_at);
+            self.heard_at = known.heard_at;
+        } else {
+            self.heard_at = self.checked_at;
+        }
     }
 }
 
@@ -61,18 +132,31 @@ pub fn newer(latest: &str, current: &str) -> bool {
     }
 }
 
+fn same(a: &str, b: &str) -> bool {
+    parse_version(a).is_some() && parse_version(a) == parse_version(b)
+}
+
+/// A build from source: the release sets the version.
+pub fn from_source(version: &str) -> bool {
+    same(version, "0.0.0")
+}
+
 pub fn check(current: &str) -> UpdateState {
+    let now = crate::observe::now_ms();
     let mut st = UpdateState {
         current: current.to_string(),
-        checked_at: Some(chrono::Utc::now().timestamp_millis()),
+        source: from_source(current),
+        checked_at: Some(now),
         ..Default::default()
     };
     match releases() {
         Ok(list) => {
+            st.answered_at = Some(now);
             if let Some(latest) = list.first() {
                 st.available = newer(&latest.tag, current);
                 st.latest = Some(latest.tag.trim_start_matches('v').to_string());
                 st.url = latest.url.clone();
+                st.published_at = latest.published_at;
                 st.notes = Some(notes_since(&list, current));
             } else {
                 st.error = Some("no release published yet".into());
@@ -83,60 +167,94 @@ pub fn check(current: &str) -> UpdateState {
     st
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Release {
     pub tag: String,
     pub body: String,
     pub url: Option<String>,
+    pub published_at: Option<i64>,
 }
 
-/// Published releases (no drafts, no pre-releases), newest version first.
+/// Published releases (no drafts, no pre-releases: the way a release is taken back) that hold
+/// this system's archive, newest version first.
 fn releases() -> Result<Vec<Release>> {
-    let resp = crate::net::agent()
-        .get(&format!(
+    let resp = crate::net::github()
+        .get(&crate::net::address(&format!(
             "https://api.github.com/repos/{REPO}/releases?per_page=30"
-        ))
+        )))
         .set("Accept", "application/vnd.github+json")
-        .set(
-            "User-Agent",
-            &format!("claude-bascule/{}", env!("CARGO_PKG_VERSION")),
-        )
-        .timeout(std::time::Duration::from_secs(20))
+        .set("User-Agent", &user_agent())
+        .timeout(Duration::from_secs(20))
         .call();
-    let v: Value = match resp {
-        Ok(r) => r.into_json()?,
+    match resp {
+        Ok(r) => Ok(parse_releases(&r.into_json()?)),
+        // An address shared by many computers used up what GitHub's API gives it in an hour: its
+        // website has no such limit.
+        Err(ureq::Error::Status(403 | 429, _)) => {
+            latest_from_the_website().context("GitHub's API refused for now")
+        }
         Err(ureq::Error::Status(code, _)) => anyhow::bail!("GitHub answered HTTP {code}"),
-        Err(e) => return Err(e).context("GitHub unreachable"),
-    };
+        Err(e) => Err(e).context("GitHub unreachable"),
+    }
+}
+
+pub(crate) fn user_agent() -> String {
+    format!("claude-bascule/{}", env!("CARGO_PKG_VERSION"))
+}
+
+fn parse_releases(v: &Value) -> Vec<Release> {
+    let is = |r: &Value, k: &str| r.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let text = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
     let mut list: Vec<Release> = v
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|r| !is(r, "draft") && !is(r, "prerelease"))
+        // A release may come without the archive of a system whose build was late.
         .filter(|r| {
-            !r.get("draft").and_then(Value::as_bool).unwrap_or(false)
-                && !r
-                    .get("prerelease")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
+            r.get("assets").and_then(Value::as_array).is_none_or(|a| {
+                [ARCHIVE, INSTALLER]
+                    .iter()
+                    .all(|f| a.iter().any(|x| x["name"] == *f))
+            })
         })
         .filter_map(|r| {
             Some(Release {
-                tag: r.get("tag_name")?.as_str()?.to_string(),
-                body: r
-                    .get("body")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                url: r
-                    .get("html_url")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                tag: text(r, "tag_name")?,
+                body: text(r, "body").unwrap_or_default(),
+                url: text(r, "html_url"),
+                published_at: text(r, "published_at")
+                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
+                    .map(|t| t.timestamp_millis()),
             })
         })
         .filter(|r| parse_version(&r.tag).is_some())
         .collect();
     list.sort_by_key(|r| std::cmp::Reverse(parse_version(&r.tag)));
-    Ok(list)
+    list
+}
+
+/// The latest release (drafts and pre-releases left out), from the address GitHub's website sends
+/// `releases/latest` to.
+fn latest_from_the_website() -> Result<Vec<Release>> {
+    let resp = crate::net::github()
+        .get(&crate::net::address(&format!(
+            "https://github.com/{REPO}/releases/latest"
+        )))
+        .set("User-Agent", &user_agent())
+        .timeout(Duration::from_secs(20))
+        .call()?;
+    let url = resp.get_url().to_string();
+    let tag = url
+        .rsplit_once("/releases/tag/")
+        .map(|(_, t)| t.to_string())
+        .filter(|t| parse_version(t).is_some())
+        .context("no release in its address")?;
+    Ok(vec![Release {
+        tag,
+        url: Some(url),
+        ..Default::default()
+    }])
 }
 
 /// What changed since `current`: each newer release's notes under `# <version>`, newest first.
@@ -157,22 +275,26 @@ pub fn notes_since(list: &[Release], current: &str) -> String {
     out
 }
 
-/// The command that installs the latest release over this one (and restarts everything).
-pub fn install_command() -> (String, Vec<String>) {
-    if cfg!(windows) {
-        (
-            "powershell".into(),
-            vec![
-                "-NoProfile".into(),
-                "-ExecutionPolicy".into(),
-                "Bypass".into(),
-                "-Command".into(),
-                format!("irm https://github.com/{REPO}/releases/latest/download/install.ps1 | iex"),
-            ],
-        )
-    } else {
-        ("sh".into(), vec!["-c".into(), format!("curl -fsSL https://github.com/{REPO}/releases/latest/download/install.sh | CLAUDE_BASCULE_RELAUNCH=1 sh")])
+/// How long after a check the next one comes: an hour, or sooner when GitHub did not answer (the
+/// Wi-Fi of a computer that has just woken up is not there yet).
+pub fn next_check(silent: u32) -> Duration {
+    const MINUTES: [u64; 5] = [1, 2, 5, 15, 60];
+    match silent {
+        0 => Duration::from_secs(3600),
+        n => Duration::from_secs(60 * MINUTES[(n as usize - 1).min(MINUTES.len() - 1)]),
     }
+}
+
+/// The longest a machine waits before it takes a new release by itself: they do not all take it at
+/// once, and one that does harm can be taken back.
+pub const SHARE_MS: i64 = 3 * 3600 * 1000;
+
+/// This machine's part of `SHARE_MS` for that release, from its key (`platform::machine_key`).
+pub fn share_ms(key: &str, version: &str) -> i64 {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(format!("{key}\n{}", version.trim_start_matches('v')).as_bytes());
+    let n = h.iter().take(8).fold(0u64, |n, b| (n << 8) | u64::from(*b));
+    (n % SHARE_MS as u64) as i64
 }
 
 /// An update under way, or the last one that did not install (`update.json`, state folder).
@@ -186,17 +308,104 @@ pub struct Attempt {
     /// Started by the service on its own, rather than by the « Update » button.
     #[serde(default)]
     pub auto: bool,
-    /// Why it did not install, once known. The service does not try that version again on its
-    /// own for a day.
+    /// Why it did not install, once known.
     #[serde(default)]
     pub failed: Option<String>,
+    /// It was tried here, did not work, and `from` was put back.
+    #[serde(default)]
+    pub back: bool,
+    /// When the service may try that version again by itself (a day after `at_ms` for a failure
+    /// noted before 0.19).
+    #[serde(default)]
+    pub again_ms: Option<i64>,
+    /// Tries in a row the network cut, when the first failure came, and what the user was told.
+    #[serde(default)]
+    pub cuts: u32,
+    #[serde(default)]
+    pub since_ms: Option<i64>,
+    #[serde(default)]
+    pub told: u8,
+    /// The disk had no room for it.
+    #[serde(default)]
+    pub no_room: bool,
 }
 
-/// How long an installer may take before the update counts as failed: the next service starts
-/// on the new version well within it.
-pub const INSTALL_TIMEOUT_MS: i64 = 10 * 60 * 1000;
+/// How long an installer may take before the update counts as failed: it downloads (when it does),
+/// waits for another one, tries the new service and puts the previous one back within it.
+pub const INSTALL_TIMEOUT_MS: i64 = 20 * 60 * 1000;
 /// A version that did not install is tried again on its own after this.
 pub const RETRY_MS: i64 = 24 * 3600 * 1000;
+/// An update that has failed for this long is told again.
+pub const BEHIND_MS: i64 = 3 * RETRY_MS;
+
+/// What a failure is, for what follows it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cause {
+    /// The network, or GitHub: nothing says the version is bad.
+    Network,
+    /// The disk has no room for it.
+    Room,
+    /// The installer stopped; nothing changed.
+    Install,
+    /// The new version did not work here: the previous one is back, for good.
+    Back,
+}
+
+impl Attempt {
+    fn may_again(&self) -> i64 {
+        self.again_ms.unwrap_or(self.at_ms + RETRY_MS)
+    }
+
+    /// The running version installed again, because its install had been cut.
+    pub fn repairs(&self) -> bool {
+        same(&self.from, &self.to)
+    }
+
+    /// Note that this update failed.
+    pub fn fail(&mut self, why: String, cause: Cause, now_ms: i64) {
+        self.failed = Some(why);
+        self.since_ms = self.since_ms.or(Some(now_ms));
+        self.back = cause == Cause::Back;
+        self.no_room = cause == Cause::Room;
+        self.cuts = if cause == Cause::Network {
+            self.cuts + 1
+        } else {
+            0
+        };
+        let wait = match (cause, self.cuts) {
+            (Cause::Network, 1) => 5 * 60_000,
+            (Cause::Network, 2) => 15 * 60_000,
+            (Cause::Network | Cause::Room, _) => 3_600_000,
+            // The service works all the same: a repair that does not take is not worth a restart
+            // of it every day.
+            _ if self.repairs() && self.since_ms.is_some_and(|t| t < now_ms) => 7 * RETRY_MS,
+            _ => RETRY_MS,
+        };
+        self.again_ms = Some(now_ms + wait);
+    }
+
+    /// Which notification this failure calls for, if any: once when a version did not install,
+    /// again after three days without it. A network that comes and goes is not worth a word.
+    pub fn tell(&mut self, now_ms: i64) -> Option<&'static str> {
+        if self.repairs() {
+            return None;
+        }
+        let behind = self.since_ms.is_some_and(|t| now_ms - t >= BEHIND_MS);
+        if behind && self.told < 2 {
+            self.told = 2;
+            return Some("update_behind");
+        }
+        if self.cuts == 0 && self.told == 0 {
+            self.told = 1;
+            return Some(if self.no_room {
+                "update_no_room"
+            } else {
+                "update_failed"
+            });
+        }
+        None
+    }
+}
 
 pub fn attempt_file(paths: &Paths) -> PathBuf {
     paths.state.join("update.json")
@@ -207,7 +416,7 @@ pub fn exit_file(paths: &Paths) -> PathBuf {
     paths.state.join("update.exit")
 }
 
-/// The installer's output, for when an update does not finish.
+/// The installer's output: its last line says why it stopped.
 pub fn log_file(paths: &Paths) -> PathBuf {
     paths.state.join("update.log")
 }
@@ -221,72 +430,193 @@ pub fn save_attempt(paths: &Paths, a: &Attempt) -> Result<()> {
     crate::store::atomic_write(&attempt_file(paths), &serde_json::to_value(a)?)
 }
 
-/// Record an update about to start: the service then starts none of its own, and the next one
-/// says whether it installed. The installer's last exit code is forgotten.
-pub fn begin(paths: &Paths, to: &str, auto: bool) -> Result<Attempt> {
-    let a = Attempt {
+pub fn forget_attempt(paths: &Paths) {
+    let _ = std::fs::remove_file(attempt_file(paths));
+    let _ = std::fs::remove_file(exit_file(paths));
+}
+
+/// An update to `to`, after the tries of the same version that failed.
+pub fn attempt(last: Option<&Attempt>, to: &str, auto: bool, now_ms: i64) -> Attempt {
+    let last = last.filter(|a| same(&a.to, to)).cloned();
+    let last = last.unwrap_or_default();
+    Attempt {
         from: env!("CARGO_PKG_VERSION").into(),
         to: to.trim_start_matches('v').into(),
-        at_ms: chrono::Utc::now().timestamp_millis(),
+        at_ms: now_ms,
         auto,
-        failed: None,
-    };
+        cuts: last.cuts,
+        since_ms: last.since_ms,
+        told: last.told,
+        ..Default::default()
+    }
+}
+
+/// Record an update about to be installed: the service then starts none of its own, and the next
+/// one says whether it installed. The installer's last exit code is forgotten.
+pub fn begin(paths: &Paths, to: &str, auto: bool) -> Result<Attempt> {
+    let last = load_attempt(paths);
+    let a = attempt(last.as_ref(), to, auto, crate::observe::now_ms());
     let _ = std::fs::remove_file(exit_file(paths));
     save_attempt(paths, &a)?;
     Ok(a)
 }
 
+/// How an installer ended: its exit code (dist/install.sh lists them), and why.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ended {
+    pub code: i32,
+    pub why: String,
+}
+
+impl Ended {
+    /// From the exit file (a code, or why the installer could not start) and the installer's
+    /// output, whose last line is its reason.
+    pub fn read(paths: &Paths) -> Option<Ended> {
+        let exit = std::fs::read_to_string(exit_file(paths)).ok()?;
+        let said = std::fs::read(log_file(paths)).unwrap_or_default();
+        Some(Ended::parse(&exit, &String::from_utf8_lossy(&said)))
+    }
+
+    fn parse(exit: &str, said: &str) -> Ended {
+        let exit = exit.trim();
+        let Ok(code) = exit.parse::<i32>() else {
+            // An empty file: there was no room to write the code.
+            let why = if exit.is_empty() {
+                "the installer stopped"
+            } else {
+                exit
+            };
+            return Ended {
+                code: -1,
+                why: why.to_string(),
+            };
+        };
+        let last = said
+            .lines()
+            .map(plain)
+            .rfind(|l| !l.is_empty())
+            .unwrap_or_default();
+        let why = match last.strip_prefix("Error: ") {
+            Some(why) => why.chars().take(300).collect(),
+            None => format!("the installer stopped (exit code {code})"),
+        };
+        Ended { code, why }
+    }
+
+    pub fn cause(&self) -> Cause {
+        match self.code {
+            75 => Cause::Network,
+            3 => Cause::Room,
+            4 | 5 => Cause::Back,
+            _ => Cause::Install,
+        }
+    }
+}
+
+/// A line without the colours a terminal gets.
+fn plain(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some((before, after)) = rest.split_once("\u{1b}[") {
+        out.push_str(before);
+        rest = after.split_once('m').map_or("", |(_, r)| r);
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
 /// What became of an update, seen from the version running now.
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
-    /// The version running is newer than the one the update started from.
     Installed,
-    /// The installer still runs, or the service it restarts is not up yet.
+    /// The installer still runs, the service it starts is not up yet, or has not proved itself.
     Running,
-    Failed(String),
+    Failed(String, Cause),
 }
 
-/// `exit`: the exit file's text, when the installer ended (a code, or why it could not start).
-pub fn outcome(a: &Attempt, current: &str, exit: Option<&str>, now_ms: i64) -> Outcome {
-    if newer(current, &a.from) {
-        return Outcome::Installed;
-    }
-    if let Some(why) = &a.failed {
-        return Outcome::Failed(why.clone());
-    }
-    match exit.map(str::trim) {
-        Some("0") | None => {}
-        Some(text) => {
-            return Outcome::Failed(match text.parse::<i32>() {
-                Ok(code) => format!("the installer stopped (exit code {code})"),
-                Err(_) => text.to_string(),
-            })
+/// `ended`: how the installer ended, once it has. `lived`: how long this service has run.
+/// `whole`: everything the installer puts in place is of this version (`whole`).
+pub fn outcome(
+    a: &Attempt,
+    current: &str,
+    ended: Option<&Ended>,
+    lived: Duration,
+    whole: bool,
+    now_ms: i64,
+) -> Outcome {
+    // On the version installed, or on a newer one: the button may install a later release than the
+    // one it offered.
+    let here = newer(current, &a.from);
+    match ended {
+        Some(e) if e.code != 0 => {
+            // Stopped after its programs were in place (the computer was turned off): it counts
+            // as installed when nothing is missing.
+            if here && whole {
+                return Outcome::Installed;
+            }
+            return Outcome::Failed(e.why.clone(), e.cause());
         }
+        // The same version again, and what was missing still is.
+        Some(_) if a.repairs() && !whole => {
+            let why = "the browser extension's folder could not be brought up to date";
+            return Outcome::Failed(why.into(), Cause::Install);
+        }
+        Some(_) if here || same(current, &a.to) => return Outcome::Installed,
+        None if here && lived >= PROVEN => return Outcome::Installed,
+        _ => {}
     }
     if now_ms - a.at_ms > INSTALL_TIMEOUT_MS {
-        return Outcome::Failed("the service did not restart on the new version".into());
+        return Outcome::Failed("the installer did not finish".into(), Cause::Install);
     }
     Outcome::Running
 }
 
-/// The version to install on its own now, if any: a newer release was found, no update is under
-/// way, and that version did not fail in the last day.
-pub fn due(st: &UpdateState, attempt: Option<&Attempt>, now_ms: i64) -> Option<String> {
-    let latest = st.latest.as_deref().filter(|_| st.available)?;
-    if !newer(latest, &st.current) {
-        return None;
-    }
-    match attempt {
-        None => Some(latest.to_string()),
-        Some(a) if a.failed.is_some() => {
-            let other = parse_version(&a.to) != parse_version(latest);
-            (other || now_ms - a.at_ms > RETRY_MS).then(|| latest.to_string())
-        }
-        Some(_) => None,
-    }
+/// What the choice of an update depends on, besides the releases.
+pub struct Here<'a> {
+    /// The update under way, or the last one that failed.
+    pub last: Option<&'a Attempt>,
+    /// The versions that did not work on this machine.
+    pub bad: &'a [String],
+    /// Everything installed is of the running version.
+    pub whole: bool,
+    /// How long after its publication this machine takes a release (`share_ms`).
+    pub share_ms: i64,
+    pub now_ms: i64,
 }
 
-/// The folder the installer puts the binaries in.
+/// The version to install on its own now, if any: a newer release, published (or heard of) for long
+/// enough, that neither failed here in the last day nor turned out not to work here; else the running
+/// version itself when an install of it was cut half-way.
+pub fn due(st: &UpdateState, here: &Here) -> Option<String> {
+    if from_source(&st.current) || here.last.is_some_and(|a| a.failed.is_none()) {
+        return None;
+    }
+    let is_bad = |v: &str| here.bad.iter().any(|b| same(b, v));
+    let release = st
+        .latest
+        .as_deref()
+        .filter(|v| st.available && newer(v, &st.current) && !is_bad(v))
+        .filter(|_| {
+            // One that runs a version it should not does not wait.
+            is_bad(&st.current)
+                || (st.published_at.or(st.heard_at))
+                    .is_none_or(|t| here.now_ms >= t + here.share_ms)
+        });
+    let to = match release {
+        Some(v) => v,
+        None if !here.whole => &st.current,
+        None => return None,
+    };
+    let again = here
+        .last
+        .filter(|a| same(&a.to, to))
+        .map(Attempt::may_again);
+    again
+        .is_none_or(|t| here.now_ms >= t)
+        .then(|| to.trim_start_matches('v').to_string())
+}
+
+/// The folder the installer puts the programs in.
 fn install_dir() -> Option<PathBuf> {
     if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA")
@@ -300,8 +630,15 @@ fn install_dir() -> Option<PathBuf> {
 }
 
 /// This program runs from where the installer puts it: the service updates only that copy on its
-/// own (never a build run from a source tree, which the installer would not replace).
+/// own (never a build run from a source tree, which the installer would not replace, nor a test's
+/// service, on folders of its own, which would replace the real one).
 pub fn installed_copy() -> bool {
+    // The variable may name the usual folder: the mod's programs have it.
+    let named = std::env::var_os("BASCULE_STATE").filter(|v| !v.is_empty());
+    let usual = crate::paths::default_folders(&crate::paths::home_dir()).0;
+    if named.is_some_and(|v| Path::new(&v) != usual) {
+        return false;
+    }
     let (Some(dir), Ok(exe)) = (install_dir(), std::env::current_exe()) else {
         return false;
     };
@@ -309,477 +646,17 @@ pub fn installed_copy() -> bool {
     exe.parent().map(canon) == Some(canon(&dir))
 }
 
-/// This platform's installer, as the release names it.
-pub const INSTALLER: &str = if cfg!(windows) {
-    "install.ps1"
-} else {
-    "install.sh"
-};
-
-/// `data` is the file `name` the release's `SHA256SUMS` (`sha256sum` output) lists.
-pub fn checksum_ok(sums: &str, name: &str, data: &[u8]) -> bool {
-    use sha2::{Digest, Sha256};
-    let got = format!("{:x}", Sha256::digest(data));
-    sums.lines().any(|line| {
-        let mut it = line.split_whitespace();
-        let (Some(want), Some(file)) = (it.next(), it.next()) else {
-            return false;
-        };
-        file.trim_start_matches('*') == name && want.eq_ignore_ascii_case(&got)
-    })
-}
-
-fn download(url: &str, cap: u64) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let resp = crate::net::agent()
-        .get(url)
-        .set(
-            "User-Agent",
-            &format!("claude-bascule/{}", env!("CARGO_PKG_VERSION")),
-        )
-        .timeout(std::time::Duration::from_secs(60))
-        .call();
-    let r = match resp {
-        Ok(r) => r,
-        Err(ureq::Error::Status(code, _)) => anyhow::bail!("GitHub answered HTTP {code}"),
-        Err(e) => return Err(e).context("GitHub unreachable"),
-    };
-    let mut data = vec![];
-    r.into_reader().take(cap).read_to_end(&mut data)?;
-    Ok(data)
-}
-
-/// Download `version`'s installer and check it against the release's `SHA256SUMS`; saved in the
-/// state folder. An installer that does not match is not saved.
-pub fn fetch_installer(paths: &Paths, version: &str) -> Result<PathBuf> {
-    let base = format!(
-        "https://github.com/{REPO}/releases/download/v{}",
-        version.trim_start_matches('v')
-    );
-    let sums = download(&format!("{base}/SHA256SUMS"), 1 << 20)
-        .context("the release's checksums could not be downloaded")?;
-    let script = download(&format!("{base}/{INSTALLER}"), 4 << 20)
-        .context("the installer could not be downloaded")?;
-    if !checksum_ok(&String::from_utf8_lossy(&sums), INSTALLER, &script) {
-        anyhow::bail!("the installer does not match the release's checksum: not run");
-    }
-    let text = String::from_utf8(script).context("the installer is not text")?;
-    let path = paths.state.join(INSTALLER);
-    crate::store::atomic_write_text(&path, &text, 0o600)?;
-    Ok(path)
-}
-
-/// Linux and macOS: the shell around the installer, which keeps its output and its exit code. A
-/// file rather than `sh -c`: systemd expands `$` in a unit's command line.
-const RUNNER: &str = "sh \"$1\" >\"$2\" 2>&1\necho $? >\"$3\"\n";
-
-/// The command that runs a downloaded installer. On Linux and macOS its output goes to `log` and
-/// its exit code to `exit` (through `RUNNER`, written next to it); on Windows the caller waits for
-/// it (`spawn_detached` gives the child).
-pub fn installer_command(script: &Path, log: &Path, exit: &Path) -> Result<(String, Vec<String>)> {
-    let s = |p: &Path| p.to_string_lossy().to_string();
-    if cfg!(windows) {
-        return Ok((
-            "powershell".into(),
-            vec![
-                "-NoProfile".into(),
-                "-ExecutionPolicy".into(),
-                "Bypass".into(),
-                "-File".into(),
-                s(script),
-            ],
-        ));
-    }
-    let runner = script.with_file_name("update-run.sh");
-    crate::store::atomic_write_text(&runner, RUNNER, 0o600)?;
-    Ok(("sh".into(), vec![s(&runner), s(script), s(log), s(exit)]))
-}
-
-/// Start an installer on its own, so that it outlives the service and the window it stops and
-/// starts again. Linux: a systemd unit of its own (the service's and the window's units stop all
-/// their processes), with the session's display to open the window again; otherwise, and on
-/// macOS, a process group of its own (launchd stops the service's group); Windows: a process
-/// group of its own, out of the window's job if allowed, with a hidden console (PowerShell runs
-/// nothing without one). `env` is added to the environment. Its output goes to `log` (on Linux
-/// under systemd: to the user journal). The child is returned when it was started directly.
-pub fn spawn_detached(
-    program: &str,
-    args: &[String],
-    env: &[(&str, String)],
-    log: &Path,
-) -> std::io::Result<Option<std::process::Child>> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut cmd = std::process::Command::new("systemd-run");
-        cmd.args(["--user", "--collect", "--quiet", "--unit"])
-            .arg(format!(
-                "claude-bascule-update-{}-{}",
-                std::process::id(),
-                chrono::Utc::now().timestamp_millis()
-            ));
-        for k in [
-            "DISPLAY",
-            "WAYLAND_DISPLAY",
-            "XDG_RUNTIME_DIR",
-            "DBUS_SESSION_BUS_ADDRESS",
-            "XDG_CURRENT_DESKTOP",
-            "XDG_SESSION_TYPE",
-            "PATH",
-            "HOME",
-        ] {
-            if let Ok(v) = std::env::var(k) {
-                cmd.arg(format!("--setenv={k}={v}"));
-            }
-        }
-        for (k, v) in env {
-            cmd.arg(format!("--setenv={k}={v}"));
-        }
-        cmd.arg(program).args(args);
-        if crate::platform::detach(&mut cmd)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {
-            return Ok(None);
-        }
-    }
-    let spawn = |extra_flags: u32| {
-        let mut cmd = std::process::Command::new(program);
-        cmd.args(args).stdin(std::process::Stdio::null());
-        for (k, v) in env {
-            cmd.env(k, v);
-        }
-        match std::fs::File::create(log) {
-            Ok(f) => {
-                if let Ok(f2) = f.try_clone() {
-                    cmd.stdout(f2);
-                }
-                cmd.stderr(f);
-            }
-            Err(_) => {
-                cmd.stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-            }
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | extra_flags);
-        }
-        #[cfg(not(windows))]
-        let _ = extra_flags;
-        cmd.spawn()
-    };
-    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    spawn(if cfg!(windows) {
-        CREATE_BREAKAWAY_FROM_JOB
-    } else {
-        0
-    })
-    .or_else(|_| spawn(0))
-    .map(Some)
-}
-
-/// Install `version` on its own (the service's automatic updates): download its installer, check
-/// it, and start it. `open_window`: the installer opens the window again at the end (it was
-/// open). Errors (and, on Windows, the installer's exit code) go to the exit file.
-pub fn install(paths: &Paths, version: &str, open_window: bool) {
-    let exit = exit_file(paths);
-    let log = log_file(paths);
-    let ended = |what: String| {
-        let _ = crate::store::atomic_write_text(&exit, &what, 0o600);
-    };
-    let script = match fetch_installer(paths, version) {
-        Ok(p) => p,
-        Err(e) => return ended(format!("{e:#}")),
-    };
-    let (program, args) = match installer_command(&script, &log, &exit) {
-        Ok(c) => c,
-        Err(e) => return ended(format!("the installer could not start: {e:#}")),
-    };
-    let mut env = vec![
-        (
-            "CLAUDE_BASCULE_VERSION",
-            version.trim_start_matches('v').to_string(),
-        ),
-        ("CLAUDE_BASCULE_RELAUNCH", "1".to_string()),
-    ];
-    if !open_window {
-        env.push(("CLAUDE_BASCULE_NO_LAUNCH", "1".to_string()));
-    }
-    match spawn_detached(&program, &args, &env, &log) {
-        Err(e) => ended(format!("the installer could not start: {e}")),
-        // Linux and macOS: the shell around the installer writes its exit code.
-        Ok(Some(mut child)) if cfg!(windows) => {
-            if let Ok(status) = child.wait() {
-                ended(status.code().unwrap_or(-1).to_string());
-            }
-        }
-        Ok(_) => {}
-    }
+/// Whether everything the installer puts in place is of version `current`. The browser extension
+/// goes last, its manifest at the very end: another version there tells an install that was cut.
+/// Without that folder, nothing is known to be missing.
+pub fn whole(current: &str) -> bool {
+    let manifest = crate::platform::extension_dir().map(|d| d.join("manifest.json"));
+    let version = manifest
+        .and_then(|f| std::fs::read(f).ok())
+        .and_then(|t| serde_json::from_slice::<Value>(&t).ok())
+        .and_then(|m| m["version"].as_str().map(str::to_string));
+    version.is_none_or(|v| same(&v, current))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A scratch folder removed at the end of the test.
-    struct Tmp(PathBuf);
-    impl Drop for Tmp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    fn tmp(tag: &str) -> Tmp {
-        let root =
-            std::env::temp_dir().join(format!("bascule-update-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        Tmp(root)
-    }
-
-    #[test]
-    fn notes_of_every_missed_version() {
-        let r = |t: &str, b: &str| Release {
-            tag: t.into(),
-            body: b.into(),
-            url: None,
-        };
-        let list = vec![
-            r(
-                "v0.4.0",
-                "## New\n- browser\n- the README screenshots\nInstall or update: see the README",
-            ),
-            r("v0.3.0", "## New\n- waits"),
-            r("v0.2.2", "## Fixes\n- x"),
-        ];
-        let n = notes_since(&list, "0.2.2");
-        assert!(n.starts_with("# 0.4.0\n## New\n- browser\n- the README screenshots\n"));
-        assert!(n.contains("# 0.3.0\n## New\n- waits"));
-        assert!(!n.contains("0.2.2") && !n.contains("Install or update"));
-    }
-
-    #[test]
-    fn an_installer_runs_only_if_the_release_lists_its_checksum() {
-        let script = b"#!/bin/sh\necho hi\n";
-        let sums = "0d5c4c4b6c1e4e2a7d0c1c0e5d0f8b6f5b4b3c2a1f0e9d8c7b6a5f4e3d2c1b0a  claude-bascule-linux-x86_64.tar.gz\n\
-                    82c0dc9c3f4d4d1bf8b0bd4b9e2aeb0d3b3f1e6f0eb2ef4c5b3a2f8b9e6c1d7a  install.ps1\n";
-        use sha2::{Digest, Sha256};
-        let good = format!("{:x}", Sha256::digest(script));
-        let listed = format!("{sums}{good}  install.sh\n");
-        assert!(checksum_ok(&listed, "install.sh", script));
-        // `sha256sum -b` marks binary files with '*'; uppercase hex is the same digest.
-        assert!(checksum_ok(
-            &format!("{} *install.sh", good.to_uppercase()),
-            "install.sh",
-            script
-        ));
-        // Another file's line, a changed script, no line: refused.
-        assert!(!checksum_ok(&listed, "install.ps1", script));
-        assert!(!checksum_ok(
-            &listed,
-            "install.sh",
-            b"#!/bin/sh\necho changed\n"
-        ));
-        assert!(!checksum_ok(sums, "install.sh", script));
-        assert!(!checksum_ok("", "install.sh", script));
-    }
-
-    fn state(current: &str, latest: &str) -> UpdateState {
-        UpdateState {
-            current: current.into(),
-            latest: Some(latest.into()),
-            available: newer(latest, current),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn a_newer_release_is_installed_once_and_a_failed_one_a_day_later() {
-        let now = 1_000_000_000_000;
-        assert_eq!(
-            due(&state("0.16.1", "0.17.0"), None, now).as_deref(),
-            Some("0.17.0")
-        );
-        assert_eq!(due(&state("0.17.0", "0.17.0"), None, now), None);
-        // A failed check reports no version.
-        let mut st = state("0.16.1", "0.17.0");
-        st.available = false;
-        assert_eq!(due(&st, None, now), None);
-        // An update under way (the service's or the button's): none of its own.
-        let running = Attempt {
-            from: "0.16.1".into(),
-            to: "0.17.0".into(),
-            at_ms: now - 1000,
-            ..Default::default()
-        };
-        assert_eq!(due(&state("0.16.1", "0.17.0"), Some(&running), now), None);
-        let failed = Attempt {
-            failed: Some("exit 1".into()),
-            ..running.clone()
-        };
-        assert_eq!(due(&state("0.16.1", "0.17.0"), Some(&failed), now), None);
-        assert_eq!(
-            due(&state("0.16.1", "0.17.0"), Some(&failed), now + RETRY_MS).as_deref(),
-            Some("0.17.0")
-        );
-        // A newer release than the one that failed goes at once.
-        assert_eq!(
-            due(&state("0.16.1", "0.17.1"), Some(&failed), now).as_deref(),
-            Some("0.17.1")
-        );
-    }
-
-    #[test]
-    fn an_update_is_installed_running_or_failed() {
-        let at = 1_000_000_000_000;
-        let a = Attempt {
-            from: "0.16.1".into(),
-            to: "0.17.0".into(),
-            at_ms: at,
-            auto: true,
-            failed: None,
-        };
-        assert_eq!(outcome(&a, "0.17.0", None, at + 5000), Outcome::Installed);
-        // The button installs the latest release, which may be newer than the one it offered.
-        assert_eq!(
-            outcome(&a, "0.17.1", Some("0"), at + 5000),
-            Outcome::Installed
-        );
-        assert_eq!(outcome(&a, "0.16.1", None, at + 5000), Outcome::Running);
-        // Installed, the service restarting: still running until the timeout.
-        assert_eq!(
-            outcome(&a, "0.16.1", Some("0\n"), at + 5000),
-            Outcome::Running
-        );
-        assert_eq!(
-            outcome(&a, "0.16.1", Some("1\n"), at + 5000),
-            Outcome::Failed("the installer stopped (exit code 1)".into())
-        );
-        assert_eq!(
-            outcome(
-                &a,
-                "0.16.1",
-                Some("the installer does not match"),
-                at + 5000
-            ),
-            Outcome::Failed("the installer does not match".into())
-        );
-        assert!(matches!(
-            outcome(&a, "0.16.1", None, at + INSTALL_TIMEOUT_MS + 1),
-            Outcome::Failed(_)
-        ));
-    }
-
-    #[test]
-    fn a_check_keeps_what_the_service_knows_of_its_updates() {
-        let mut st = state("0.16.1", "0.17.0");
-        st.installing = Some("0.17.0".into());
-        st.installed = Some(Attempt {
-            from: "0.16.0".into(),
-            to: "0.16.1".into(),
-            ..Default::default()
-        });
-        st.refresh(state("0.16.1", "0.17.1"));
-        assert_eq!(st.latest.as_deref(), Some("0.17.1"));
-        assert_eq!(st.installing.as_deref(), Some("0.17.0"));
-        assert_eq!(st.installed.as_ref().unwrap().to, "0.16.1");
-    }
-
-    #[test]
-    fn an_attempt_survives_the_restart() {
-        let dir = tmp("attempt");
-        let mut paths = Paths::from_env();
-        paths.state = dir.0.join("state");
-        assert!(load_attempt(&paths).is_none());
-        std::fs::create_dir_all(&paths.state).unwrap();
-        std::fs::write(exit_file(&paths), "1").unwrap();
-        let a = begin(&paths, "v0.99.0", true).unwrap();
-        assert_eq!(a.to, "0.99.0");
-        assert_eq!(a.from, env!("CARGO_PKG_VERSION"));
-        assert!(
-            !exit_file(&paths).exists(),
-            "the last exit code is forgotten"
-        );
-        assert_eq!(load_attempt(&paths), Some(a));
-    }
-
-    /// The shell around the installer (Linux, macOS) keeps its output and its exit code.
-    #[cfg(unix)]
-    #[test]
-    fn the_installer_shell_writes_the_exit_code() {
-        let dir = tmp("shell");
-        let script = dir.0.join("install.sh");
-        std::fs::write(
-            &script,
-            "set -eu\necho \"version $CLAUDE_BASCULE_VERSION\"\nexit 3\n",
-        )
-        .unwrap();
-        let (log, exit) = (dir.0.join("update.log"), dir.0.join("update.exit"));
-        let (program, args) = installer_command(&script, &log, &exit).unwrap();
-        // No `$` reaches the command line (systemd would expand it).
-        assert!(!args.iter().any(|a| a.contains('$')), "{args:?}");
-        let status = std::process::Command::new(program)
-            .args(&args)
-            .env("CLAUDE_BASCULE_VERSION", "0.99.0")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        assert_eq!(std::fs::read_to_string(&exit).unwrap().trim(), "3");
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "version 0.99.0\n");
-    }
-
-    /// The installer started the way the service starts it (Linux: a systemd user unit of its own,
-    /// with the environment given; macOS: a process group of its own). Ignored: it starts a unit
-    /// in the user session of the machine it runs on.
-    #[cfg(unix)]
-    #[test]
-    #[ignore]
-    fn an_installer_started_on_its_own_reports_its_exit_code() {
-        let dir = tmp("detached");
-        let script = dir.0.join("install.sh");
-        std::fs::write(
-            &script,
-            "echo \"version $CLAUDE_BASCULE_VERSION\"\nexit 4\n",
-        )
-        .unwrap();
-        let (log, exit) = (dir.0.join("update.log"), dir.0.join("update.exit"));
-        let (program, args) = installer_command(&script, &log, &exit).unwrap();
-        spawn_detached(
-            &program,
-            &args,
-            &[("CLAUDE_BASCULE_VERSION", "0.99.0".into())],
-            &log,
-        )
-        .unwrap();
-        let ended = || {
-            std::fs::read_to_string(&exit)
-                .map(|t| !t.trim().is_empty())
-                .unwrap_or(false)
-        };
-        for _ in 0..100 {
-            if ended() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        assert_eq!(std::fs::read_to_string(&exit).unwrap().trim(), "4");
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "version 0.99.0\n");
-    }
-
-    #[test]
-    fn versions() {
-        assert_eq!(parse_version("v1.2.3"), Some((1, 2, 3)));
-        assert_eq!(parse_version("0.4.0-rc.1"), Some((0, 4, 0)));
-        assert!(newer("v0.2.0", "0.1.9"));
-        assert!(!newer("v0.1.0", "0.1.0"));
-        assert!(newer("1.0.0", "0.9.12"));
-    }
-}
+mod tests;
