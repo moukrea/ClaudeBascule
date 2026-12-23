@@ -5,6 +5,7 @@ use super::*;
 use crate::daemon::reads::{Job, Read};
 use crate::kept;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::channel;
 
 /// `d` started again on the same folders: nothing kept in memory, nothing read over the network.
 fn restarted(d: &Daemon) -> Daemon {
@@ -533,11 +534,10 @@ fn an_update_under_way_starts_no_move() {
     assert!(hub.cic_flow.is_none());
     assert_eq!(hub.cic_pending.as_ref().unwrap().to, "pro");
     drop(hub);
-    assert!(d
-        .renew_now("pro")
-        .unwrap_err()
-        .to_string()
-        .contains("update"));
+    let (tx, rx) = channel();
+    d.sit(Some("pro"), false, "test", Some(tx), now_ms());
+    assert!(rx.recv().unwrap().unwrap_err().contains("update"));
+    assert!(d.sitting.is_none() && !d.web.lock().unwrap().sitting);
     d.backoff.clear();
     d.read_at.clear();
     d.read_due(false);

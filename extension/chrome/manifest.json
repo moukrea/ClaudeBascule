@@ -3,7 +3,7 @@
   "name": "Claude Bascule Connector",
   "version": "0.0.0",
   "description": "Lets Claude Bascule switch claude.ai in this browser together with Claude Code. Independent tool, not affiliated with Anthropic.",
-  "permissions": ["cookies", "nativeMessaging", "tabs", "alarms", "storage"],
+  "permissions": ["cookies", "nativeMessaging", "tabs", "alarms", "storage", "scripting"],
   "host_permissions": ["https://claude.ai/*"],
   "background": { "service_worker": "background.js" },
   "action": { "default_title": "Claude Bascule", "default_popup": "popup.html", "default_icon": { "16": "icons/16.png", "32": "icons/32.png" } },

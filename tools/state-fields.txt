@@ -15,6 +15,7 @@ accounts[].renew.error
 accounts[].renew.hold
 accounts[].renew.next_ms
 accounts[].renew.running
+accounts[].renew.sitting
 accounts[].renew_by
 accounts[].subscription
 accounts[].tier
@@ -75,6 +76,13 @@ sessions[].old_mod
 sessions[].session
 sessions[].status
 sessions[].title
+sign_in.accounts
+sign_in.before_ms
+sign_in.ended
+sign_in.n
+sitting.account
+sitting.n
+sitting.of
 system_language
 update.available
 update.checked_at
@@ -113,6 +121,7 @@ web.cic_pending.error
 web.cic_pending.next_ms
 web.cic_pending.to
 web.connected
+web.elsewhere
 web.extension_dir
 web.known
 web.seen_ms

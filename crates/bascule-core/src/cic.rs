@@ -64,6 +64,9 @@ pub enum Cause {
     /// claude.ai in the browser needs the user: signed out and not signed in to in time, or the
     /// target's saved session no longer accepted. Only their password or code helps.
     SignIn,
+    /// The saved session works, but Anthropic wants a more recent sign-in before it lets Claude Code
+    /// in (`renew.rs`). Only the user signs in again.
+    Reauth,
     /// macOS: Claude Bascule is not allowed to use the accessibility. Only the user grants it.
     Permission,
     /// Anything else: Claude in Chrome's page did not do what was expected (a press lost, its
@@ -74,12 +77,18 @@ pub enum Cause {
 impl Cause {
     /// Whether only the user can solve it (then they are asked once, and the move waits).
     pub fn needs_user(self) -> bool {
-        matches!(self, Cause::SignIn | Cause::Permission)
+        self.is_sign_in() || self == Cause::Permission
+    }
+
+    /// Whether a sign-in to claude.ai solves it.
+    pub fn is_sign_in(self) -> bool {
+        matches!(self, Cause::SignIn | Cause::Reauth)
     }
 
     /// The order in which causes decide what happens when several ways failed.
     fn weight(self) -> u8 {
         match self {
+            Cause::Reauth => 5,
             Cause::SignIn => 4,
             Cause::Permission => 3,
             Cause::Chrome => 2,
@@ -94,7 +103,9 @@ impl Cause {
 pub fn cause(error: &str) -> Cause {
     let e = error.to_lowercase();
     let any = |words: &[&str]| words.iter().any(|w| e.contains(w));
-    if any(&["not allowed to use the accessibility"]) {
+    if any(&["asks to sign in to claude.ai again"]) {
+        Cause::Reauth
+    } else if any(&["not allowed to use the accessibility"]) {
         Cause::Permission
     } else if any(&[
         "was not signed in to",
@@ -456,6 +467,7 @@ mod tests {
     fn each_error_has_its_cause() {
         let cases: &[(&str, Cause)] = &[
             // a11y_linux.py
+            ("Anthropic asks to sign in to claude.ai again", Cause::Reauth),
             ("Chrome is not on the desktop's accessibility bus", Cause::Chrome),
             ("Claude in Chrome's options are not visible", Cause::Chrome),
             ("Claude in Chrome's options did not load", Cause::Other),
@@ -499,7 +511,7 @@ mod tests {
         }
         // The Linux helper still says these (a renamed message would lose its cause).
         let helper = include_str!("a11y_linux.py");
-        for (e, _) in &cases[..10] {
+        for (e, _) in &cases[..11] {
             let head = e
                 .split(':')
                 .next()
@@ -511,6 +523,6 @@ mod tests {
             );
         }
         let flow = include_str!("a11y_flow.rs");
-        assert!(flow.contains(cases[10].0));
+        assert!(flow.contains(cases[11].0));
     }
 }

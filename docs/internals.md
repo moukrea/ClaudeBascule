@@ -196,16 +196,16 @@ save.
 
 Claude Bascule checks that the expiry moved and never reads quotas with an expired token: Anthropic
 answers those with 429s (`Retry-After: 3600`) on every later try, which is how quota reads stalled for
-days in December 2026. Signing in runs `claude auth login --email <email>` in the account's vault
-directory.
+days in December 2026. Signing in runs `claude auth login --email <email>` in a folder of its own
+(« Where a new sign-in lands », below).
 
-### A sign-in lasts 30 days
+### A sign-in lasts about 30 days
 
 Observed with Claude Code 2.1.352 (December 2026, four accounts):
 
-- `claudeAiOauth.refreshTokenExpiresAt` is the sign-in time plus exactly 30 days, and a refresh
-  keeps it (each refresh changes the refresh token, not that date). Only a new sign-in (`claude
-  auth login`) gives 30 more days.
+- `claudeAiOauth.refreshTokenExpiresAt` is the sign-in time plus 30 days (plus 27.6 for one of
+  them), and a refresh keeps it (each refresh changes the refresh token, not that date). Only a new
+  sign-in (`claude auth login`) gives more time.
 - Once that time passed, Claude Code (run there by a refresh in a vault entry) rewrote the block:
   `accessToken` and `refreshToken` removed, `expiresAt: 0`, a new key `loginEnded: "time_limit"`;
   `refreshTokenExpiresAt`, `subscriptionType`, `rateLimitTier`, `scopes`, `accountUuid` and
@@ -230,24 +230,109 @@ reason in `AccountState::ended`, in the service's and the popup's views and in `
 - Its card says the sign-in ended and offers the sign-in.
 
 From `refresh_days_before` days before the refresh expiry (3 by default), the card says by when to
-sign in again (`renew_by` in the service's view) and offers the same sign-in. A sign-in runs in the
-account's vault entry and replaces what it holds; it counts only when the entry then holds a usable
-block with a new refresh token for that account's email (`login::verify`). The active account's
-entry holds no token (they are checked out), so it serves as the sign-in's own folder: once the
-sign-in is verified, the service moves it into Claude Code's place (`Cmd::AdoptLogin`,
-`vault::place`: the same locks, note and checks as a switch), provided the account is still the active
-one; after a switch in between, the new sign-in simply rests in its vault entry (a switch never checks
-an older sign-in in over it). One that nobody moved (`bascule login`, a service stopped before) is
-found there within a minute (ten on macOS). Running sessions take the new tokens at their next request,
-as after a switch.
+sign in again (`renew_by` in the service's view) and offers it.
 
-#### Renewing a sign-in without the user (`renew.rs`)
+#### Where a new sign-in lands (`login.rs`, `daemon/signin.rs`)
 
-Claude Bascule renews a sign-in by itself, the way it moves Claude in Chrome (below), from the
-day `renew_by` is set, and for an ended sign-in once the user pressed **Sign in again** (or when
-its renewal was already owed before it ended). What `claude auth login` does, observed with Claude
-Code 2.1.352 (December 2026, run in a sandbox with no network, a throwaway `HOME` and
-`CLAUDE_CONFIG_DIR`, and a recording `xdg-open`):
+`claude auth login` runs in `accounts/.signin-<id>` (`Paths::signin_slot`), whether by hand, from
+`bascule login` or renewed: what the account has stays untouched meanwhile. The service runs one at a time
+(`WebHub::signing`). A finished one takes the account's place in three steps, and only so (`login::settle`
+does the three at once for the command line without the service):
+
+1. `login::found`: the folder holds a usable sign-in of that account: its own address, and the
+   organization known here (`vault::not_theirs`: the same address can have two, with other limits and
+   other people). Any other one is thrown away and reported, however it was made.
+2. `login::prove`: the account's quotas are read once with it, beside the service's loop. Anthropic refused
+   it (401): it is thrown away, the account keeps what it had, and that counts as a failed renewal. Nobody
+   can say (no network, a proxy, a 429): it waits in its folder and is tried again after 1, 5, 15 minutes,
+   then every hour, one account at a time; the card says it is being checked. An account with nothing
+   usable left takes it unchecked: there is nothing to lose.
+3. `login::place`: `vault::place` moves it where the account's tokens belong at that moment, under Claude
+   Code's locks and with its trace, as a switch does: Claude Code's place for the active account (running
+   sessions take it at their next request), its vault entry otherwise. Accepted by Anthropic, it takes the
+   place of a sign-in that ends later too, which may have been revoked without a sign of it here; not that of
+   the same one used there since, nor of a `/login` made a moment after it. While Claude Code renews the
+   token there, it is tried again every few seconds, without another check.
+
+A folder a stopped service or a terminal left is looked for once a minute, and taken when it is a minute
+old; an unfinished one is cleared after an hour, that of a renewal that failed at once, and that of an
+account no longer listed within a minute. A sign-in an older version left in the active account's vault entry (`vault::waiting`) takes
+the same steps from there. `bascule login` runs outside the service: while its folder is there (15 minutes
+after its last change), the service does not renew that account by itself, which would empty it.
+
+#### What Anthropic asks before it lets Claude Code in
+
+Claude Code's sign-in page is claude.ai's consent, so it needs a claude.ai session, and a recent one.
+Seen on the real pages on 22 December 2026 (Claude Code 2.1.352, Chrome 159):
+
+- With sessions signed in to claude.ai 27 days and more before, for four accounts of four, the page
+  led to `https://claude.ai/login?reauth=…&from=…&email=…`: claude.ai's sign-in, with the address filled in,
+  which goes back to the consent (`from`) once signed in. The session itself still worked for claude.ai.
+- With a sign-in made a moment before, the consent showed at once, took the Connector's scripted press, and
+  Claude Code had its new sign-in 22 seconds after the claude.ai one.
+
+How recent a claude.ai sign-in must be is not known: each try writes how old it was in the journal
+(`web_age_h` in `renew.done` and `renew.again`), and `Recent` in `renewals.json` keeps the oldest one that was
+accepted and the youngest one that was not (27 days until it learns better): no try is made past that age.
+Nobody can answer that sign-in page but the user. So the product is: **one claude.ai sign-in a month for
+each account on each computer, everything else by itself.**
+
+#### Renewing by itself (`renew.rs`)
+
+What is tried without the user (`renew::by_itself`), in an open browser only, one account at a time,
+the active one last, and never by taking claude.ai away from an account somebody is using: nobody is at the
+computer (looked at again right before it starts), or claude.ai is on that account already.
+
+- **fresh**: the user has just signed the account in to claude.ai, for whatever reason (a session the
+  Connector had not seen, after one of claude.ai's sign-in pages was open), and its Claude Code sign-in is
+  more than a day old, or ended. claude.ai is on it then: at once and without a word, 30 more days for
+  nothing.
+- **quiet**: once for each claude.ai sign-in, half way between the ages known to be accepted and refused
+  (13.5 days at first). Accepted, it moves the end, and teaches how old a sign-in may be.
+- **due**: in its last days, or ended by its time (never one the user signed out of).
+
+`reauth` is a cause of its own (`cic::Cause::Reauth`): the saved session is kept, and nothing is tried
+again before a new claude.ai sign-in of that account. Any other failure is tried again after 1, 5, 15, 60
+minutes, then every 6 hours, and at once when the Connector connects, Chrome comes back on the
+accessibility bus or DevTools is allowed. The setting `auto_renew` turns all of this off.
+
+What a renewal does (`renew::start`), never during a Claude in Chrome move or a sign-in by hand:
+
+1. claude.ai in the browser is put on the account's saved session (`web-session.json`), by the Connector
+   (`renew_put`). What claude.ai was on is noted first (`renew_back`, written in `renewals.json`).
+2. `claude auth login --email <email>` runs in the account's sign-in folder with `BROWSER` set to
+   Claude Bascule's own program and `BASCULE_LOGIN_URL_TO` to a private file in the state folder: started
+   that way, the program writes the address there and exits (`login::take_url`), so nothing opens. An
+   address without Claude Code's client id is refused.
+3. The Connector opens the page in a tab behind the user's and presses **Authorize** itself
+   (`renew_consent`, `chrome.scripting` in the claude.ai page), only when the page names the account's whole
+   address at that moment. A page that takes real presses only is left to the next ways: Chrome's DevTools
+   on a connection Chrome already allowed, then the system's accessibility (`a11y_flow.rs`,
+   `a11y_linux.py`), which presses the page of the sign-in under way only (its `state`). These two bring the
+   page in view: by itself, only when nobody is at the computer. Both stay as long
+   as they cost nothing to keep true: when a month of journals shows that they never serve for a sign-in
+   (`way` in `renew.done`), they go, and so do the quiet tries if none was ever accepted.
+4. Claude Code finishes by itself; its new sign-in takes its place as any other (above).
+5. Once nothing else is to renew, claude.ai goes back to what it was, or to where the user put it meanwhile
+   (a sign-in on a page of their own, « Switch claude.ai here », a switch that claude.ai follows), and the
+   pages opened for it close (`renew_end`). The way back is kept until the Connector says it did it, nothing
+   else starts in the browser before, and a service that restarts in the middle does it first. One done as the
+   browser closes is done again when it is back: Chrome writes its cookies every 30 s, and those changed while
+   it ends can be lost (seen with Chrome 158). The user's own
+   claude.ai pages are not loaded again, unless the account changed or the browser was closed meanwhile.
+   An account outside the list has no copy in the vault: the Connector keeps its session in the browser's own
+   storage until it is back.
+
+**One browser at a time** (`WebHub::heard`). A claude.ai session is refused in another browser than the one
+that signed in, so each Connector has a random id of its own in its browser, sent with what it says; the
+native messaging host adds it to its polls. The first one that comes is in charge; the others get no command
+and change nothing, until it leaves, or until the user signs in to claude.ai over there while nothing is
+under way. A saved session notes its browser and only serves there. What a browser that closed in the middle
+is owed (its way back) waits until it comes again, and holds nothing in the one in charge
+(`WebHub::owed`). Settings → Browser says so when there are several.
+
+What `claude auth login` does, observed with Claude Code 2.1.352 (December 2026, run in a sandbox with
+no network, a throwaway `HOME` and `CLAUDE_CONFIG_DIR`, and a recording `xdg-open`):
 
 - It opens its sign-in page with `$BROWSER <address>` when `BROWSER` is set: the program is
   started directly, with the address as its only argument (a path with a space works; a value with
@@ -259,52 +344,96 @@ Code 2.1.352 (December 2026, run in a sandbox with no network, a throwaway `HOME
   query. Claude Code listens on that local port and finishes the sign-in when the browser comes
   back there; the bundle names `https://platform.claude.com/oauth/code/success?app=claude-code`
   as the page it sends the browser to then.
+- With `forceLoginOrgUUID` in its settings, it adds `orgUUID=<id>` to the address: a renewal that ended in
+  another organization of the same address is tried once more that way.
+- It waits for the browser to come back for 20 minutes at least (stopped there, still waiting), so the
+  service gives up a sign-in by hand nobody touched for a quarter of an hour.
 - It also prints `Opening browser to sign in…`, `If the browser didn't open, visit:`, a shorter
   `https://claude.ai/oauth/authorize?z-…&login_hint=…` address whose page ends on a code to paste,
   and `Paste code here if prompted > ` (without a newline).
 
-A renewal (`renew::start`, one at a time, never during a Claude in Chrome move or a sign-in by
-hand) takes these steps through Chrome's DevTools (a connection Chrome already allowed) or the
-system's accessibility (the Connector connected, `a11y::state()` `ready`), in that order:
+#### Signing in with the user (`daemon/sitting.rs`)
 
-1. claude.ai in the browser is put on the account's saved session (`web-session.json`; DevTools
-   sets the cookies itself, the accessibility way has the Connector switch it); a session that
-   claude.ai no longer accepts stops the renewal there.
-2. `claude auth login --email <email>` runs in the account's vault entry with `BROWSER` set to
-   Claude Bascule's own program and `BASCULE_LOGIN_URL_TO` to a private file in the state folder:
-   started that way, the program writes the address there and exits (`login::take_url`), so
-   nothing opens. An address without Claude Code's client id is refused.
-3. The page opens in the browser (a background tab through DevTools, a tab of the chosen browser
-   otherwise) and its **Authorize** is pressed only when the page names the account's email
-   (`Cdp::authorize_claude_code_at`, `a11y::authorize_code`: `a11y_flow.rs` and `a11y_linux.py`
-   take the same step). claude.ai's sign-in page in its place means the saved session expired:
-   nobody is waited for.
-4. Claude Code finishes by itself (within a minute); its new sign-in is verified as any other
-   (`login::verify`), and for the active account moved into Claude Code's place (`renew.done`,
-   the same as `Cmd::AdoptLogin`).
-5. claude.ai goes back to the account it was on, or to the account a switch made active in the
-   meantime when claude.ai follows Claude Code; the Connector closes the pages the renewal left
-   (`renew_cleanup`).
+What is left is asked once (`renew::asks`, `Daemon::ask_to_sign_in`): one notification for all the accounts, when the
+first one has `refresh_days_before` days left, again on its last day, and when it ended; while somebody is at the
+computer (`presence.rs`), or later on when nobody comes. Accounts signed in one after the other end one after
+the other: the first question covers the others for 20 hours (`renew::Asked`). A claude.ai sign-in made less
+than an hour ago is about to do it by itself, and is not asked about; one that did not get through (the
+browser closed too soon) is. The setting `notify` does not silence it: only the user can do it. An account
+kept out of the rotation is asked for on its own card only. `renewals.json` keeps what was asked, so that an
+update does not ask again.
 
-The decisions are `renew::decide`, applied by `Daemon::renew_drive`, with the Claude in Chrome
-rules: no way now (`browser`, `chrome`, `permission`, or `prepare` on Linux when Chrome's
-launchers are not prepared, which the service does by itself only while Claude in Chrome follows)
-waits for its chance; a failure is tried
-again after 1, 5, 15, 60 minutes, then every 6 hours, and at once when the Connector connects,
-Chrome comes back on the accessibility bus or DevTools is allowed; no saved claude.ai session, or
-one claude.ai refuses, waits for the user to sign the account in to claude.ai once, asked with one
-notification per account (shared with the Claude in Chrome moves: never asked twice). The card
-shows the renewal running or what it waits for (`renew` in the service's view). **Sign in again**
-tries at once; when nothing can do it unattended, the user signs in by hand, and the renewal
-stays owed until the account holds a new sign-in. While a sign-in runs in a resting account's
-vault entry, its quotas are not read (a read could refresh its tokens there).
+On Linux the notification has a button. A program of its own puts it and waits for the click
+(`question.rs`), in a systemd unit of its own: the service restarts at each update, and systemd ends all that
+runs in its unit; the button would be dead from then on. A desktop that is not there yet is tried again
+every minute, for an hour. Where no browser can do it, the click opens the window, which has the other way.
 
-`tests/cic_e2e.rs` (`renews_`) drives a fixture of Claude Code's consent page
-(`fixtures/cic/code-authorize.html`) through both ways: approved for the account only, never for
-another, and claude.ai signed out reported at once. Not checked against the real pages: claude.ai's
-consent for Claude Code (public reports give its heading, "Claude Code would like to connect", and
-its **Authorize** and **Decline** buttons), and how Claude Code reads `BROWSER` on Windows and
-macOS (on Windows the address may come quoted, which `login::url_from_args` accepts).
+The notification, the window's and the popup's banner, the account's card and `bascule renew` all do the
+same thing (`renew.start`): a **sitting**, unless an update is being installed.
+
+1. The browser opens when its Connector does not answer (below). One small window shows Claude Bascule's
+   page (`renew.html`), then Claude Code's sign-in page, which leads to claude.ai's sign-in with the address
+   filled in. An account claude.ai has no session for is signed in there too.
+2. The user signs in to claude.ai. A bar over that page (`signInBar`, beside the page's body, never in its
+   text) says which account is asked for, that the other claude.ai pages wait, and lets them go on without
+   this account. The page goes back to the consent, which the Connector approves; when it does not go back
+   by itself (a link opened from the mail), it is sent there again.
+3. The next account follows in the same window: every one that ended or ends within 10 days
+   (`renew::SITTING_MS`), the active one last, or first when it has less than a day left. All of them
+   then end about the same day: one sitting a month.
+4. claude.ai goes back to what it was, the window says who is signed in, and closes.
+
+Closing the window ends the sitting, without a complaint; so does a quarter of an hour without a step. One
+started from a card or the banner counts as asked: the question does not come on top of it.
+Signed in with another account of the list: that one is renewed, then the right one is asked for once more.
+Any other failure gets a second try. A browser that takes more than 90 seconds to answer is said once, with
+what to look at; the sitting goes on when it comes, for 10 minutes. When the browser cannot do it (no
+Connector, or turned off), the window starts the sign-in by hand for that account (`login.start`), and the
+terminal names `bascule login`; nothing else drives the browser meanwhile.
+
+Whether somebody is there: the time since the last input, and a locked session (`presence.rs`). GNOME 50
+on Wayland (December 2026) answers `org.gnome.Mutter.IdleMonitor.GetIdletime`; `org.freedesktop.ScreenSaver.GetSessionIdleTime`
+is not supported there, and logind kept `IdleHint=no` after three hours without input with the screen blanking
+off. KDE and others answer the second one. What the system does not say counts as somebody.
+
+#### The browser opened for a sign-in (`opener.rs`)
+
+It is opened on the user's click only, never by itself, and Claude Bascule never closes it: it opens on the
+Connector's page alone (`--profile-directory=<profile> --app=chrome-extension://<id>/renew.html`), in the
+profile that has the Connector, with the command of the user's own launcher (its options matter: another
+keyring would drop every cookie) and its accessibility on. Observed with Chrome 159.0.8154.112 (December 2026):
+
+- Opened that way, the user's tabs are not loaded, and their last session stays the last one: at the
+  next start their pages are there. A *normal* window made in such a browser would take its place, so the
+  Connector only makes `popup` ones.
+- Closing that window ends the browser by itself about a second later, with a normal exit.
+- With the browser already open (in another profile, say), the same command adds the window to it.
+- Whether the Connector runs at the next start is read in the profile's `Preferences`
+  (`extensions.settings.<id>`): `location` 4 for one loaded from a folder; `disable_reasons` empty when on, 4 for
+  a reload under way (over at the next start), 16777216 while Developer mode is off (it runs again once
+  `extensions.ui.developer_mode` is true).
+- Adding a permission without a warning (`scripting`) to the folder's manifest loads with no question.
+- Chrome writes over its own command line: `/proc/<pid>/cmdline` becomes one text, its words separated by spaces
+  (`a11y::main_browser` reads both).
+
+On Linux it runs in a systemd unit of its own (`systemd-run --user --collect`, `KillMode=mixed`): an update
+restarts the service, and systemd ends everything in the service's own unit.
+
+#### How it is tested
+
+- The decisions are functions of what is known (`renew.rs`), applied by the daemon
+  (`daemon/tests/renewal.rs`), on the three systems.
+- `tools/cic-e2e-linux.sh --renew` runs the real service, the real Connector and a real Chrome, with a
+  throwaway profile and stand-ins for claude.ai, Claude Code and Anthropic (`tools/renew-e2e.py`; its
+  `SCENARIOS` say what each one plays): the sitting with the browser closed, open, or open in another
+  profile; what a person does in it (sign in elsewhere, by mail, too soon, skip, close, switch); a service
+  or a browser that stops in the middle; two browsers; no network; a refused sign-in.
+- No unit test starts Claude Code: `login::Program` names the program that signs in, and without a name
+  nothing starts under `cargo test`.
+- `tests/cic_e2e.rs` (`renews_`) drives a fixture of the consent page (`fixtures/cic/code-authorize.html`)
+  through DevTools and the accessibility.
+- Not checked: how Claude Code reads `BROWSER` on Windows and macOS (on Windows the address may come
+  quoted, which `login::url_from_args` accepts), and the browser's opening there.
 
 ## Quotas
 
@@ -626,8 +755,10 @@ manifest's `key`) reads and sets them with `chrome.cookies`, and talks to the se
 browser's native messaging: the installer registers the host `io.github.moukrea.claudebascule`,
 which is `bascule` itself (started with the extension's origin as argument; see
 `crates/bascule/src/native_host.rs`). The host relays `web.hello`, `web.capture` and `web.result`
-to the service, and long-polls `web.next` for commands (`switch`, `login`). It also relays the
-popup's requests (below); it allows nothing else (`control::browser_may`).
+to the service, and long-polls `web.next` for commands (`switch`, `login`, the sign-ins' `renew_put`,
+`renew_consent`, `renew_end` and `renew_show`: `web.hello` says with `can` that the Connector knows them). A command
+with an `id` is answered with it (`web.result`). It also relays the popup's requests (below); it allows nothing
+else (`control::browser_may`).
 
 - A capture (sent when the session cookies change) asks claude.ai who is signed in
   (`/api/account`, then `/api/bootstrap` when the first answers with a challenge page), is matched
@@ -663,6 +794,7 @@ switch does not hold the Connector's reports) to the service. The service allows
 | `popup.resume` `{sessions}` | `resume.send` without texts | only sessions already offered, with the user's own message: the popup cannot write to a session |
 | `popup.dismiss` `{sessions}` | `resume.dismiss` | forgets an offer |
 | `popup.settings` `{settings}` | `settings.set` for `popup::SETTINGS` (`auto_switch`), booleans only | the automatic switch, as the window's toggle |
+| `popup.sign_in` | `renew.start` for all the accounts that need it | opens claude.ai's sign-in in the browser; the user signs in there, and the answer says nothing of the accounts |
 | `popup.open` | opens the app's window, or brings it forward; answers whether it could (`opened`) | nothing leaves the service |
 
 Its strings, drawing (`dom.js`), account icons, logo and fonts are the app's: `tools/sync-extension.sh`

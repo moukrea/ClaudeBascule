@@ -337,6 +337,9 @@ pub fn misnamed(paths: &Paths, list: &AccountList) -> bool {
         .is_some_and(|m| owner(paths, list, Some(&m)).is_some_and(|a| !named_right(paths, a, &m)))
 }
 
+/// In what `not_theirs` says of the same person's sign-in in another organization.
+pub const OTHER_ORG: &str = "signed in to another organization";
+
 /// What is wrong with a sign-in just made for `account`, found in `slot` (its tokens and its account
 /// object); None when it is that account's.
 pub fn not_theirs(paths: &Paths, account: &Account, slot: &Slot) -> Option<String> {
@@ -358,7 +361,7 @@ pub fn not_theirs(paths: &Paths, account: &Account, slot: &Slot) -> Option<Strin
                 .and_then(Value::as_str)
                 .map_or_else(String::new, |n| format!(" ({n})"));
             return Some(format!(
-                "signed in to another organization{name} than the one {} uses here (to use it instead, remove the account and add it again)",
+                "{OTHER_ORG}{name} than the one {} uses here (to use it instead, remove the account and add it again)",
                 account.email
             ));
         }

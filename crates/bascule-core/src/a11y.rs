@@ -27,6 +27,7 @@ mod mac;
 mod win;
 
 pub use flow::Pages;
+pub(crate) use flow::{names, Named, NOBODY};
 
 #[cfg(target_os = "linux")]
 use anyhow::Context;
@@ -37,12 +38,12 @@ use serde_json::Value;
 #[cfg(target_os = "linux")]
 const SCRIPT: &str = include_str!("a11y_linux.py");
 #[cfg(target_os = "linux")]
-const FLAG: &str = "--force-renderer-accessibility";
+pub(crate) const FLAG: &str = "--force-renderer-accessibility";
 /// Chromium joins the desktop's accessibility bus at start when this is in its environment
 /// (`ui/accessibility/platform/atk_util_auralinux.cc`, `ShouldEnableAccessibility`), whatever the
 /// desktop's own setting says; the flag alone does not make it join.
 #[cfg(target_os = "linux")]
-const ENV: &str = "ACCESSIBILITY_ENABLED=1";
+pub(crate) const ENV: &str = "ACCESSIBILITY_ENABLED=1";
 /// The first line of the launcher overrides Claude Bascule writes.
 #[cfg(target_os = "linux")]
 const MARK: &str = "# Claude Bascule: starts the browser with its accessibility on, for Claude in Chrome (Settings > Browser).";
@@ -157,7 +158,9 @@ pub fn state() -> String {
     {
         use crate::sync::Mutex;
         use std::time::{Duration, Instant};
-        static SEEN: Mutex<Option<(Vec<u32>, String, Instant)>> = Mutex::new(None);
+        // The browsers' processes, since when they are these, the last answer and when it came.
+        type Seen = (Vec<u32>, Instant, String, Instant);
+        static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
         if !prepared() {
             return "off".into();
         }
@@ -165,9 +168,16 @@ pub fn state() -> String {
         if pids.is_empty() {
             return "ready".into();
         }
-        if let Some((seen, st, at)) = SEEN.lock().unwrap().as_ref() {
-            if *seen == pids && at.elapsed() < Duration::from_secs(600) {
-                return st.clone();
+        let mut since = Instant::now();
+        if let Some((seen, first, st, at)) = SEEN.lock().unwrap().as_ref() {
+            if *seen == pids {
+                // A browser that has just started joins the bus a moment later: until it is there it
+                // is asked again soon.
+                let young = st != "ready" && first.elapsed() < Duration::from_secs(180);
+                if at.elapsed() < Duration::from_secs(if young { 3 } else { 600 }) {
+                    return st.clone();
+                }
+                since = *first;
             }
         }
         let st = match on_bus(&[]) {
@@ -177,7 +187,7 @@ pub fn state() -> String {
             None => "unsupported",
         }
         .to_string();
-        *SEEN.lock().unwrap() = Some((pids, st.clone(), Instant::now()));
+        *SEEN.lock().unwrap() = Some((pids, since, st.clone(), Instant::now()));
         st
     }
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
@@ -226,13 +236,14 @@ fn of_the_person(pid: u32, cmd: &[String]) -> bool {
         && user(&pid.to_string()) == user("self")
 }
 
+/// The main processes of the Chromium-based browsers running, sorted.
 #[cfg(target_os = "linux")]
 fn browser_pids() -> Vec<u32> {
     browsers_running().into_iter().map(|(pid, _)| pid).collect()
 }
 
-/// The main processes of the Chromium-based browsers running (renderers and helpers carry
-/// `--type=...`) and their command lines, the program first; sorted.
+/// The main processes of the Chromium-based browsers running (`main_browser`) and their command lines,
+/// the program first; sorted.
 #[cfg(target_os = "linux")]
 fn browsers_running() -> Vec<(u32, Vec<String>)> {
     let mut out = Vec::new();
@@ -246,32 +257,44 @@ fn browsers_running() -> Vec<(u32, Vec<String>)> {
         let Ok(cmd) = std::fs::read(e.path().join("cmdline")) else {
             continue;
         };
-        let cmd: Vec<String> = cmd
-            .split(|b| *b == 0)
-            .filter(|p| !p.is_empty())
-            .map(|p| String::from_utf8_lossy(p).to_string())
-            .collect();
-        let Some(prog) = cmd.first() else { continue };
-        let base = prog.rsplit('/').next().unwrap_or("");
-        if !matches!(
-            base,
-            "chrome"
-                | "google-chrome"
-                | "chromium"
-                | "chromium-browser"
-                | "brave"
-                | "msedge"
-                | "vivaldi-bin"
-        ) {
-            continue;
+        if let Some(words) = main_browser(&cmd) {
+            out.push((pid, words));
         }
-        if cmd.iter().any(|a| a.starts_with("--type=")) {
-            continue;
-        }
-        out.push((pid, cmd));
     }
     out.sort_unstable();
     out
+}
+
+/// The words of a process's command line (`/proc/<pid>/cmdline`) when it is a Chromium-based browser's
+/// main process: not one of its helpers (`--type=...`), nor a browser some program drives (without a
+/// window, or automated), which nobody uses. Chrome writes its own over: one text, its words
+/// separated by spaces rather than by NULs (seen with Chrome 159).
+#[cfg(target_os = "linux")]
+fn main_browser(cmdline: &[u8]) -> Option<Vec<String>> {
+    let end = cmdline.iter().rposition(|b| *b != 0)?;
+    let text = &cmdline[..=end];
+    let between = if text.contains(&0) { 0 } else { b' ' };
+    let words: Vec<String> = text
+        .split(|b| *b == between)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).to_string())
+        .collect();
+    let program = matches!(
+        words.first()?.rsplit('/').next().unwrap_or(""),
+        "chrome"
+            | "google-chrome"
+            | "chromium"
+            | "chromium-browser"
+            | "brave"
+            | "msedge"
+            | "vivaldi-bin"
+    );
+    let apart = ["--type=", "--headless"];
+    let driven = ["--enable-automation", "--remote-debugging-pipe"];
+    let helper = words
+        .iter()
+        .any(|w| apart.iter().any(|a| w.starts_with(a)) || driven.contains(&w.as_str()));
+    (program && !helper).then_some(words)
 }
 
 /// Linux: whether a Chromium-based browser (only the processes `pids`, when given) is on the
@@ -300,7 +323,7 @@ pub fn on_bus(pids: &[u32]) -> Option<bool> {
 }
 
 #[cfg(target_os = "linux")]
-fn user_entries() -> std::path::PathBuf {
+pub(crate) fn user_entries() -> std::path::PathBuf {
     std::env::var_os("XDG_DATA_HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| crate::paths::home_dir().join(".local").join("share"))
@@ -460,11 +483,12 @@ fn launcher_with_access(text: &str, app_id: &str, mark: bool) -> String {
 }
 
 /// An `Exec=` line that starts the browser with its accessibility on: `ACCESSIBILITY_ENABLED=1` in
-/// its environment (through `env`, or flatpak's `--env=` for a Flatpak app), and the flag right
-/// after its program, or for a Flatpak app (`flatpak run ... <app id> ...`) right after the app
-/// id, among the browser's own arguments. What is already there is kept.
+/// its environment (through `env`, or flatpak's `--env=` for a Flatpak app), and the flag after its
+/// arguments, whatever wraps its program (`prime-run chrome`), or for a Flatpak app (`flatpak run ...
+/// <app id> ...`) right after the app id, among the browser's own arguments. What is already there is
+/// kept.
 #[cfg(target_os = "linux")]
-fn with_access(line: &str, app_id: &str) -> String {
+pub(crate) fn with_access(line: &str, app_id: &str) -> String {
     let Some(rest) = line.strip_prefix("Exec=") else {
         return line.to_string();
     };
@@ -483,22 +507,13 @@ fn with_access(line: &str, app_id: &str) -> String {
         }
         return format!("Exec={}", words.join(" "));
     }
-    // `env NAME=value ... program arguments`
+    // `env NAME=value ... program arguments %U`
     let with_env = words
         .first()
         .is_some_and(|w| w == "env" || w.ends_with("/env"));
-    let mut program = 0;
-    if with_env {
-        program = 1;
-        while words
-            .get(program)
-            .is_some_and(|w| w.contains('=') && !w.starts_with('-'))
-        {
-            program += 1;
-        }
-    }
     if !has(&words, FLAG) {
-        words.insert((program + 1).min(words.len()), FLAG.into());
+        let field = words.iter().position(|w| w.starts_with('%') || w == "@@u");
+        words.insert(field.unwrap_or(words.len()), FLAG.into());
     }
     if !has(&words, ENV) {
         if with_env {
@@ -613,12 +628,16 @@ pub fn resign_with(
 
 /// Press Authorize on Claude Code's consent page for `email` (a sign-in renewal, `renew.rs`):
 /// the page is already open, on the account's claude.ai session.
-pub fn authorize_code(email: &str, launcher: Option<&std::path::Path>) -> Result<()> {
+pub fn authorize_code(email: &str, url: &str, launcher: Option<&std::path::Path>) -> Result<()> {
     let browser = Browser {
         exe: launcher.map(std::path::Path::to_path_buf),
         ..Browser::default()
     };
-    authorize_with(&Pages::default(), &browser, email)
+    let pages = Pages {
+        state: flow::param(url, "state").map(str::to_string),
+        ..Pages::default()
+    };
+    authorize_with(&pages, &browser, email)
 }
 
 /// `authorize_code` on given pages and browser (tests point them at fixture pages and their own
@@ -630,6 +649,9 @@ pub fn authorize_with(pages: &Pages, browser: &Browser, email: &str) -> Result<(
         if !browser.pids.is_empty() {
             let pids: Vec<String> = browser.pids.iter().map(u32::to_string).collect();
             env.push(("BASCULE_A11Y_PIDS", pids.join(",")));
+        }
+        if let Some(state) = &pages.state {
+            env.push(("BASCULE_A11Y_STATE", state.clone()));
         }
         let v = run(
             &["authorize", email],
@@ -762,6 +784,36 @@ mod tests {
             with_access("Exec=/usr/bin/flatpak run other.App", "com.google.Chrome"),
             "Exec=/usr/bin/flatpak run other.App"
         );
+    }
+
+    #[test]
+    fn the_browsers_people_use_are_told_from_the_others() {
+        let is = |args: &[&str]| main_browser(args.join("\0").as_bytes()).is_some();
+        // Chrome 159 started through google-chrome-stable.
+        assert!(is(&[
+            "/opt/google/chrome/chrome",
+            "--force-renderer-accessibility"
+        ]));
+        assert!(is(&[
+            "/usr/lib64/chromium-browser/chromium-browser",
+            "--enable-sync"
+        ]));
+        assert!(!is(&["/opt/google/chrome/chrome", "--type=renderer"]));
+        assert!(!is(&["/opt/google/chrome/chrome", "--headless=new"]));
+        assert!(!is(&[
+            "/x/chrome",
+            "--enable-automation",
+            "--user-data-dir=/tmp/p"
+        ]));
+        assert!(!is(&["/usr/bin/firefox"]));
+        // The same once Chrome has written its own title over.
+        let own = |line: &str| main_browser(line.as_bytes());
+        let words =
+            own("/opt/google/chrome/chrome --force-renderer-accessibility --app=x\0\0\0").unwrap();
+        assert_eq!(words[1..], ["--force-renderer-accessibility", "--app=x"]);
+        assert!(own("/opt/google/chrome/chrome --type=renderer --lang=fr\0\0").is_none());
+        assert!(own("").is_none() && own("\0").is_none());
+        assert!(!is(&[]));
     }
 
     #[test]

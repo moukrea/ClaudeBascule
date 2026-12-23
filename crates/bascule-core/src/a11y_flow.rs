@@ -80,6 +80,18 @@ pub struct Pages {
     pub options: String,
     /// claude.ai's origin.
     pub claude: String,
+    /// The `state` of the Claude Code sign-in under way: another consent page left open, for another
+    /// computer or another account, is not ours to press. None: any.
+    pub state: Option<String>,
+}
+
+/// The value of `key` in an address's query, as it is written there.
+pub(crate) fn param<'a>(u: &'a str, key: &str) -> Option<&'a str> {
+    let query = u.split('#').next()?.split_once('?')?.1;
+    query
+        .split('&')
+        .find_map(|p| p.split_once('=').filter(|(k, _)| *k == key))
+        .map(|(_, v)| v)
 }
 
 impl Default for Pages {
@@ -87,6 +99,7 @@ impl Default for Pages {
         Pages {
             options: format!("chrome-extension://{}/options.html", crate::cdp::CIC_ID),
             claude: "https://claude.ai".into(),
+            state: None,
         }
     }
 }
@@ -107,9 +120,19 @@ impl Pages {
             || u.starts_with(&format!("{}/magic-link", self.claude))
     }
 
-    /// Claude Code's consent page on claude.ai (its client id is in the address).
+    /// claude.ai's sign-in page in Claude Code's place, for a session that works but comes from a
+    /// sign-in Anthropic finds too old (`/login?reauth=…&from=…&email=…`, seen on 2026-12-22).
+    pub(crate) fn is_reauth(&self, u: &str) -> bool {
+        self.is_login(u) && (u.contains("?reauth=") || u.contains("&reauth="))
+    }
+
+    /// Claude Code's consent page on claude.ai, for the sign-in under way: the very page, asked by
+    /// Claude Code itself (another client can name it elsewhere in its address).
     pub(crate) fn is_code_consent(&self, u: &str) -> bool {
-        u.starts_with(&format!("{}/oauth/authorize", self.claude)) && u.contains(CC_CLIENT)
+        let page = u.split(['?', '#']).next().unwrap_or("");
+        page.strip_prefix(self.claude.as_str()) == Some("/oauth/authorize")
+            && param(u, "client_id") == Some(CC_CLIENT)
+            && (self.state.as_deref()).is_none_or(|s| param(u, "state") == Some(s))
     }
 }
 
@@ -366,6 +389,42 @@ impl<D: Desktop> Flow<'_, D> {
     }
 }
 
+/// Whom a page names, by the whole addresses it shows (`anne-bob@x.io` is not `bob@x.io`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Named {
+    Mine,
+    Other,
+    /// No address: the page is not there yet, or is not kept up to date while its window is out of
+    /// view. That says nothing of the account.
+    Nobody,
+}
+
+pub(crate) fn names(text: &str, email: &str) -> Named {
+    let (text, email) = (text.to_lowercase(), email.to_lowercase());
+    let part = |c: char| c.is_ascii_alphanumeric() || "._%+-'@".contains(c);
+    if !email.chars().all(part) && text.contains(&email) {
+        return Named::Mine;
+    }
+    let mut other = false;
+    for word in text.split(|c| !part(c)) {
+        let word = word.trim_matches(['.', '-', '\'']);
+        if word == email {
+            return Named::Mine;
+        }
+        other |= word
+            .split_once('@')
+            .is_some_and(|(who, at)| !who.is_empty() && at.contains('.'));
+    }
+    if other {
+        Named::Other
+    } else {
+        Named::Nobody
+    }
+}
+
+/// What is said when the page never named anyone.
+pub(crate) const NOBODY: &str = "claude.ai's page did not name its account";
+
 impl<D: Desktop> Flow<'_, D> {
     /// Claude Code's sign-in renewal: press **Authorize** on its consent page (opened by Claude
     /// Bascule) only when the page names `email`. claude.ai's sign-in page in its place means the
@@ -389,18 +448,23 @@ impl<D: Desktop> Flow<'_, D> {
                 .map(|(d, _)| d.clone());
             if let Some(consent) = consent {
                 let p = self.d.page(&consent);
-                let button = named(&p, &[Kind::Button], APPROVE).is_some();
-                if button && p.text.contains(&email) {
-                    break;
-                }
-                if button {
+                if named(&p, &[Kind::Button], APPROVE).is_some() {
+                    let who = names(&p.text, &email);
+                    if who == Named::Mine {
+                        break;
+                    }
                     let since = *wrong_since.get_or_insert(now);
-                    if now - since > 10.0 {
+                    if who == Named::Other && now - since > 10.0 {
                         return Err(format!(
                             "claude.ai is not signed in with {email} in this browser"
                         ));
                     }
+                    if now - since > 25.0 {
+                        return Err(NOBODY.into());
+                    }
                 }
+            } else if docs.iter().any(|(_, u)| self.pages.is_reauth(u)) {
+                return Err(crate::renew::REAUTH.into());
             } else if docs
                 .iter()
                 .any(|(_, u)| self.pages.is_login(u) && (u.contains("oauth") || now - start > 8.0))
@@ -413,22 +477,21 @@ impl<D: Desktop> Flow<'_, D> {
         }
         self.d.sleep(1.0);
         for _ in 0..6 {
-            let Some(b) = self.find(
-                Pages::is_code_consent,
-                &[Kind::Button],
-                APPROVE,
-                Some(&email),
-            ) else {
-                if self
-                    .find(Pages::is_code_consent, &[Kind::Button], APPROVE, None)
-                    .is_some()
-                {
-                    return Err(format!(
-                        "claude.ai is not signed in with {email} in this browser"
-                    ));
+            // Looked at again right before each press: it names the account, whole.
+            let mut ours = None;
+            for doc in self.docs(Pages::is_code_consent) {
+                let p = self.d.page(&doc);
+                if let Some(b) = named(&p, &[Kind::Button], APPROVE) {
+                    ours = Some((b, names(&p.text, &email)));
+                    break;
                 }
-                return Ok(());
-            };
+            }
+            let Some((b, who)) = ours else { return Ok(()) };
+            if who != Named::Mine {
+                return Err(format!(
+                    "claude.ai is not signed in with {email} in this browser"
+                ));
+            }
             self.d.press(&b);
             let gone = |f: &mut Self| {
                 f.find(Pages::is_code_consent, &[Kind::Button], APPROVE, None)
@@ -467,6 +530,8 @@ mod tests {
         /// Claude Code's consent page, opened for a renewal (claude.ai signed out: its sign-in
         /// page instead), and the accounts Claude Code was authorized for.
         code_tab: bool,
+        /// The account's sign-in is too old for Claude Code.
+        too_old: bool,
         code_approved: Vec<String>,
         /// Times Claude Bascule opened the options page again.
         reopened: std::rc::Rc<std::cell::Cell<u32>>,
@@ -493,7 +558,13 @@ mod tests {
             if self.login_tab {
                 out.push(("login".into(), "https://claude.ai/login?r=1".into()));
             }
-            if self.code_tab {
+            if self.code_tab && self.too_old {
+                out.push((
+                    "login".into(),
+                    "https://claude.ai/login?reauth=1&from=%2Foauth%2Fauthorize&email=b%40x.io"
+                        .into(),
+                ));
+            } else if self.code_tab {
                 out.push(match self.claude {
                     Some(_) => (
                         "code".into(),
@@ -729,6 +800,44 @@ mod tests {
     }
 
     #[test]
+    fn an_account_is_named_by_its_whole_address() {
+        let who = |text: &str| names(text, "Bob@Example.com");
+        for text in [
+            "Logged in as bob@example.com.",
+            "(bob@example.com)",
+            "Account:bob@example.com, Pro",
+            "anne@example.com or bob@example.com",
+        ] {
+            assert_eq!(who(text), Named::Mine, "{text}");
+        }
+        for text in [
+            "anne-bob@example.com",
+            "bob@example.com.br",
+            "carol@example.com",
+        ] {
+            assert_eq!(who(text), Named::Other, "{text}");
+        }
+        for text in ["", "Authorize", "@claude", "a @ b.c"] {
+            assert_eq!(who(text), Named::Nobody, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_consent_that_names_nobody_does_not_ask_the_user_to_sign_in() {
+        // Its window is out of view: the button shows, the address never does.
+        let mut f = Fake {
+            claude: Some(String::new()),
+            code_tab: true,
+            consent_at: 1.0,
+            ..Default::default()
+        };
+        let e = authorize(&mut f, "b@x.io").unwrap_err();
+        assert_eq!(e, NOBODY);
+        assert!(!crate::cic::cause(&e).needs_user());
+        assert!(f.presses.is_empty());
+    }
+
+    #[test]
     fn a_renewal_authorizes_claude_code_for_the_account_only() {
         let mut f = Fake {
             claude: Some("b@x.io".into()),
@@ -770,6 +879,19 @@ mod tests {
     }
 
     #[test]
+    fn a_sign_in_too_old_for_claude_code_is_told_from_a_session_that_expired() {
+        let mut f = Fake {
+            claude: Some("b@x.io".into()),
+            code_tab: true,
+            too_old: true,
+            ..Default::default()
+        };
+        let e = authorize(&mut f, "b@x.io").unwrap_err();
+        assert_eq!(crate::cic::cause(&e), crate::cic::Cause::Reauth, "{e}");
+        assert!(f.t < 5.0 && f.presses.is_empty());
+    }
+
+    #[test]
     fn recognises_the_pages() {
         let p = Pages::default();
         assert!(p.is_options(
@@ -787,5 +909,90 @@ mod tests {
         )));
         assert!(p.is_login("https://claude.ai/login?returnTo=x"));
         assert!(!p.is_login("https://claude.ai.evil.example/login"));
+    }
+
+    /// Several pages shown at once (one per window): (address, whom it names).
+    struct Many {
+        t: f64,
+        pages: Vec<(String, String, bool)>,
+        pressed: Vec<String>,
+    }
+
+    impl Desktop for Many {
+        type Node = usize;
+        fn browsers(&mut self) -> bool {
+            true
+        }
+        fn documents(&mut self) -> Vec<(usize, String)> {
+            let shown = self.pages.iter().enumerate().filter(|(_, p)| p.2);
+            shown.map(|(i, p)| (i, p.0.clone())).collect()
+        }
+        fn page(&mut self, doc: &usize) -> Page<usize> {
+            Page {
+                controls: vec![Control {
+                    node: *doc,
+                    kind: Kind::Button,
+                    name: "Authorize".into(),
+                }],
+                text: self.pages[*doc].1.to_lowercase(),
+            }
+        }
+        fn press(&mut self, node: &usize) -> bool {
+            self.pressed.push(self.pages[*node].0.clone());
+            self.pages[*node].2 = false;
+            true
+        }
+        fn now(&self) -> f64 {
+            self.t
+        }
+        fn sleep(&mut self, secs: f64) {
+            self.t += secs;
+        }
+    }
+
+    #[test]
+    fn only_the_page_of_the_sign_in_under_way_is_pressed() {
+        let page = |state: &str| {
+            format!(
+                "https://claude.ai/oauth/authorize?code=true&client_id={CC_CLIENT}&state={state}"
+            )
+        };
+        let (ours, theirs) = (page("ours"), page("theirs"));
+        let other =
+            format!("https://claude.ai/oauth/authorize?client_id=another&state={CC_CLIENT}");
+        let bob = "logged in as bob@x.io";
+        let run = |pages: &[(&String, &str)], state: Option<&str>| {
+            let page = |(u, who): &(&String, &str)| (u.to_string(), who.to_string(), true);
+            let mut d = Many {
+                t: 0.0,
+                pages: pages.iter().map(page).collect(),
+                pressed: vec![],
+            };
+            let p = Pages {
+                state: state.map(str::to_string),
+                ..Pages::default()
+            };
+            let r = Flow {
+                d: &mut d,
+                pages: &p,
+                open_options: &mut || true,
+                on_stage: &mut |_: &str| {},
+            }
+            .authorize("bob@x.io");
+            (r, d.pressed)
+        };
+        // Another client's page, with Claude Code's id elsewhere in its address.
+        assert_eq!(run(&[(&other, bob)], None).1, Vec::<String>::new());
+        // One left open for another computer, before ours.
+        let both = run(&[(&theirs, bob), (&ours, bob)], Some("ours"));
+        assert_eq!(both, (Ok(()), vec![ours.clone()]));
+        // Another account's, whose address ends like this one, in another window.
+        let anne = "logged in as anne-bob@x.io";
+        let both = run(&[(&ours, bob), (&theirs, anne)], Some("ours"));
+        assert_eq!(both, (Ok(()), vec![ours.clone()]));
+        // Without a `state` to go by, the address still keeps it from being pressed.
+        let (r, pressed) = run(&[(&ours, bob), (&theirs, anne)], None);
+        assert!(r.unwrap_err().contains("not signed in with bob@x.io"));
+        assert_eq!(pressed, vec![ours]);
     }
 }

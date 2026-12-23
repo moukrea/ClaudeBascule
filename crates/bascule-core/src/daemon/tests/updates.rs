@@ -207,7 +207,7 @@ fn a_restart_forgets_nothing_that_was_said_once() {
     d.exhausted
         .insert("gone".into(), d.exhausted["perso"].clone());
     d.waiting_return = Some(("perso".into(), later));
-    d.ask_web_sign_in("pro");
+    d.sign_in_asked.insert("pro".into());
     d.permission_asked = Some("0.0.0".into());
     let person = Some(crate::credman::Credman::Person);
     d.look_at_credman(person);
@@ -283,11 +283,10 @@ fn an_update_waits_for_a_switch_a_move_or_the_mod_not_for_a_resume() {
         id: 1,
         account: "pro".into(),
         stage: stage.into(),
-        by_user: false,
+        sitting: false,
         started_ms: now_ms(),
         ended_ms: None,
         error: None,
-        restore: None,
         follow: None,
     };
     d.web.lock().unwrap().renew_flow = Some(renewal("working"));

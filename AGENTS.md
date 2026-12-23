@@ -24,9 +24,21 @@
 - **Flatpak browsers get their own socket, which answers the browser's methods only**
   (`control::browser_may`: the Connector's `BROWSER_METHODS` and its popup's `POPUP_METHODS`, the
   same list the native messaging host allows): their sandbox must never reach the rest (tokens,
-  exports, imports, account removal, sign-in). A popup method sends only what the popup shows
+  exports, imports, account removal, sign-in: `popup.sign_in` only opens claude.ai's sign-in window
+  in the browser, for the user). A popup method sends only what the popup shows
   (`popup::view`) and takes only narrowed parameters (`popup::call`). Never change a Flatpak app's
   permissions.
+- **A sign-in that works is never replaced by one that does not.** A new one is made in a folder of its
+  own; it reaches `vault::place` through `login::found`, `prove` and `place` only (`settle` for the three),
+  once it is known to be the account's and Anthropic answered a request made with it.
+- **No test starts a program of the user's**: neither Claude Code (`login::Program`), nor a browser, nor a
+  notification (the service's `Hands`).
+- **The browser is the user's.** It is opened on their click only (`opener.rs`), never closed nor started
+  again. A window made in it is a `popup`: a normal one in a browser that has just opened takes the
+  place of their last session. claude.ai is never taken from an account somebody is using, except in the
+  window they asked for; it goes back to what it was, or where they put it since (`renew::finish_batch`),
+  and their pages are not loaded again for a renewal. Claude Code's consent is pressed only when the page
+  names the account; claude.ai's own sign-in is theirs alone, never worked around.
 - **The accessibility helper (`a11y_linux.py`) makes plain D-Bus calls** and walks only the pages
   it needs. libatspi loads a whole application's tree first and hangs on a browser with many tabs.
   On Windows and macOS (`a11y_win.rs`, `a11y_mac.rs`) too, only the browser's windows are walked,
@@ -35,12 +47,13 @@
 - **Only `security` writes Claude Code's keychain items** (`keychain.rs`), their text on its standard
   input: written by any other program, Claude Code can no longer read them.
 - **Windows' Credential Manager** (`credman.rs`): once Claude Code keeps its sign-in there, none is written
-  to its file (`refuse_write`, asked by `Desk::carry`), and no Claude Code is run where it would move one
-  there (`refuse_run`, asked by `renew` and `Login::start`). That account is in use and out of reach: never
+  to its file (`refuse_write`, asked by `Slot::ready_oauth` for every writer), and no Claude Code is run
+  where it would move one there (`refuse_run`, asked by `renew` and `Login::start`). That account is in use and out of reach: never
   show it as signed out.
 - **On Windows, Claude Code is started by `platform::claude`, never through `cmd`**: an argument would
   run as a command, and giving up on it would leave Claude Code running behind.
-- **Run the Linux end-to-end test only through `tools/cic-e2e-linux.sh`**: it gives the test a
+- **Run the Linux end-to-end tests only through `tools/cic-e2e-linux.sh`** (`--renew` for the
+  sign-ins): it gives them a
   runtime folder, D-Bus session and accessibility bus of its own. `at-spi-bus-launcher` binds
   `$XDG_RUNTIME_DIR/at-spi/bus` in any session: started with the desktop's runtime folder, it
   takes the place of the desktop's own bus and breaks every app's accessibility until the user
