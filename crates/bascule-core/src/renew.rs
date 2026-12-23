@@ -15,7 +15,7 @@
 //! 2. `claude auth login --email <email>` runs in a folder of its own (`login.rs`), with its sign-in
 //!    page handed over instead of opened (`login::Handover`);
 //! 3. the page is opened in the browser and its consent is approved, only when it names the account,
-//!    by the Connector itself, through Chrome's DevTools or the system's accessibility (`Way`);
+//!    by the Connector itself, or through the system's accessibility (`Way`);
 //! 4. the new sign-in takes the account's place once it has worked (`login::settle`, run by the daemon
 //!    on `renew.done`), and claude.ai goes back to what it was once every renewal is done.
 //!
@@ -348,8 +348,6 @@ pub enum Way {
     /// The Connector opens the page in its own profile and presses it there: no accessibility, no
     /// window in view, no permission needed.
     Connector,
-    /// Chrome's DevTools, through a connection Chrome already allowed (`cdp.rs`).
-    DevTools,
     /// The system's accessibility, like a screen reader (`a11y.rs`).
     Access,
 }
@@ -363,7 +361,6 @@ pub struct Means {
     pub presses: bool,
     /// `a11y::state()` is "ready".
     pub access: bool,
-    pub devtools: bool,
 }
 
 /// The ways to try, in order. The Connector's first: it needs nothing else. A page may only take
@@ -372,9 +369,6 @@ pub fn ways(m: Means) -> Vec<Way> {
     let mut out = Vec::new();
     if m.extension && m.presses {
         out.push(Way::Connector);
-    }
-    if m.devtools {
-        out.push(Way::DevTools);
     }
     if m.extension && m.presses && m.access {
         out.push(Way::Access);
@@ -516,10 +510,6 @@ pub struct Flow {
     pub started_ms: i64,
     pub ended_ms: Option<i64>,
     pub error: Option<String>,
-    /// The account Claude Code switched to during the renewal, when claude.ai follows it: the
-    /// DevTools way, which puts claude.ai back itself, sends it there instead (`daemon::web_follow`).
-    #[serde(skip)]
-    pub follow: Option<String>,
 }
 
 pub fn running(f: &Flow) -> bool {
@@ -613,18 +603,9 @@ pub fn start(
         }
         // Held to the end: no sign-in by hand starts in the middle.
         let turn = hub.signing.take(&account.name)?;
-        // Where claude.ai goes back: what the first renewal found in this browser. DevTools puts it
-        // back itself.
-        let here = |b: &Back| b.client.is_none() || b.client == hub.client;
-        if !hub.renew_back.as_ref().is_some_and(here)
-            && plan.ways.iter().any(|w| *w != Way::DevTools)
-        {
-            hub.renew_back = Some(Back {
-                account: hub.account.clone(),
-                client: hub.client.clone(),
-                moved: false,
-            });
-        }
+        // Where claude.ai goes back: what the first renewal found in this browser.
+        hub.goes_back();
+        hub.untouched = false;
         hub.renew_flow = Some(Flow {
             id: now_ms,
             account: account.name.clone(),
@@ -633,7 +614,6 @@ pub fn start(
             started_ms: now_ms,
             ended_ms: None,
             error: None,
-            follow: None,
         });
         turn
     };
@@ -660,7 +640,6 @@ pub fn start(
             // A panic in a way must not leave the renewal « running ».
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match way {
                 Way::Connector => job.connector(),
-                Way::DevTools => job.devtools(),
                 Way::Access => job.access(),
             }))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("an internal error")));
@@ -676,7 +655,6 @@ pub fn start(
                     causes.push(cause);
                     errors.push(match way {
                         Way::Connector => format!("Connector: {e}"),
-                        Way::DevTools => format!("DevTools: {e}"),
                         Way::Access => format!("accessibility: {e}"),
                     });
                     // The other ways would meet the same.
@@ -871,7 +849,7 @@ impl Job<'_> {
             if let Ok(url) = std::fs::read_to_string(&file) {
                 let _ = std::fs::remove_file(&file);
                 let url = url.trim().to_string();
-                if !url.contains("/oauth/authorize") || !url.contains(crate::cdp::CC_CLIENT) {
+                if !url.contains("/oauth/authorize") || !url.contains(crate::pages::CC_CLIENT) {
                     bail!("Claude Code handed over an unexpected sign-in address");
                 }
                 run.url = match &self.plan.org {
@@ -971,7 +949,7 @@ impl Job<'_> {
         let asked = crate::web::push(
             self.web,
             json!({"type": "renew_consent", "url": run.url, "to": self.account.name,
-                "email": self.account.email, "labels": crate::cdp::APPROVE,
+                "email": self.account.email, "labels": crate::pages::APPROVE,
                 "sitting": together, "press": true}),
         );
         let start = Instant::now();
@@ -1020,74 +998,6 @@ impl Job<'_> {
         )
     }
 
-    /// Through Chrome's DevTools, on a connection Chrome already allowed (never a new one): the
-    /// account's session is set and put back by the protocol itself.
-    fn devtools(&self) -> Result<()> {
-        let (web, paths, name) = (self.web, self.paths, &self.account.name);
-        let handle = web.lock().unwrap().cdp.clone();
-        let mut guard = handle.lock().unwrap();
-        if !guard.as_mut().is_some_and(|c| c.alive()) {
-            *guard = crate::cdp::Cdp::existing(paths);
-        }
-        let r = (|| -> Result<()> {
-            let cdp = guard.as_mut().context("not connected to Chrome")?;
-            // The browser's current session is kept for its account first.
-            if let Ok(Some(current)) = crate::web::cdp_capture(cdp, paths, crate::observe::now_ms())
-            {
-                let mut hub = web.lock().unwrap();
-                hub.account = Some(current);
-                hub.account_checked = false;
-            }
-            let session = crate::web::load(paths, name).with_context(|| {
-                format!("no claude.ai session saved for {name}: sign it in in the browser once")
-            })?;
-            let before = cdp.session_cookies()?;
-            let target: Vec<Value> = session
-                .cookies
-                .iter()
-                .map(crate::cdp::from_extension)
-                .collect();
-            cdp.set_session(&target)?;
-            let done = (|| -> Result<()> {
-                let run = self.begin()?;
-                cdp.authorize_claude_code_at(
-                    &crate::a11y::Pages::default(),
-                    &run.url,
-                    &self.account.email,
-                )?;
-                self.finish(run)
-            })();
-            // claude.ai back as it was, or to the account a switch made active meanwhile.
-            let follow = web
-                .lock()
-                .unwrap()
-                .renew_flow
-                .as_ref()
-                .and_then(|f| f.follow.clone())
-                .filter(|f| f != name);
-            match follow.and_then(|f| crate::web::load(paths, &f)) {
-                Some(s) => {
-                    let cookies: Vec<Value> =
-                        s.cookies.iter().map(crate::cdp::from_extension).collect();
-                    let _ = cdp.set_session(&cookies);
-                }
-                None => {
-                    let _ = cdp.set_session(&before);
-                }
-            }
-            done
-        })();
-        // A connection that failed midway is dropped; the keeper's is found again next time.
-        if r.is_err() && !guard.as_mut().is_some_and(|c| c.alive()) {
-            *guard = None;
-            drop(guard);
-            let mut hub = web.lock().unwrap();
-            hub.devtools = false;
-            hub.cdp_state = "available".into();
-        }
-        r
-    }
-
     /// Through the system's accessibility: the Connector puts claude.ai on the account and opens
     /// Claude Code's page in view, and the helper presses its Authorize.
     fn access(&self) -> Result<()> {
@@ -1105,12 +1015,16 @@ impl Job<'_> {
                 r["error"].as_str().unwrap_or("?")
             );
         }
-        let browser = crate::platform::chosen_browser(self.paths);
-        crate::a11y::authorize_code(
-            &self.account.email,
-            &run.url,
-            browser.map(|b| b.exe).as_deref(),
-        )?;
+        // The page is the Connector's: its browser is the one to look in.
+        let last = self.web.lock().unwrap().cic.place.clone();
+        let place = crate::place::places(self.paths, last.as_deref())
+            .into_iter()
+            .next();
+        let browser = crate::a11y::Browser {
+            exe: place.as_ref().map(|p| p.browser.exe.clone()),
+            pids: place.and_then(|p| p.pid()).into_iter().collect(),
+        };
+        crate::a11y::authorize_code(&self.account.email, &run.url, &browser)?;
         self.finish(run)
     }
 }
@@ -1489,7 +1403,6 @@ mod tests {
             started_ms: 7,
             ended_ms: None,
             error: None,
-            follow: None,
         });
         let ends = Ends {
             web: web.clone(),
@@ -1512,7 +1425,6 @@ mod tests {
         extension: true,
         presses: true,
         access: true,
-        devtools: false,
     };
 
     fn at(own: Try, pending: Option<&Pending>) -> Situation<'_> {
@@ -1551,15 +1463,6 @@ mod tests {
             assert_eq!(decide(&s), Decision::Hold("calm"));
         }
         assert_eq!(decide(&Situation::default()), Decision::Idle);
-        let all = Means {
-            devtools: true,
-            ..READY
-        };
-        assert_eq!(
-            ways(all),
-            vec![Way::Connector, Way::DevTools, Way::Access],
-            "the Connector needs nothing else"
-        );
         // One from before does not know these commands.
         let old = Means {
             presses: false,
@@ -1909,7 +1812,7 @@ mod tests {
     fn a_renewal_keeps_a_sign_in_of_this_account_only() {
         let url = format!(
             "https://claude.com/cai/oauth/authorize?code=true&client_id={}&state=s",
-            crate::cdp::CC_CLIENT
+            crate::pages::CC_CLIENT
         );
         let r = a_run("right");
         let ((kind, v), given) = r.runs(r.program(&url, "max"));

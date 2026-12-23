@@ -456,7 +456,6 @@ mod tests {
             "renew.start",
             "web.switch",
             "web.forget",
-            "cdp.capture",
             "mod.report",
             "mod.next",
             "mod.install",

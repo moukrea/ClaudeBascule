@@ -126,6 +126,9 @@ impl Daemon {
         self.step("last update", |d| {
             d.recall();
             d.update_start();
+            if !d.observe_only {
+                crate::web::end_keeper(&d.paths);
+            }
         });
         if let Some(why) = crate::proxy::current().unusable() {
             self.event("error", json!({"where": "proxy", "error": why}));
@@ -153,8 +156,8 @@ impl Daemon {
             }
         });
         self.step("last state", |d| {
-            d.web.lock().unwrap().cic = crate::cic::Kept::load(&d.paths);
             d.start_accounts();
+            d.followed_so_far();
         });
         self.step("last sessions", |d| {
             if !d.resume.is_empty() {
@@ -224,7 +227,6 @@ impl Daemon {
         self.event("clock.set", json!({"back_s": back / 1000}));
         let noted = [
             Some(&mut self.a11y_checked_ms),
-            self.web_tried.as_mut().map(|(_, t)| t),
             // A limit reached since would be taken for one of before the switch.
             self.last_switch.as_mut().map(|s| &mut s.at_ms),
         ];
@@ -240,6 +242,8 @@ impl Daemon {
         {
             *t -= back;
         }
+        // What the browser owes is tried now rather than so much later.
+        self.web.lock().unwrap().nudge(now);
     }
 }
 

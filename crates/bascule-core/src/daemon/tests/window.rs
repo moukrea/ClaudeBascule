@@ -293,7 +293,7 @@ fn a_read_a_renewal_and_a_sign_in_show_in_the_state_too() {
 fn a_notice_names_the_browser_it_is_about() {
     let (d, _t) = daemon("names", false);
     let lang = "en";
-    for key in ["cic_sign_in_once_body", "cic_sign_in_body"] {
+    for key in ["web_sign_in_body", "cic_signed_out_body"] {
         let text = d.about_browser(&tr(lang, key), "pro");
         assert!(text.contains("pro") && !text.contains('{'), "{text}");
     }
@@ -364,7 +364,6 @@ fn the_state_has_every_field_the_window_reads() {
         hub.cic_flow = Some(crate::web::CicFlow {
             id: 1,
             to: "pro".into(),
-            restore: None,
             started_ms: 0,
             stage: "working".into(),
             error: None,
@@ -373,6 +372,7 @@ fn the_state_has_every_field_the_window_reads() {
             by_user: true,
         });
         hub.cic_pending = Some(crate::cic::Pending::new("pro", now_ms()));
+        hub.web_pending = hub.cic_pending.clone();
     }
     let asked = super::super::renewal::Stood {
         stage: Some(crate::renew::Stage::Soon),

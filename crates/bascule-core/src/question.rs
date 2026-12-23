@@ -30,6 +30,8 @@ pub enum Asks {
     /// The sitting that signs the accounts in again.
     #[default]
     SignIn,
+    /// This account's sign-in alone, with claude.ai signed in to it in the browser.
+    OneSignIn { account: String },
     /// This offered reset (`usage::Grant::id`).
     Reset { account: String, grant: String },
 }
@@ -38,6 +40,10 @@ impl Asks {
     fn call(&self) -> (&'static str, serde_json::Value) {
         match self {
             Asks::SignIn => ("renew.start", json!({"by": "notification"})),
+            Asks::OneSignIn { account } => (
+                "renew.start",
+                json!({"account": account, "only": true, "by": "notification"}),
+            ),
             Asks::Reset { account, grant } => (
                 "reset.use",
                 json!({"account": account, "grant": grant, "by": "notice"}),
@@ -48,7 +54,7 @@ impl Asks {
     /// Whether the service does it. Else the window opens, which says why and has the other ways.
     fn done(&self, answer: &serde_json::Value) -> bool {
         match self {
-            Asks::SignIn => answer["mode"] == "auto",
+            Asks::SignIn | Asks::OneSignIn { .. } => answer["mode"] == "auto",
             // One that serves no more is told by the service.
             Asks::Reset { .. } => answer["started"].is_boolean(),
         }

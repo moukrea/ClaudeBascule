@@ -15,7 +15,8 @@ pub(super) struct Memory {
     /// The windows a limit was met on, and until when.
     exhausted: ExhaustedMap,
     said: Said,
-    /// The accounts the user was asked to sign in to claude.ai, once each.
+    /// The accounts 0.19.0 had asked the user to sign in to claude.ai: they are in `cic::Kept` since.
+    #[serde(skip_serializing)]
     sign_in_asked: BTreeSet<String>,
     /// macOS: the version the Accessibility permission was asked for.
     permission_asked: Option<String>,
@@ -37,11 +38,17 @@ impl Daemon {
             return;
         };
         let here = |n: &String| self.list.by_name(n).is_some();
-        self.remembered = m.clone();
+        self.remembered = Memory {
+            sign_in_asked: BTreeSet::new(),
+            ..m.clone()
+        };
         self.exhausted = m.exhausted;
         self.exhausted.retain(|n, _| here(n));
         self.said = m.said;
-        self.sign_in_asked = m.sign_in_asked.into_iter().filter(here).collect();
+        let asked: Vec<String> = m.sign_in_asked.into_iter().filter(here).collect();
+        self.web.lock().unwrap().keep_cic(&self.paths, |k| {
+            k.sign_in_told.extend(asked);
+        });
         self.permission_asked = m.permission_asked;
         self.credman = m.credman;
     }
@@ -51,7 +58,7 @@ impl Daemon {
         let m = Memory {
             exhausted: self.exhausted.clone(),
             said: self.said.clone(),
-            sign_in_asked: self.sign_in_asked.iter().cloned().collect(),
+            sign_in_asked: BTreeSet::new(),
             permission_asked: self.permission_asked.clone(),
             credman: self.credman,
         };

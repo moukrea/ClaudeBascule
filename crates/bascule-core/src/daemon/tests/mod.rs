@@ -242,6 +242,11 @@ fn quiet_hands() -> Hands {
         // Without one, no sign-in starts at all (`login::Program`).
         program: Default::default(),
         run: Arc::new(|work| work()),
+        // No window opens and nothing looks at the desktop.
+        moves: crate::web::moves::Hands {
+            open: Arc::new(|_| anyhow::bail!("a test")),
+            look: Arc::new(Default::default),
+        },
     }
 }
 

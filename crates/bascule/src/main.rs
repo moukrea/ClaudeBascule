@@ -101,9 +101,6 @@ enum Cmd {
         #[command(subcommand)]
         step: SetupStep,
     },
-    /// Keep the connection to Chrome's DevTools open (started by the service when needed).
-    #[command(hide = true)]
-    CdpKeeper,
     /// Each account's usage windows as the service last read them: percentages and reset times
     /// only (no name, address or token), without any network request. --json for programs.
     Usage {
@@ -1010,9 +1007,6 @@ fn run() -> Result<()> {
                 bascule_core::update::went_back(&paths, &version, &back_to, &why, notify);
             }
         },
-        Cmd::CdpKeeper => {
-            bascule_core::cdp::run_keeper(&Paths::from_env())?;
-        }
         Cmd::State => {
             let paths = Paths::from_env();
             let state = control::call(&paths, "state", json!({}))?;

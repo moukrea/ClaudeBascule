@@ -629,13 +629,13 @@ pub(crate) fn tr(lang: &str, key: &str) -> String {
             "Ora è su {a}, perché una sessione la usa. È stato necessario disconnetterla: le scorciatoie e le attività pianificate che conservava sono cancellate. Per evitarlo, disattiva « Cambia Claude in Chrome con Claude Code » nelle impostazioni.",
             "Está agora em {a}, porque uma sessão o usa. Foi preciso terminar a sessão dele: os atalhos e as tarefas agendadas que guardava foram apagados. Para o evitar, desligue « Trocar o Claude in Chrome com o Claude Code » nas definições.",
         ],
-        "cic_sign_in_once_body" => [
-            "Sign {a} in to claude.ai once in {b} (its saved session is missing or no longer accepted). Claude Bascule then moves Claude in Chrome by itself.",
-            "Connectez {a} une fois à claude.ai dans {b} (sa session enregistrée manque ou n'est plus acceptée). Claude Bascule bascule ensuite Claude in Chrome tout seul.",
-            "Melden Sie {a} einmal in {b} bei claude.ai an (die gespeicherte Sitzung fehlt oder wird nicht mehr akzeptiert). Danach wechselt Claude Bascule Claude in Chrome selbst.",
-            "Inicia sesión con {a} una vez en claude.ai en {b} (su sesión guardada falta o ya no se acepta). Después Claude Bascule cambia Claude in Chrome solo.",
-            "Accedi con {a} una volta a claude.ai in {b} (la sessione salvata manca o non è più accettata). Poi Claude Bascule sposta da solo Claude in Chrome.",
-            "Inicie sessão com {a} uma vez no claude.ai no {b} (a sessão guardada falta ou já não é aceite). Depois o Claude Bascule muda o Claude in Chrome sozinho.",
+        "web_sign_in_body" => [
+            "Sign {a} in to claude.ai once in {b} (its saved session is missing or no longer accepted). Claude Bascule does the rest by itself.",
+            "Connectez {a} une fois à claude.ai dans {b} (sa session enregistrée manque ou n'est plus acceptée). Claude Bascule fait le reste tout seul.",
+            "Melden Sie {a} einmal in {b} bei claude.ai an (die gespeicherte Sitzung fehlt oder wird nicht mehr akzeptiert). Den Rest macht Claude Bascule selbst.",
+            "Inicia sesión con {a} una vez en claude.ai en {b} (su sesión guardada falta o ya no se acepta). Claude Bascule hace el resto solo.",
+            "Accedi con {a} una volta a claude.ai in {b} (la sessione salvata manca o non è più accettata). Al resto pensa Claude Bascule.",
+            "Inicie sessão com {a} uma vez no claude.ai no {b} (a sessão guardada falta ou já não é aceite). O Claude Bascule faz o resto sozinho.",
         ],
         "renewed_title" => [
             "Signed in again",
@@ -820,14 +820,6 @@ pub(crate) fn tr(lang: &str, key: &str) -> String {
             "claude.ai: inicia sesión para terminar",
             "claude.ai: accedi per finire",
             "claude.ai: inicie sessão para terminar",
-        ],
-        "cic_sign_in_body" => [
-            "claude.ai is signed out in {b}: sign in to {a} in the tab that opened. Claude Bascule then moves Claude in Chrome by itself.",
-            "claude.ai est déconnecté dans {b} : connectez {a} dans l'onglet ouvert. Claude Bascule bascule ensuite Claude in Chrome tout seul.",
-            "claude.ai ist in {b} abgemeldet: Melden Sie {a} im geöffneten Tab an. Danach wechselt Claude Bascule Claude in Chrome selbst.",
-            "claude.ai no tiene sesión en {b}: inicia sesión con {a} en la pestaña abierta. Claude Bascule cambia después Claude in Chrome solo.",
-            "claude.ai è disconnesso in {b}: accedi con {a} nella scheda aperta. Poi Claude Bascule sposta da solo Claude in Chrome.",
-            "O claude.ai está sem sessão no {b}: inicie sessão com {a} no separador aberto. Depois o Claude Bascule muda o Claude in Chrome sozinho.",
         ],
         "credman_title" => [
             "Claude Bascule cannot switch accounts here",
