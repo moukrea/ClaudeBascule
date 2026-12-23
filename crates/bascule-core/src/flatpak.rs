@@ -56,15 +56,20 @@ pub const HOST: &str = "io.github.moukrea.claudebascule";
 /// The Connector's fixed extension id (from its manifest's key).
 pub const EXTENSION_ID: &str = "comipnngbifajjpfbagbmlfgckllcobj";
 
-/// The command Flatpak exports for an installed app (user installation first).
-pub fn launcher(home: &Path, app: &App) -> Option<PathBuf> {
+/// What Flatpak shows of the apps to the desktop: the user's installation, then the system's.
+pub fn exports(home: &Path) -> [PathBuf; 2] {
     [
-        home.join(".local/share/flatpak/exports/bin"),
-        PathBuf::from("/var/lib/flatpak/exports/bin"),
+        home.join(".local/share/flatpak/exports"),
+        PathBuf::from("/var/lib/flatpak/exports"),
     ]
-    .into_iter()
-    .map(|d| d.join(app.id))
-    .find(|p| p.is_file())
+}
+
+/// The command Flatpak exports for an installed app.
+pub fn launcher(home: &Path, app: &App) -> Option<PathBuf> {
+    exports(home)
+        .into_iter()
+        .map(|d| d.join("bin").join(app.id))
+        .find(|p| p.is_file())
 }
 
 /// Claude Bascule's folder inside the app's own folder.
@@ -85,76 +90,80 @@ pub fn socket(home: &Path, app: &App) -> PathBuf {
     data_dir(home, app).join("bascule.sock")
 }
 
-/// Write `bytes` to `path` unless it already holds them.
-fn put(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
-    if std::fs::read(path).ok().as_deref() != Some(bytes) {
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+/// The browsers installed that way.
+pub fn installed(home: &Path) -> impl Iterator<Item = &'static App> + '_ {
+    APPS.iter().filter(|a| launcher(home, a).is_some())
+}
+
+/// Whether nothing from the browser's folder down to `path` is a link. Its sandbox writes in there: what
+/// this service puts, which runs outside, must not land elsewhere.
+fn no_link(home: &Path, app: &App, path: &Path) -> Result<()> {
+    let mut at = home.join(".var/app").join(app.id);
+    for part in path.strip_prefix(&at)?.components() {
+        at.push(part);
+        if at.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+            anyhow::bail!("a link in the browser's folder: {}", at.display());
         }
-        std::fs::rename(&tmp, path)?;
     }
-    #[cfg(not(unix))]
-    let _ = mode;
     Ok(())
 }
 
-fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+/// Write `bytes` to `path` unless it already holds them.
+fn put(home: &Path, app: &App, path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    no_link(home, app, path)?;
+    if std::fs::read(path).is_ok_and(|b| b == bytes) {
+        return Ok(());
+    }
+    crate::store::atomic_write_bytes(path, bytes, mode)
+}
+
+fn copy_dir(home: &Path, app: &App, from: &Path, to: &Path) -> Result<()> {
+    no_link(home, app, to)?;
     std::fs::create_dir_all(to)?;
     for e in std::fs::read_dir(from)? {
         let e = e?;
         let target = to.join(e.file_name());
         if e.file_type()?.is_dir() {
-            copy_dir(&e.path(), &target)?;
+            copy_dir(home, app, &e.path(), &target)?;
         } else {
-            put(&target, &std::fs::read(e.path())?, 0o644)?;
+            put(home, app, &target, &std::fs::read(e.path())?, 0o644)?;
         }
     }
     Ok(())
 }
 
-/// For each Flatpak browser installed: the host (a copy of `exe`), its manifest, and a copy of
-/// the extension at `extension` (when given). Returns the sockets the service should answer on.
-pub fn setup(home: &Path, exe: &Path, extension: Option<&Path>) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for app in APPS.iter().filter(|a| launcher(home, a).is_some()) {
-        let r = (|| -> Result<PathBuf> {
-            let dir = data_dir(home, app);
-            private_dir(&dir)?;
-            let host = dir.join("bascule");
-            put(&host, &std::fs::read(exe)?, 0o755)?;
-            if let Some(src) = extension {
-                copy_dir(src, &extension_dir(home, app))?;
-            }
-            let hosts = home
-                .join(".var/app")
-                .join(app.id)
-                .join("config")
-                .join(app.conf)
-                .join("NativeMessagingHosts");
-            std::fs::create_dir_all(&hosts)?;
-            let manifest = serde_json::json!({
-                "name": HOST,
-                "description": "Claude Bascule",
-                "path": host,
-                "type": "stdio",
-                "allowed_origins": [format!("chrome-extension://{EXTENSION_ID}/")],
-            });
-            put(
-                &hosts.join(format!("{HOST}.json")),
-                format!("{}\n", serde_json::to_string_pretty(&manifest)?).as_bytes(),
-                0o644,
-            )?;
-            Ok(socket(home, app))
-        })();
-        if let Ok(s) = r {
-            out.push(s);
-        }
+/// For an installed browser: the host (a copy of `exe`), its manifest, and a copy of the extension at
+/// `extension` (when given). Returns the socket the service should answer on.
+pub fn setup(home: &Path, app: &App, exe: &Path, extension: Option<&Path>) -> Result<PathBuf> {
+    let dir = data_dir(home, app);
+    no_link(home, app, &dir)?;
+    private_dir(&dir)?;
+    let host = dir.join("bascule");
+    put(home, app, &host, &std::fs::read(exe)?, 0o755)?;
+    if let Some(src) = extension {
+        copy_dir(home, app, src, &extension_dir(home, app))?;
     }
-    out
+    let conf = home.join(".var/app").join(app.id).join("config");
+    let file = conf
+        .join(app.conf)
+        .join("NativeMessagingHosts")
+        .join(format!("{HOST}.json"));
+    put(home, app, &file, manifest(&host).as_bytes(), 0o644)?;
+    let sock = socket(home, app);
+    no_link(home, app, &sock)?;
+    Ok(sock)
+}
+
+/// What tells a browser which program to start for the Connector.
+pub fn manifest(host: &Path) -> String {
+    let manifest = serde_json::json!({
+        "name": HOST,
+        "description": "Claude Bascule",
+        "path": host,
+        "type": "stdio",
+        "allowed_origins": [format!("chrome-extension://{EXTENSION_ID}/")],
+    });
+    format!("{manifest:#}\n")
 }
 
 #[cfg(test)]
@@ -175,9 +184,11 @@ mod tests {
         std::fs::write(ext.join("manifest.json"), "{}").unwrap();
         std::fs::write(ext.join("icons/16.png"), "png").unwrap();
 
-        let sockets = setup(&home, &exe, Some(&ext));
         let chrome = &APPS[0];
-        assert_eq!(sockets, vec![socket(&home, chrome)]);
+        let ids: Vec<&str> = installed(&home).map(|a| a.id).collect();
+        assert!(ids.contains(&chrome.id));
+        let sock = setup(&home, chrome, &exe, Some(&ext)).unwrap();
+        assert_eq!(sock, socket(&home, chrome));
         assert_eq!(
             std::fs::read(data_dir(&home, chrome).join("bascule")).unwrap(),
             b"binary"
@@ -194,8 +205,61 @@ mod tests {
             m["path"].as_str().unwrap(),
             data_dir(&home, chrome).join("bascule").to_str().unwrap()
         );
-        // Chromium is not installed here: nothing is written for it.
-        assert!(!home.join(".var/app/org.chromium.Chromium").exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The browser's sandbox writes in this folder: a link it leaves there must not make the service, which
+    /// runs outside, write over another file of the user, nor take the place of its own socket.
+    #[cfg(unix)]
+    #[test]
+    fn never_writes_through_a_link_left_in_the_browsers_folder() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let home = std::env::temp_dir().join(format!("bascule-flatpak-ln-{}", std::process::id()));
+        let chrome = &APPS[0];
+        let dir = data_dir(&home, chrome);
+        let victim = home.join("theirs/credentials.json");
+        for link in [
+            dir.join("bascule.tmp"),
+            dir.join("bascule"),
+            dir.join("bascule.sock"),
+            dir.join("chrome-extension/manifest.json"),
+            dir.join("chrome-extension"),
+            dir.clone(),
+            home.join(".var/app/com.google.Chrome/config"),
+        ] {
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(victim.parent().unwrap()).unwrap();
+            std::fs::write(&victim, "keep").unwrap();
+            let (exe, ext) = (home.join("bascule"), home.join("ext"));
+            std::fs::write(&exe, b"binary").unwrap();
+            std::fs::create_dir_all(&ext).unwrap();
+            std::fs::write(ext.join("manifest.json"), "{}").unwrap();
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            // A file where a file goes, a folder where a folder does.
+            let folder = link.extension().is_none() && link.file_name().unwrap() != "bascule";
+            symlink(
+                if folder {
+                    victim.parent().unwrap()
+                } else {
+                    &victim
+                },
+                &link,
+            )
+            .unwrap();
+            let r = setup(&home, chrome, &exe, Some(&ext));
+            // Nothing of ours goes by this name.
+            assert_eq!(
+                r.is_ok(),
+                link.ends_with("bascule.tmp"),
+                "{}: {r:?}",
+                link.display()
+            );
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+            let mode = std::fs::metadata(&victim).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0);
+            let there = std::fs::read_dir(victim.parent().unwrap()).unwrap().count();
+            assert_eq!(there, 1, "{}", link.display());
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 }

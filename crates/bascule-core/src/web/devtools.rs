@@ -111,6 +111,16 @@ pub(super) fn capture(
     cdp: &mut Cdp,
     jar: &Jar,
 ) -> Result<Option<String>> {
+    Ok(read(web, paths, cdp, jar)?.0)
+}
+
+/// The same, and whether it is another session than the one saved for that account.
+fn read(
+    web: &Arc<Mutex<WebHub>>,
+    paths: &Paths,
+    cdp: &mut Cdp,
+    jar: &Jar,
+) -> Result<(Option<String>, bool)> {
     let cookies: Vec<Value> = (cdp.session_cookies(jar)?.iter())
         .map(to_extension)
         .collect();
@@ -127,9 +137,10 @@ pub(super) fn capture(
         // It did not say: the cookies are a guess, which changes nothing that is saved.
         _ => account_for(paths, &list, None, &cookies),
     };
+    let mut fresh = false;
     if let (Some(a), Site::On(_)) = (name.as_deref().and_then(|n| list.by_name(n)), &site) {
         let same = |s: super::WebSession| super::same_session(&s.cookies, &cookies);
-        let fresh = !load(paths, &a.name).is_some_and(same);
+        fresh = !load(paths, &a.name).is_some_and(same);
         keep(
             paths,
             &a.name,
@@ -149,7 +160,84 @@ pub(super) fn capture(
         Site::On(email) if name.is_none() => Some(email),
         _ => None,
     };
-    Ok(name)
+    Ok((name, fresh))
+}
+
+/// What was seen of claude.ai's session in each profile at the last look: a mark of it, kept in memory only.
+pub type Seen = std::collections::BTreeMap<String, u64>;
+
+/// Without a Connector, that the user signed in to claude.ai, or out of it, is seen here: on a page of
+/// claude.ai's they have open, looked at in the background. Nothing is opened, and claude.ai is asked who it is
+/// only when the session is another one.
+pub fn look(web: &Arc<Mutex<WebHub>>, paths: &Paths, seen: &mut Seen) -> Result<()> {
+    with(web, paths, |c| {
+        // Under the connection's lock: what changes the session itself waits for it.
+        let free = |hub: &WebHub| hub.free() && !hub.web_goes;
+        if !free(&web.lock().unwrap()) {
+            return Ok(());
+        }
+        let jars = c.open_jars()?;
+        let mut r = Ok(());
+        for (profile, jar) in jars {
+            r = r.and(look_at(web, paths, c, &jar, profile, seen));
+            c.leave(jar);
+        }
+        r
+    })
+}
+
+fn look_at(
+    web: &Arc<Mutex<WebHub>>,
+    paths: &Paths,
+    c: &mut Cdp,
+    jar: &Jar,
+    profile: String,
+    seen: &mut Seen,
+) -> Result<()> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let cookies = c.session_cookies(jar)?;
+    let keys: Vec<&Value> = cookies.iter().filter(|k| is_key(k)).collect();
+    if keys.is_empty() && c.signs_in()? {
+        // They are signing in.
+        return Ok(());
+    }
+    for k in keys {
+        (k["name"].as_str(), k["value"].as_str()).hash(&mut h);
+    }
+    let mark = h.finish();
+    let last = seen.get(&profile).copied();
+    if last == Some(mark) {
+        return Ok(());
+    }
+    let before = web.lock().unwrap().account.clone();
+    let (name, fresh) = read(web, paths, c, jar)?;
+    seen.insert(profile, mark);
+    // Seen to change, rather than found so.
+    let live = last.is_some();
+    let elsewhere = web.lock().unwrap().unknown_email.is_some();
+    if fresh || (live && elsewhere) {
+        signed(web, paths, name.as_deref(), live && name != before);
+    }
+    Ok(())
+}
+
+/// The user signed in to claude.ai with an account (None: outside the list); `here`: they want claude.ai on it.
+fn signed(web: &Arc<Mutex<WebHub>>, paths: &Paths, name: Option<&str>, here: bool) {
+    let list = AccountList::load(&paths.accounts_file()).unwrap_or_default();
+    let active = crate::vault::active_account(paths, &list).map(|a| a.name.clone());
+    let mut hub = web.lock().unwrap();
+    if let Some(name) = name {
+        hub.signed_in(name, now_ms());
+        hub.keep_cic(paths, |k| {
+            k.told.remove(name);
+        });
+        let note = json!({"account": name, "cic_move": false});
+        hub.notes.push_back(("web.account".into(), note));
+    }
+    if here {
+        hub.put_by_hand(paths, name, active.as_deref());
+    }
 }
 
 /// Put claude.ai on the account's saved session, and ask claude.ai whether it takes it; else back.
@@ -238,19 +326,12 @@ pub fn login(web: &Arc<Mutex<WebHub>>, paths: &Paths, account: &str) {
             })?;
             r
         })();
+        if let Ok(Some(name)) = &r {
+            return signed(&web, &paths, Some(name), true);
+        }
         let mut hub = web.lock().unwrap();
         let (kind, data) = match r {
-            Ok(Some(name)) => {
-                hub.signed_in(&name, now_ms());
-                let list = AccountList::load(&paths.accounts_file()).unwrap_or_default();
-                let active = crate::vault::active_account(&paths, &list).map(|a| a.name.clone());
-                hub.put_by_hand(&paths, Some(&name), active.as_deref());
-                hub.keep_cic(&paths, |k| {
-                    k.told.remove(&name);
-                });
-                ("web.account", json!({"account": name}))
-            }
-            Ok(None) => ("web.sign_in_left", json!({"account": account})),
+            Ok(_) => ("web.sign_in_left", json!({"account": account})),
             Err(e) => {
                 let e = format!("{e:#}");
                 hub.last_error = Some(e.clone());
@@ -289,4 +370,79 @@ fn wait_for_sign_in(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cdp::stand_in::{Browser, Says};
+
+    /// Through DevTools alone, nothing else says that the user signed in: what waited for it goes on, and
+    /// claude.ai stays where they put it.
+    #[test]
+    fn a_sign_in_is_seen_without_a_connector() {
+        let dir = std::env::temp_dir().join(format!("bascule-devtools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut paths = Paths::from_env();
+        paths.config_dir = dir.join("config");
+        (paths.vault, paths.state) = (dir.join("vault"), dir.join("state"));
+        paths.files_only = true;
+        paths.main = crate::store::Slot::config_dir(dir.join("main")).files_only();
+        crate::store::private_dir(&paths.state).unwrap();
+        let mut list = AccountList::default();
+        for n in ["a", "b"] {
+            list.add(&format!("{n}@example.com")).unwrap();
+        }
+        list.save(&paths.accounts_file()).unwrap();
+        let b = Browser::start(Says::Yes);
+        let web: Arc<Mutex<WebHub>> = Default::default();
+        let cdp = Cdp::direct(b.port, "/devtools").unwrap();
+        *web.lock().unwrap().cdp.lock().unwrap() = Some(cdp);
+        web.lock().unwrap().cic.told.insert("b".into());
+        let mut seen = Seen::new();
+        let mut looks = |at: &str, email: Option<&str>| {
+            *b.at.lock().unwrap() = at.into();
+            *b.email.lock().unwrap() = email.map(|e| format!("{e}@example.com"));
+            let asked = b.asked("Runtime.evaluate");
+            look(&web, &paths, &mut seen).unwrap();
+            let hub = web.lock().unwrap();
+            let on = hub.account.clone().or(hub.unknown_email.clone());
+            (on, b.asked("Runtime.evaluate") - asked)
+        };
+        let page = "https://claude.ai/new";
+        assert_eq!(looks(page, Some("a")), (Some("a".into()), 1));
+        assert_eq!(looks(page, Some("a")).1, 0, "it is asked once");
+        // Their sign-in page is open: nothing is said of claude.ai before they are done.
+        let login = "https://claude.ai/login";
+        assert_eq!(looks(login, None), (Some("a".into()), 0));
+        assert!(web.lock().unwrap().cic.told.contains("b"));
+        assert_eq!(looks(page, Some("b")), (Some("b".into()), 1));
+        assert!(super::super::has(&paths, "b"));
+        {
+            let mut hub = web.lock().unwrap();
+            assert!(hub.cic.told.is_empty());
+            let kinds: Vec<String> = hub.notes.drain(..).map(|n| n.0).collect();
+            assert!(kinds.contains(&"web.signed_in".to_string()), "{kinds:?}");
+            assert!(kinds.contains(&"web.account".to_string()), "{kinds:?}");
+        }
+        // Something changes the session itself.
+        web.lock().unwrap().web_goes = true;
+        assert_eq!(looks(page, Some("a")), (Some("b".into()), 0));
+        web.lock().unwrap().web_goes = false;
+        // An account outside the list, then signed out.
+        assert_eq!(
+            looks(page, Some("zed")).0.as_deref(),
+            Some("zed@example.com")
+        );
+        assert_eq!(looks(page, None).0, None);
+        assert_eq!(web.lock().unwrap().seat(), crate::cic::Seat::Out);
+        // Nothing was opened, and every page was left.
+        assert_eq!(b.asked("Target.createTarget"), 0);
+        let (on, off) = (
+            b.asked("Target.attachToTarget"),
+            b.asked("Target.detachFromTarget"),
+        );
+        assert_eq!(on, off);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

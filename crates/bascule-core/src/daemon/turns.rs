@@ -220,21 +220,17 @@ impl Daemon {
     }
 
     /// The computer's clock was set back (a clock kept in local time by another system, put right by
-    /// the network some seconds after the start): the times noted before are ahead of now. Those that
-    /// would hold something for as long, « at least an hour since », are brought back by the same step.
+    /// the network some seconds after the start): the times noted before are ahead of now. One that
+    /// would hold something for as long, « at least an hour since », is brought back by the same step.
     pub(super) fn look_at_clock(&mut self) {
         let now = now_ms();
         let Some(back) = self.clock.set_back(now, Instant::now()) else {
             return;
         };
         self.event("clock.set", json!({"back_s": back / 1000}));
-        let noted = [
-            Some(&mut self.a11y_checked_ms),
-            // A limit reached since would be taken for one of before the switch.
-            self.last_switch.as_mut().map(|s| &mut s.at_ms),
-        ];
-        for t in noted.into_iter().flatten().filter(|t| **t > now) {
-            *t -= back;
+        // A limit reached since would be taken for one of before the switch.
+        if let Some(s) = self.last_switch.as_mut().filter(|s| s.at_ms > now) {
+            s.at_ms -= back;
         }
         // What the browser owes is tried now rather than so much later.
         self.web.lock().unwrap().nudge(now);

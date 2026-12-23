@@ -5,6 +5,12 @@
 //! Chrome asks the user to allow each new connection: one connection is kept open while the
 //! browser runs. Cookies only pass through and are never logged.
 
+#[path = "cdp_guard.rs"]
+mod guard;
+#[cfg(test)]
+#[path = "cdp_stand_in.rs"]
+pub(crate) mod stand_in;
+
 use crate::a11y::{Control, Desktop, Flow, How, Kind, Page, Pages, Plan, Who};
 use crate::sync::Mutex;
 use anyhow::{bail, Context, Result};
@@ -88,93 +94,79 @@ pub(crate) const APPROVE: &[&str] = &[
     "अनुमति दें",
 ];
 
-/// Profile folders of Chromium-based browsers, where a running browser with remote debugging
-/// writes `DevToolsActivePort` (port, then the browser's WebSocket path).
-fn profile_dirs() -> Vec<PathBuf> {
+/// The folders of profiles of the Chromium-based browsers, their other channels and packagings included. A
+/// running browser with remote debugging writes `DevToolsActivePort` there (port, then the browser's
+/// WebSocket path).
+pub(crate) fn profile_dirs() -> Vec<PathBuf> {
     let home = crate::paths::home_dir();
-    if cfg!(windows) {
-        let local = std::env::var_os("LOCALAPPDATA")
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| home.join("AppData").join("Local"));
-        [
-            "Google\\Chrome",
-            "Microsoft\\Edge",
-            "BraveSoftware\\Brave-Browser",
-            "Chromium",
-            "Vivaldi",
-        ]
-        .iter()
-        .map(|p| local.join(p).join("User Data"))
-        .collect()
-    } else if cfg!(target_os = "macos") {
-        let sup = home.join("Library").join("Application Support");
-        [
+    };
+    if cfg!(windows) {
+        let local = env("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"));
+        let all = [
             "Google/Chrome",
-            "Microsoft Edge",
+            "Google/Chrome Beta",
+            "Google/Chrome Dev",
+            "Google/Chrome SxS",
+            "Microsoft/Edge",
+            "Microsoft/Edge Beta",
+            "Microsoft/Edge Dev",
             "BraveSoftware/Brave-Browser",
             "Chromium",
             "Vivaldi",
-        ]
-        .iter()
-        .map(|p| sup.join(p))
-        .collect()
+        ];
+        let dir = |p: &&str| p.split('/').fold(local.clone(), |d, part| d.join(part));
+        all.iter().map(|p| dir(p).join("User Data")).collect()
+    } else if cfg!(target_os = "macos") {
+        let sup = home.join("Library").join("Application Support");
+        let all = [
+            "Google/Chrome",
+            "Google/Chrome Beta",
+            "Google/Chrome Dev",
+            "Google/Chrome Canary",
+            "Microsoft Edge",
+            "Microsoft Edge Beta",
+            "Microsoft Edge Dev",
+            "BraveSoftware/Brave-Browser",
+            "Chromium",
+            "Vivaldi",
+        ];
+        all.iter().map(|p| sup.join(p)).collect()
     } else {
-        let conf = home.join(".config");
-        [
+        let conf = env("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+        let all = [
             "google-chrome",
+            "google-chrome-beta",
+            "google-chrome-unstable",
             "microsoft-edge",
+            "microsoft-edge-beta",
+            "microsoft-edge-dev",
             "BraveSoftware/Brave-Browser",
             "chromium",
             "vivaldi",
-        ]
-        .iter()
-        .map(|p| conf.join(p))
-        .collect()
+        ];
+        let mut out: Vec<PathBuf> = all.iter().map(|p| conf.join(p)).collect();
+        let apps = home.join(".var").join("app");
+        out.extend(
+            crate::flatpak::APPS
+                .iter()
+                .map(|a| apps.join(a.id).join("config").join(a.conf)),
+        );
+        // Ubuntu's Chromium.
+        out.push(home.join("snap/chromium/common/chromium"));
+        out
     }
 }
 
 /// Whether Claude in Chrome is installed in a profile of a Chromium-based browser (its folder
-/// under `Extensions`; Chrome's other channels and Flatpak installs too). None when no browser
-/// profile was found at all. Only used to avoid asking for what nobody needs (the macOS
-/// permission, preparing Linux launchers), never to skip a move.
+/// under `Extensions`). None when no browser profile was found at all. Only used to avoid asking for what
+/// nobody needs (the macOS permission, preparing Linux launchers), never to skip a move.
 pub fn cic_installed() -> Option<bool> {
-    let mut roots = profile_dirs();
-    // Chrome's other channels.
-    let home = crate::paths::home_dir();
-    if cfg!(windows) {
-        let local = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join("AppData").join("Local"));
-        for c in ["Chrome Beta", "Chrome Dev", "Chrome SxS"] {
-            roots.push(local.join("Google").join(c).join("User Data"));
-        }
-    } else if cfg!(target_os = "macos") {
-        let sup = home
-            .join("Library")
-            .join("Application Support")
-            .join("Google");
-        for c in ["Chrome Beta", "Chrome Dev", "Chrome Canary"] {
-            roots.push(sup.join(c));
-        }
-    } else {
-        for c in ["google-chrome-beta", "google-chrome-unstable"] {
-            roots.push(home.join(".config").join(c));
-        }
-    }
-    if cfg!(target_os = "linux") {
-        let var = crate::paths::home_dir().join(".var").join("app");
-        for (app, dir) in [
-            ("com.google.Chrome", "google-chrome"),
-            ("org.chromium.Chromium", "chromium"),
-            ("com.brave.Browser", "BraveSoftware/Brave-Browser"),
-            ("com.microsoft.Edge", "microsoft-edge"),
-            ("com.vivaldi.Vivaldi", "vivaldi"),
-        ] {
-            roots.push(var.join(app).join("config").join(dir));
-        }
-    }
     let mut seen = false;
-    for root in roots {
+    for root in profile_dirs() {
         let Ok(profiles) = std::fs::read_dir(&root) else {
             continue;
         };
@@ -188,49 +180,132 @@ pub fn cic_installed() -> Option<bool> {
     seen.then_some(false)
 }
 
-/// The browser endpoint (port, path) when remote debugging is on.
+/// The browser endpoint (port, path) when remote debugging is on: in the browser chosen in the settings,
+/// when one is, else in the first one.
 pub fn endpoint() -> Option<(u16, String)> {
-    for d in profile_dirs() {
-        if let Ok(text) = std::fs::read_to_string(d.join("DevToolsActivePort")) {
-            let mut lines = text.lines();
-            let port = lines.next()?.trim().parse().ok()?;
-            let path = lines.next().unwrap_or("").trim().to_string();
-            if TcpStream::connect_timeout(
-                &(std::net::Ipv4Addr::LOCALHOST, port).into(),
-                Duration::from_millis(300),
-            )
-            .is_ok()
-            {
-                return Some((port, path));
-            }
+    let paths = crate::paths::Paths::from_env();
+    let chosen =
+        crate::config::Settings::load(&paths.settings_file()).is_ok_and(|s| !s.browser.is_empty());
+    let theirs = chosen
+        .then(|| crate::platform::chosen_browser(&paths))
+        .flatten()
+        .and_then(|b| crate::opener::data_dir(&b, &paths.home));
+    endpoint_in(&theirs.map_or_else(profile_dirs, |d| vec![d]))
+}
+
+/// The first of these folders whose browser listens. The file outlives the browser: a port nobody answers on
+/// is tried again once the file changed, or after ten minutes (Windows takes a moment to say so).
+fn endpoint_in(dirs: &[PathBuf]) -> Option<(u16, String)> {
+    type Dead = std::collections::BTreeMap<PathBuf, (String, Instant)>;
+    static DEAD: Mutex<Dead> = Mutex::new(Dead::new());
+    for d in dirs {
+        let file = d.join("DevToolsActivePort");
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let mut lines = text.lines();
+        let Some(port) = lines.next().and_then(|l| l.trim().parse::<u16>().ok()) else {
+            continue;
+        };
+        let path = lines.next().unwrap_or("").trim().to_string();
+        let mut dead = DEAD.lock().unwrap();
+        let lately = |at: &Instant| at.elapsed() < Duration::from_secs(600);
+        if matches!(dead.get(&file), Some((t, at)) if *t == text && lately(at)) {
+            continue;
         }
+        let there = TcpStream::connect_timeout(
+            &(std::net::Ipv4Addr::LOCALHOST, port).into(),
+            Duration::from_millis(300),
+        );
+        if there.is_ok() {
+            dead.remove(&file);
+            return Some((port, path));
+        }
+        dead.insert(file, (text, Instant::now()));
     }
     None
 }
 
 /// The connection to Chrome lives in a small process of its own (`bascule cdp-keeper`), so that
 /// restarting or updating the service does not make Chrome ask again: one "Allow" per browser run.
-/// The keeper relays one JSON request per line: {id, method, params, sessionId?} → {id, result|error}.
+/// The keeper relays one JSON request per line: {id, method, params, sessionId?} → {id, result|error}, when it
+/// is one a move makes (`cdp_guard.rs`).
 pub fn keeper_paths(paths: &crate::paths::Paths) -> (PathBuf, PathBuf) {
     (paths.state.join("cdp.sock"), paths.state.join("cdp.json"))
 }
 
-/// Run the keeper: connect to the browser (Chrome asks the user), serve until the browser closes.
-pub fn run_keeper(paths: &crate::paths::Paths) -> Result<()> {
-    let (port, path) = endpoint().context("Chrome remote debugging is off")?;
+type Socket = Mutex<(WebSocket<TcpStream>, u64)>;
+
+/// Open the browser's DevTools: Chrome asks the user, who has `patience` to answer.
+fn open_devtools(port: u16, path: &str, patience: Duration) -> Result<Socket> {
     let stream = TcpStream::connect(("127.0.0.1", port)).context("connect to Chrome")?;
-    stream.set_read_timeout(Some(Duration::from_secs(180)))?;
+    stream.set_read_timeout(Some(patience))?;
     let (ws, _) = tungstenite::client(format!("ws://127.0.0.1:{port}{path}"), stream)
         .map_err(|e| anyhow::anyhow!("Chrome refused the connection: {e}"))?;
-    ws.get_ref()
-        .set_read_timeout(Some(Duration::from_secs(60)))?;
-    let ws = std::sync::Arc::new(Mutex::new((ws, 0u64)));
+    let ws = Mutex::new((ws, 0u64));
     // Chrome answered: we are allowed.
     relay(&ws, json!({"method": "Browser.getVersion", "params": {}}))?;
-    let (sock, json_file) = keeper_paths(paths);
+    let g = ws.lock().unwrap();
+    g.0.get_ref()
+        .set_read_timeout(Some(Duration::from_secs(60)))?;
+    drop(g);
+    Ok(ws)
+}
+
+struct Keeper {
+    ws: Socket,
+    guard: Mutex<guard::Guard>,
+}
+
+impl Keeper {
+    /// One request from the socket. Asked one at a time: a page is looked at, then used.
+    fn ask(&self, req: &Value) -> Result<Value> {
+        let mut guard = self.guard.lock().unwrap();
+        if let Some(page) = guard.may(req)? {
+            let look = json!({"method": "Target.getTargetInfo", "params": {"targetId": page}});
+            let info = relay(&self.ws, look)?;
+            let url = info.pointer("/targetInfo/url").and_then(Value::as_str);
+            let method = req["method"].as_str().unwrap_or("");
+            if !guard.page(&page, url.unwrap_or(""), method) {
+                bail!("not a page of Claude's");
+            }
+        }
+        let answer = relay(&self.ws, req.clone())?;
+        Ok(guard.answer(req, answer))
+    }
+}
+
+/// Run the keeper: connect to the browser (Chrome asks the user), serve until the browser closes.
+pub fn run_keeper(paths: &crate::paths::Paths) -> Result<()> {
+    keeper_at(endpoint(), paths)
+}
+
+fn keeper_at(endpoint: Option<(u16, String)>, paths: &crate::paths::Paths) -> Result<()> {
     crate::store::private_dir(&paths.state)?;
+    let opened = endpoint
+        .context("Chrome remote debugging is off")
+        .and_then(|(port, path)| open_devtools(port, &path, Duration::from_secs(180)));
+    let ws = opened.inspect_err(|e| {
+        // The service waits for this one: it says why at once.
+        let (_, json_file) = keeper_paths(paths);
+        let now = crate::observe::now_ms();
+        let _ = crate::store::atomic_write(
+            &json_file,
+            &json!({"error": format!("{e:#}"), "at_ms": now}),
+        );
+    })?;
+    keep(ws, paths)
+}
+
+/// Serve the browser's connection on the state folder's socket, until the browser closes.
+fn keep(ws: Socket, paths: &crate::paths::Paths) -> Result<()> {
+    let keeper = std::sync::Arc::new(Keeper {
+        ws,
+        guard: Default::default(),
+    });
+    let (sock, json_file) = keeper_paths(paths);
     let serve = {
-        let ws = ws.clone();
+        let keeper = keeper.clone();
         move |stream: crate::platform::Stream, key: Option<&str>| {
             use std::io::{BufReader, Write};
             let Ok(mut w) = stream.try_clone() else {
@@ -247,7 +322,7 @@ pub fn run_keeper(paths: &crate::paths::Paths) -> Result<()> {
                     let _ = writeln!(w, "{}", json!({"id": req.get("id"), "error": "bad key"}));
                     continue;
                 }
-                let out = match relay(&ws, req.clone()) {
+                let out = match keeper.ask(&req) {
                     Ok(v) => json!({"id": req.get("id"), "result": v}),
                     Err(e) => json!({"id": req.get("id"), "error": format!("{e:#}")}),
                 };
@@ -270,33 +345,32 @@ pub fn run_keeper(paths: &crate::paths::Paths) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let _ = &sock;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         let key = crate::platform::random_key();
+        let port = listener.local_addr()?.port();
         crate::store::atomic_write(
             &json_file,
-            &json!({"port": listener.local_addr()?.port(), "key": key, "pid": std::process::id()}),
+            &json!({"port": port, "key": key, "pid": std::process::id()}),
         )?;
         let accept = move || Ok(crate::platform::Stream::Tcp(listener.accept()?.0));
         crate::control::listen("keeper", 32, accept, move |s| serve(s, Some(&key)), quiet)?;
     }
-    watch_browser(ws)
+    // It ends with the browser.
+    let look = json!({"method": "Browser.getVersion", "params": {}});
+    while relay(&keeper.ws, look.clone()).is_ok() {
+        std::thread::sleep(WATCH);
+    }
+    let _ = std::fs::remove_file(&sock);
+    Ok(())
 }
 
 /// How long a connection of the service's may stay open with nothing asked.
 const OPEN: Duration = Duration::from_secs(24 * 3600);
 
-/// The keeper ends with the browser: checked every 20 s.
-fn watch_browser(ws: std::sync::Arc<Mutex<(WebSocket<TcpStream>, u64)>>) -> ! {
-    loop {
-        std::thread::sleep(Duration::from_secs(20));
-        if relay(&ws, json!({"method": "Browser.getVersion", "params": {}})).is_err() {
-            std::process::exit(0);
-        }
-    }
-}
+/// How often the keeper looks whether the browser is still there: it ends with it.
+const WATCH: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 
-fn relay(ws: &Mutex<(WebSocket<TcpStream>, u64)>, req: Value) -> Result<Value> {
+fn relay(ws: &Socket, req: Value) -> Result<Value> {
     let mut g = ws.lock().unwrap();
     g.1 += 1;
     let id = g.1;
@@ -337,28 +411,22 @@ fn spawn_keeper() {
     let bin = if cli.is_file() { cli } else { exe };
     #[cfg(target_os = "linux")]
     {
-        let ok = std::process::Command::new("systemd-run")
-            .args([
-                "--user",
-                "--collect",
-                "--quiet",
-                "--unit",
-                &format!("claude-bascule-cdp-{}", std::process::id()),
-            ])
+        let mut c = std::process::Command::new("systemd-run");
+        // The unit of an earlier keeper may still be there.
+        let unit = format!("claude-bascule-cdp-{}", crate::observe::now_ms());
+        c.args(["--user", "--collect", "--quiet", "--unit", &unit, "--"])
             .arg(&bin)
-            .arg("cdp-keeper")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok {
+            .arg("cdp-keeper");
+        let done = crate::platform::output_within(&mut c, Duration::from_secs(10));
+        if done.is_ok_and(|o| o.status.success()) {
             return;
         }
     }
     let mut c = std::process::Command::new(&bin);
     c.arg("cdp-keeper");
+    // launchd ends the process group of a service that restarts.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
     let _ = crate::platform::detach(&mut c).spawn();
 }
 
@@ -374,7 +442,7 @@ enum Link {
         reader: std::io::BufReader<crate::platform::Stream>,
         key: Option<String>,
     },
-    Direct(Box<Mutex<(WebSocket<TcpStream>, u64)>>),
+    Direct(Box<Socket>),
 }
 
 /// The controls of a page and its text, in a script: `C` lists them in document order.
@@ -386,30 +454,33 @@ impl Cdp {
     /// waits up to 3 minutes).
     pub fn connect_with(paths: &crate::paths::Paths) -> Result<Cdp> {
         endpoint().context("Chrome remote debugging is off")?;
-        let (sock, json_file) = keeper_paths(paths);
-        let mut started = false;
-        let end = Instant::now() + Duration::from_secs(180);
+        if let Some(c) = Cdp::existing(paths) {
+            return Ok(c);
+        }
+        let asked = crate::observe::now_ms();
+        spawn_keeper();
+        Cdp::once_allowed(paths, asked, Duration::from_secs(180))
+    }
+
+    /// The connection of the keeper started at `asked`, once the user answered Chrome's prompt; refused, or
+    /// the browser closed, it says so at once.
+    fn once_allowed(paths: &crate::paths::Paths, asked: i64, patience: Duration) -> Result<Cdp> {
+        let (_, json_file) = keeper_paths(paths);
+        let end = Instant::now() + patience;
         loop {
-            if let Ok(ep) = crate::platform::connect(&sock, &json_file) {
-                let stream = ep.stream;
-                stream.set_read_timeout(Some(Duration::from_secs(90)))?;
-                let mut c = Cdp {
-                    link: Link::Keeper {
-                        reader: std::io::BufReader::new(stream.try_clone()?),
-                        stream,
-                        key: ep.key,
-                    },
-                    next: 0,
-                };
-                if c.call("Browser.getVersion", json!({}), None).is_ok() {
-                    return Ok(c);
-                }
+            if let Some(c) = Cdp::existing(paths) {
+                return Ok(c);
             }
-            if !started {
-                spawn_keeper();
-                started = true;
+            let said = std::fs::read_to_string(&json_file).unwrap_or_default();
+            let said: Value = serde_json::from_str(&said).unwrap_or_default();
+            let late = Instant::now() > end;
+            if let Some(e) = said["error"]
+                .as_str()
+                .filter(|_| said["at_ms"].as_i64().is_some_and(|t| t >= asked))
+            {
+                bail!("Chrome did not allow the connection ({e})");
             }
-            if Instant::now() > end {
+            if late {
                 bail!("Chrome did not allow the connection");
             }
             std::thread::sleep(Duration::from_millis(500));
@@ -439,17 +510,14 @@ impl Cdp {
     /// Straight to a browser's DevTools endpoint, without the keeper: for a browser of its own,
     /// as tests start (`--remote-debugging-port`), which asks nobody.
     pub fn direct(port: u16, path: &str) -> Result<Cdp> {
-        let stream = TcpStream::connect(("127.0.0.1", port)).context("connect to Chrome")?;
-        let (ws, _) = tungstenite::client(format!("ws://127.0.0.1:{port}{path}"), stream)
-            .map_err(|e| anyhow::anyhow!("Chrome refused the connection: {e}"))?;
-        ws.get_ref()
-            .set_read_timeout(Some(Duration::from_secs(60)))?;
-        let mut c = Cdp {
-            link: Link::Direct(Box::new(Mutex::new((ws, 0)))),
+        Ok(Cdp {
+            link: Link::Direct(Box::new(open_devtools(
+                port,
+                path,
+                Duration::from_secs(60),
+            )?)),
             next: 0,
-        };
-        c.call("Browser.getVersion", json!({}), None)?;
-        Ok(c)
+        })
     }
 
     pub fn connect() -> Result<Cdp> {
@@ -571,6 +639,40 @@ impl Cdp {
 
     pub fn close_jar(&mut self, jar: Jar) {
         self.close(&jar.tab);
+    }
+
+    /// The same in each profile (named here) where the user has a page of claude.ai's open, through that
+    /// page: none is opened. To `leave`, not to close.
+    pub fn open_jars(&mut self) -> Result<Vec<(String, Jar)>> {
+        let mut out: Vec<(String, Jar)> = vec![];
+        for t in self.pages()? {
+            let profile = t["browserContextId"].as_str().unwrap_or("").to_string();
+            let on = |u: &str| u.starts_with("https://claude.ai/");
+            let tab = t["targetId"]
+                .as_str()
+                .filter(|_| t["url"].as_str().is_some_and(on));
+            let Some(tab) = tab.filter(|_| !out.iter().any(|(p, _)| *p == profile)) else {
+                continue;
+            };
+            let session = self.attach(tab)?;
+            let tab = tab.to_string();
+            out.push((profile, Jar { tab, session }));
+        }
+        Ok(out)
+    }
+
+    pub fn leave(&mut self, jar: Jar) {
+        let from = json!({"sessionId": jar.session});
+        let _ = self.call("Target.detachFromTarget", from, None);
+    }
+
+    /// Whether one of claude.ai's sign-in pages is open.
+    pub fn signs_in(&mut self) -> Result<bool> {
+        let on = |t: &Value| {
+            let path = t["url"].as_str()?.strip_prefix("https://claude.ai/")?;
+            Some(path.starts_with("login") || path.starts_with("magic-link"))
+        };
+        Ok(self.pages()?.iter().any(|t| on(t) == Some(true)))
     }
 
     /// Its claude.ai session cookies (CDP format).
@@ -1032,7 +1134,139 @@ pub fn from_extension(c: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::stand_in::{Browser, Says};
     use super::*;
+
+    struct Tmp(crate::paths::Paths);
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0.state);
+        }
+    }
+
+    fn state(tag: &str) -> Tmp {
+        let mut p = crate::paths::Paths::from_env();
+        p.state = std::env::temp_dir().join(format!("bascule-cdp-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p.state);
+        crate::store::private_dir(&p.state).unwrap();
+        Tmp(p)
+    }
+
+    #[test]
+    fn the_keeper_relays_a_move_and_nothing_else() {
+        let (b, t) = (Browser::start(Says::Yes), state("keeper"));
+        let (at, paths) = (Some((b.port, "/devtools".to_string())), t.0.clone());
+        let keeper = std::thread::spawn(move || keeper_at(at, &paths));
+        let within = Duration::from_secs(20);
+        let mut c = Cdp::once_allowed(&t.0, 0, within).unwrap();
+        // Their other pages are not there, and not to be had; only that their profile is open.
+        let ids: Vec<String> = c
+            .pages()
+            .unwrap()
+            .iter()
+            .filter_map(|p| Some(p["targetId"].as_str()?.into()))
+            .collect();
+        assert_eq!(ids, ["claude"]);
+        assert_eq!(c.profiles().unwrap(), 2);
+        assert!(c.attach("mine").is_err());
+        assert!(c.open("https://bank.example/").is_err());
+        let all = json!({"expression": "1"});
+        assert!(c.call("Runtime.evaluate", all, Some("mine")).is_err());
+        assert!(c.call("Network.getAllCookies", json!({}), None).is_err());
+        assert_eq!(
+            b.asked("Network.getAllCookies") + b.asked("Runtime.evaluate"),
+            0
+        );
+        let jar = c.jar().unwrap();
+        let kept = c.session_cookies(&jar).unwrap();
+        let key = Some("key-me@example.com");
+        assert_eq!((kept.len(), kept[0]["value"].as_str()), (1, key));
+        c.close_jar(jar);
+        // Two at once, and one that leaves.
+        let mut other = Cdp::existing(&t.0).unwrap();
+        let (page, session) = c.open("https://claude.ai/login").unwrap();
+        assert_eq!(
+            c.eval(&session, "location.href").unwrap(),
+            "https://claude.ai/login"
+        );
+        drop(c);
+        assert!(other
+            .pages()
+            .unwrap()
+            .iter()
+            .any(|p| p["targetId"] == page.as_str()));
+        // It ends with the browser.
+        *b.open.lock().unwrap() = false;
+        keeper.join().unwrap().unwrap();
+        assert!(Cdp::existing(&t.0).is_none());
+    }
+
+    #[test]
+    fn a_connection_the_user_refuses_is_known_at_once() {
+        let (b, t) = (Browser::start(Says::No), state("refused"));
+        let start = Instant::now();
+        let asked = crate::observe::now_ms();
+        let said = keeper_at(Some((b.port, "/devtools".into())), &t.0);
+        assert!(said.is_err());
+        let e = Cdp::once_allowed(&t.0, asked, Duration::from_secs(60))
+            .err()
+            .unwrap();
+        assert!(format!("{e:#}").contains("refused the connection"), "{e:#}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        // What an earlier one said does not count.
+        let (later, short) = (crate::observe::now_ms() + 1, Duration::from_millis(600));
+        let e = Cdp::once_allowed(&t.0, later, short).err().unwrap();
+        assert_eq!(e.to_string(), "Chrome did not allow the connection");
+        // The prompt nobody answers.
+        let b = Browser::start(Says::Nothing);
+        assert!(open_devtools(b.port, "/devtools", Duration::from_millis(300)).is_err());
+    }
+
+    #[test]
+    fn the_port_is_found_beside_dead_ones() {
+        let t = state("port");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = free.local_addr().unwrap().port();
+        drop(free);
+        let dirs: Vec<PathBuf> = ["empty", "odd", "closed", "none", "open"]
+            .iter()
+            .map(|d| t.0.state.join(d))
+            .collect();
+        let write = |d: usize, text: String| {
+            std::fs::create_dir_all(&dirs[d]).unwrap();
+            std::fs::write(dirs[d].join("DevToolsActivePort"), text).unwrap();
+        };
+        write(0, String::new());
+        write(1, "no port\n".into());
+        write(2, format!("{dead}\n/devtools/browser/a"));
+        write(4, format!("{port}\n/devtools/browser/b\n"));
+        let found = Some((port, "/devtools/browser/b".to_string()));
+        assert_eq!(endpoint_in(&dirs), found);
+        // A browser closed: its file stays, and its port is not tried again until the file changes.
+        assert_eq!(endpoint_in(&dirs[..3]), None);
+        let l2 = std::net::TcpListener::bind(("127.0.0.1", dead));
+        if l2.is_ok() {
+            assert_eq!(endpoint_in(&dirs[..3]), None);
+            write(2, format!("{dead}\n/devtools/browser/c"));
+            assert!(endpoint_in(&dirs[..3]).is_some());
+        }
+    }
+
+    #[test]
+    fn every_channel_and_packaging_is_looked_at() {
+        let all = profile_dirs();
+        let there = |end: &str| all.iter().any(|d| d.ends_with(end));
+        if cfg!(target_os = "linux") {
+            assert!(there(".var/app/com.google.Chrome/config/google-chrome"));
+            assert!(there("google-chrome-beta") && there("snap/chromium/common/chromium"));
+        } else if cfg!(windows) {
+            assert!(there("Google/Chrome Beta/User Data") && there("Chromium/User Data"));
+        } else {
+            assert!(there("Google/Chrome Canary"));
+        }
+    }
 
     #[test]
     fn extension_cookie_to_cdp() {

@@ -124,6 +124,9 @@ enum Cmd {
     /// Add the accounts of a backup made by `bascule export`, and give the accounts already
     /// here what they lack, Claude Code sign-in included (nothing here is overwritten).
     Import { file: std::path::PathBuf },
+    /// Take out what Claude Bascule put in the browsers, the desktop and Claude Code, before its programs
+    /// are removed (the README says how). The accounts and the settings stay.
+    Uninstall,
     /// Effective settings.
     Config,
     /// Remove a vault copy of the live tokens left by an interrupted switch.
@@ -817,6 +820,27 @@ fn run() -> Result<()> {
                 toml::to_string_pretty(&settings)?
             );
             println!("# resume message: {}", settings.resume_text());
+        }
+        Cmd::Uninstall => {
+            let paths = Paths::from_env();
+            if bascule_core::control::is_running(&paths) {
+                anyhow::bail!(
+                    "stop the service first: it would put everything back (README, Uninstall)"
+                );
+            }
+            let mut failed = false;
+            for p in bascule_core::leave::run(&paths) {
+                if let Some(e) = p.error {
+                    failed = true;
+                    println!("{}: {e}", p.what);
+                } else if !p.gone.is_empty() {
+                    println!("{}: {}", p.what, p.gone.join(", "));
+                }
+            }
+            println!("Accounts and settings stay in {}", paths.state.display());
+            if failed {
+                std::process::exit(1);
+            }
         }
         Cmd::Mod { cmd } => run_mod(cmd)?,
         Cmd::Heal => {

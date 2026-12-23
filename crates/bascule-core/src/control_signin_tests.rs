@@ -413,6 +413,12 @@ fn a_flatpak_browser_gets_no_session_meant_for_another_one() {
     .unwrap();
     let app = crate::flatpak::APPS.iter().find(|a| a.family == "chromium");
     let sock = crate::flatpak::socket(&p.home, app.unwrap());
+    for _ in 0..200 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     // It says that it is the user's browser.
     let hello = json!({"client": "x", "version": "1", "can": ["sign_in", "move"]});
     call_socket(&sock, "web.hello", hello).unwrap();

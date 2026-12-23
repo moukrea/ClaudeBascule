@@ -654,7 +654,12 @@ pub fn atomic_write(path: &Path, value: &Value) -> Result<()> {
 /// Write text atomically (temporary file, then rename) with the given Unix mode, never through a
 /// symlink.
 pub fn atomic_write_text(path: &Path, text: &str, mode: u32) -> Result<()> {
-    Ready::file(path, text, mode)?.put()
+    atomic_write_bytes(path, text.as_bytes(), mode)
+}
+
+/// The same for any file.
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    Ready::bytes(path, bytes, mode)?.put()
 }
 
 /// A new version of a file, already on the disk next to it, that only remains to be put in its
@@ -673,6 +678,10 @@ pub(crate) enum Ready {
 
 impl Ready {
     fn file(path: &Path, text: &str, mode: u32) -> Result<Ready> {
+        Ready::bytes(path, text.as_bytes(), mode)
+    }
+
+    fn bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<Ready> {
         static COUNT: AtomicU64 = AtomicU64::new(0);
         if fs::symlink_metadata(path)
             .map(|m| m.file_type().is_symlink())
@@ -697,7 +706,7 @@ impl Ready {
         (|| -> std::io::Result<()> {
             step(Step::Write(path))?;
             let mut f = create(tmp, mode)?;
-            f.write_all(text.as_bytes())?;
+            f.write_all(bytes)?;
             sync(&f)
         })()
         .with_context(|| format!("write {}", path.display()))?;

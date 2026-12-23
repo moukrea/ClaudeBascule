@@ -429,7 +429,7 @@ pub struct Situation<'a> {
     /// Something else has the browser: a move, a renewal, a sign-in, claude.ai on its way back.
     pub busy: bool,
     pub means: Means,
-    /// `a11y::state()`.
+    /// How the browser stands with it (`a11y::Access::state`).
     pub access: &'a str,
     /// Whether Claude in Chrome is in this browser; None: not known.
     pub installed: Option<bool>,
@@ -1017,13 +1017,13 @@ mod tests {
             ),
             (flow, "claude.ai's consent was not accepted", Cause::Other),
             (
-                bus,
+                system,
                 "the desktop's accessibility did not answer in time",
                 Cause::Slow,
             ),
             (bus, "no answer from the accessibility helper", Cause::Slow),
             (bus, "no GLib bindings for Python", Cause::Chrome),
-            (bus, "python3 is needed", Cause::Chrome),
+            (system, "python3 is needed", Cause::Chrome),
             (
                 system,
                 "not allowed to use the accessibility",

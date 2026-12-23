@@ -339,6 +339,8 @@ pub struct WebHub {
     pub queue: VecDeque<Value>,
     /// Last time the extension asked for commands (it does so constantly while connected).
     pub seen_ms: i64,
+    /// The browser's process the Connector in charge runs in (Linux).
+    pub browser_pid: Option<u32>,
     pub browser: Option<String>,
     pub version: Option<String>,
     /// A reload was asked of an extension that polled without saying hello (once per service run).
@@ -380,9 +382,18 @@ pub struct WebHub {
     /// "off" (remote debugging not allowed), "available", "connecting", "connected", or an error.
     pub cdp: Arc<Mutex<Option<crate::cdp::Cdp>>>,
     pub cdp_state: String,
-    /// Chrome's accessibility for unattended moves (see a11y): "unsupported", "off", "restart",
-    /// "permission", "ready".
+    /// The run of the browser that listens on its DevTools port: remote debugging is allowed there
+    /// (looked at in the background, `daemon/reach.rs`).
+    pub cdp_run: Option<String>,
+    /// The browser's accessibility for unattended moves (`a11y::Access`), and what the system said when
+    /// something is missing.
     pub a11y_state: String,
+    pub a11y_error: Option<String>,
+    /// Developer mode was turned off in the browser, which stopped the Connector
+    /// (`opener::developer_off`).
+    pub developer_off: bool,
+    /// The user asked for the browser to start again (`daemon/reach.rs`).
+    pub restarting: bool,
     /// A DevTools connection Chrome already allowed is open (checked in the background).
     pub devtools: bool,
     /// The move Claude in Chrome still owes, and why it is not running now (`cic::Decision::Hold`):
@@ -467,6 +478,7 @@ impl WebHub {
         self.abilities.clear();
         (self.browser, self.version, self.account, self.unknown_email) = (None, None, None, None);
         (self.account_checked, self.signed_in) = (false, false);
+        self.browser_pid = None;
         (self.hello_ms, self.captured_ms) = (0, 0);
         self.restoring = None;
         // It is asked at once who it is.
@@ -523,6 +535,7 @@ impl WebHub {
     /// again when it is back: Claude Code may be elsewhere by then.
     pub fn left(&mut self) {
         self.seen_ms = 0;
+        self.browser_pid = None;
         self.queue.clear();
         self.left_ms = crate::observe::now_ms();
     }

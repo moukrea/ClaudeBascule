@@ -1,4 +1,4 @@
-//! The question « 2 accounts to sign in again », with its button, on Linux. A program of its own puts it
+//! A question with its button (« 2 accounts to sign in again »), on Linux. A program of its own puts it
 //! and waits for the click, out of the service's systemd unit: each update restarts the service, and
 //! systemd ends all that runs in its unit. The button of a notification the service had put itself would
 //! then do nothing, for weeks.
@@ -20,6 +20,13 @@ pub struct Question {
     /// The one account it is about; None: all those that are due.
     #[serde(default)]
     pub account: Option<String>,
+    /// What the click asks of the service (a method of `control.rs`).
+    #[serde(default = "sign_in")]
+    pub call: String,
+}
+
+fn sign_in() -> String {
+    "renew.start".into()
 }
 
 /// Put it to the user, in a program that lives until they answered or closed it.
@@ -49,7 +56,7 @@ fn start(program: &std::path::Path, file: &std::path::Path, now: i64) -> Result<
     let mut c = Command::new("systemd-run");
     c.args(["--user", "--collect", "--quiet"])
         .arg(format!("--unit=claude-bascule-question-{now}"))
-        .arg("--description=Claude Bascule asks for a sign-in");
+        .arg("--description=Claude Bascule asks for a click");
     for (k, v) in &env {
         c.arg(format!("--setenv={k}={v}"));
     }
@@ -73,8 +80,8 @@ fn start(_: &std::path::Path, _: &std::path::Path, _: i64) -> Result<()> {
 }
 
 /// Called first by each of Claude Bascule's programs: started to put a question, it does that and
-/// nothing else. A click starts the sitting; where the browser cannot do it, the window opens, which says
-/// so and has the other way. Returns whether it did so.
+/// nothing else. A click starts what the question is about (a sitting, say); where it cannot be done, the
+/// window opens, which says so and has the other way. Returns whether it did so.
 pub fn answer() -> bool {
     let Some(file) = std::env::var_os(ASK) else {
         return false;
@@ -92,7 +99,7 @@ pub fn answer() -> bool {
     let mut started = false;
     for _ in 0..15 {
         let what = json!({"account": q.account, "only": q.account.is_some(), "by": "notification"});
-        match crate::control::call(&paths, "renew.start", what) {
+        match crate::control::call(&paths, &q.call, what) {
             Ok(r) => {
                 started = r["mode"] == "auto";
                 break;

@@ -13,7 +13,12 @@ pub mod control;
 pub mod daemon;
 pub mod engine;
 pub mod flatpak;
+#[cfg(unix)]
+pub mod hosts;
 pub mod kept;
+#[cfg(target_os = "linux")]
+pub mod launcher;
+pub mod leave;
 pub mod login;
 pub mod net;
 pub mod observe;

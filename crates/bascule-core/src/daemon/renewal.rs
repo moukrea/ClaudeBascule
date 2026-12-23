@@ -199,7 +199,7 @@ impl Daemon {
     /// Whether nothing may start in the browser now: something else drives it, or claude.ai goes back
     /// first.
     pub(super) fn browser_busy(hub: &crate::web::WebHub) -> bool {
-        Self::browser_driven(hub) || hub.restoring.is_some() || hub.restore_first
+        Self::browser_driven(hub) || hub.restoring.is_some() || hub.restore_first || hub.restarting
     }
 
     /// Whether something drives the browser or signs in now.
@@ -548,6 +548,7 @@ impl Daemon {
                 format!("{body} {}", tr(&lang, "ask_where"))
             },
             button: tr(&lang, "ask_action"),
+            call: "renew.start".into(),
             account: None,
         });
     }

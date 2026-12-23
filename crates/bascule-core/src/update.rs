@@ -628,6 +628,17 @@ fn install_dir() -> Option<PathBuf> {
     }
 }
 
+/// Another copy than this program is where the installer puts it: this one runs beside it.
+pub fn beside_installed() -> bool {
+    let name = if cfg!(windows) {
+        "bascule.exe"
+    } else {
+        "bascule"
+    };
+    let there = install_dir().is_some_and(|d| d.join(name).exists());
+    there && !installed_copy()
+}
+
 /// This program runs from where the installer puts it: the service updates only that copy on its
 /// own (never a build run from a source tree, which the installer would not replace, nor a test's
 /// service, on folders of its own, which would replace the real one).

@@ -129,28 +129,57 @@ pub fn serve(
         let listener = std::os::unix::net::UnixListener::bind(&path)
             .with_context(|| format!("bind {}", path.display()))?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        // Flatpak browsers reach the service through a socket in their own folder, which answers
-        // the browser's requests only.
-        if let Ok(exe) = std::env::current_exe() {
-            let ext = platform::extension_dir();
-            for sock in crate::flatpak::setup(&paths.home, &exe, ext.as_deref()) {
-                let _ = std::fs::remove_file(&sock);
-                let Ok(l) = std::os::unix::net::UnixListener::bind(&sock) else {
-                    continue;
-                };
-                let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
-                // `~/.var/app/<its id>/data/claude-bascule/bascule.sock`
-                let app = (sock.ancestors().nth(3).and_then(|d| d.file_name()))
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                endpoint(&ctx, Some(app), move || Ok(Stream::Unix(l.accept()?.0)))?;
-            }
+        // Not for a service run beside the installed one: it would take its place there. One with a home of
+        // its own has its own browsers.
+        if !crate::update::beside_installed() || ctx.paths.home != crate::paths::home_dir() {
+            let ctx = ctx.clone();
+            alive::spawn("flatpak browsers", move || flatpak_browsers(&ctx))?;
         }
         endpoint(&ctx, None, move || Ok(Stream::Unix(listener.accept()?.0)))?;
     }
     #[cfg(not(unix))]
     endpoint(&ctx, None, move || Ok(Stream::Tcp(listener.accept()?.0)))?;
     Ok(())
+}
+
+/// Flatpak browsers reach the service through a socket in their own folder, which answers the browser's
+/// requests only. One installed later gets its own too, and one whose folder was made anew.
+#[cfg(unix)]
+fn flatpak_browsers(ctx: &Arc<Ctx>) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::time::Instant;
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let home = &ctx.paths.home;
+    let there = |sock: &std::path::Path| std::fs::symlink_metadata(sock).ok().map(|m| m.ino());
+    let mut served: BTreeMap<&str, (Option<u64>, Instant)> = BTreeMap::new();
+    loop {
+        for app in crate::flatpak::installed(home) {
+            let sock = crate::flatpak::socket(home, app);
+            if let Some((ours, at)) = served.get(app.id) {
+                // One that could not be set up is tried again later.
+                let wait = ours.is_none() && at.elapsed() < Duration::from_secs(600);
+                if wait || (ours.is_some() && *ours == there(&sock)) {
+                    continue;
+                }
+            }
+            let ext = platform::extension_dir();
+            let listener = crate::flatpak::setup(home, app, &exe, ext.as_deref()).and_then(|s| {
+                let _ = std::fs::remove_file(&s);
+                let l = std::os::unix::net::UnixListener::bind(&s)?;
+                std::fs::set_permissions(&s, std::fs::Permissions::from_mode(0o600))?;
+                Ok(l)
+            });
+            let ours = listener.is_ok().then(|| there(&sock)).flatten();
+            served.insert(app.id, (ours, Instant::now()));
+            if let Ok(l) = listener {
+                let accept = move || Ok(Stream::Unix(l.accept()?.0));
+                let _ = endpoint(ctx, Some(app.id.to_string()), accept);
+            }
+        }
+        std::thread::sleep(Duration::from_secs(30));
+    }
 }
 
 /// At most this many clients at once: the user's programs (each session has one that waits; two
@@ -353,6 +382,10 @@ fn client(ctx: &Arc<Ctx>, stream: Stream, app: Option<&str>) -> Result<()> {
                 if app.is_some() && !browser_may(&method) {
                     (id, Err(anyhow::anyhow!("not allowed")))
                 } else if method == "web.next" {
+                    // The browser started the program that asks.
+                    if let Some(p) = params.as_object_mut() {
+                        p.insert("pid".into(), json!(peer.parent_of_peer()));
+                    }
                     (id, Ok(web_next(ctx, &params, &|| peer.gone())))
                 } else {
                     (id, dispatch(ctx, &method, &params))
@@ -1061,19 +1094,35 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             Ok(json!({"account": name}))
         }
         // Turn Chrome's accessibility on for unattended Claude in Chrome moves (Linux; macOS:
-        // shows the system's prompt). The service also does it by itself (Daemon::a11y_tick).
+        // shows the system's prompt). The service also does it by itself (`Daemon::reach_tick`).
         "a11y.prepare" => {
-            let n = crate::a11y::prepare()?;
-            ctx.web.lock().unwrap().a11y_state = crate::a11y::state();
+            let browser = platform::chosen_browser(&ctx.paths);
+            let n = crate::a11y::prepare(browser.as_ref())?;
+            let pid = ctx.web.lock().unwrap().browser_pid;
+            let access = crate::a11y::look(&crate::a11y::Whose {
+                browser,
+                pid,
+                wanted: true,
+            });
+            let mut hub = ctx.web.lock().unwrap();
+            hub.a11y_state = access.state;
+            hub.a11y_error = access.error;
             Ok(json!({"launchers": n}))
         }
+        // Close the browser and start it again with its windows, so that a move can press in it (Linux,
+        // `opener::restart`): on the user's click only.
+        "browser.restart" => ask(
+            ctx,
+            |reply| Cmd::RestartBrowser { reply },
+            Duration::from_secs(10),
+        ),
         // Connect to Chrome's DevTools now (Chrome asks to allow it), so later moves need nothing.
         "cdp.connect" => {
             let web = ctx.web.clone();
             alive::spawn("devtools", move || {
                 let _ = crate::web::devtools::connect(&web);
             })?;
-            Ok(json!({"ok": true}))
+            Ok(json!({"ok": true, "mode": "auto"}))
         }
         // The window's « Done » of a move the user makes in part: Claude in Chrome's page is read at the next
         // one. (A Connector from before said it of any move, from the consent page alone.)
@@ -1160,6 +1209,7 @@ fn web_next(ctx: &Ctx, p: &Value, gone: &dyn Fn() -> bool) -> Value {
         .min(60_000);
     // The browser's program says for which Connector it asks (an older one does not).
     let client = p.get("client").and_then(Value::as_str);
+    let pid = p.get("pid").and_then(Value::as_u64).map(|n| n as u32);
     let until = std::time::Instant::now() + Duration::from_millis(timeout);
     loop {
         {
@@ -1186,6 +1236,7 @@ fn web_next(ctx: &Ctx, p: &Value, gone: &dyn Fn() -> bool) -> Value {
             // claude.ai's account and run its latest installed code.
             let now = now_ms();
             hub.seen(now);
+            hub.browser_pid = pid.or(hub.browser_pid);
             if hub.first_poll_ms == 0 {
                 hub.first_poll_ms = now;
             }
