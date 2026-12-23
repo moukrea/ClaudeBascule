@@ -213,7 +213,8 @@ Observed with Claude Code 2.1.352 (December 2026, four accounts):
 - In the lab (below): that date is the sign-in's answer (`refresh_token_expires_in`). Claude Code acts on
   the end when the server refuses a refresh (`400 invalid_grant`): it empties both tokens, and adds
   `loginEnded` only when the date passed. An open session then says "Login reached its time limit · Please
-  run /login" and sends nothing; it works again at its next message once a switch brought another account.
+  run /login" and stops there. After a switch it goes on with the other account at its next message, which
+  takes the unanswered one along.
 
 A block with `loginEnded`, without a refresh token, or whose refresh expiry passed is no usable
 sign-in (`store::sign_in_ended`; the reason is `loginEnded`'s value, `time_limit` for an expiry
@@ -721,9 +722,10 @@ the profile) and the server's flags. Like the real one, it takes each refresh to
 are the ones this version of Claude Code writes.
 
 **When it runs.** The CI job "Claude Code" runs it for every pull request with npm's `stable`.
-`.github/workflows/claude-code.yml` runs it every six hours with `latest` and `next`, unless that version got
-through already with the same lab, mod and service; while something fails, one issue says what, with the trace
-(`report.py`), and is closed once everything gets through.
+`.github/workflows/claude-code.yml` runs it every six hours (GitHub starts it up to six hours late) and at each
+merge on main, with `latest` and `next`, unless that version got through already with the same lab, mod and
+service; while something fails, one issue says what, with the trace (`report.py`), and is closed once everything
+gets through.
 
 **Adding a scenario.** Write a function in `scenarios.py`: it gets the computer (`w`), which `w.ready()` brings to
 a session at work on account `one`, with `two` (the least used) and `three` at rest. `w.one.limit("seven_day",
@@ -731,7 +733,8 @@ a session at work on account `one`, with `two` (the least used) and `three` at r
 `s.ask(…)`, `s.refused(…)` and `s.goes_on("two")` drive and check a session, `each_in_its_place(w, w.two)` checks
 where the sign-ins are, `w.wait(what, happened, seconds)` anything else. Check what the person or the servers see,
 not the journal or the mod's messages, which change with the service. Then run it several times (`--times 5`): one
-that fails now and then is worth nothing. A fault with no fix yet is written all the same and marked `known`, with
+that fails now and then is worth nothing. One that takes more than a minute is marked `long`: it starts first, so
+that the end does not wait for it alone. A fault with no fix yet is written all the same and marked `known`, with
 its name; the fix removes the mark.
 
 **What it does not see:**

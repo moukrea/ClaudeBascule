@@ -19,12 +19,16 @@ import browser
 from api import DAY, HOUR
 from sandbox import HOME, RESUME, ROOT, Failed, write
 
-SCENARIOS = {}
+SCENARIOS, LONG = {}, set()
 
 
-def scenario(title, known=None):
+def scenario(title, known=None, long=False):
+    """`long`, for more than a minute: it starts before the others, so that the end does not wait for it alone."""
     def add(f):
-        SCENARIOS[f.__name__.replace("_", "-")] = title, known, f
+        name = f.__name__.replace("_", "-")
+        SCENARIOS[name] = title, known, f
+        if long:
+            LONG.add(name)
         return f
     return add
 
@@ -95,7 +99,7 @@ def services():
     return found
 
 
-@scenario("No systemd: an open session starts the service that is gone, and it stays when that session leaves")
+@scenario("No systemd: an open session starts the service that is gone, and it stays when that session leaves", long=True)
 def started_by_a_session(w):
     # Claude Code ends what a session's programs started when the session ends, whichever way it ends.
     write(f"{HOME}/.config/autostart/claude-bascule-service.desktop",
@@ -420,7 +424,7 @@ def old_sign_in(w):
     nobody_else_is_out(w, "one")
 
 
-@scenario("The API is down for minutes right after the switch: the session is tried again until Claude answers")
+@scenario("The API is down for minutes right after the switch: the session is tried again until Claude answers", long=True)
 def outage(w):
     s = w.ready()
     w.one.limit("seven_day", 3 * DAY)
