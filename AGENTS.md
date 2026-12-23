@@ -33,12 +33,13 @@
   once it is known to be the account's and Anthropic answered a request made with it.
 - **No test starts a program of the user's**: neither Claude Code (`login::Program`), nor a browser, nor a
   notification (the service's `Hands`).
-- **The browser is the user's.** It is opened on their click only (`opener.rs`), never closed nor started
-  again. A window made in it is a `popup`: a normal one in a browser that has just opened takes the
-  place of their last session. claude.ai is never taken from an account somebody is using, except in the
-  window they asked for; it goes back to what it was, or where they put it since (`renew::finish_batch`),
-  and their pages are not loaded again for a renewal or a move. A consent (Claude Code's, Claude in Chrome's) is
-  pressed only when the page names the account; claude.ai's own sign-in is theirs alone, never worked around.
+- **The browser is the user's.** It is opened on their click only (`opener.rs`), never closed nor started again,
+  but on their click on « Restart Chrome » (`opener::restart`: SIGTERM, once). A window made in it is a `popup`:
+  a normal one in a browser that has just opened takes the place of their last session. claude.ai is never taken
+  from an account somebody is using, except in the window they asked for; it goes back to what it was, or where
+  they put it since (`renew::finish_batch`), and their pages are not loaded again for a renewal or a move. A
+  consent (Claude Code's, Claude in Chrome's) is pressed only when the page names the account; claude.ai's own
+  sign-in is theirs alone, never worked around.
 - **Claude in Chrome is never left signed out** (`web/moves.rs`): it is looked at before anything is pressed,
   signed out only once claude.ai itself said that it takes the account's session, and signed in again where it
   was when the rest fails. Nothing opens nor changes while they are on claude.ai or type, no browser is started
@@ -49,13 +50,16 @@
   it needs. libatspi loads a whole application's tree first and hangs on a browser with many tabs.
   On Windows and macOS (`a11y_win.rs`, `a11y_mac.rs`) too, only the browser's windows are walked,
   down to the pages they show, never into the tab strip. Never change a macOS privacy setting:
-  only the user grants the Accessibility permission.
-- **Run the Linux end-to-end tests only through `tools/cic-e2e-linux.sh`** (`--renew` for the
-  sign-ins, `--moves` for what follows a switch in the browser): it gives them a
-  runtime folder, D-Bus session and accessibility bus of its own. `at-spi-bus-launcher` binds
-  `$XDG_RUNTIME_DIR/at-spi/bus` in any session: started with the desktop's runtime folder, it
-  takes the place of the desktop's own bus and breaks every app's accessibility until the user
-  logs in again.
+  only the user grants the Accessibility permission. Never turn a screen reader's switch on.
+- **A launcher the user wrote is theirs** (`launcher.rs`): its command is not taken apart, only preceded.
+  What Claude Bascule puts in another program follows that program, and `leave.rs` takes it out.
+- **The DevTools connection the user allowed serves Claude Bascule only** (`cdp_guard.rs`): a new method, page or
+  cookie is added there with its test, and never more than a move needs.
+- **Run the Linux end-to-end tests only through `tools/cic-e2e-linux.sh`** (`--renew` for the sign-ins,
+  `--moves` for what follows a switch in the browser, `--reach` for how the browser is reached): it gives them a
+  home, a runtime folder, D-Bus session and accessibility bus of its own. `at-spi-bus-launcher` binds
+  `$XDG_RUNTIME_DIR/at-spi/bus` in any session: started with the desktop's runtime folder, it takes the place of
+  the desktop's own bus and breaks every app's accessibility until the user logs in again.
 - **Artifacts are published by Claude Code, never by Claude Bascule** (`artifacts.rs`): a headless
   `claude -p` with `CLAUDE_CODE_ARTIFACT=1` and only Read and Artifact allowed. Never call an
   artifact API or the claude.ai connectors with an account's token.

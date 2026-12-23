@@ -326,10 +326,12 @@ off. KDE and others answer the second one. What the system does not say counts a
 
 #### The browser opened for a sign-in (`opener.rs`)
 
-It is opened on the user's click only, never by itself, and Claude Bascule never closes it: it opens on the
+It is opened on the user's click only, never by itself (« Restart Chrome » is the one click that closes it: « How
+the browser is reached », below). It opens on the
 Connector's page alone (`--profile-directory=<profile> --app=chrome-extension://<id>/renew.html`), in the
 profile that has the Connector, with the command of the user's own launcher (its options matter: another
-keyring would drop every cookie) and its accessibility on. Observed with Chrome 159.0.8154.112 (December 2026):
+keyring would drop every cookie) and its accessibility on (`launcher::command`). Observed with Chrome
+159.0.8154.112 (December 2026):
 
 - Opened that way, the user's tabs are not loaded, and their last session stays the last one: at the
   next start their pages are there. A *normal* window made in such a browser would take its place, so the
@@ -338,8 +340,8 @@ keyring would drop every cookie) and its accessibility on. Observed with Chrome 
 - With the browser already open (in another profile, say), the same command adds the window to it.
 - Whether the Connector runs at the next start is read in the profile's `Preferences`
   (`extensions.settings.<id>`): `location` 4 for one loaded from a folder; `disable_reasons` empty when on, 4 for
-  a reload under way (over at the next start), 16777216 while Developer mode is off (it runs again once
-  `extensions.ui.developer_mode` is true).
+  a reload under way (over at the next start), 16777216 while Developer mode is off (below, « Updating the
+  Connector »).
 - Adding a permission without a warning (`scripting`) to the folder's manifest loads with no question.
 - Chrome writes over its own command line: `/proc/<pid>/cmdline` becomes one text, its words separated by spaces
   (`a11y::main_browser` reads both).
@@ -750,10 +752,15 @@ running the code it loaded, so:
   hello. The host goes on with the program it was started from, on Windows too (its file is renamed).
 - A Connector from before this mechanism (no `self_update` in its hello) is sent `reload` by the
   service when the versions differ, once per version.
-- Observed with Chromium 156 (December 2026): `chrome.runtime.reload()` of an unpacked extension
-  while the browser's Developer mode is off leaves it disabled (`DISABLE_UNSUPPORTED_DEVELOPER_EXTENSION`
-  in `chrome://extensions-internals`); with Developer mode on, which Load unpacked needs, it comes
-  back with the folder's new code.
+- An unpacked extension runs only while the browser's Developer mode is on. Observed with Chrome 159 (December
+  2026): turned off, Chrome stops the Connector at once (`disable_reasons` 16777216, written within ten
+  seconds), and at each start; turned on, it runs again at once, with the folder's code. The service reads
+  that in the browser's preferences when the Connector is not there (`opener::developer_off`), and asks the
+  user once.
+- The browser finds the program to start for the Connector (its native messaging host) in a file of its own
+  folder. The installer writes it for the browsers it finds; the service, for each one installed since, or
+  never opened yet (`hosts.rs`, within half a minute). The Connector tries again every minute. A service run
+  from anywhere else than the installer's place writes none.
 
 ### Flatpak browsers (Linux)
 
@@ -763,6 +770,9 @@ the service's socket, but its sandbox shares its own folder `~/.var/app/<id>` at
 At start, the service puts in `~/.var/app/<id>/data/claude-bascule/` a copy of `bascule` (the
 native messaging host), a copy of the extension (the folder to load in that browser) and a
 socket, and writes the host's manifest in `~/.var/app/<id>/config/<browser>/NativeMessagingHosts`.
+A browser installed later gets the same within half a minute, and so does one whose folder was made anew.
+Its sandbox writes in that folder: the service writes nothing there through a link, and leaves an app that has
+one alone.
 The host uses the socket next to itself when there is one; that socket answers the browser's
 methods only (`web.hello`, `web.next`, `web.capture`, `web.result`, `web.cic_done`, and the
 popup's `popup.*`: `control::browser_may`). No Flatpak permission is changed. The browser Claude Bascule works with is the setting `browser`
@@ -796,24 +806,7 @@ buttons' names are Claude in Chrome's and claude.ai's in all their languages (`c
     the browser's application and windows before each move (`wake`), so a Chrome on the bus started
     without `--force-renderer-accessibility` needs no restart (`cic_e2e.rs` checks it).
 
-  So **Prepare Chrome**, which the service also does by itself while Claude in Chrome follows,
-  the Connector is there and Claude in Chrome is installed (`Daemon::a11y_tick`, once per run),
-  writes the user's own launcher overrides (`~/.local/share/applications`, a first line marks
-  them) and patches the user's own autostart entries (`~/.config/autostart`) so that they start
-  the browser with `env ACCESSIBILITY_ENABLED=1` (Flatpak: `flatpak run --env=…`) and
-  `--force-renderer-accessibility`, and sets `toolkit-accessibility` (no screen reader is
-  started, `screen-reader-enabled` is never touched). An override the user wrote keeps its content
-  and only gets these additions; the system's launchers are never changed; a running Chrome is
-  never restarted. `a11y::state()` says `restart` while the running browsers are not on the bus
-  (asked only when the browsers' processes change and every 10 minutes: the applications on the
-  bus, never a browser's tree), and `ready` again once a browser started with its accessibility.
-  Not usable without the user, so not used: `chrome://accessibility` (its switches set the same
-  modes, but they are pressed by hand, and for a Chrome off the bus `InitializeAsync` still checks
-  the environment and `IsEnabled`); the DevTools protocol's `Accessibility.enable` ("turns on
-  accessibility for the page", `Accessibility.pdl`; whether that reaches the desktop's tree was not
-  checked: it needs a DevTools connection, which moves Claude in Chrome by itself anyway). Not verified on a real desktop: a
-  Chrome restored by KDE's session manager (it restarts the command line, without the
-  environment variable; on at-spi2-core before 2.61 `toolkit-accessibility` still makes it join).
+  What it takes to be reached, and what the user is asked when it is not, is the next section.
 - **Windows** (`a11y_win.rs`, UI Automation through the `windows` crate): nothing to prepare.
   Chrome builds its pages' tree when a UI Automation client asks for it, and gives a page's
   address as its document's value. A button is invoked; a button that opens a menu has no Invoke
@@ -832,7 +825,16 @@ buttons' names are Claude in Chrome's and claude.ai's in all their languages (`c
 - **DevTools** (`cdp.rs`): a button gets the events a mouse press gives, scripted in the page first (they also reach
   a page Chrome does not show, in a window covered by others, where Chrome drops real mouse events), then real ones
   (`Input.dispatchMouseEvent`). Without a Connector, claude.ai's session is read and set in the profile Claude in
-  Chrome is in, through a page of claude.ai's where nothing runs (`robots.txt`), closed after.
+  Chrome is in, through a page of claude.ai's where nothing runs (`robots.txt`), closed after. Chrome asks the user
+  to allow each connection: a program of its own holds the one they allowed until the browser closes (`bascule
+  cdp-keeper`, in a systemd unit or a process group of its own, so that no update ends it). Any program of the user
+  can reach its socket: it lets a move's requests pass and nothing else (`cdp_guard.rs`), on claude.ai's pages and
+  Claude in Chrome's, with claude.ai's session cookies; no other page or cookie is shown, read or touched. The port
+  is in `DevToolsActivePort`, in the browser's folder of profiles: the file outlives the browser, so a port nobody
+  answers on is left alone until the file changes, or for ten minutes. It is looked at every half minute, in the
+  background. Where no Connector is there to say it, a sign-in to claude.ai made by hand is noticed the same way
+  (`devtools::look`): the cookies of a page of claude.ai's the user has open are compared with the last look, and
+  claude.ai is asked who it is only when they changed. No page is opened for that.
 
 The steps are the same for all of them (`a11y_flow.rs`, tested with a browser made of a few variables).
 `crates/bascule-core/tests/fixtures/cic` holds pages that stand in for Claude in Chrome's options
@@ -849,7 +851,69 @@ fixture page receives.
 `tools/moves-e2e.py` (`tools/cic-e2e-linux.sh --moves`) plays whole moves with the real service, Connector and
 Chrome, a stand-in for claude.ai and one for Claude in Chrome with its real id (`tools/claude-in-chrome`): both ways
 it has to change accounts, a session that is missing or refused, claude.ai that does not answer or is in use, an
-account outside the list, the service killed in the middle, the browser closed.
+account outside the list, the service killed in the middle, the browser closed. `tools/reach-e2e.py` (`--reach`)
+does the same for the next section: Chrome started by another program, through a launcher the user wrapped, without
+its accessibility, installed after Claude Bascule, with Developer mode turned off, under another program's window,
+with an update in the middle of a DevTools connection. The CI job « Browser on today's desktop » plays it on the
+last Fedora (`tools/today.Containerfile`), with some of the moves: GNOME's compositor on Wayland, where a window can
+be minimized or covered, and an accessibility bus whose switch works otherwise.
+
+#### How the browser is reached on Linux (`launcher.rs`, `a11y::Watch`, `daemon/reach.rs`)
+
+Whatever starts Chrome (its icon, a link, the session, another program, itself after its update), it joins the
+bus, so that the next move can press in it:
+
+- **The desktop's switch**, `org.a11y.Status.IsEnabled` on the session bus, is what Chrome goes by when its
+  environment says nothing. The service turns it on while Claude in Chrome follows, the Connector was seen and
+  Claude in Chrome is installed; never the screen reader's switch. Up to at-spi2-core 2.60 it is the setting
+  `toolkit-accessibility` and stays on. From 2.61 on it is on only while an assistive technology listens, or
+  once it was asked for, and falls back when the last of them leaves or the bus starts anew (read in the
+  launcher of 2.62.2, seen with it). So it is asked for again when the bus's socket changes
+  (`$XDG_RUNTIME_DIR/at-spi`), when the browser's processes change and every ten minutes. A look asks which
+  applications are on the bus, never for a page, and runs the helper for a tenth of a second; between two
+  looks nothing runs. Without a desktop (no display) the bus is not started.
+- **The desktop entries**, for a Chrome started before the service: a copy of the system's entry in
+  `~/.local/share/applications`, which the desktop takes first, runs `env ACCESSIBILITY_ENABLED=1 <the command>`
+  (Flatpak: `flatpak run --env=…`). A copy follows its package, goes with the browser (`TryExec` names its
+  program: the desktop hides it even when Claude Bascule is gone), and is made from the entry the desktop
+  would take, Flatpak's before the hidden one of the same name in Google's package. Its first line says what
+  was written: one the user changed is theirs from then on. An entry of the user's, there or in
+  `~/.config/autostart`, keeps its command, whatever wraps the browser, with the variable in front. A link is
+  left alone. All this is read again only when one of these files changes.
+- Up to 0.18.1 the launchers also had `--force-renderer-accessibility`, right after the first word of the
+  command (which broke `prime-run chrome`: such an entry is repaired). It has Chrome build the accessibility
+  of every page all the time. Measured with Chrome 159 on a page that replaces 400 rows 120 times, in seconds
+  of processor: 11 off the bus, 12 on the bus, 24 with the flag. The helper turns the pages' accessibility on
+  when a move reads them, and from then on, until Chrome's next start, it costs the same as the flag (20 to 25):
+  nothing turns it off from outside.
+
+The browser looked at is the one the Connector runs in: the process that started its native messaging host,
+which the socket names (`SO_PEERCRED`). A Flatpak browser is on the bus through a program that filters it
+(`xdg-dbus-proxy`).
+
+`a11y::Access` says how it stands: `ready`; `restart` (it started without its accessibility: from its next
+start); `off` (closed, and nothing would change its next start); or what is missing on the computer: `no_python`,
+`no_gi` (PyGObject; the system's `/usr/bin/python3` is tried before the first one of the `PATH`), `no_bus`
+(at-spi2-core), `no_answer`. Each change is in the journal (`cic.access`).
+
+**What only the user can do** is asked once (`reach_ask`): a notification, while somebody is at the computer, when a
+move waits for it; not again for the same run of the browser, nor within a day, nor after an update
+(`reach.json`). When it was done and did not help, it is asked again three days later, then nine; once a move has
+worked, the next time is a first one.
+
+- `restart`: « Restart Chrome », on the notification, in Settings → Browser and where a move was asked for
+  (`browser.restart`). On that click only, the browser's main process gets SIGTERM, once: seen with Chrome 159,
+  it closes in a moment as when the session ends (`exit_type` `SessionEnded`), its windows kept, without
+  asking about text being typed in a page. When it is gone, it starts again through the user's launcher, in a
+  systemd unit of its own, and the move runs. One profile was open: `--profile-directory=<it>
+  --restore-last-session`. Several: with those options Chrome opens its choice of a profile, or one of them with
+  a new tab over its former windows; `was.restarted` set to true in `Local State`, as Chrome's own restart does,
+  brings them all back (`opener::windows_back`).
+- something missing: its name, and the package's in the main distributions.
+- Developer mode turned off (« Updating the Connector »).
+- `allow`: without the Connector, Chrome's DevTools are the only way, and each run of Chrome asks to allow them. When
+  they were allowed once and a browser that started again listens on its port while something waits: « Connect
+  now » (`cdp.connect`), once for each run.
 
 ## Artifacts after a switch
 
@@ -875,6 +939,19 @@ publishes those pages again under the new account (`crates/bascule-core/src/arti
    not told: a session that later updates its page under the new account publishes it anew.
 
 `bascule artifacts` shows what the active account lacks; `--publish` publishes it now.
+
+## What it puts in other programs
+
+`bascule uninstall` takes all of it out (`leave.rs`); the README's commands run it once the service is stopped,
+which would put it back, and before the programs are removed. The accounts and settings stay in their folder.
+
+| | Where | When |
+| --- | --- | --- |
+| Desktop entries (Linux) | `~/.local/share/applications`, `~/.config/autostart` | Claude in Chrome follows |
+| The desktop's accessibility (Linux) | `org.a11y.Status.IsEnabled` | the same; turned off again only when it was off before (`accessibility-on`) and no screen reader is on |
+| Native messaging hosts | the browser's folder; on Windows the registry | a browser is installed |
+| Flatpak browsers (Linux) | `~/.var/app/<id>/data/claude-bascule` and its host | one is installed |
+| The mod | Claude Code's plugins | the user installed it |
 
 ## Backups
 
