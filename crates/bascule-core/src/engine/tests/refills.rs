@@ -57,14 +57,14 @@ fn says(d: &Decision) -> String {
     }
 }
 
-/// The owner's morning of 23 December: one account at 100 % of its week, with one weekly reset that ends
-/// on the 25th at 08:59; the other, in use, at 47 %.
+/// An account at rest has used its whole week and has one weekly reset, which ends in 47 hours; the one in
+/// use has room.
 #[test]
-fn the_morning_of_23_december() {
+fn a_reset_of_a_full_account_waits_while_another_has_room() {
     let ends = 47 * HOUR;
     let home = |week: f64| at("home", 20.0, week);
     let work = with(at("work", 0.0, 100.0), &[offer("w", WEEKLY, ends)]);
-    let morning = |mode, week, later: i64| {
+    let look = |mode, week, later: i64| {
         let w = by_itself(mode);
         says(&w.decide_at(NOW + later, &home(week), std::slice::from_ref(&work)))
     };
@@ -87,7 +87,7 @@ fn the_morning_of_23_december() {
         (NoneLeft, 47.0, 47 * HOUR, "stay"),
         (NoneLeft, 100.0, 47 * HOUR, "wait"),
     ] {
-        let said = morning(mode, week, later);
+        let said = look(mode, week, later);
         assert_eq!(said, expected, "{mode:?}, {week} %, {later}");
     }
 }
