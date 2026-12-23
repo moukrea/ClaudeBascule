@@ -15,7 +15,7 @@ const QUIET_MS: i64 = 5 * 60_000;
 
 impl Presence {
     /// What the system does not say counts as somebody.
-    fn here(self) -> bool {
+    pub fn here(self) -> bool {
         !self.locked && self.idle_ms.is_none_or(|i| i < QUIET_MS)
     }
 }

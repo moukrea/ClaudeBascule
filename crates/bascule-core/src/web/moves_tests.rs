@@ -272,7 +272,6 @@ impl Test {
             stay: false,
             theirs: false,
             calm: true,
-            late: false,
             hands: Hands {
                 open: Arc::new(move |a: &Ask| Ok(vec![Box::new(Page::new(a, &room, 0)) as _])),
                 look: Arc::new(Presence::default),
@@ -452,10 +451,14 @@ fn what_is_missing_is_seen_before_anything_is_touched() {
 
 #[test]
 fn a_window_does_not_open_under_their_fingers_nor_behind_a_locked_screen() {
-    let with = |tag: &str, p: Presence, late: bool| {
+    let with = |tag: &str, p: Presence, calm: bool| {
         let t = test(tag);
+        // Since yesterday: what is owed does not grow impatient.
+        let mut owed = crate::cic::Pending::new("b", now_ms());
+        owed.since_ms -= 86_400_000;
+        t.web.lock().unwrap().cic_pending = Some(owed);
         let mut plan = t.plan("b");
-        (plan.hands.look, plan.late) = (Arc::new(move || p), late);
+        (plan.hands.look, plan.calm) = (Arc::new(move || p), calm);
         plan.pressing = tag == "pressing";
         t.moves(plan);
         let opened = t.did().contains(&"page".to_string());
@@ -472,20 +475,35 @@ fn a_window_does_not_open_under_their_fingers_nor_behind_a_locked_screen() {
         idle_ms: Some(500),
         locked: false,
     };
-    assert_eq!(with("typing", typing, false), (false, Some(Wait::InUse)));
-    assert_eq!(with("late", typing, true), (true, None));
+    assert_eq!(with("typing", typing, true), (false, Some(Wait::InUse)));
+    // They asked for it, or a session has waited long enough.
+    assert_eq!(with("asked", typing, false), (true, None));
     // A session waits: a short pause is enough.
     let pause = Presence {
         idle_ms: Some(2_000),
         locked: false,
     };
-    assert_eq!(with("pause", pause, false), (false, Some(Wait::InUse)));
-    assert_eq!(with("pressing", pause, false), (true, None));
+    assert_eq!(with("pause", pause, true), (false, Some(Wait::InUse)));
+    assert_eq!(with("pressing", pause, true), (true, None));
     let locked = Presence {
         idle_ms: None,
         locked: true,
     };
-    assert_eq!(with("locked", locked, true), (false, Some(Wait::Locked)));
+    assert_eq!(with("locked", locked, false), (false, Some(Wait::Locked)));
+}
+
+/// claude.ai is in front, and nobody has been there for an hour.
+#[test]
+fn what_nobody_looks_at_is_not_in_use() {
+    let t = test("left");
+    t.set(|r| r.in_use = true);
+    let mut plan = t.plan("b");
+    plan.hands.look = Arc::new(|| Presence {
+        idle_ms: Some(3_600_000),
+        locked: false,
+    });
+    t.moves(plan);
+    assert_eq!(t.cic().account.as_deref(), Some("b"));
 }
 
 /// Several profiles have both extensions, and the likeliest one is not the Connector's.

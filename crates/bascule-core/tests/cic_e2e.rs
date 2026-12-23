@@ -43,6 +43,9 @@ struct State {
     /// Claude in Chrome is changing account, or was signed out along with claude.ai.
     busy: bool,
     site_out: bool,
+    /// How many times its options page was loaded again, as the Connector does. One of its menus is open.
+    loads: u32,
+    menu: bool,
 }
 
 struct Server {
@@ -119,12 +122,16 @@ fn serve(s: TcpStream, state: &Mutex<State>) {
                 )
             }
         }
+        ("POST", "/menu") => {
+            state.lock().unwrap().menu = body == b"true";
+            respond(s, "204 No Content", "text/plain", "", "")
+        }
         ("GET", "/login") => respond(s, "200 OK", html, "", LOGIN),
         ("GET", "/state") => {
             let st = state.lock().unwrap();
             // Its sign-in page goes back once the user signed in: not with the sign-in there was.
             let claude = st.claude.as_ref().filter(|_| !st.too_old);
-            let v = serde_json::json!({"cic": st.cic, "claude": claude, "busy": st.busy, "site_out": st.site_out});
+            let v = serde_json::json!({"cic": st.cic, "claude": claude, "busy": st.busy, "site_out": st.site_out, "loads": st.loads});
             respond(s, "200 OK", "application/json", "", &v.to_string())
         }
         ("POST", "/cic/logout") => {
@@ -381,12 +388,16 @@ fn run(lang: &str, cic: Option<&str>, claude: Option<&str>, target: &str) -> Out
     let result = Hand::new(pages, &chrome.browser).and_then(|mut h| {
         h.show()?;
         // Whom it is signed in with is read first, and nothing is touched for that.
-        assert_eq!(h.look(target)?, seen(cic, target));
-        assert_eq!(server.state.lock().unwrap().logouts, 0);
+        assert_eq!(h.look(target, reload(&server))?, seen(cic, target));
+        {
+            // Nor is the account's menu left open: the keyboard would be in it.
+            let st = server.state.lock().unwrap();
+            assert_eq!((st.logouts, st.menu), (0, false));
+        }
         // The page that follows the consent stays in front of the options here.
         let again = || chrome.open(&url);
         let note = |stage: &str| stages.push(stage.to_string());
-        h.resign(target, &PLAN, &|| true, again, note)
+        h.resign(target, &PLAN, &|| true, again, reload(&server), note)
     });
     let secs = started.elapsed().as_secs_f64();
     drop(chrome);
@@ -398,6 +409,12 @@ fn run(lang: &str, cic: Option<&str>, claude: Option<&str>, target: &str) -> Out
         state,
         secs,
     }
+}
+
+/// What the Connector does for a move: the options page loads again.
+fn reload(server: &Server) -> impl FnMut() {
+    let state = server.state.clone();
+    move || state.lock().unwrap().loads += 1
 }
 
 fn seen(cic: Option<&str>, target: &str) -> Who {
@@ -564,9 +581,9 @@ fn goes(
     let state = server.state.clone();
     let result = Hand::new(pages, &chrome.browser).and_then(|mut h| {
         h.show()?;
-        assert_eq!(h.look(bob)?, seen(from, bob));
+        assert_eq!(h.look(bob, reload(&server))?, seen(from, bob));
         std::thread::spawn(move || then(state));
-        h.resign(bob, &plan, may, || false, |_| {})
+        h.resign(bob, &plan, may, || false, reload(&server), |_| {})
     });
     drop(chrome);
     let state = std::mem::take(&mut *server.state.lock().unwrap());

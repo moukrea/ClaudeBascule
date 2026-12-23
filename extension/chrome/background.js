@@ -110,6 +110,8 @@ function onMessage(m) {
     if (m.push.type === "renew_show") { showSitting(); return; }
     if (m.push.type === "renew_skip") { skipped = true; return; }
     if (m.push.type === "reload") { hello(); capture(true); return; }
+    // Its account's menu closes with it. At once: a consent may be waited for meanwhile.
+    if (m.push.type === "move_reload") { moveReload(m.push); return; }
     // The page being followed is no longer waited for: they are done, or Claude Code gave it up.
     if (m.push.type === "renew_end") sittingOver = true;
     if (following && /^renew_(put|end)$/.test(m.push.type)) following.over = true;
@@ -670,6 +672,10 @@ async function movePage(cmd) {
     if (tab) { await ours(tab.id); return { ok: true }; }
   }
   return { ok: false };
+}
+
+async function moveReload(cmd) {
+  for (const t of (await optionsPages()).filter(at(cmd.page))) chrome.tabs.reload(t.id).catch(() => {});
 }
 
 // claude.ai's tabs, and before claude.ai went to the account of the move (renewPut): its consent page may open before

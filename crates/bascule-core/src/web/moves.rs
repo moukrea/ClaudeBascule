@@ -1,6 +1,8 @@
 //! One move of Claude in Chrome to an account, step by step. Nothing is touched before everything it needs is
 //! known to be there, and whatever happens it is not left signed out when that can be helped:
 //!
+//! 0. Nobody types, unless they asked for it or a session has waited long enough: the window it opens takes the
+//!    keyboard.
 //! 1. Claude in Chrome's options page opens in the profile of the Connector in charge, in a window of its own,
 //!    with a mark in its address, one for each place it is tried in; the Connector says that it is there, and the
 //!    page says whom Claude in Chrome is signed in with. On the account already: done.
@@ -80,10 +82,9 @@ pub(crate) struct Plan {
     pub stay: bool,
     /// claude.ai is on an account of theirs outside the list: it goes back there, whatever is found.
     pub theirs: bool,
-    /// Somebody is there: nothing changes under their hands.
+    /// Neither did they ask for it, nor has a session waited long: nothing opens while somebody types, however late
+    /// it is, nor changes under their hands.
     pub calm: bool,
-    /// It has waited long enough for a pause in what they type.
-    pub late: bool,
     pub hands: Hands,
 }
 
@@ -298,12 +299,12 @@ impl Job {
         } else {
             PAUSE_MS
         };
-        let typing = person.idle_ms.is_some_and(|i| i < pause);
-        if self.plan.calm && !self.plan.late && typing {
+        if self.plan.calm && person.idle_ms.is_some_and(|i| i < pause) {
             return waits(Wait::InUse);
         }
-        // Seen before anything opens.
-        if self.plan.calm {
+        // claude.ai in front of an empty chair is in nobody's use. Seen before anything opens.
+        let calm = self.plan.calm && person.here();
+        if calm {
             let look = self.command(json!({"type": "move_look"}), 15)?;
             if look["in_use"] == true {
                 return waits(Wait::InUse);
@@ -318,7 +319,7 @@ impl Job {
                 waits(Wait::Hidden)
             };
         }
-        if self.steps(&mut *page)? {
+        if self.steps(&mut *page, calm)? {
             self.web.lock().unwrap().stays(&self.plan.to.name);
         }
         Ok(())
@@ -363,7 +364,7 @@ impl Job {
     }
 
     /// Whether claude.ai stays on the account.
-    fn steps(&self, page: &mut dyn Options) -> Result<bool> {
+    fn steps(&self, page: &mut dyn Options, calm: bool) -> Result<bool> {
         let to = &self.plan.to;
         let who = match page.look(&to.email) {
             Ok(who) => who,
@@ -378,7 +379,7 @@ impl Job {
             return Ok(false);
         }
         self.still()?;
-        self.puts(to, self.plan.calm)?;
+        self.puts(to, calm)?;
         self.still()?;
         match self.resign(page, to, &|| self.may_sign_out().is_ok()) {
             Ok(how) => {
@@ -556,6 +557,7 @@ fn options(a: &Ask) -> Result<Vec<Box<dyn Options>>> {
         .enumerate()
         .map(|(n, place)| -> Box<dyn Options> {
             Box::new(ByAccess {
+                web: a.web.clone(),
                 place,
                 pages: Pages {
                     options: cic_options(a.id, n),
@@ -574,6 +576,7 @@ fn options(a: &Ask) -> Result<Vec<Box<dyn Options>>> {
 /// Through the system's accessibility, in a window of its own: the page in front of a window is the only one
 /// it shows.
 struct ByAccess {
+    web: Arc<Mutex<WebHub>>,
     place: Place,
     pages: Pages,
     hand: Option<Hand>,
@@ -582,6 +585,14 @@ struct ByAccess {
 impl ByAccess {
     fn hand(&mut self) -> Result<&mut Hand> {
         self.hand.as_mut().context("the page was not opened")
+    }
+
+    /// Has the Connector load its page again.
+    fn reload(&self) -> impl Fn() {
+        let (web, page) = (self.web.clone(), self.pages.options.clone());
+        move || {
+            push(&web, json!({"type": "move_reload", "page": page}));
+        }
     }
 }
 
@@ -601,7 +612,8 @@ impl Options for ByAccess {
         self.hand()?.show()
     }
     fn look(&mut self, email: &str) -> Result<Who> {
-        self.hand()?.look(email)
+        let reload = self.reload();
+        self.hand()?.look(email, reload)
     }
     fn resign(
         &mut self,
@@ -610,8 +622,8 @@ impl Options for ByAccess {
         stage: &mut dyn FnMut(&str),
     ) -> Result<How> {
         let (place, page) = (self.place.clone(), self.pages.options.clone());
-        let again = || place.show(&page).is_ok();
-        self.hand()?.resign(email, &PACE, may, again, stage)
+        let (again, reload) = (|| place.show(&page).is_ok(), self.reload());
+        self.hand()?.resign(email, &PACE, may, again, reload, stage)
     }
     fn place(&self) -> Option<String> {
         Some(self.place.name())

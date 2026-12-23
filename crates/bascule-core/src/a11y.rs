@@ -917,6 +917,7 @@ impl Hand {
     fn flow<T>(
         &mut self,
         open: &mut dyn FnMut() -> bool,
+        reload: &mut dyn FnMut(),
         on_stage: &mut dyn FnMut(&str),
         run: impl FnOnce(&mut Flow<Reader>) -> std::result::Result<T, String>,
     ) -> Result<T> {
@@ -924,6 +925,7 @@ impl Hand {
             d: &mut self.reader,
             pages: &self.pages,
             open,
+            reload,
             on_stage,
         })
         .map_err(|e| anyhow::anyhow!(e))
@@ -931,31 +933,36 @@ impl Hand {
 
     /// Wait for Claude in Chrome's options page, which was just opened: nothing is pressed.
     pub fn show(&mut self) -> Result<()> {
-        self.flow(&mut || false, &mut |_| {}, |f| f.shown())
+        self.flow(&mut || false, &mut || {}, &mut |_| {}, |f| f.shown())
     }
 
-    /// Whom Claude in Chrome is signed in with, from its options page.
-    pub fn look(&mut self, email: &str) -> Result<Who> {
-        self.flow(&mut || false, &mut |_| {}, |f| f.look(email))
+    /// Whom Claude in Chrome is signed in with, from its options page. `reload` has that page loaded again.
+    pub fn look(&mut self, email: &str, mut reload: impl FnMut()) -> Result<Who> {
+        self.flow(&mut || false, &mut reload, &mut |_| {}, |f| f.look(email))
     }
 
     /// Claude in Chrome goes to the account claude.ai has just gone to; `SIGNING_OUT` is said before its
     /// Log out is pressed, if it `may`, and `SIGNED_OUT` once it is out.
-    /// `open` opens its options page again, when another page stays in front of it.
+    /// `open` opens its options page again, when another page stays in front of it; `reload` is as above.
     pub fn resign(
         &mut self,
         email: &str,
         plan: &Plan,
         may: &dyn Fn() -> bool,
         mut open: impl FnMut() -> bool,
+        mut reload: impl FnMut(),
         mut on_stage: impl FnMut(&str),
     ) -> Result<How> {
-        self.flow(&mut open, &mut on_stage, |f| f.resign(email, plan, may))
+        self.flow(&mut open, &mut reload, &mut on_stage, |f| {
+            f.resign(email, plan, may)
+        })
     }
 
     /// Press Authorize on Claude Code's consent page, open already, only when it names `email`.
     pub fn authorize(&mut self, email: &str) -> Result<()> {
-        self.flow(&mut || false, &mut |_| {}, |f| f.authorize(email))
+        self.flow(&mut || false, &mut || {}, &mut |_| {}, |f| {
+            f.authorize(email)
+        })
     }
 }
 

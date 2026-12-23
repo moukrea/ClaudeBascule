@@ -6,13 +6,14 @@
 //! page, opened for it:
 //!
 //! 1. `shown`, then `look`: whom it is signed in with, before anything is touched. On the right account
-//!    already, there is nothing to do.
+//!    already, there is nothing to do. The account's menu, which says it, is open for that moment only (`shut`).
 //! 2. claude.ai goes to the account (not here). Claude in Chrome may go after it by itself (from its version
 //!    1.0.121 on, where Anthropic's servers turned that on): it is given a moment for that, since its **Log
 //!    out** also removes the shortcuts and scheduled tasks saved in it.
 //! 3. Else `resign` signs it out, when it may (`may`): its **Log out** button (up to 1.0.109), or the **Log out**
-//!    item of the account menu at the end of its sidebar, whom it is on being read again right before; then presses **Log in** (or **Continue**, when it asks whether to
-//!    go on as the account), which opens claude.ai's consent page in a tab.
+//!    item of the account menu at the end of its sidebar, whom it is on being read again right before. It then
+//!    presses **Log in** (or **Continue**, when it asks whether to go on as the account), which opens claude.ai's
+//!    consent page in a tab.
 //! 4. The Connector presses that page, only when it names the account; these steps do it when it does not.
 //!    claude.ai's sign-in page in its place ends the move: only the person signs in there, and nobody is waited
 //!    for.
@@ -228,6 +229,8 @@ pub(crate) struct Flow<'a, D: Desktop> {
     pub pages: &'a Pages,
     /// Opens Claude in Chrome's options page once more, in the running browser.
     pub open: &'a mut dyn FnMut() -> bool,
+    /// Has it loaded again where it is.
+    pub reload: &'a mut dyn FnMut(),
     pub on_stage: &'a mut dyn FnMut(&str),
 }
 
@@ -313,10 +316,33 @@ impl<D: Desktop> Flow<'_, D> {
         None
     }
 
+    /// Whom it is signed in with. The account's menu is open for as long as it takes to read it.
+    fn who(&mut self, email: &str) -> Option<Who> {
+        let menu = matches!(
+            self.options(email)?,
+            Options::Menus(_) | Options::In(_, _, true)
+        );
+        let who = self.whom(email);
+        if menu {
+            self.shut(email);
+        }
+        who
+    }
+
+    /// Its page is loaded again, which closes the account's menu. The window opened for the move may have the
+    /// keyboard: in that menu, or on the button that closed it, a line somebody types ends on « Log out » (seen
+    /// with 1.0.121). A page that has just loaded takes nothing.
+    fn shut(&mut self, email: &str) {
+        (self.reload)();
+        let open = |f: &mut Self| matches!(f.options(email), Some(Options::In(_, _, true)));
+        self.wait(5.0, |f| (!open(f)).then_some(()));
+        self.wait(10.0, |f| f.options(email).map(|_| ()));
+    }
+
     /// Whom it is signed in with. The address shows in the account's menu only: it is opened for that, and
     /// stays open. It ends the sidebar, before the settings: the first menu that shows a Log out item. None
     /// too when no menu opens, or names nobody: nothing can be read there, nor pressed.
-    fn who(&mut self, email: &str) -> Option<Who> {
+    fn whom(&mut self, email: &str) -> Option<Who> {
         let menus = match self.options(email)? {
             Options::Out(..) | Options::Site => return Some(Who::Out),
             Options::In(..) => return self.named(email),
@@ -387,38 +413,52 @@ impl<D: Desktop> Flow<'_, D> {
         plan: &Plan,
         may: &dyn Fn() -> bool,
     ) -> Result<How, String> {
-        let r = self.resigns(&email.to_lowercase(), plan, may);
+        let email = email.to_lowercase();
+        let r = self.resigns(&email, plan, may);
+        let there = self.d.broken().is_none();
+        if there && matches!(self.options(&email), Some(Options::In(_, _, true))) {
+            (self.reload)();
+        }
         self.said(r)
     }
 
     fn resigns(&mut self, email: &str, plan: &Plan, may: &dyn Fn() -> bool) -> Result<How, String> {
         let start = self.d.now();
+        // Its menu is read once, then each time its page has changed.
+        let mut changed = true;
         loop {
-            let still = match self.options(email) {
+            match self.options(email) {
                 Some(Options::In(_, Named::Mine, _)) => return Ok(How::Followed),
-                Some(Options::In(..)) => true,
-                Some(Options::Menus(_)) => {
+                Some(Options::Menus(_)) if changed => {
+                    changed = false;
                     if self.who(email) == Some(Who::Target) {
                         return Ok(How::Followed);
                     }
-                    true
                 }
-                // Signed out, or between two accounts: it moves.
-                _ => false,
-            };
-            if !still || self.d.now() - start >= plan.follow || self.d.broken().is_some() {
+                Some(Options::In(..) | Options::Menus(_)) => {}
+                // Signed out: it moves.
+                Some(Options::Out(..) | Options::Site) => break,
+                // Between two accounts, or not loaded.
+                None => changed = true,
+            }
+            if self.d.now() - start >= plan.follow || self.d.broken().is_some() {
                 break;
             }
             self.d.sleep(0.5);
         }
         let end = self.d.now() + 60.0;
-        let (mut out, mut presses, mut nameless) = (false, 0, false);
+        let (mut out, mut presses, mut nameless) = (false, 0, None::<f64>);
         let (sign_in, asked) = loop {
             // Read again before each press: it may have followed more slowly than that, its page showing nobody
             // meanwhile.
             match self.options(email) {
                 Some(Options::In(_, Named::Mine, _)) => return Ok(How::Followed),
-                Some(Options::In(_, Named::Nobody, true)) => nameless = true,
+                Some(Options::In(_, Named::Nobody, true)) => {
+                    let now = self.d.now();
+                    if presses == 0 && now - *nameless.get_or_insert(now) > 8.0 {
+                        return Err(UNNAMED.into());
+                    }
+                }
                 Some(Options::In(b, ..)) if presses < 3 => {
                     if !may() {
                         return Err(LEFT.into());
@@ -435,7 +475,7 @@ impl<D: Desktop> Flow<'_, D> {
                     continue;
                 }
                 Some(Options::Menus(_)) if presses < 3 => {
-                    if self.who(email) == Some(Who::Target) {
+                    if self.whom(email) == Some(Who::Target) {
                         return Ok(How::Followed);
                     }
                 }
@@ -454,8 +494,6 @@ impl<D: Desktop> Flow<'_, D> {
             if self.d.now() >= end || self.d.broken().is_some() {
                 return Err(if out {
                     "Claude in Chrome did not offer to sign in"
-                } else if nameless && presses == 0 {
-                    UNNAMED
                 } else {
                     "Claude in Chrome did not sign out"
                 }
@@ -768,6 +806,11 @@ mod tests {
         code_tab: bool,
         consent_at: f64,
         opened: std::rc::Rc<std::cell::Cell<u32>>,
+        /// The options page is loaded again, and shows once more at that time. For how long the account's menu was
+        /// open.
+        reload: std::rc::Rc<std::cell::Cell<bool>>,
+        loads: f64,
+        exposed: f64,
         approved: Vec<String>,
         code_approved: Vec<String>,
         presses: Vec<String>,
@@ -845,7 +888,9 @@ mod tests {
                 format!("Logged in as {}", named.unwrap_or_default())
             };
             match doc.as_str() {
-                "options" if self.blank || self.arrives.is_some() => Page::default(),
+                "options" if self.blank || self.arrives.is_some() || self.t < self.loads => {
+                    Page::default()
+                }
                 "options" => match (&self.asks, &self.cic) {
                     (Some(a), _) => {
                         show(button("continue", "Continue"), &format!("Continue as {a}?"))
@@ -907,6 +952,12 @@ mod tests {
         }
         fn sleep(&mut self, secs: f64) {
             self.t += secs;
+            if self.menu_open {
+                self.exposed += secs;
+            }
+            if self.reload.take() {
+                (self.menu_open, self.loads) = (false, self.t + 0.8);
+            }
             if self.arrives.is_some_and(|at| self.t >= at) {
                 (self.arrives, self.cic) = (None, self.claude.clone());
             }
@@ -946,7 +997,7 @@ mod tests {
             ..Pages::default()
         };
         let mut stages = vec![];
-        let opened = f.opened.clone();
+        let (opened, reload) = (f.opened.clone(), f.reload.clone());
         f.options |= !f.stuck;
         let r = run(&mut Flow {
             d: f,
@@ -955,6 +1006,7 @@ mod tests {
                 opened.set(opened.get() + 1);
                 true
             },
+            reload: &mut || reload.set(true),
             on_stage: &mut |s: &str| stages.push(s.to_string()),
         });
         (r, stages)
@@ -977,7 +1029,35 @@ mod tests {
         assert_eq!(f.cic.as_deref(), Some("bob@x.io"));
         assert_eq!(f.approved, ["bob@x.io"]);
         // The account's menu and not the other one; the consent was the Connector's to press.
-        assert_eq!(f.presses, ["account", "logout-item", "login", "account"]);
+        let read = ["account"; 2].map(String::from).to_vec();
+        let pressed = ["account", "logout-item", "login", "account"].map(String::from);
+        assert_eq!(f.presses, [read, pressed.to_vec()].concat());
+    }
+
+    /// The window opened for the move may have the keyboard, and « Log out » is in that menu.
+    #[test]
+    fn the_account_s_menu_is_open_only_while_it_is_read() {
+        let mut f = alice();
+        look(&mut f).unwrap();
+        f.sleep(1.0);
+        assert!(!f.menu_open && f.exposed <= 1.0, "{}", f.exposed);
+        // Read twice more, then once to press Log out.
+        moved(&mut f).0.unwrap();
+        f.sleep(1.0);
+        assert!(!f.menu_open && f.exposed <= 4.0, "{}", f.exposed);
+        // It may not be signed out, or names nobody.
+        let left = |f: &mut Fake| steps(f, |s| s.resign("bob@x.io", &PLAN, &|| false)).0;
+        let mut f = alice();
+        assert_eq!(left(&mut f), Err(LEFT.into()));
+        f.sleep(1.0);
+        assert!(!f.menu_open && f.exposed <= 3.0, "{}", f.exposed);
+        let mut f = Fake {
+            nameless: true,
+            ..alice()
+        };
+        assert_eq!(left(&mut f), Err(UNNAMED.into()));
+        f.sleep(1.0);
+        assert!(!f.menu_open && f.exposed < 20.0, "{}", f.exposed);
     }
 
     #[test]
@@ -1210,6 +1290,7 @@ mod tests {
             d: f,
             pages: &pages,
             open: &mut || true,
+            reload: &mut || {},
             on_stage: &mut |_: &str| {},
         }
         .authorize(email)
@@ -1386,6 +1467,7 @@ mod tests {
                 d: &mut d,
                 pages: &p,
                 open: &mut || true,
+                reload: &mut || {},
                 on_stage: &mut |_: &str| {},
             }
             .authorize("bob@x.io");

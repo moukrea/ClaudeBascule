@@ -784,7 +784,6 @@ fn a_move_waits(l: &Lab) {
         stay: false,
         theirs: false,
         calm: true,
-        late: true,
         hands,
     };
     crate::web::moves::start(&l.d.web, &l.d.paths, plan, now_ms()).unwrap();

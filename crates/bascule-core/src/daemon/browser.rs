@@ -12,10 +12,8 @@ use crate::web::moves;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
-/// A move by itself does not wait longer than this for a pause in what somebody types.
-const PATIENCE_MS: i64 = 300_000;
-/// Nor longer than this for them to leave claude.ai, when a session's call waits for it (45 s at most,
-/// `control::browser_ready`).
+/// A move does not wait longer than this for a pause in what they do, when a session's call waits for it (45 s at
+/// most, `control::browser_ready`).
 const MANNERS_MS: i64 = 20_000;
 
 impl Daemon {
@@ -139,8 +137,8 @@ impl Daemon {
         self.cic_drive(active.as_deref(), now);
     }
 
-    /// Whether what is about to begin has to mind somebody who is at the computer; None: not known yet, the
-    /// next turn says.
+    /// Whether claude.ai, about to change, has to mind somebody who is at the computer; None: not known yet,
+    /// the next turn says.
     fn calm(&mut self, by_user: bool, now: i64) -> Option<bool> {
         if by_user {
             return Some(false);
@@ -273,12 +271,7 @@ impl Daemon {
         let by_user = kept.asked.is_some();
         if matches!(decision, Decision::Hold(_) | Decision::Start) {
             let owed = hub.cic_pending.take().filter(|p| p.to == to);
-            let mut owed = owed.unwrap_or_else(|| Pending::new(&to, now));
-            if decision == Decision::Hold(Wait::Unused) {
-                // It is late from when somebody needs it on.
-                owed.since_ms = now;
-            }
-            hub.cic_pending = Some(owed);
+            hub.cic_pending = Some(owed.unwrap_or_else(|| Pending::new(&to, now)));
         }
         let hold = match &decision {
             Decision::Busy => return,
@@ -307,7 +300,6 @@ impl Daemon {
         if decision != Decision::Start {
             hub.cic_hold = hold;
         }
-        let owed_ms = hub.cic_pending.as_ref().map_or(now, |p| p.since_ms);
         let pressing = hub.pressing(now);
         drop(hub);
         if let Some(w) = new {
@@ -318,9 +310,7 @@ impl Daemon {
             Decision::Hold(Wait::Permission) => self.ask_permission(),
             Decision::Hold(Wait::Unused) => self.look_for_use(&to),
             Decision::Start => {
-                // A session that waits is given its turn after a moment, whatever they are at.
-                let calm = self.calm(by_user || pressing.is_some_and(|ms| ms > MANNERS_MS), now);
-                let (Some(calm), Some(account)) = (calm, self.list.by_name(&to).cloned()) else {
+                let Some(account) = self.list.by_name(&to).cloned() else {
                     return;
                 };
                 let plan = moves::Plan {
@@ -330,8 +320,8 @@ impl Daemon {
                     pressing: pressing.is_some(),
                     stay: web && Some(to.as_str()) == active && seat != cic::Seat::Other,
                     theirs: seat == cic::Seat::Other,
-                    calm,
-                    late: (now - owed_ms).abs() > PATIENCE_MS,
+                    // A session that waits is given its turn after a moment, whatever they are at.
+                    calm: !by_user && pressing.is_none_or(|ms| ms <= MANNERS_MS),
                     hands: self.hands.moves.clone(),
                 };
                 if moves::start(&self.web, &self.paths, plan, now).is_ok() {
@@ -388,7 +378,6 @@ impl Daemon {
             stay: false,
             theirs: false,
             calm: false,
-            late: true,
             hands: self.hands.moves.clone(),
         };
         moves::start(&self.web, &self.paths, plan, now)?;
