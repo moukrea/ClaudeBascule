@@ -392,10 +392,14 @@ fn a_lost_settings_file_undoes_no_pause() {
 /// first seconds finds an account.
 #[test]
 fn a_start_remembers_what_was_read() {
-    let (d, _t) = daemon("remember", false);
+    let (mut d, _t) = daemon("remember", false);
+    d.sign_in_asked.insert("pro".into());
     d.publish_last();
     let mut new = restarted(&d);
     new.begin();
+    new.observe_only = false;
+    new.recall();
+    assert!(new.sign_in_asked.contains("pro"), "asked again");
     assert_eq!(new.accounts["pro"].state.place, Where::Resting);
     assert_eq!(
         new.usage_of("pro")
@@ -438,8 +442,6 @@ fn a_clock_set_back_an_hour_stops_no_timer() {
     let (mut d, _t) = daemon("clock", false);
     let ahead = now_ms() + 3_600_000;
     d.clock = crate::daemon::turns::Clock::new(ahead);
-    d.update_tried_ms = ahead - 1000;
-    d.update_auto_ms = ahead - 1000;
     d.a11y_checked_ms = ahead - 1000;
     d.last_switch = Some(SwitchInfo {
         at_ms: ahead - 1000,
@@ -452,7 +454,6 @@ fn a_clock_set_back_an_hour_stops_no_timer() {
     d.look_at_clock();
     let near = |t: i64, off: i64| (t - (now_ms() + off)).abs() < 5_000;
     assert_eq!(events_of(&d, "clock.set").len(), 1);
-    assert!(near(d.update_tried_ms, -1000) && near(d.update_auto_ms, -1000));
     assert!(near(d.a11y_checked_ms, -1000));
     assert!(near(d.last_switch.as_ref().unwrap().at_ms, -1000));
     assert!(near(d.web_tried.as_ref().unwrap().1, -1000));

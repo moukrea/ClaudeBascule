@@ -30,8 +30,10 @@ account **before** you hit a usage limit, and offers to resume the work a limit 
   through Claude Bascule's mod for Claude Code.
 - **Everything adjustable**: thresholds, delays, the order of accounts, notifications, theme,
   language (English, French, German, Spanish, Italian, Portuguese).
-- **Updates itself**: a new version installs on its own once nothing is under way (a switch, a
-  session to resume, a sign-in), or when you click **Update**. **Settings → About** turns it off.
+- **Updates itself**: a new version installs on its own, within a few hours, once nothing is under
+  way (a switch, a session to resume, a sign-in), or when you click **Update**. One that does not
+  work on your computer gives way to the version you had, by itself. **Settings → About** turns
+  updates off.
 
 Your sign-in tokens stay on your computer. Claude Bascule only talks to Anthropic to read quotas,
 as Claude Code does.
@@ -55,7 +57,8 @@ irm https://github.com/moukrea/ClaudeBascule/releases/latest/download/install.ps
 The same command updates Claude Bascule. It installs for your user only (no administrator rights),
 starts with your session, and starts again by itself if it ever stops.
 
-> Linux: x86_64, with WebKitGTK 4.1 (present on most desktops; the installer tells you if it is missing).
+> Linux: x86_64 with glibc 2.34 or later (Debian 12, Ubuntu 22.04, Fedora 35, RHEL 9 and newer; not
+> Alpine), and WebKitGTK 4.1 for the window (present on most desktops; the installer tells you if it is missing).
 > WSL: run the Linux command inside the distribution, where Claude Code runs. Without systemd there, your
 > first Claude Code session starts Claude Bascule, once its mod is installed.
 > macOS: the app is not notarised by Apple; installing with the command above avoids the warning.
@@ -170,8 +173,8 @@ keeps it and the other has to sign in again. From a terminal: `bascule export` a
 
 ## Uninstall
 
-- **Linux**: `systemctl --user disable --now claude-bascule; rm -f ~/.local/bin/bascule ~/.local/bin/bascule-app ~/.config/systemd/user/claude-bascule.service ~/.config/autostart/claude-bascule-service.desktop ~/.local/share/applications/claude-bascule.desktop`
-- **macOS**: `launchctl bootout gui/$(id -u)/io.github.moukrea.claudebascule; rm -rf ~/Applications/Claude\ Bascule.app ~/Library/LaunchAgents/io.github.moukrea.claudebascule.plist ~/.local/bin/bascule`
+- **Linux**: `systemctl --user disable --now claude-bascule; rm -rf ~/.local/bin/bascule ~/.local/bin/bascule-app ~/.local/share/claude-bascule ~/.config/systemd/user/claude-bascule.service ~/.config/autostart/claude-bascule-service.desktop ~/.local/share/applications/claude-bascule.desktop`
+- **macOS**: `launchctl bootout gui/$(id -u)/io.github.moukrea.claudebascule; rm -rf ~/Applications/Claude\ Bascule.app ~/Applications/.claude-bascule ~/Library/LaunchAgents/io.github.moukrea.claudebascule.plist ~/.local/bin/bascule`
 - **Windows**: in PowerShell `Get-Process bascule-app, bascule -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run ClaudeBascule; Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\ClaudeBascule", "$([Environment]::GetFolderPath('Programs'))\Claude Bascule.lnk"`
 
 Your settings and the saved accounts stay in a private folder ([docs/internals.md](docs/internals.md#folders))

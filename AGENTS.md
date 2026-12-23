@@ -73,4 +73,11 @@
   with an error that stops the service.
 - **Tests and scripts end only the processes they started**, by their number. `pkill bascule` ends the
   service of whoever runs them.
-- PR titles follow Conventional Commits; every merge on `main` is released (CONTRIBUTING.md).
+- **An update never leaves a machine without its service** (docs/internals.md, "Updates"). The versions
+  already out run the next release's `dist/install.sh` and `dist/install.ps1`: these stay plain `sh`
+  and Windows PowerShell 5.1 (ASCII), check before they change anything, replace a program in one
+  step, keep what they replace, and stop processes of this install only, by their number, never by
+  name. Something added to what is installed goes in `put` (and before the extension's manifest).
+  Run them only on a throwaway machine: `tools/update-lab.py` on a CI runner.
+- PR titles follow Conventional Commits; every merge on `main` that changes what people run is released
+  (CONTRIBUTING.md).

@@ -7,6 +7,7 @@ mod artifacts;
 mod browser;
 mod custody;
 mod limits;
+mod memory;
 mod reads;
 mod renewal;
 mod resume;
@@ -17,6 +18,7 @@ mod view;
 
 use self::artifacts::ArtQueue;
 use self::strings::tr;
+pub use self::updates::update_words;
 use crate::alive;
 use crate::claude_mod::{ModHub, Session};
 use crate::config::{AccountList, Settings};
@@ -92,6 +94,11 @@ pub enum Cmd {
         account: String,
         reply: Reply,
     },
+    /// The « Update » button: install that version (the latest when none is named).
+    Update {
+        version: Option<String>,
+        reply: Reply,
+    },
     /// Accounts or their sign-ins changed on disk (an import, an account added or removed):
     /// show where each one stands now, and read the ones that changed at once.
     Restate,
@@ -114,6 +121,7 @@ impl Cmd {
             Cmd::Add { .. } => "resume list",
             Cmd::AdoptLogin { .. } => "new sign-in",
             Cmd::Renew { .. } => "renewal",
+            Cmd::Update { .. } => "update",
             Cmd::Restate => "accounts",
             Cmd::Asked(cmd, _) => cmd.what(),
             Cmd::Wake => "wake",
@@ -282,11 +290,10 @@ pub struct Daemon {
     pub mods: Arc<Mutex<ModHub>>,
     /// Artifacts to publish again after a switch, one run at a time.
     art: Arc<Mutex<ArtQueue>>,
-    update_busy: Arc<std::sync::atomic::AtomicBool>,
-    update_tried_ms: i64,
-    /// Automatic updates: when they were last looked at, and what the one due waits for.
-    update_auto_ms: i64,
-    update_waits: Option<&'static str>,
+    /// The service's own updates (`updates.rs`).
+    upd: updates::Updates,
+    /// What a restart must not forget, as last written to disk (`memory.rs`).
+    remembered: memory::Memory,
     /// The sign-in under way, shared with the control endpoint: no update stops it.
     pub login: Arc<Mutex<Option<crate::login::Login>>>,
     a11y_checked_ms: i64,
@@ -296,8 +303,9 @@ pub struct Daemon {
     /// Accounts the user was asked to sign in to claude.ai for Claude in Chrome (once each), and
     /// has not yet: a move needing it waits instead of asking again.
     sign_in_asked: std::collections::HashSet<String>,
-    /// macOS: the user was asked for the Accessibility permission (once per run).
-    permission_asked: bool,
+    /// macOS: the version the user was asked to give the Accessibility permission to (once each:
+    /// macOS ties it to the program, and each version is another one).
+    permission_asked: Option<String>,
     /// Linux: Chrome's launchers were prepared by the service itself (once per run).
     access_prepared: bool,
     /// The Connector was connected at the last look (a new connection is a chance to move).
@@ -363,19 +371,17 @@ impl Daemon {
             notified_ready: 0,
             shared,
             rx,
-            update_busy: Default::default(),
+            upd: Default::default(),
+            remembered: Default::default(),
             web: Default::default(),
             mods: Default::default(),
-            update_tried_ms: 0,
-            update_auto_ms: 0,
-            update_waits: None,
             login: Default::default(),
             a11y_checked_ms: 0,
             a11y_busy: Default::default(),
             follow_override: None,
             art: Arc::new(Mutex::new(ArtQueue::default())),
             sign_in_asked: Default::default(),
-            permission_asked: false,
+            permission_asked: None,
             access_prepared: false,
             was_connected: false,
             web_tried: None,
@@ -566,6 +572,10 @@ impl Daemon {
                 let r = self.renew_now(&account);
                 let _ = reply.send(r.map_err(|e| format!("{e:#}")));
             }
+            Cmd::Update { version, reply } => {
+                let r = self.update_asked(version);
+                let _ = reply.send(r.map_err(|e| format!("{e:#}")));
+            }
         }
     }
 
@@ -724,10 +734,16 @@ impl Daemon {
             self.step("return", |d| d.account_back());
             self.step("resume", |d| d.process_resume());
             self.step("recheck", |d| d.recheck());
-            self.step("state", |d| d.publish());
+            self.step("state", |d| {
+                d.remember();
+                d.publish();
+            });
             self.wait()?;
         }
         alive::tell_systemd("STOPPING=1");
+        if self.upd.lived() < crate::update::PROVEN {
+            crate::update::on_stop(&self.paths);
+        }
         self.finish_renewals();
         self.step(turns::LAST, |d| d.publish_last());
         self.event("daemon.stop", json!({}));
@@ -773,6 +789,8 @@ pub fn run_service(paths: Paths, observe_only: bool) -> anyhow::Result<i32> {
         let asked = crate::stop::asked();
         return Ok(if asked { 0 } else { alive::TAKEN });
     };
+    // Only the one that has the place counts, and before it reads or writes anything.
+    crate::update::on_start(&paths);
     // A file that cannot be read stops nothing: what the service had before counts.
     let list = kept::accounts(&paths, &AccountList::default());
     let settings = kept::settings(&paths, None);

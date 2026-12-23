@@ -2040,88 +2040,58 @@ fn a_crash_loses_no_sign_in() {
     }
 }
 
-/// A release newer than the installed service installs by itself: its own installer, checked
-/// against the release's checksums, for that exact version.
-#[cfg(unix)]
-fn an_update_installs_itself() {
-    for (tag, sums_ok, code) in [("update", true, 3), ("tampered", false, 0)] {
-        let mut w = World::new(tag, &["perso"]);
-        // Where the installer puts it: the service updates no other copy.
-        let bin = w.paths.home.join(if cfg!(target_os = "macos") {
-            "Applications/Claude Bascule.app/Contents/MacOS"
-        } else {
-            ".local/bin"
-        });
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::copy(&w.program, bin.join("bascule")).unwrap();
-        w.program = bin.join("bascule");
-        std::fs::write(
-            w.paths.settings_file(),
-            SETTINGS.replace("check_updates = false", "check_updates = true"),
-        )
-        .unwrap();
-        let script =
-            format!("echo \"$CLAUDE_BASCULE_VERSION\" > \"$FAKE_DIR/installed\"\nexit {code}\n");
-        let sum = {
-            // sha256sum's line for the installer, or another file's.
-            let mut sha = Command::new(if cfg!(target_os = "macos") {
-                "shasum"
-            } else {
-                "sha256sum"
-            });
-            if cfg!(target_os = "macos") {
-                sha.args(["-a", "256"]);
-            }
-            let out = sha
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .and_then(|mut c| {
-                    c.stdin.take().unwrap().write_all(if sums_ok {
-                        script.as_bytes()
-                    } else {
-                        &b"another"[..]
-                    })?;
-                    c.wait_with_output()
-                });
-            String::from_utf8(out.unwrap().stdout)
-                .unwrap()
-                .split(' ')
-                .next()
-                .unwrap()
-                .to_string()
-        };
-        {
-            let mut a = w.answers.lock().unwrap();
-            a.files.insert(
-                "/releases".into(),
-                json!([
-                {"tag_name": "v100.0.0", "body": "", "draft": false, "prerelease": true},
-                {"tag_name": "v99.0.0", "body": "", "draft": false, "prerelease": false}])
-                .to_string(),
-            );
-            a.files.insert("/v99.0.0/install.sh".into(), script);
-            a.files
-                .insert("/v99.0.0/SHA256SUMS".into(), format!("{sum}  install.sh\n"));
-        }
+/// A version just installed is on trial (its download and its install: bascule-core's
+/// tests/updates.rs, tools/update-lab.py). A start that did not last counts against it; one beside the
+/// service, which ends before it reads anything, does not, nor does a service that was asked to end. At
+/// the third in a row, the version before is put back.
+#[cfg(target_os = "linux")]
+fn a_version_on_trial_counts_what_did_not_last() {
+    let mut w = World::new("trial", &["perso"]);
+    w.usual_folders();
+    // Where the installer puts it: no other copy is on trial.
+    let bin = w.paths.home.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::copy(&w.program, bin.join("bascule")).unwrap();
+    w.program = bin.join("bascule");
+    let trial = w.paths.state.join("update-trial");
+    std::fs::create_dir_all(&trial).unwrap();
+    write(
+        &trial.join("trial.json"),
+        &json!({"version": env!("CARGO_PKG_VERSION"), "from": "0.18.1", "at_ms": now(), "good": 1}),
+    );
+    std::fs::write(
+        trial.join("install.sh"),
+        "echo \"put back: $CLAUDE_BASCULE_PUT_BACK\" > \"$FAKE_DIR/put-back\"\n",
+    )
+    .unwrap();
+    let starts = || {
+        let text = std::fs::read(trial.join("trial.json")).unwrap();
+        serde_json::from_slice::<Value>(&text).unwrap()["starts"].clone()
+    };
+    w.start();
+    assert_eq!(starts(), 1);
+    // Somebody starts it by hand, beside the one that works.
+    let beside = w.command(&["daemon"]).output().unwrap();
+    assert_eq!(beside.status.code(), Some(bascule_core::alive::TAKEN));
+    assert_eq!(starts(), 1);
+    // A logout, an update.
+    let mut child = Own(w.service.lock().unwrap().take().unwrap());
+    let asked = Command::new("kill")
+        .args(["-TERM", &child.0.id().to_string()])
+        .status();
+    assert!(asked.unwrap().success());
+    assert_eq!(child.0.wait().unwrap().code(), Some(0));
+    assert_eq!(starts(), 0);
+    for n in 1..=2 {
         w.start();
-        w.wait("the update's end", 60, |_| {
-            !w.events("update.failed").is_empty()
-        });
-        assert_eq!(w.events("update.installing").len(), 1);
-        let why = w.events("update.failed")[0]["why"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let ran = std::fs::read_to_string(w.root.join("fake/installed")).ok();
-        if sums_ok {
-            assert_eq!(ran.as_deref(), Some("99.0.0\n"));
-            assert_eq!(why, "the installer stopped (exit code 3)");
-        } else {
-            assert_eq!(ran, None);
-            assert!(why.contains("does not match"), "{why}");
-        }
+        assert_eq!(starts(), n);
+        w.kill();
     }
+    assert!(w.events("update.giving_up").is_empty());
+    w.start();
+    let put_back = w.root.join("fake/put-back");
+    w.wait("the version before asked for", 10, |_| put_back.exists());
+    assert_eq!(w.events("update.giving_up")[0]["back_to"], "0.18.1");
 }
 
 fn main() {
@@ -2252,8 +2222,11 @@ fn main() {
             a_flatpak_browser_reaches_nothing_else,
         ),
         ("a_crash_loses_no_sign_in", a_crash_loses_no_sign_in),
-        #[cfg(unix)]
-        ("an_update_installs_itself", an_update_installs_itself),
+        #[cfg(target_os = "linux")]
+        (
+            "a_version_on_trial_counts_what_did_not_last",
+            a_version_on_trial_counts_what_did_not_last,
+        ),
     ];
     #[cfg(target_os = "macos")]
     let made = keychain_home();

@@ -123,7 +123,16 @@ impl Daemon {
         // what a killed write left is removed.
         self.step("sign-ins", |d| d.custody_tick());
         self.event("daemon.start", json!({"version": env!("CARGO_PKG_VERSION"), "observe_only": self.observe_only, "settings": self.settings}));
-        self.step("last update", |d| d.update_start());
+        self.step("last update", |d| {
+            d.recall();
+            d.update_start();
+        });
+        if let Some(why) = crate::proxy::current().unusable() {
+            self.event("error", json!({"where": "proxy", "error": why}));
+        }
+        if !crate::platform::has_claude() {
+            crate::observe::log(&self.paths, "claude.missing", json!({}));
+        }
         // First run: the account Claude Code is signed in with becomes the first account.
         self.step("first account", |d| {
             let file = d.paths.accounts_file();
@@ -220,8 +229,6 @@ impl Daemon {
         };
         self.event("clock.set", json!({"back_s": back / 1000}));
         let noted = [
-            Some(&mut self.update_tried_ms),
-            Some(&mut self.update_auto_ms),
             Some(&mut self.a11y_checked_ms),
             self.web_tried.as_mut().map(|(_, t)| t),
             // A limit reached since would be taken for one of before the switch.

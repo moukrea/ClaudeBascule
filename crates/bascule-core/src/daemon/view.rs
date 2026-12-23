@@ -77,7 +77,7 @@ impl Daemon {
                 "version": env!("CARGO_PKG_VERSION"), "min_claude": crate::claude_mod::MIN_CLAUDE})
         };
         let v = json!({
-            "at": now_ms(), "version": env!("CARGO_PKG_VERSION"), "observe_only": self.observe_only,
+            "at": now_ms(), "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "observe_only": self.observe_only,
             "language": self.lang(), "system_language": crate::config::system_language(), "default_message": self.settings.resume_text(),
             "settings": self.settings, "active": active, "last_switch": self.last_switch,
             "waiting_return": self.waiting_return, "accounts": accounts, "sessions": sessions,
@@ -110,8 +110,9 @@ impl Daemon {
         let _ = crate::kept::write_cache(&self.paths.snapshot_file(), &state);
     }
 
-    /// The last state, before the service ends.
-    pub(super) fn publish_last(&self) {
+    /// The last state, before the service ends, and what its last turn learned.
+    pub(super) fn publish_last(&mut self) {
+        self.remember();
         *self.saved.borrow_mut() = None;
         self.publish();
     }

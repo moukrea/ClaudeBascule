@@ -129,16 +129,10 @@ fn due(last: Option<&Value>, now: i64) -> Option<u64> {
 /// it, for as long as it works.
 fn updating(paths: &Paths) -> bool {
     let recent = |ms: i64| (0..INSTALL.as_millis() as i64).contains(&ms);
-    let lock = paths.state.join("update-lock");
-    let since = std::fs::metadata(&lock).and_then(|m| m.modified());
-    let held = since.is_ok_and(|t| t.elapsed().is_ok_and(|age| age < INSTALL)) && {
-        let pid = std::fs::read_to_string(lock.join("pid")).unwrap_or_default();
-        let pid = pid.trim().parse().ok();
-        pid.is_none_or(crate::platform::pid_alive)
-    };
-    held || (!crate::update::exit_file(paths).exists()
-        && crate::update::load_attempt(paths)
-            .is_some_and(|a| a.failed.is_none() && recent(now_ms() - a.at_ms)))
+    crate::update::installer_runs(paths)
+        || (!crate::update::exit_file(paths).exists()
+            && crate::update::load_attempt(paths)
+                .is_some_and(|a| a.failed.is_none() && recent(now_ms() - a.at_ms)))
 }
 
 /// Start the service the way this system does. Returns that way's name.
