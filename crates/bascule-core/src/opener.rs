@@ -1,7 +1,7 @@
 //! The user's own browser, opened when they ask to sign accounts in again and its Connector does not
 //! answer: the browser is closed, or open in another profile only (docs/internals.md, « The browser
 //! opened for a sign-in »). One that runs gets one more window, nothing else: it is never started
-//! again nor closed.
+//! again nor closed, but on their click on « Restart Chrome » (`restart`).
 //!
 //! It opens on one small window, the Connector's own (`renew.html`), which then shows the sign-in:
 //! the user's tabs are not loaded, their last session stays the last one, and closing that window
@@ -56,21 +56,35 @@ impl Not {
             Not::Failed(_) => "start",
         }
     }
+
+    /// What the system said, when it said something.
+    pub fn said(&self) -> Option<&str> {
+        match self {
+            Not::Failed(e) => Some(e),
+            _ => None,
+        }
+    }
 }
 
 // ---- the Connector in the browser's profiles --------------------------------------------------
 
-/// The profiles of the user data folder `root` that have the extension `id`, and whether it is on there, from
-/// their preference files, read only for that; the profile used last comes first. Unreadable files count
-/// as profiles without it.
-pub(crate) fn profiles_with(root: &Path, id: &str) -> Vec<(String, bool)> {
-    let Ok(dirs) = std::fs::read_dir(root) else {
-        return vec![];
-    };
+/// An extension in one of the browser's profiles.
+struct Installed {
+    /// The name of the profile's folder.
+    profile: String,
+    /// Chrome runs it at its next start.
+    on: bool,
+    /// It would, were Developer mode on.
+    developer: bool,
+}
+
+/// The profiles of the user data folder `root` that have the extension `id`, the one used last first. From
+/// their preference files, read only for that; unreadable ones count as profiles without it.
+fn installed(root: &Path, id: &str) -> Vec<Installed> {
     let json =
         |p: PathBuf| -> Option<Value> { serde_json::from_slice(&std::fs::read(p).ok()?).ok() };
-    let mut all = Vec::new();
-    for d in dirs.flatten() {
+    let mut out = vec![];
+    for d in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let Some(name) = d.file_name().to_str().map(str::to_string) else {
             continue;
         };
@@ -92,18 +106,27 @@ pub(crate) fn profiles_with(root: &Path, id: &str) -> Vec<(String, bool)> {
                 .filter(|e| e.is_object())
         });
         if let Some(e) = entry {
-            all.push((name, enabled(e, developer)));
+            out.push(Installed {
+                profile: name,
+                on: enabled(e, developer),
+                developer: enabled(e, Some(true)) && !enabled(e, developer),
+            });
         }
     }
-    all.sort();
     let last = json(root.join("Local State"))
         .and_then(|v| v.pointer("/profile/last_used")?.as_str().map(String::from));
-    all.sort_by_key(|(n, _)| Some(n) != last.as_ref());
-    all
+    out.sort_by_key(|i| (Some(&i.profile) != last.as_ref(), i.profile.clone()));
+    out
 }
 
-/// The Connector in the profiles of `root`: on in the profile used last when several have it, else in the
-/// first one.
+/// The profiles that have an extension, and whether it is on there, the one used last first.
+pub(crate) fn profiles_with(root: &Path, id: &str) -> Vec<(String, bool)> {
+    let all = installed(root, id).into_iter();
+    all.map(|i| (i.profile, i.on)).collect()
+}
+
+/// The Connector in the profiles of the user data folder `root`: on in the profile used last when several
+/// have it, else in the first one.
 fn connector_in(root: &Path) -> Connector {
     let all = profiles_with(root, EXTENSION_ID);
     match all.iter().find(|(_, on)| *on) {
@@ -111,6 +134,14 @@ fn connector_in(root: &Path) -> Connector {
         None if all.is_empty() => Connector::Missing,
         None => Connector::Off,
     }
+}
+
+/// Whether the Connector is stopped in the browser `b` because Developer mode was turned off there: Chrome
+/// only runs an extension loaded from a folder while it is on, stops it at once, and starts it again as
+/// soon as it is on again (seen with Chrome 159).
+pub fn developer_off(b: &Browser, home: &Path) -> bool {
+    let all = root(b, home).map(|r| installed(&r, EXTENSION_ID));
+    all.is_some_and(|all| all.iter().any(|i| i.developer) && !all.iter().any(|i| i.on))
 }
 
 /// Whether Chrome runs the extension at its next start, from its entry in the preferences. Seen with
@@ -134,7 +165,7 @@ fn enabled(entry: &Value, developer: Option<bool>) -> bool {
 }
 
 /// The browser's folder of profiles, where the system and its packaging put it.
-fn data_dir(b: &Browser, home: &Path) -> Option<PathBuf> {
+pub(crate) fn data_dir(b: &Browser, home: &Path) -> Option<PathBuf> {
     let family = b.family();
     if cfg!(windows) {
         let local = std::env::var_os("LOCALAPPDATA")
@@ -176,183 +207,118 @@ fn data_dir(b: &Browser, home: &Path) -> Option<PathBuf> {
     })
 }
 
-// ---- the command that opens it (Linux) ---------------------------------------------------------
+// ---- the command that opens it -----------------------------------------------------------------
 
-/// The words of a desktop entry's `Exec` value: quoted arguments unquoted, field codes (`%U`...) and
-/// Flatpak's file markers (`@@u`, `@@`) removed.
-#[cfg(target_os = "linux")]
-fn exec_words(exec: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word: Option<(String, bool)> = None;
-    let mut quoted = false;
-    // The entry's own escapes come first (`\\` is a backslash, `\s` a space).
-    let text = exec.replace("\\\\", "\\").replace("\\s", " ");
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                word.get_or_insert_default().1 = true;
-            }
-            '\\' if quoted => {
-                if let Some(n) = chars.next() {
-                    word.get_or_insert_default().0.push(n);
-                }
-            }
-            c if c.is_whitespace() && !quoted => words.extend(word.take()),
-            c => word.get_or_insert_default().0.push(c),
-        }
-    }
-    words.extend(word.take());
-    words
+/// What has the browser, closed a moment ago, open the windows it had (seen with Chrome 159). In one
+/// profile, its options say so. In several, it would show its choice of a profile and none of them: Chrome's
+/// own restart notes one word in its folder, which brings them all back; the same is done here.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn windows_back(root: &Path) -> Vec<String> {
+    let file = root.join("Local State");
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let state: Value = serde_json::from_str(&text).unwrap_or_default();
+    let open: Vec<&str> = state
+        .pointer("/profile/last_active_profiles")
+        .and_then(Value::as_array)
         .into_iter()
-        .filter(|(w, quoted)| {
-            let field = w.len() == 2 && w.starts_with('%') && w != "%%";
-            *quoted || !(field || w == "@@" || w == "@@u")
-        })
-        .map(|(w, _)| w.replace("%%", "%"))
-        .filter(|w| !w.is_empty())
-        .collect()
-}
-
-/// The first `Exec` of a desktop entry's main group.
-#[cfg(target_os = "linux")]
-fn main_exec(entry: &str) -> Option<&str> {
-    let mut main = false;
-    for line in entry.lines() {
-        if line.starts_with('[') {
-            main = line.trim_end() == "[Desktop Entry]";
-        } else if main {
-            if let Some(v) = line.strip_prefix("Exec=") {
-                return Some(v.trim());
-            }
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let (no, yes) = (
+        r#""was":{"restarted":false}"#,
+        r#""was":{"restarted":true}"#,
+    );
+    if open.len() > 1 && text.matches(no).count() == 1 {
+        let marked = text.replacen(no, yes, 1);
+        if crate::store::atomic_write_text(&file, &marked, 0o600).is_ok() {
+            return vec![];
         }
     }
-    None
+    let last = state.pointer("/profile/last_used").and_then(Value::as_str);
+    let profile = open.first().copied().or(last);
+    let profile = profile.map(|p| format!("--profile-directory={p}"));
+    let restore = "--restore-last-session".to_string();
+    profile.into_iter().chain([restore]).collect()
 }
 
-/// The user's launcher command (`exec`) made to open the browser on `page` in `profile`, with its
-/// accessibility on (`a11y::with_access`; `app`: a Flatpak app's id), our arguments last, whatever wraps
-/// the browser's program.
-#[cfg(target_os = "linux")]
-fn command(exec: &str, app: Option<&str>, profile: &str, page: &str) -> Vec<String> {
-    let line = crate::a11y::with_access(&format!("Exec={exec}"), app.unwrap_or_default());
-    let mut words = exec_words(line.trim_start_matches("Exec="));
-    words.retain(|w| !w.starts_with("--profile-directory=") && !w.starts_with("--app="));
-    words.push(format!("--profile-directory={profile}"));
-    words.push(page.to_string());
-    words
-}
-
-/// The page as a small window of its own, without the browser's bars.
-fn as_app(page: &str) -> String {
-    format!("--app={page}")
+/// Another window of the browser, on `page`.
+fn window(profile: &str, page: &str) -> [String; 3] {
+    [
+        format!("--profile-directory={profile}"),
+        "--new-window".into(),
+        page.into(),
+    ]
 }
 
 #[cfg(target_os = "linux")]
 mod start {
     use super::*;
-    use crate::a11y::user_entries;
+    use crate::launcher::{self, Places};
     use std::process::Command;
 
-    /// The desktop entries a browser's icon can be, by family.
-    fn entries(family: &str) -> &'static [&'static str] {
-        match family {
-            "chrome" => &["google-chrome.desktop", "com.google.Chrome.desktop"],
-            "chromium" => &[
-                "chromium-browser.desktop",
-                "chromium.desktop",
-                "org.chromium.Chromium.desktop",
-            ],
-            "brave" => &["brave-browser.desktop", "com.brave.Browser.desktop"],
-            "edge" => &["microsoft-edge.desktop", "com.microsoft.Edge.desktop"],
-            "vivaldi" => &["vivaldi-stable.desktop", "com.vivaldi.Vivaldi.desktop"],
-            _ => &[],
-        }
-    }
-
-    /// One more window in the browser that runs, on `page`: it opens it itself, and the program started here
-    /// for that ends.
-    pub fn show(b: &Browser, profile: &str, page: &str, env: &[(String, String)]) -> Result<()> {
-        let mut argv = command(&exec(b), flatpak_id(b), profile, "--new-window");
-        argv.push(page.to_string());
-        let (program, args) = argv.split_first().context("no command")?;
-        let mut c = Command::new(program);
-        c.args(args).envs(env.iter().map(|(k, v)| (k, v)));
-        hand_over(&mut c)
-    }
-
-    /// What a graphical program needs from the session it opens in: the desktop's variables of now, else
-    /// this program's. None without a display or a desktop: Chrome chooses from `XDG_CURRENT_DESKTOP`
-    /// the keyring its cookies are encrypted with, and drops those it cannot read.
-    pub fn session_env() -> Option<Vec<(String, String)>> {
-        let mut env = crate::platform::desktop_env();
-        env.retain(|(_, v)| !v.is_empty());
-        let ours = crate::platform::DESKTOP.iter().chain(&["XDG_RUNTIME_DIR"]);
-        for k in ours {
-            let known = env.iter().any(|(n, _)| n == k);
-            let v = std::env::var(k).ok().filter(|v| !known && !v.is_empty());
-            env.extend(v.map(|v| (k.to_string(), v)));
-        }
-        let has = |k: &str| env.iter().any(|(n, _)| n == k);
-        let shown = has("DISPLAY") || has("WAYLAND_DISPLAY");
-        (shown && has("XDG_CURRENT_DESKTOP")).then_some(env)
-    }
-
-    /// The Flatpak app's id, for a browser installed that way.
-    pub fn flatpak_id(b: &Browser) -> Option<&'static str> {
-        b.id.ends_with("-flatpak")
-            .then(|| {
-                crate::flatpak::APPS
-                    .iter()
-                    .find(|a| a.family == b.family())
-                    .map(|a| a.id)
-            })
-            .flatten()
-    }
-
-    /// What the browser's icon runs: the user's own launcher (where Claude Bascule's preparation is),
-    /// else the system's. Its options matter: another keyring or folder would open another browser,
-    /// or make this one drop the cookies it cannot read. Without any launcher, its program.
-    pub fn exec(b: &Browser) -> String {
-        let home = crate::paths::home_dir();
-        let dirs = [
-            user_entries(),
-            home.join(".local/share/flatpak/exports/share/applications"),
-            PathBuf::from("/var/lib/flatpak/exports/share/applications"),
-            PathBuf::from("/usr/local/share/applications"),
-            PathBuf::from("/usr/share/applications"),
-        ];
-        let app = flatpak_id(b);
-        for dir in &dirs {
-            for e in entries(b.family()) {
-                let Ok(text) = std::fs::read_to_string(dir.join(e)) else {
-                    continue;
-                };
-                let Some(exec) = main_exec(&text) else {
-                    continue;
-                };
-                let words = exec_words(exec);
-                let flatpak = words
-                    .iter()
-                    .any(|w| w == "flatpak" || w.ends_with("/flatpak"));
-                let ours = match app {
-                    Some(id) => flatpak && words.iter().any(|w| w == id),
-                    None => !flatpak && !words.is_empty(),
-                };
-                if ours {
-                    return exec.to_string();
-                }
-            }
-        }
-        match app {
-            Some(id) => format!("flatpak run {id}"),
-            None => b.exe.display().to_string(),
-        }
+    /// The person's own command for the browser, with these arguments last.
+    pub fn command(b: &Browser, args: &[String]) -> Vec<String> {
+        launcher::command(&launcher::exec(&Places::here(), b), args)
     }
 
     pub fn open(b: &Browser, profile: &str, env: &[(String, String)]) -> Result<()> {
-        let argv = command(&exec(b), flatpak_id(b), profile, &as_app(&page()));
+        let args = [
+            format!("--profile-directory={profile}"),
+            format!("--app={}", page()),
+        ];
+        run(command(b, &args), env)
+    }
+
+    pub fn show(b: &Browser, profile: &str, page: &str) -> Result<()> {
+        let env = session_env().unwrap_or_default();
+        run(command(b, &window(profile, page)), &env)
+    }
+
+    /// The process `pid`, as long as it is this one: when it started.
+    pub fn born(pid: u32) -> Option<String> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Its name, in brackets, can hold anything.
+        let mut rest = stat.rsplit_once(')')?.1.split_whitespace();
+        // Ended, and its parent has not looked.
+        if matches!(rest.next()?, "Z" | "X") {
+            return None;
+        }
+        rest.nth(18).map(str::to_string)
+    }
+
+    /// Close the browser `pid` and start it again with its windows.
+    pub fn restart(b: &Browser, home: &Path, pid: u32, env: &[(String, String)]) -> Result<()> {
+        let me = born(pid).context("the browser is closed")?;
+        let (_, args) = crate::a11y::command_of(pid).context("the browser is closed")?;
+        // The folder of profiles it runs on, when it is not the usual one.
+        let mut more: Vec<String> = args
+            .into_iter()
+            .filter(|a| {
+                a.strip_prefix("--user-data-dir=")
+                    .is_some_and(|d| Path::new(d).is_dir())
+            })
+            .collect();
+        let named = more.first().and_then(|a| a.split_once('='));
+        let root = named.map(|(_, d)| PathBuf::from(d)).or(root(b, home));
+        // As the system asks it when the session ends: it keeps its windows, and goes. Once: asked again, it
+        // would end without keeping them.
+        // SAFETY: a number and a signal.
+        if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } != 0 {
+            anyhow::bail!("the browser cannot be closed");
+        }
+        let start = std::time::Instant::now();
+        while born(pid).as_ref() == Some(&me) {
+            if start.elapsed() > Duration::from_secs(60) {
+                anyhow::bail!("the browser is still open");
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        more.extend(root.map(|r| windows_back(&r)).unwrap_or_default());
+        run(command(b, &more), env)
+    }
+
+    /// Start the browser with this command, on its own.
+    pub fn run(argv: Vec<String>, env: &[(String, String)]) -> Result<()> {
         // In a unit of its own: an update restarts the service, and systemd ends all that runs in
         // the service's. `mixed`: when the session ends, its main process quits by itself, with its
         // windows kept. Out of memory, one of its pages may go without the others.
@@ -360,7 +326,7 @@ mod start {
         for policy in [&["-p", "OOMPolicy=continue"][..], &[]] {
             let mut c = Command::new("systemd-run");
             c.args(["--user", "--collect", "--quiet", "--unit", &unit])
-                .arg("--description=The browser, opened by Claude Bascule for a sign-in")
+                .arg("--description=The browser, opened by Claude Bascule on a click")
                 .args(["-p", "KillMode=mixed"])
                 .args(policy);
             for (k, v) in env {
@@ -387,43 +353,32 @@ mod start {
     }
 }
 
-/// Start a program that hands its arguments over to the browser that runs, and ends.
-#[cfg(any(target_os = "linux", windows))]
-fn hand_over(c: &mut std::process::Command) -> Result<()> {
-    let mut child = crate::platform::detach(c)
-        .spawn()
-        .context("ask the browser for a window")?;
-    let _ = crate::alive::spawn("a window", move || drop(child.wait()));
-    Ok(())
-}
-
 #[cfg(target_os = "macos")]
 mod start {
     use super::*;
 
-    pub fn show(b: &Browser, profile: &str, page: &str) -> Result<()> {
-        let args = [
-            format!("--profile-directory={profile}"),
-            "--new-window".into(),
-            page.to_string(),
-        ];
-        launch(b, &args)
-    }
-
     pub fn open(b: &Browser, profile: &str) -> Result<()> {
-        launch(
-            b,
-            &[format!("--profile-directory={profile}"), as_app(&page())],
-        )
-    }
-
-    fn launch(b: &Browser, args: &[String]) -> Result<()> {
         // `<name>.app/Contents/MacOS/<program>`
         let app = b.exe.ancestors().nth(3).context("not an application")?;
         // `-n`: for an application that runs already, `open` leaves the arguments out. The new one hands
         // them over to the one that runs, and ends.
         let mut c = std::process::Command::new("open");
-        c.args(["-n", "-a"]).arg(app).arg("--args").args(args);
+        c.args(["-n", "-a"]).arg(app).arg("--args").args([
+            format!("--profile-directory={profile}"),
+            format!("--app={}", page()),
+        ]);
+        run(c)
+    }
+
+    pub fn show(b: &Browser, profile: &str, page: &str) -> Result<()> {
+        let app = b.exe.ancestors().nth(3).context("not an application")?;
+        let mut c = std::process::Command::new("open");
+        c.args(["-n", "-a"]).arg(app).arg("--args");
+        c.args(window(profile, page));
+        run(c)
+    }
+
+    fn run(mut c: std::process::Command) -> Result<()> {
         crate::platform::output_within(&mut c, Duration::from_secs(20))
             .context("open the browser")?
             .status
@@ -437,19 +392,22 @@ mod start {
 mod start {
     use super::*;
 
-    pub fn show(b: &Browser, profile: &str, page: &str) -> Result<()> {
-        let mut c = std::process::Command::new(&b.exe);
-        c.args([
-            &format!("--profile-directory={profile}"),
-            "--new-window",
-            page,
-        ]);
-        hand_over(&mut c)
-    }
-
     pub fn open(b: &Browser, profile: &str) -> Result<()> {
         let mut c = std::process::Command::new(&b.exe);
-        c.args([format!("--profile-directory={profile}"), as_app(&page())]);
+        c.args([
+            format!("--profile-directory={profile}"),
+            format!("--app={}", page()),
+        ]);
+        run(c)
+    }
+
+    pub fn show(b: &Browser, profile: &str, page: &str) -> Result<()> {
+        let mut c = std::process::Command::new(&b.exe);
+        c.args(window(profile, page));
+        run(c)
+    }
+
+    fn run(mut c: std::process::Command) -> Result<()> {
         crate::platform::detach(&mut c)
             .spawn()
             .map(|_| ())
@@ -460,15 +418,33 @@ mod start {
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod start {
     use super::*;
-    pub fn show(_: &Browser, _: &str, _: &str) -> Result<()> {
+    pub fn open(_: &Browser, _: &str) -> Result<()> {
         anyhow::bail!("not on this system")
     }
-    pub fn open(_: &Browser, _: &str) -> Result<()> {
+    pub fn show(_: &Browser, _: &str, _: &str) -> Result<()> {
         anyhow::bail!("not on this system")
     }
 }
 
 // ---- looking and acting ------------------------------------------------------------------------
+
+/// What a graphical program needs from the session it opens in: the desktop's variables of now, else
+/// this program's. None without a display or a desktop: Chrome chooses from `XDG_CURRENT_DESKTOP`
+/// the keyring its cookies are encrypted with, and drops those it cannot read.
+#[cfg(target_os = "linux")]
+pub(crate) fn session_env() -> Option<Vec<(String, String)>> {
+    let mut env = crate::platform::desktop_env();
+    env.retain(|(_, v)| !v.is_empty());
+    let ours = crate::platform::DESKTOP.iter().chain(&["XDG_RUNTIME_DIR"]);
+    for k in ours {
+        let known = env.iter().any(|(n, _)| n == k);
+        let v = std::env::var(k).ok().filter(|v| !known && !v.is_empty());
+        env.extend(v.map(|v| (k.to_string(), v)));
+    }
+    let has = |k: &str| env.iter().any(|(n, _)| n == k);
+    let shown = has("DISPLAY") || has("WAYLAND_DISPLAY");
+    (shown && has("XDG_CURRENT_DESKTOP")).then_some(env)
+}
 
 /// The browser to open, and the Connector in it: the one chosen in the settings; when none is, the
 /// first installed one that has the Connector.
@@ -499,25 +475,29 @@ fn target(paths: &Paths) -> Option<(Browser, Connector)> {
     best
 }
 
-/// Open `page` in a window of its own, in the profile `profile` of the browser that runs. The caller knows
-/// that it runs (its Connector answers): a closed one would be started.
-pub(crate) fn show(b: &Browser, profile: &str, page: &str) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    return start::show(b, profile, page, &start::session_env().unwrap_or_default());
-    #[cfg(not(target_os = "linux"))]
-    start::show(b, profile, page)
-}
-
 /// The folder of profiles the browser's icon opens: its usual one, unless its launcher names another.
 pub(crate) fn root(b: &Browser, home: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
-    if let Some(dir) = exec_words(&start::exec(b))
+    if let Some(dir) = start::command(b, &[])
         .iter()
         .find_map(|w| w.strip_prefix("--user-data-dir="))
     {
         return Some(PathBuf::from(dir));
     }
     data_dir(b, home)
+}
+
+/// Open `page` in a window of its own, in the profile `profile` of the browser that runs. The caller knows
+/// that it runs (its Connector answers): a closed one would be started.
+pub(crate) fn show(b: &Browser, profile: &str, page: &str) -> Result<()> {
+    start::show(b, profile, page)
+}
+
+/// Open `page` as the browser's own icon would, whether it runs or not.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_page(b: &Browser, page: &str) -> Result<()> {
+    let env = session_env().unwrap_or_default();
+    start::run(start::command(b, &[page.to_string()]), &env)
 }
 
 /// Open the browser on the Connector's page, in the profile that has it. One that runs only opens that
@@ -529,10 +509,53 @@ pub fn open(paths: &Paths) -> std::result::Result<(), Not> {
         Some((_, Connector::Missing)) | None => return Err(Not::Missing),
     };
     #[cfg(target_os = "linux")]
-    let r = start::open(&b, &profile, &start::session_env().ok_or(Not::NoSession)?);
+    let r = start::open(&b, &profile, &session_env().ok_or(Not::NoSession)?);
     #[cfg(not(target_os = "linux"))]
     let r = start::open(&b, &profile);
     r.map_err(|e| Not::Failed(format!("{e:#}")))
+}
+
+/// This run of a browser, whatever its number becomes afterwards.
+pub fn run_of(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    return Some(format!("{pid}:{}", start::born(pid)?));
+    #[cfg(not(target_os = "linux"))]
+    Some(pid.to_string())
+}
+
+/// The browser a process is, by its program (Linux: `web::WebHub::browser_pid`).
+pub fn of_process(pid: Option<u32>) -> Option<Browser> {
+    #[cfg(target_os = "linux")]
+    {
+        let (program, _) = crate::a11y::command_of(pid?)?;
+        let all = crate::platform::browsers();
+        all.into_iter()
+            .find(|b| crate::a11y::is_program_of(&program, b))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Close the browser whose process is `pid` and start it again through the user's own launcher, with its
+/// windows: it then joins the desktop's accessibility bus (`a11y.rs`). On their click only: private windows
+/// and what is being typed in a page are lost.
+pub fn restart(paths: &Paths, pid: Option<u32>) -> std::result::Result<(), Not> {
+    #[cfg(target_os = "linux")]
+    {
+        let (Some(pid), Some(b)) = (pid, of_process(pid)) else {
+            return Err(Not::Missing);
+        };
+        let env = session_env().ok_or(Not::NoSession)?;
+        start::restart(&b, &paths.home, pid, &env).map_err(|e| Not::Failed(format!("{e:#}")))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (paths, pid);
+        Err(Not::Failed("nothing to restart on this system".into()))
+    }
 }
 
 #[cfg(test)]
@@ -646,61 +669,62 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn built(exec: &str, app: Option<&str>, profile: &str) -> String {
-        command(exec, app, profile, &as_app("PAGE")).join("|")
+    #[test]
+    fn a_browser_started_again_has_the_windows_it_had() {
+        let t = profiles("windows");
+        let file = t.0.join("Local State");
+        let state = |open: &str, was: &str| {
+            let text = format!(
+                r#"{{"os_crypt":{{"key":"k"}},"profile":{{"last_active_profiles":{open},"last_used":"Profile 1"}},{was}"z":1}}"#
+            );
+            std::fs::write(&file, &text).unwrap();
+            text
+        };
+        let was = r#""was":{"restarted":false},"#;
+        // One profile was open: not the choice of a profile Chrome shows when there are several.
+        let text = state(r#"["Default"]"#, was);
+        let one = ["--profile-directory=Default", "--restore-last-session"];
+        assert_eq!(windows_back(&t.0), one);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        // Two: marked as Chrome's own restart does, and nothing else changes.
+        let text = state(r#"["Default","Profile 1"]"#, was);
+        assert!(windows_back(&t.0).is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            text.replace("false", "true")
+        );
+        // A Chrome that writes it otherwise: the first of them.
+        state(r#"["Default","Profile 1"]"#, "");
+        assert_eq!(windows_back(&t.0), one);
+        // Nothing is known of them.
+        state("[]", was);
+        assert_eq!(windows_back(&t.0)[0], "--profile-directory=Profile 1");
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(windows_back(&t.0), ["--restore-last-session"]);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn the_launchers_command_opens_the_page_in_the_right_profile() {
-        // The entry Claude Bascule prepared.
-        assert_eq!(
-            built("env ACCESSIBILITY_ENABLED=1 /usr/bin/google-chrome-stable --force-renderer-accessibility %U", None, "Default"),
-            "env|ACCESSIBILITY_ENABLED=1|/usr/bin/google-chrome-stable|--force-renderer-accessibility|--profile-directory=Default|--app=PAGE"
-        );
-        // Not prepared, with the user's own options, one of them quoted; a profile with a space.
-        assert_eq!(
-            built(r#"/usr/bin/google-chrome-stable "--proxy-server=a b" --password-store=basic %U"#, None, "Profile 1"),
-            "env|ACCESSIBILITY_ENABLED=1|/usr/bin/google-chrome-stable|--proxy-server=a b|--password-store=basic|--force-renderer-accessibility|--profile-directory=Profile 1|--app=PAGE"
-        );
-        // Wrapped by the user: the wrapper keeps its place.
-        assert_eq!(
-            built(
-                "prime-run /usr/bin/google-chrome-stable --profile-directory=Work %U",
-                None,
-                "Default"
-            ),
-            "env|ACCESSIBILITY_ENABLED=1|prime-run|/usr/bin/google-chrome-stable|--force-renderer-accessibility|--profile-directory=Default|--app=PAGE"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_flatpak_browser_gets_its_options_on_the_right_side() {
-        let id = "com.google.Chrome";
-        let exec = "/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=/app/bin/chrome --file-forwarding com.google.Chrome @@u %U @@";
-        assert_eq!(
-            built(exec, Some(id), "Default"),
-            "/usr/bin/flatpak|run|--branch=stable|--arch=x86_64|--command=/app/bin/chrome|--file-forwarding|--env=ACCESSIBILITY_ENABLED=1|com.google.Chrome|--force-renderer-accessibility|--profile-directory=Default|--app=PAGE"
-        );
-        // Already prepared: nothing twice.
-        let prepared = "/usr/bin/flatpak run --file-forwarding --env=ACCESSIBILITY_ENABLED=1 com.google.Chrome --force-renderer-accessibility @@u %U @@";
-        assert_eq!(
-            built(prepared, Some(id), "Default"),
-            "/usr/bin/flatpak|run|--file-forwarding|--env=ACCESSIBILITY_ENABLED=1|com.google.Chrome|--force-renderer-accessibility|--profile-directory=Default|--app=PAGE"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_launchers_command_is_split_as_the_desktop_does() {
-        let entry = "[Desktop Entry]\nName=Chrome\nExec=a \"b c\" \"say \\\\\"hi\\\\\"\" 100%% %u\n\n[Desktop Action new]\nExec=other\n";
-        assert_eq!(
-            exec_words(main_exec(entry).unwrap()),
-            ["a", "b c", "say \"hi\"", "100%"]
-        );
-        assert_eq!(main_exec("[Desktop Action x]\nExec=other\n"), None);
-        assert!(exec_words("").is_empty());
+    fn a_connector_stopped_with_developer_mode_is_known() {
+        // As Chrome 159 writes it.
+        let stopped = json!({"location": 4, "disable_reasons": [16777216]});
+        for (entry, developer, off) in [
+            (stopped.clone(), false, true),
+            (stopped, true, false),
+            (json!({"location": 4, "disable_reasons": []}), true, false),
+            // Turned off by hand; from the store.
+            (json!({"location": 4, "disable_reasons": [1]}), false, false),
+            (json!({"location": 1, "disable_reasons": []}), false, false),
+        ] {
+            let t = profiles("developer");
+            profile(
+                &t.0,
+                "Default",
+                "Preferences",
+                with_connector(entry, developer),
+            );
+            let all = installed(&t.0, EXTENSION_ID);
+            assert_eq!(all[0].developer, off);
+            assert!(profiles_with(&t.0, "aaaa").iter().all(|(_, on)| *on));
+        }
     }
 }

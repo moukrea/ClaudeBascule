@@ -8,7 +8,6 @@ use crate::alive;
 use crate::cic::{self, Choice, Decision, Means, Move, Pending, Site, Situation, Wait};
 use crate::observe::now_ms;
 use crate::question::{Asks, Question};
-use crate::sync::Raised;
 use crate::web::moves;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -21,7 +20,7 @@ const MANNERS_MS: i64 = 20_000;
 
 impl Daemon {
     /// The settings: whether claude.ai and Claude in Chrome follow Claude Code.
-    fn follows(&self) -> (bool, bool) {
+    pub(super) fn follows(&self) -> (bool, bool) {
         (self.settings.web_follow, self.settings.cic_follow)
     }
 
@@ -77,68 +76,6 @@ impl Daemon {
         };
         let mut hub = self.web.lock().unwrap();
         hub.keep_cic(&self.paths, |k| k.sign_in_told.retain(|n| !serves(n)));
-    }
-
-    /// Chrome's accessibility state, and whether Claude in Chrome is there, looked at in the background every
-    /// 30 s. On Linux, when Claude in Chrome follows and
-    /// Chrome's launchers are not prepared, they are prepared here (`a11y::prepare`: it only writes the
-    /// user's own launcher overrides; Chrome is never restarted).
-    pub(super) fn a11y_tick(&mut self) {
-        let now = now_ms();
-        if now - self.a11y_checked_ms < 30_000 {
-            return;
-        }
-        let Some(busy) = Raised::take(&self.a11y_busy) else {
-            return;
-        };
-        self.a11y_checked_ms = now;
-        let family = self
-            .browser()
-            .map(|(id, _)| id.trim_end_matches("-flatpak").to_string());
-        let (prepare, missing, last) = {
-            let hub = self.web.lock().unwrap();
-            let (_, cic) = hub
-                .cic
-                .follow(self.follows(), self.active().as_deref(), now);
-            let prepare = cfg!(target_os = "linux")
-                && !self.paths.isolated
-                && cic
-                && !self.access_prepared
-                && hub.a11y_state == "off"
-                && (hub.connected(now) || hub.browser.is_some())
-                && crate::pages::cic_installed() != Some(false);
-            (prepare, hub.cic_here == Some(false), hub.cic.place.clone())
-        };
-        self.access_prepared |= prepare;
-        let (web, paths) = (self.web.clone(), self.paths.clone());
-        let _ = alive::spawn("look at chrome", move || {
-            let _busy = busy;
-            if prepare {
-                let r = crate::a11y::prepare();
-                let mut hub = web.lock().unwrap();
-                hub.notes.push_back((
-                    "cic.prepared".into(),
-                    json!({"launchers": r.as_ref().ok(), "error": r.err().map(|e| format!("{e:#}"))}),
-                ));
-            }
-            let st = crate::a11y::state();
-            // It was not in the browser when a move looked for it: it may be by now.
-            let here = missing.then(|| {
-                let there = crate::place::places(&paths, last.as_deref());
-                there.iter().any(|p| p.has(crate::pages::CIC_ID))
-            });
-            let open = family.and_then(|f| crate::a11y::browser_open(&f)) == Some(true);
-            let mut hub = web.lock().unwrap();
-            // Chrome reachable again (started again with its accessibility, the bus back, the
-            // permission granted): the move it owes runs now.
-            let newly = st == "ready" && hub.a11y_state != "ready";
-            hub.a11y_state = st;
-            hub.open_since_ms = open.then(|| hub.open_since_ms.unwrap_or_else(now_ms));
-            hub.cic_here = here.or(hub.cic_here);
-            if newly {
-                hub.nudge(now_ms());
-            }
-        });
     }
 
     /// A move the user makes in part waits for them at most 10 minutes (one Claude Bascule drives has
@@ -198,7 +135,7 @@ impl Daemon {
     }
 
     /// Something else has the browser, or claude.ai goes back first.
-    fn browser_taken(&self, hub: &crate::web::WebHub, now: i64) -> bool {
+    pub(super) fn browser_taken(&self, hub: &crate::web::WebHub, now: i64) -> bool {
         Self::browser_busy(hub)
             || (hub.renew_back.is_some() && hub.connected(now))
             || hub.web_goes
@@ -406,7 +343,8 @@ impl Daemon {
                 k.sign_in_told.remove(to);
             });
             hub.cic_pending = Some(Pending::new(to, now));
-            hub.connected(now) && hub.a11y_state == "unsupported"
+            let never = crate::a11y::is_missing(&hub.a11y_state) || hub.a11y_state == "unsupported";
+            hub.connected(now) && never
         };
         if guided {
             return self.guide_cic(to, now);
@@ -440,7 +378,7 @@ impl Daemon {
     }
 
     /// Only the user grants it: asked once per version (not when Claude in Chrome is not installed), with
-    /// macOS's own prompt; the move runs once it is granted (`a11y_tick` sees it).
+    /// macOS's own prompt; the move runs once it is granted (`reach_tick` sees it).
     fn ask_permission(&mut self) {
         let version = Some(env!("CARGO_PKG_VERSION").to_string());
         if self.permission_asked == version || !cfg!(target_os = "macos") {
@@ -457,7 +395,7 @@ impl Daemon {
             true,
         );
         let _ = alive::spawn("permission", || {
-            let _ = crate::a11y::prepare();
+            let _ = crate::a11y::prepare(None);
         });
     }
 
@@ -543,7 +481,7 @@ impl Daemon {
 
     /// The browser Claude Bascule works with: its id and its name, for what is asked of the user.
     /// Looked up again now and then: installing one is rare.
-    fn browser(&self) -> Option<(String, String)> {
+    pub(super) fn browser(&self) -> Option<(String, String)> {
         type Found = (Instant, String, Option<(String, String)>);
         static LAST: std::sync::Mutex<Option<Found>> = std::sync::Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -591,6 +529,7 @@ impl Daemon {
             "known": connected || away.known, "silent": away.silent, "seen_ms": away.seen_ms,
             "browser_name": name,
             "cic_account": hub.cic.account, "cic_follows_site": hub.cic.follows_site, "cic_out": hub.cic.out, "cic_flow": hub.cic_flow, "a11y": hub.a11y_state,
+            "a11y_error": hub.a11y_error, "developer_off": hub.developer_off, "restarting": hub.restarting,
             "web_pending": hub.web_pending, "web_hold": hub.web_hold,
             "cic_pending": hub.cic_pending, "cic_hold": hub.cic_hold,
             "account": hub.account, "unknown_email": hub.unknown_email, "last_error": hub.last_error,
@@ -617,6 +556,12 @@ impl Daemon {
                     .filter_map(|i| i["name"].as_str().map(str::to_string))
                     .collect();
                 self.imported(&names, Default::default());
+            }
+            if kind == "browser.restarted" {
+                self.browser_restarted();
+            }
+            if kind == "cic.switched" {
+                self.reach_done("restart");
             }
             // A renewal ended (its new sign-in takes the account's place once it has worked), or the
             // user clicked « Sign in » in the notification: each writes its own lines.

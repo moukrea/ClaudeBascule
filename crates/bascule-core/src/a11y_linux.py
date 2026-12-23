@@ -2,10 +2,11 @@
 # screen reader does. What is pressed, and when, is decided in a11y_flow.rs, as on the other systems.
 # Plain D-Bus calls through Gio: libatspi loads a whole application's tree into its cache first,
 # which hangs on a browser with many tabs. Only the pages concerned are walked here.
-#   probe -> {"chrome": bool, "content": bool}
-#   bus   -> {"chrome": bool}: a browser is on the bus (its application only, never its tree)
-#   serve -> one JSON request a line on its input, one answer a line ({"a": ...}), until its input ends:
-#            {"do": "browsers"} -> bool; {"do": "documents"} -> [[number, address]...]: the pages shown;
+#   bus [on|off] -> {"bus": bool, "on": bool, "turned": bool, "pids": [pid...], "proxied": bool, "error": str|null}:
+#            whether the desktop has an accessibility bus, its own switch (turned on or off when asked), who is on
+#            the bus, and whether a browser is there through the program that filters a Flatpak's bus
+#   serve -> {"a": "ready"}, then one JSON request a line on its input, one answer a line ({"a": ...}), until
+#            its input ends: {"do": "browsers"} -> bool; {"do": "documents"} -> [[number, address]...]: the pages shown;
 #            {"do": "page", "node": number} -> {"controls": [[number, kind, name]...], "text": str};
 #            {"do": "press", "node": number} -> bool
 # BASCULE_A11Y_PIDS: the browser's main process, when it is known.
@@ -14,7 +15,7 @@ import json, os, sys
 try:
     from gi.repository import Gio, GLib
 except Exception as e:  # no GLib bindings for Python on this system
-    print(json.dumps({"chrome": None, "content": False, "ok": False, "error": "no GLib bindings for Python: %s" % e}))
+    print(json.dumps({"bus": None, "error": "no GLib bindings for Python: %s" % e}))
     sys.exit(0)
 
 BROWSERS = ("Chrome", "Chromium", "Brave", "Edge", "Vivaldi")
@@ -38,12 +39,39 @@ def debug(*a):
 _conn = None
 
 
+def session(method, args, rtype, iface="org.freedesktop.DBus.Properties"):
+    # A call to the program that starts the accessibility bus. Without a desktop here it is not started:
+    # it would keep the environment of that moment.
+    shown = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    flags = Gio.DBusCallFlags.NONE if shown else Gio.DBusCallFlags.NO_AUTO_START
+    s = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    return s.call_sync("org.a11y.Bus", "/org/a11y/bus", iface, method, args, GLib.VariantType(rtype) if rtype else None, flags, T, None)
+
+
+def switch(want=None):
+    # The desktop's own switch (org.a11y.Status.IsEnabled): what Chrome goes by, at its start, when its
+    # environment says nothing, however it is started. From at-spi2-core 2.61 on, it is on only while a
+    # screen reader or the like listens, or once it was asked for, until the last of them leaves or the
+    # session ends; before, it was the setting `toolkit-accessibility`, which this write changes too.
+    # Never the screen reader's own switch, nor off while it is on. (whether it is on, whether that changed)
+    get = lambda what: session("Get", GLib.Variant("(ss)", ("org.a11y.Status", what)), "(v)").unpack()[0]
+    on = get("IsEnabled")
+    if want is None or on == want:
+        return on, False
+    if not want:
+        try:
+            if get("ScreenReaderEnabled"):
+                return on, False
+        except GLib.Error:  # not there any more from 2.61 on
+            pass
+    session("Set", GLib.Variant("(ssv)", ("org.a11y.Status", "IsEnabled", GLib.Variant("b", want))), None)
+    return want, True
+
+
 def conn():
     global _conn
     if _conn is None:
-        s = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        addr = s.call_sync("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", None,
-                           GLib.VariantType("(s)"), 0, T, None).unpack()[0]
+        addr = session("GetAddress", None, "(s)", "org.a11y.Bus").unpack()[0]
         flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
         _conn = Gio.DBusConnection.new_for_address_sync(addr, flags, None, None)
     return _conn
@@ -116,22 +144,52 @@ def walk(roots, visit, labels=True, budget=8000):
 KNOWN = {}
 
 
-def about(apps, ask):
-    new = [a for a in apps if a[0] not in KNOWN]
-    KNOWN.update((a[0], r[0]) for a, r in zip(new, many([ask(a) for a in new])) if r and r[0])
-    return [KNOWN.get(a[0]) for a in apps]
+def about(apps, what, ask):
+    new = [a for a in apps if (a[0], what) not in KNOWN]
+    KNOWN.update(((a[0], what), r[0]) for a, r in zip(new, many([ask(a) for a in new])) if r and r[0])
+    return [KNOWN.get((a[0], what)) for a in apps]
+
+
+def names(apps):
+    # All asked at once: a program that no longer answers would hold each look for three seconds.
+    return about(apps, "name", lambda a: (a, "org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", (ACC, "Name")), "(v)"))
+
+
+def pids(apps):
+    # The bus itself says which process each one is: such a program costs nothing.
+    bus = ("org.freedesktop.DBus", "/org/freedesktop/DBus")
+    return about(apps, "pid", lambda a: (bus, "org.freedesktop.DBus", "GetConnectionUnixProcessID", GLib.Variant("(s)", (a[0],)), "(u)"))
 
 
 def browsers():
     apps = children(("org.a11y.atspi.Registry", ROOT))
     if PIDS:
-        # The bus itself says which process each one is: a program that no longer answers costs nothing.
-        bus = ("org.freedesktop.DBus", "/org/freedesktop/DBus")
-        pids = about(apps, lambda a: (bus, "org.freedesktop.DBus", "GetConnectionUnixProcessID", GLib.Variant("(s)", (a[0],)), "(u)"))
-        return [a for a, p in zip(apps, pids) if p in PIDS]
-    # All asked at once: such a program would hold each look for three seconds.
-    names = about(apps, lambda a: (a, "org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", (ACC, "Name")), "(v)"))
-    return [a for a, n in zip(apps, names) if any(b in (n or "") for b in BROWSERS)]
+        return [a for a, p in zip(apps, pids(apps)) if p in PIDS]
+    return [a for a, n in zip(apps, names(apps)) if any(b in (n or "") for b in BROWSERS)]
+
+
+def bus(want):
+    out = {"bus": False, "on": False, "turned": False, "pids": [], "proxied": False, "error": None}
+    try:
+        out["on"], out["turned"] = switch(want)
+        # Asked of the bus and its registry, never of a program: a busy one is there all the same.
+        apps = [tuple(a) for a in conn().call_sync("org.a11y.atspi.Registry", ROOT, ACC, "GetChildren", None, GLib.VariantType("(a(so))"), 0, T, None).unpack()[0]]
+        every = pids(apps)
+        out["pids"] = [p for p in every if p]
+        behind = [a for a, p in zip(apps, every) if p and comm(p).startswith("xdg-dbus-proxy")]
+        out["proxied"] = any(b in (n or "") for n in names(behind) for b in BROWSERS)
+        out["bus"] = True
+    except Exception as e:
+        out["error"] = str(e)
+    return out
+
+
+def comm(pid):
+    try:
+        with open("/proc/%d/comm" % pid) as f:
+            return f.read()
+    except OSError:
+        return ""
 
 
 # Browser interface parts that hold no page (not walked into).
@@ -212,12 +270,8 @@ def wake():
     debug("woke", len(nodes))
 
 
-def probe():
-    apps = browsers()
-    return {"chrome": bool(apps), "content": bool(apps and documents())}
-
-
 def serve():
+    print(json.dumps({"a": "ready"}), flush=True)
     woken = False
     for line in iter(sys.stdin.buffer.readline, b""):
         q = json.loads(line)
@@ -237,13 +291,10 @@ def serve():
 
 
 if __name__ == "__main__":
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "probe"
     try:
-        if cmd == "probe":
-            print(json.dumps(probe()))
-        elif cmd == "bus":
-            print(json.dumps({"chrome": bool(browsers())}))
-        elif cmd == "serve":
+        if sys.argv[1] == "bus":
+            print(json.dumps(bus({"on": True, "off": False}.get("".join(sys.argv[2:])))))
+        else:
             serve()
     except Exception as e:
-        print(json.dumps({"chrome": False, "content": False, "ok": False, "error": "accessibility: %s" % e}))
+        print(json.dumps({"error": "accessibility: %s" % e}))

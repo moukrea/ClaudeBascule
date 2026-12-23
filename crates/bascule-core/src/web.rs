@@ -341,6 +341,8 @@ pub struct WebHub {
     pub seen_before: Option<Option<Seen>>,
     /// Since when the browser Claude Bascule works with has been open, where that is looked at (Linux).
     pub open_since_ms: Option<i64>,
+    /// The browser's process the Connector in charge runs in (Linux).
+    pub browser_pid: Option<u32>,
     pub browser: Option<String>,
     pub version: Option<String>,
     /// A reload was asked of an extension that polled without saying hello (once per service run).
@@ -378,9 +380,15 @@ pub struct WebHub {
     /// The Connector's answers to the commands that carry an id, until they are taken.
     pub answers: std::collections::BTreeMap<i64, Value>,
     last_id: i64,
-    /// Chrome's accessibility for unattended moves (see a11y): "unsupported", "off", "restart",
-    /// "permission", "ready".
+    /// The browser's accessibility for unattended moves (`a11y::Access`), and what the system said when
+    /// something is missing.
     pub a11y_state: String,
+    pub a11y_error: Option<String>,
+    /// Developer mode was turned off in the browser, which stopped the Connector
+    /// (`opener::developer_off`).
+    pub developer_off: bool,
+    /// The user asked for the browser to start again (`daemon/reach.rs`).
+    pub restarting: bool,
     /// The move Claude in Chrome still owes, and why it is not running now (`cic::Decision::Hold`):
     /// shown in the window, nothing is asked.
     pub cic_pending: Option<crate::cic::Pending>,
@@ -566,6 +574,7 @@ impl WebHub {
         self.abilities.clear();
         (self.browser, self.version, self.account, self.unknown_email) = (None, None, None, None);
         (self.account_checked, self.signed_in) = (false, false);
+        self.browser_pid = None;
         (self.hello_ms, self.captured_ms) = (0, 0);
         self.restoring = None;
         // It is asked at once who it is.
@@ -615,6 +624,7 @@ impl WebHub {
     /// again when it is back: Claude Code may be elsewhere by then.
     pub fn left(&mut self) {
         self.seen_ms = 0;
+        self.browser_pid = None;
         self.queue.clear();
         self.left_ms = crate::observe::now_ms();
         self.stopped(self.left_ms);

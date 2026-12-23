@@ -2,10 +2,11 @@
 //! (`a11y_linux.py`), for the steps of `a11y_flow.rs`. One helper serves a move; it ends with it.
 
 use super::flow::{Control, Desktop, Kind, Page};
-use super::{Browser, SCRIPT};
+use super::{pythons, Browser, NO_ANSWER, NO_BINDINGS, NO_PYTHON, SCRIPT};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::Duration;
@@ -28,7 +29,24 @@ pub(crate) struct Bus {
 
 impl Bus {
     pub(crate) fn new(browser: &Browser) -> Result<Bus> {
-        let mut c = Command::new("python3");
+        Self::with(&pythons(), browser)
+    }
+
+    /// With the first of these programs that has the bindings.
+    pub(super) fn with(programs: &[PathBuf], browser: &Browser) -> Result<Bus> {
+        let mut last = Err(anyhow::anyhow!(NO_PYTHON));
+        for program in programs {
+            last = Self::start(program, browser);
+            let why = last.as_ref().ok().and_then(|b| b.lost.as_deref());
+            if !why.is_some_and(|e| e.starts_with(NO_BINDINGS)) {
+                break;
+            }
+        }
+        last
+    }
+
+    fn start(python: &Path, browser: &Browser) -> Result<Bus> {
+        let mut c = Command::new(python);
         if !browser.pids.is_empty() {
             let pids: Vec<String> = browser.pids.iter().map(u32::to_string).collect();
             c.env("BASCULE_A11Y_PIDS", pids.join(","));
@@ -44,7 +62,7 @@ impl Bus {
                 Stdio::null()
             })
             .spawn()
-            .context("python3 is needed to drive Chrome's accessibility")?;
+            .context(NO_PYTHON)?;
         let mut input = child.stdin.take().context("stdin")?;
         input.write_all(SCRIPT.as_bytes())?;
         input.flush()?;
@@ -57,13 +75,16 @@ impl Bus {
                 }
             }
         })?;
-        Ok(Bus {
+        let mut bus = Bus {
             child,
             input,
             answers,
             lost: None,
             debug,
-        })
+        };
+        // It says that it is there, or why it cannot be.
+        bus.hear("start", true);
+        Ok(bus)
     }
 
     fn ask(&mut self, request: Value) -> Value {
@@ -71,23 +92,28 @@ impl Bus {
             return Value::Null;
         }
         let sent = writeln!(self.input, "{request}").and_then(|_| self.input.flush());
+        self.hear(&request.to_string(), sent.is_ok())
+    }
+
+    /// Its next answer; `runs`: it was still there to be asked.
+    fn hear(&mut self, asked: &str, runs: bool) -> Value {
         // One that has ended may have said why.
-        let wait = if sent.is_ok() {
+        let wait = if runs {
             PATIENCE
         } else {
             Duration::from_secs(1)
         };
         let answer = match self.answers.recv_timeout(wait) {
             Ok(l) => serde_json::from_str::<Value>(&l).unwrap_or_default(),
-            Err(RecvTimeoutError::Timeout) if sent.is_ok() => {
-                self.lost = Some("the desktop's accessibility did not answer in time".into());
+            Err(RecvTimeoutError::Timeout) if runs => {
+                self.lost = Some(NO_ANSWER.into());
                 return Value::Null;
             }
             Err(_) => Value::Null,
         };
         if self.debug {
             let said: String = answer.to_string().chars().take(600).collect();
-            eprintln!("a11y: {} {request} -> {said}", crate::observe::now_ms());
+            eprintln!("a11y: {} {asked} -> {said}", crate::observe::now_ms());
         }
         if let Some(a) = answer.get("a") {
             return a.clone();

@@ -115,6 +115,7 @@ update.waits.for
 update.waits.to
 version
 web.a11y
+?web.a11y_error
 web.account
 web.browser
 web.browser_name
@@ -131,9 +132,11 @@ web.cic_pending.error
 web.cic_pending.next_ms
 web.cic_pending.to
 web.connected
+?web.developer_off
 web.elsewhere
 web.extension_dir
 web.known
+?web.restarting
 web.seen_ms
 web.sessions
 web.silent

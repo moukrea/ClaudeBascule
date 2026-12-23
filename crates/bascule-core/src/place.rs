@@ -6,7 +6,7 @@ use crate::opener::{profiles_with, root, show};
 use crate::paths::Paths;
 use crate::platform::Browser;
 use anyhow::{bail, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct Place {
@@ -18,14 +18,14 @@ pub struct Place {
 
 /// The places the Connector may run in, the likeliest first: the one that served last (`last`, a
 /// `Place::name`), the browser chosen in the settings, the profile used last. The Connector itself says which
-/// one it is: it sees what is opened there. A browser known to be closed is none.
+/// one it is: it sees what is opened there. A closed browser is none.
 pub fn places(paths: &Paths, last: Option<&str>) -> Vec<Place> {
     let chosen = crate::platform::chosen_browser(paths).map(|b| b.id);
     let mut all = crate::platform::browsers();
     all.sort_by_key(|b| Some(&b.id) != chosen.as_ref());
     let roots = (all.into_iter()).filter_map(|b| Some((root(&b, &paths.home)?, b)));
     let mut out = in_browsers(roots.collect());
-    out.retain(|p| p.runs() != Some(false));
+    out.retain(Place::runs);
     out.sort_by_key(|p| last != Some(p.name().as_str()));
     out
 }
@@ -45,6 +45,24 @@ fn in_browsers(all: Vec<(PathBuf, Browser)>) -> Vec<Place> {
     all.into_iter().flat_map(of).collect()
 }
 
+/// The main process of the browser that runs on this folder of profiles, which its own lock names (Linux,
+/// macOS).
+fn locked_by(root: &Path) -> Option<u32> {
+    let lock = std::fs::read_link(root.join("SingletonLock")).ok()?;
+    let pid = lock.to_str()?.rsplit_once('-')?.1.parse().ok()?;
+    crate::platform::pid_alive(pid).then_some(pid)
+}
+
+/// Whether a browser runs on this folder of profiles. Windows: its lock is there for as long as it does, and
+/// the system removes it with the browser, however that ends.
+pub fn in_use(root: &Path) -> bool {
+    if cfg!(windows) {
+        root.join("lockfile").exists()
+    } else {
+        locked_by(root).is_some()
+    }
+}
+
 impl Place {
     /// What it is known by, from one time to the next.
     pub fn name(&self) -> String {
@@ -57,27 +75,28 @@ impl Place {
         all.iter().any(|(p, on)| *p == self.profile && *on)
     }
 
-    /// The browser's main process, which its own lock names (Linux, macOS; a Flatpak browser's says the number
-    /// it has in its sandbox). None: closed, or not known.
+    /// A Flatpak browser's lock says the number it has in its sandbox.
+    fn sandboxed(&self) -> bool {
+        self.browser.id.ends_with("-flatpak")
+    }
+
+    /// The browser's main process. None: closed, or not known.
     pub fn pid(&self) -> Option<u32> {
-        if self.browser.id.ends_with("-flatpak") {
-            return None;
+        locked_by(&self.root).filter(|_| !self.sandboxed())
+    }
+
+    pub fn runs(&self) -> bool {
+        if self.sandboxed() {
+            crate::a11y::runs(&self.browser)
+        } else {
+            in_use(&self.root)
         }
-        let lock = std::fs::read_link(self.root.join("SingletonLock")).ok()?;
-        let pid = lock.to_str()?.rsplit_once('-')?.1.parse().ok()?;
-        crate::platform::pid_alive(pid).then_some(pid)
     }
 
-    /// Whether the browser runs; None: its files do not say.
-    pub fn runs(&self) -> Option<bool> {
-        let said = cfg!(unix) && !self.browser.id.ends_with("-flatpak");
-        said.then(|| self.pid().is_some())
-    }
-
-    /// Open `page` in a window of its own there. The caller has just heard of its Connector: it runs. One that
-    /// is closing is not started again.
+    /// Open `page` in a window of its own there, in the browser that runs: one that has just closed is not
+    /// started again.
     pub fn show(&self, page: &str) -> Result<()> {
-        if self.runs() == Some(false) {
+        if !self.runs() {
             bail!("not connected to Chrome: the browser closed");
         }
         show(&self.browser, &self.profile, page)
@@ -136,13 +155,24 @@ mod tests {
         assert_eq!(names, ["chrome/Default", "edge/Default"]);
         assert!(all[0].has(cic) && !all[1].has(cic));
         // Nothing is started where no browser runs.
+        let closed = |p: &Place| {
+            let e = p.show("about:blank").unwrap_err().to_string();
+            !p.runs() && e.ends_with("the browser closed")
+        };
+        assert!(all.iter().all(closed));
         #[cfg(unix)]
         {
-            assert!(all[0].show("about:blank").is_err());
             let me = std::process::id();
             let lock = t.0.join("chrome/SingletonLock");
             std::os::unix::fs::symlink(format!("a-computer-{me}"), &lock).unwrap();
             assert_eq!(all[0].pid(), Some(me));
         }
+        #[cfg(windows)]
+        std::fs::write(t.0.join("chrome/lockfile"), "").unwrap();
+        assert!(all[0].runs() && closed(&all[1]));
+        // A Flatpak browser's number means nothing out of its sandbox: its programs say it.
+        let mut sandboxed = all[0].clone();
+        sandboxed.browser.id = "chrome-flatpak".into();
+        assert_eq!(sandboxed.pid(), None);
     }
 }

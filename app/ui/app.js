@@ -898,7 +898,8 @@ const cicCan = (a) => !!(webOn() && webHas(a.name) && S.web.cic_account !== a.na
 // What claude.ai (« web ») or Claude in Chrome (« cic ») still owes, and what it waits for: it goes on by itself.
 function owed(what, p, hold) {
   const vars = { a: lab(p.to), b: browserName(S.web || {}), t: p.next_ms ? fmtWhen(p.next_ms) : "…" };
-  const text = what === "web" ? known("web_hold_", hold, vars) : known("cic_hold_", hold, vars);
+  const missing = what === "cic" && hold === "chrome" ? reachable() : null;
+  const text = missing && !missing.ok ? missing.text : what === "web" ? known("web_hold_", hold, vars) : known("cic_hold_", hold, vars);
   return text + (p.error && hold === "later" ? ` ${sayError(p.error, p.to)}` : "");
 }
 // Where the browser stands: "on" (reachable now), "silent" (open, and its extension does not answer),
@@ -981,8 +982,36 @@ async function copyText(text, said) {
 // Moving Claude in Chrome: Claude Bascule does it by itself. The window shows a move the user asked for; the
 // guided steps (the user signs it out and in) only when they asked and nothing could do it unattended.
 let cicModal = null, cicShown = 0;
+// Whether Claude Bascule can press Claude in Chrome's buttons in the browser: ready, or the one gesture that is
+// missing (« go »). Null where nothing is known of it.
+function reachable() {
+  const w = S.web || {};
+  if (w.restarting) return { text: tr("ax_restarting"), busy: true };
+  if (w.developer_off) {
+    const b = (BROWSERS || []).find((x) => x.name === w.browser_name) || (BROWSERS || [])[0];
+    return { text: tr("ax_developer"), ...(b && { key: "ax", icon: "globe", label: tr("guide_open"), go: () => { copyText(b.page, "guide_addr_copied"); invoke("open_extensions_page", { id: b.id }).catch(complain); } }) };
+  }
+  // Without its extension, or a browser to have it, there is something else to do first.
+  if (!webKnown()) return null;
+  switch (w.a11y) {
+    case "ready": return { ok: true, text: tr("ax_ready") };
+    case "restart": return { text: tr("ax_restart"), note: tr("ax_restart_note"), key: "restart", icon: "refresh", label: tr("ax_restart_go"), go: restartBrowser };
+    case "permission": return { text: tr("ax_permission"), key: "ax", icon: "check", label: tr("ax_allow"), go: () => act(() => call("a11y.prepare"), tr("ax_asked"), { key: "ax" }) };
+    case "no_python": case "no_gi": case "no_bus": case "no_answer": return { text: tr("ax_" + w.a11y) };
+    default: return null;
+  }
+}
+const restartBrowser = () => act(() => call("browser.restart"), null, { key: "restart", doing: tr("ax_restarting") });
 function startCic(a) {
-  const says = (r) => (r && r.mode === "waits" ? owed("cic", { to: a.name }, r.why) : null);
+  const says = (r) => {
+    if (!r || r.mode !== "waits") return null;
+    const reach = r.why === "chrome" ? reachable() : null;
+    if (!reach || !reach.go) return owed("cic", { to: a.name }, r.why);
+    // Asked for just now: the gesture that is missing is offered at once, and the move follows by itself.
+    modal({ title: tr("cic_title", { a: a.label }), body: el("div", { class: "form" }, el("p", { text: reach.text }), reach.note ? el("p", { class: "muted", text: reach.note }) : null),
+      actions: [{ label: tr("cancel"), onClick: (m) => m.close() }, { label: reach.label, primary: true, onClick: (m) => { m.close(); reach.go(); } }] });
+    return null;
+  };
   act(() => call("web.cic_begin", { to: a.name }), says, { key: "cic", doing: tr("cic_auto", { a: a.label }), account: a.name });
 }
 // Claude in Chrome's own buttons, in the person's language, and in English in case it is not the browser's.
@@ -1549,6 +1578,9 @@ function evText(e) {
     case "web.session_expired": return tr("ev_web_session_expired", { a: lab(d.account) });
     case "cic.sign_in": case "web.ask": return tr("ev_cic_sign_in", { a: lab(d.account) });
     case "cic.prepared": return tr(d.error ? "ev_cic_not_prepared" : "ev_cic_prepared");
+    case "browser.restarted": return tr("ev_browser_restarted");
+    case "browser.restart_failed": return tr("ev_browser_not_restarted");
+    case "web.linked": return tr("ev_web_linked");
     case "credential_manager": return tr(d.in_use ? "ev_credman" : "ev_credman_off");
     case "usage.rate_limited": return tr("ev_rate_limited", { a: lab(d.account), m: Math.max(1, Math.round((d.retry_after_s || 600) / 60)) });
     case "update.installing": return tr("ev_update_installing", { v: d.to });
@@ -1654,7 +1686,7 @@ function openSettings(startTab = "switch", focusKeys = []) {
   let perWindow = Object.keys(d.thresholds).length > 0;
   let tab = startTab;
   let flashKeys = focusKeys; // highlighted at the first paint only
-  let modChecked = false;
+  let modChecked = false, browsersLooked = false;
   let m = null;
   const actions = () => [{ label: tr(dirty() ? "discard" : "cancel"), onClick: (mm) => mm.close() },
     { label: tr("save"), primary: true, disabled: !dirty() || runs("settings"), busy: runs("settings"), onClick: save }];
@@ -1728,16 +1760,21 @@ function openSettings(startTab = "switch", focusKeys = []) {
     },
     browser: () => {
       const w = S.web || {};
+      // One may have been installed since the window opened.
+      if (!browsersLooked) { browsersLooked = true; findBrowsers(); }
+      const none = browserState() === "none", shut = (BROWSERS || [])[0];
       const seen = webKnown();
       const guide = (label, cls) => el("button", { class: "btn " + cls, type: "button", onclick: () => elsewhere(openBrowserGuide) }, icon("globe"), label);
-      const status = w.connected
+      const reach = reachable();
+      const gesture = () => el("button", { class: "btn ink", type: "button", disabled: runs(reach.key), onclick: reach.go }, icon(reach.icon), reach.label);
+      const status = none ? (shut ? tr("guide_shut", { b: shut.name }) : tr("guide_none")) : w.developer_off ? reach.text : w.connected
         ? [tr("web_connected", { b: browserName(w) }), w.account ? tr("web_on", { a: lab(w.account) }) : w.unknown_email ? tr("web_unknown", { e: w.unknown_email }) : tr("web_signed_out")].join(" · ")
         : seen ? tr(w.silent ? "web_silent" : "web_closed") + (w.seen_ms ? " · " + tr("web_seen", { t: fmtSeen(w.seen_ms) }) : "") : tr("web_not_connected");
       const out = [el("div", { class: "about" },
         el("div", { class: "web-ico" + (w.connected ? " on" : "") }, icon("globe")),
         el("div", {}, el("div", { class: "about-name", text: "Claude Bascule Connector" }), el("div", { class: "about-st" + (w.connected ? " hot" : ""), text: status })),
-        el("div", { class: "about-act" }, w.connected || !seen ? null : guide(tr("web_reinstall"), w.silent ? "ink" : "")))];
-      if (!w.connected && !seen) out.push(el("div", {}, guide(tr("guide_title"), "ink")));
+        el("div", { class: "about-act" }, w.developer_off && reach.go ? gesture() : w.connected || !seen ? null : guide(tr("web_reinstall"), w.silent ? "ink" : "")))];
+      if (!none && !seen && !w.developer_off) out.push(el("div", {}, guide(tr("guide_title"), "ink")));
       // Another browser has it too: which one counts.
       if (w.elsewhere) out.push(el("p", { class: "muted small", text: tr("two_browsers") }));
       // Which browser Claude Bascule works with, when there is a choice.
@@ -1757,18 +1794,14 @@ function openSettings(startTab = "switch", focusKeys = []) {
       waits("web");
       out.push(tg("cic_follow"));
       if (w.cic_follows_site) out.push(el("p", { class: "muted small row-note", text: tr("cic_with_site") }));
-      waits("cic");
-      // Unattended moves through the system's accessibility: the recommended way.
-      const ax = w.a11y || "unsupported";
-      if (ax !== "unsupported") {
-        const axText = ax === "ready" ? tr("ax_ready") : ax === "restart" ? tr("ax_restart") : ax === "permission" ? tr("ax_permission") : tr("ax_off");
-        out.push(el("div", { class: "about way" },
-          el("div", { class: "web-ico" + (ax === "ready" ? " on" : "") }, icon("puzzle")),
-          el("div", {}, el("div", { class: "about-name", text: tr("ax_title") }), el("div", { class: "about-st" + (ax === "ready" ? " hot" : ""), text: axText }),
-            el("div", { class: "muted small", text: tr("ax_help") })),
-          el("div", { class: "about-act" }, ax === "off" ? el("button", { class: "btn ink", type: "button", disabled: runs("ax"), onclick: () => act(() => call("a11y.prepare"), tr("ax_prepared"), { key: "ax" }) }, icon("check"), tr("ax_prepare"))
-            : ax === "permission" ? el("button", { class: "btn ink", type: "button", disabled: runs("ax"), onclick: () => act(() => call("a11y.prepare"), tr("ax_asked"), { key: "ax" }) }, icon("check"), tr("ax_allow")) : null)));
-      }
+      // What a move waits for, unless that is the very gesture this line asks for.
+      if (!(reach && reach.go) || !["chrome", "permission"].includes(w.cic_hold)) waits("cic");
+      if (reach && d.cic_follow && !w.developer_off) out.push(el("div", { class: "about way", "data-k": "reach" },
+        el("div", { class: "web-ico" + (reach.ok ? " on" : "") }, icon("puzzle")),
+        el("div", {}, el("div", { class: "about-name", text: "Claude in Chrome" }), el("div", { class: "about-st" + (reach.ok ? " hot" : ""), text: reach.text, "data-tip": (!reach.ok && w.a11y_error) || null }),
+          reach.note ? el("div", { class: "muted small", text: reach.note }) : null),
+        el("div", { class: "about-act" }, reach.busy ? el("span", { class: "spinner" }) : reach.go ? gesture() : null)));
+      if (none) return out;
       const list = el("div", { class: "acct-list" });
       for (const a of orderedAccounts()) {
         const here = w.account === a.name, has = webHas(a.name);
@@ -2089,7 +2122,8 @@ const inDialog = () => { if (modals.length && !updating) used(); };
 setInterval(inDialog, 30000);
 // Browsers installed here (Flatpak ones too on Linux), for the browser choice and the guide; null until known.
 let BROWSERS = null;
-invoke("browsers").then((l) => { BROWSERS = l || []; if (S) render(); }).catch(() => {});
+const findBrowsers = () => invoke("browsers").then((l) => { BROWSERS = l || []; if (S) render(); }).catch(() => {});
+findBrowsers();
 lang = (() => { const l = (navigator.language || "en").slice(0, 2); return I18N[l] ? l : "en"; })();
 booting();
 // A window left open for long: look again when it comes back to the front.

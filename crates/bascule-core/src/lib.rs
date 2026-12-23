@@ -14,9 +14,14 @@ pub mod credman;
 pub mod daemon;
 pub mod engine;
 pub mod flatpak;
+#[cfg(unix)]
+pub mod hosts;
 pub mod journal;
 pub mod kept;
 mod keychain;
+#[cfg(target_os = "linux")]
+pub mod launcher;
+pub mod leave;
 pub mod live;
 pub mod login;
 pub mod net;

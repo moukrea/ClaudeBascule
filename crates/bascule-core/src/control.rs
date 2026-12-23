@@ -461,6 +461,11 @@ fn client(ctx: &Arc<Ctx>, stream: Stream, app: Option<&str>) -> Result<()> {
                 if app.is_some() && !browser_may(&method) {
                     (id, Err("not allowed".to_string()))
                 } else if method == "web.next" {
+                    // The browser started the program that asks.
+                    if let Some(p) = params.as_object_mut() {
+                        let pid = peer.parent_of_peer().and_then(crate::a11y::browser_above);
+                        p.insert("pid".into(), json!(pid));
+                    }
                     (id, Ok(web_next(ctx, &params, &|| peer.gone())))
                 } else {
                     if method == "mod.next" {
@@ -1417,14 +1422,30 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 .to_string();
             request(ctx, |reply| Cmd::MoveCic { to, reply }, COME)
         }
-        // Turn Chrome's accessibility on for unattended Claude in Chrome moves (Linux; macOS: the
-        // system asks, and its settings open). The service also does it by itself (Daemon::a11y_tick).
+        // Have the browser reachable for Claude in Chrome's moves (macOS: the system asks for the permission, and
+        // its settings open). The service sees to it by itself elsewhere (`Daemon::reach_tick`).
         "a11y.prepare" => {
-            let n = crate::a11y::prepare()?;
+            let browser = platform::chosen_browser(&ctx.paths);
+            let n = crate::a11y::prepare(browser.as_ref())?;
             crate::a11y::open_settings()?;
-            ctx.web.lock().unwrap().a11y_state = crate::a11y::state();
+            let pid = ctx.web.lock().unwrap().browser_pid;
+            let access = crate::a11y::look(&crate::a11y::Whose {
+                browser,
+                pid,
+                wanted: true,
+            });
+            let mut hub = ctx.web.lock().unwrap();
+            hub.a11y_state = access.state;
+            hub.a11y_error = access.error;
             Ok(json!({"launchers": n}))
         }
+        // Close the browser and start it again with its windows, so that a move can press in it (Linux,
+        // `opener::restart`): on the user's click only.
+        "browser.restart" => ask(
+            ctx,
+            |reply| Cmd::RestartBrowser { reply },
+            Duration::from_secs(10),
+        ),
         // The window's « Done » of a move the user makes in part: Claude in Chrome's page is read at the next
         // one. (A Connector from before said it of any move, from the consent page alone.)
         "web.cic_done" => Ok(json!({"ok": true})),
@@ -1505,6 +1526,7 @@ fn web_next(ctx: &Ctx, p: &Value, gone: &dyn Fn() -> bool) -> Value {
         .min(60_000);
     // The browser's program says for which Connector it asks (an older one does not).
     let client = p.get("client").and_then(Value::as_str);
+    let pid = p.get("pid").and_then(Value::as_u64).map(|n| n as u32);
     let until = std::time::Instant::now() + Duration::from_millis(timeout);
     loop {
         {
@@ -1531,6 +1553,7 @@ fn web_next(ctx: &Ctx, p: &Value, gone: &dyn Fn() -> bool) -> Value {
             // claude.ai's account and run its latest installed code.
             let now = now_ms();
             hub.seen(now);
+            hub.browser_pid = pid.or(hub.browser_pid);
             if hub.first_poll_ms == 0 {
                 hub.first_poll_ms = now;
             }

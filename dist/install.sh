@@ -622,6 +622,7 @@ save() {
 # A browser that finds the extension's native messaging host: $1 is its configuration folder.
 write_host() {
   [ -d "$1" ] || return 0
+  browser=1
   save "$1/NativeMessagingHosts/$ID.json" <<EOF
 {
   "name": "$ID",
@@ -751,6 +752,21 @@ EOF
   gtk-update-icon-cache -q -t -f "$icons" >/dev/null 2>&1 || true
 }
 
+# What the service uses a browser with, where there is one: a11y.rs looks for the same Python programs in
+# the same order, and says what is missing once it needs it.
+check_browser_tools() {
+  [ -n "$browser" ] || return 0
+  try="from gi.repository import Gio, GLib"
+  if ! limited 10 /usr/bin/python3 -I -c "$try" >/dev/null 2>&1 \
+    && ! limited 10 env PATH="$svc_path" python3 -I -c "$try" >/dev/null 2>&1; then
+    warn "For Claude in Chrome to follow your account, Claude Bascule needs Python's GLib bindings. Install them with your package manager, for example:"
+    warn "  Debian/Ubuntu: sudo apt install python3-gi    Fedora: sudo dnf install python3-gobject    Arch: sudo pacman -S python-gobject"
+  fi
+  if [ ! -f /usr/share/dbus-1/services/org.a11y.Bus.service ]; then
+    warn "For Claude in Chrome to follow your account, Claude Bascule needs the desktop's accessibility service: install at-spi2-core, then log out and in."
+  fi
+}
+
 # ---- the window ----------------------------------------------------------------------------------------
 
 # Open the window on the version in place: again when it was open, or as asked. Again, it is told so:
@@ -876,7 +892,7 @@ main() {
   put_back=${CLAUDE_BASCULE_PUT_BACK:-} # started by a service that keeps ending
   unset CLAUDE_BASCULE_VERSION CLAUDE_BASCULE_ARCHIVE CLAUDE_BASCULE_NO_LAUNCH CLAUDE_BASCULE_RELAUNCH
   unset CLAUDE_BASCULE_ASKED CLAUDE_BASCULE_PUT_BACK BASCULE_STATE BASCULE_VAULT BASCULE_CONFIG BASCULE_CLAUDE_DIR
-  said="" locked="" swapped="" why="" was="" is="" it="" manager="" svc_path="" counted=0 bin="" conf="" data=""
+  said="" locked="" swapped="" why="" was="" is="" it="" manager="" svc_path="" browser="" counted=0 bin="" conf="" data=""
   find_system
   new="$work/new"
 
@@ -973,6 +989,7 @@ main() {
       warn "The window needs WebKitGTK 4.1. Install it with your package manager, for example:"
       warn "  Debian/Ubuntu: sudo apt install libwebkit2gtk-4.1-0    Fedora: sudo dnf install webkit2gtk4.1    Arch: sudo pacman -S webkit2gtk-4.1"
     fi
+    check_browser_tools
     case ":$PATH:" in *":$bin:"*) ;; *) warn "Add $bin to your PATH to use the 'bascule' command." ;; esac
   fi
   tell_folder

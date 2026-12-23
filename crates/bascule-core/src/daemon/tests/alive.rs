@@ -446,7 +446,6 @@ fn a_clock_set_back_an_hour_stops_no_timer() {
     let (mut d, _t) = daemon("clock", false);
     let ahead = now_ms() + 3_600_000;
     d.clock = crate::daemon::turns::Clock::new(ahead);
-    d.a11y_checked_ms = ahead - 1000;
     d.last_switch = Some(SwitchInfo {
         at_ms: ahead - 1000,
         from: Some("pro".into()),
@@ -463,7 +462,6 @@ fn a_clock_set_back_an_hour_stops_no_timer() {
     d.look_at_clock();
     let near = |t: i64, off: i64| (t - (now_ms() + off)).abs() < 5_000;
     assert_eq!(events_of(&d, "clock.set").len(), 1);
-    assert!(near(d.a11y_checked_ms, -1000));
     assert!(near(d.last_switch.as_ref().unwrap().at_ms, -1000));
     let next = d.web.lock().unwrap().web_pending.as_ref().unwrap().next_ms;
     assert!(near(next.unwrap(), 0), "what the browser owes is tried now");

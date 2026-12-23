@@ -122,6 +122,7 @@ const VALUES = {
   err_: every(body(core[`${CORE}/popup.rs`], "fn error_kind("), /\{\s*"([a-z_]+)"\s*\}/g).filter((k) => k !== "rate_limited"), // err429
   waits_: every(body(all, "fn update_blocker("), /Some\("(\w+)"\)/g),
   cic_hold_: variants("Wait"),
+  ax_: every(body(core[`${CORE}/a11y.rs`], "pub fn is_missing("), /"(\w+)"/g),
   web_hold_: ["later", ...every(body(core[`${CORE}/cic.rs`], "pub fn site(") + body(core[`${CORE}/web.rs`], "fn connector_goes("), /Wait::([A-Z]\w+)/g).map(snake)],
   // Where an "error" event comes from; one with no words of its own has ev_error.
   ev_error_: every(all, /"where": "(\w+)"/g).filter((w) => `ev_error_${w}` in EN),
@@ -210,9 +211,11 @@ const INTERNAL = [
   /^open (keeper\.lock|7)$|^start the endpoint's thread|state folder is not the usual|service's endpoint is gone/,
   // Why nobody but the person starts the service again: in the journal's file, and the Log's tooltip.
   /^no way to start it on|^systemd looks after it|^it was turned off in/,
-  /no launcher found|browser launcher found|no way to move Claude in Chrome now/,
+  /no way to move Claude in Chrome now/,
   // An import asks whose a sign-in is; without an answer, its quotas say whether it works.
   /^profile: /,
+  // « Restart Chrome » is offered on Linux only, while the browser runs.
+  /^nothing to restart on this system|^the browser is closed$/,
   // Quoted in the Log, after « A notification could not be shown ».
   /^the desktop did not show the notification|^no notifications on this system/,
 ];

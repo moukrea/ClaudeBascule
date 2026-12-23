@@ -58,6 +58,33 @@ impl Stream {
         }
     }
 
+    /// The process that started the one at the other end (Linux): the browser, for its native messaging
+    /// host.
+    pub fn parent_of_peer(&self) -> Option<u32> {
+        #[cfg(target_os = "linux")]
+        if let Stream::Unix(s) = self {
+            use std::os::fd::AsRawFd;
+            let mut c = libc::ucred {
+                pid: 0,
+                uid: 0,
+                gid: 0,
+            };
+            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            // SAFETY: a socket that is open, and room for what is asked, of the size given.
+            let r = unsafe {
+                libc::getsockopt(
+                    s.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    (&raw mut c).cast(),
+                    &mut len,
+                )
+            };
+            return parent(c.pid as u32).filter(|_| r == 0);
+        }
+        None
+    }
+
     pub fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
         or_closed(match self {
             #[cfg(unix)]
@@ -157,6 +184,14 @@ pub fn random_key() -> String {
             format!("{:016x}", h.finish())
         })
         .collect()
+}
+
+/// The process that started `pid`.
+#[cfg(target_os = "linux")]
+pub(crate) fn parent(pid: u32) -> Option<u32> {
+    // `<pid> (<name>) <state> <parent>`: the name can hold anything.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split(' ').nth(2)?.parse().ok()
 }
 
 /// Hide the console of a child on Windows and detach it from ours.
@@ -1552,11 +1587,17 @@ pub fn open_in_browser(id: &str, url: &str) -> Result<()> {
     } else {
         url.to_string()
     };
-    let mut c = apart(&b.exe);
-    with_desktop(detach(c.arg(url)))
-        .spawn()
-        .map(|_| ())
-        .context("start the browser")
+    // As its icon does, with its accessibility on: this may be what starts it.
+    #[cfg(target_os = "linux")]
+    return crate::opener::open_page(b, &url);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut c = apart(&b.exe);
+        with_desktop(detach(c.arg(url)))
+            .spawn()
+            .map(|_| ())
+            .context("start the browser")
+    }
 }
 
 #[cfg(test)]
@@ -1785,6 +1826,15 @@ mod tests {
             xdg_download_dir("XDG_DOWNLOAD_DIR=\"/data/dl\"", home),
             Some(PathBuf::from("/data/dl"))
         );
+    }
+
+    /// The browser started its native messaging host: this program's parent, at both ends of the socket.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn who_started_the_program_at_the_other_end() {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let parent = std::os::unix::process::parent_id();
+        assert_eq!(Stream::Unix(a).parent_of_peer(), Some(parent));
     }
 
     /// What the user browses in does not end with the service, nor with the window.

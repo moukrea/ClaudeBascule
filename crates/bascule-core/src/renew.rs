@@ -359,7 +359,7 @@ pub struct Means {
     pub extension: bool,
     /// It knows the sign-ins' commands (one from before does not).
     pub presses: bool,
-    /// `a11y::state()` is "ready".
+    /// `a11y::Access::state` is "ready".
     pub access: bool,
 }
 
