@@ -93,9 +93,9 @@ macOS) it also looks for a second copy of a sign-in, a sign-in filed in another 
 (left by 0.18.1 and before), and one that waits in the active account's directory.
 
 0.18.1 and before kept no note, and the sign-ins of before December 2026 do not say whose they are: after
-the update, the first look asks that version's journal which account it switched to last
-(`moves::put_by_an_older_version`), before it believes `.claude.json`. `vault/older.rs` tries every state
-such a version can leave.
+the update, the first look asks that version's journal which account it switched to last, and the vault
+which account's sign-in left its entry (`moves::put_by_an_older_version`), before it believes
+`.claude.json`. `vault/older.rs` tries every state such a version can leave.
 
 When Claude Code holds a lock for more than three seconds (a slow refresh), nothing changes and the
 switch is tried again each second, for a minute and a half (`switch.waits` in the journal); the window
