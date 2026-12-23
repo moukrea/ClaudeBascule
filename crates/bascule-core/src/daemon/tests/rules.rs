@@ -1671,6 +1671,29 @@ fn a_listed_name_over_somebody_elses_sign_in_is_said_once() {
     assert_eq!(d.list.accounts.len(), 3);
 }
 
+/// /logout in Claude Code, then /login with the same account.
+#[test]
+fn an_account_signed_in_again_in_claude_code_stays() {
+    let (mut d, _t) = three("rules-back", roomy(), roomy(), roomy());
+    d.accounts_tick();
+    let in_use = active(&d);
+    let place = d.paths.main.clone();
+    let (tokens, account) = (place.oauth().unwrap(), place.account().unwrap());
+    place.set_oauth(None).unwrap();
+    place.set_account(None).unwrap();
+    for _ in 0..3 {
+        d.accounts_tick();
+    }
+    assert_eq!(events_of(&d, "claude.signed_out").len(), 1);
+    place.set_oauth(tokens.as_ref()).unwrap();
+    place.set_account(account.as_ref()).unwrap();
+    d.rules.look_again = true;
+    d.accounts_tick();
+    read_all(&mut d);
+    assert_eq!(active(&d), in_use);
+    assert!(switches(&d).is_empty(), "{:?}", switches(&d));
+}
+
 #[test]
 fn on_a_new_computer_the_first_account_signed_in_is_used() {
     let (mut d, _t) = daemon("rules-first", false);
