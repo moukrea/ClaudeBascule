@@ -640,13 +640,16 @@ async function renewEnd(cmd) {
   forgets = setTimeout(() => chrome.storage.local.remove("unlistedBefore"), 35000);
   await chrome.storage.session.remove(["renewBefore", "renewTabs", "sitTab"]);
   await capture(true);
-  await answer(cmd, { ok: true });
-  if (updateWaits) selfUpdate(updateWaits);
   if (said) await sleep(2500);
   if (tab) await chrome.tabs.remove(tab.id).catch(() => {});
   await chrome.storage.session.remove("sitting");
   // The browser may have been opened twice on it.
   if (cmd.show) await closeWaiting();
+  // The service may open a page next: in a browser that ends with that window, it would bring it back with all its
+  // tabs. One that goes on without a window (macOS) answers in the end.
+  if (tab && !(await chrome.windows.getAll()).length) await sleep(5000);
+  await answer(cmd, { ok: true });
+  if (updateWaits) selfUpdate(updateWaits);
 }
 
 // ---- Moving Claude in Chrome. Another extension: its own page is not ours to touch, claude.ai's consent for
