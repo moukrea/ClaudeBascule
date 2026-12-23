@@ -19,6 +19,10 @@ const LEFT_OUT: &[&str] = &[
     "session",
     "settings.set",
     "switch.account_rewritten",
+    "update.check_works",
+    "update.cut",
+    "update.giving_up",
+    "update.repair_failed",
 ];
 
 /// How large the journal is: another number, another line.

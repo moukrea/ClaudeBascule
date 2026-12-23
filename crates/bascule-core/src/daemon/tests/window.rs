@@ -335,6 +335,15 @@ fn the_state_has_every_field_the_window_reads() {
     }
     d.mods.lock().unwrap().status = Some(Default::default());
     {
+        let mut up = d.updates.lock().unwrap();
+        up.failed = Some(Default::default());
+        up.waits = Some(crate::update::Waits {
+            to: "1.1.0".into(),
+            r#for: "session",
+            since_ms: 0,
+        });
+    }
+    {
         let mut hub = d.web.lock().unwrap();
         hub.cic_flow = Some(crate::web::CicFlow {
             id: 1,

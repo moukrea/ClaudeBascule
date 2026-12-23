@@ -1,17 +1,31 @@
 name: Release
 
-# Every merge on main is released: the version comes from the Conventional Commits merged since
-# the last tag (tools/next-version.sh).
+# Every merge on main that changes something people run is released: the version comes from the
+# Conventional Commits merged since the last tag (tools/next-version.sh). Every machine installs a
+# release by itself within hours: it is published only once its own packages were installed, started
+# and updated on the three systems (the job "try", tools/update-lab.py). Apple silicon comes after
+# (apple-silicon.yml).
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      force:
+        description: Release even if nothing people run has changed
+        type: boolean
+        default: false
+      try_only:
+        description: Build and try the packages (they stay in this run's artifacts), publish nothing
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# One release after the other. A run that publishes nothing (`try_only`, or another branch) takes
+# nobody's place: GitHub keeps one run waiting in a group, and drops the one before it.
 concurrency:
-  group: release
+  group: ${{ (inputs.try_only || github.ref != 'refs/heads/main') && format('try-{0}', github.run_id) || 'release' }}
   cancel-in-progress: false
 
 jobs:
@@ -19,14 +33,19 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
+      next: ${{ steps.v.outputs.next }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - id: v
+        env:
+          FORCE: ${{ inputs.force && '--force' || '' }}
         run: |
-          version=$(tools/next-version.sh notes.md)
+          version=$(tools/next-version.sh notes.md $FORCE)
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          # A later version of the same code, never published: this one must be able to leave for it.
+          [ -z "$version" ] || echo "next=${version%.*}.$((${version##*.} + 1))" >> "$GITHUB_OUTPUT"
           echo "Next version: ${version:-none}"
       - if: steps.v.outputs.version != ''
         uses: actions/upload-artifact@v4
@@ -34,24 +53,52 @@ jobs:
           name: notes
           path: notes.md
 
+  # What two merges in a row give together, which no pull request ran.
+  test:
+    needs: plan
+    if: needs.plan.outputs.version != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev
+      - name: Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Test
+        run: cargo test --workspace
+
   build:
     needs: plan
     if: needs.plan.outputs.version != ''
     strategy:
-      fail-fast: true
+      # A runner that never comes stops its own system only: that job starts again by itself
+      # (rerun.yml).
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-22.04
             kind: linux
-          - os: macos-latest
+          - os: macos-15-intel
             kind: macos
           - os: windows-latest
             kind: windows
     runs-on: ${{ matrix.os }}
-    env:
-      VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Linux build dependencies
         if: matrix.kind == 'linux'
         run: |
@@ -63,51 +110,84 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           if [ "${{ matrix.kind }}" = macos ]; then rustup target add x86_64-apple-darwin aarch64-apple-darwin; fi
-      - name: Set the version
+      - name: Build and package both versions
         shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          NEXT: ${{ needs.plan.outputs.next }}
         run: |
-          # Windows checkouts have CRLF line endings.
-          perl -0pi -e 's/(\[workspace\.package\]\r?\nversion = ")[^"]*"/${1}$ENV{VERSION}"/' Cargo.toml
-          grep -q "^version = \"$VERSION\"" Cargo.toml || { echo "::error::could not set the version in Cargo.toml"; exit 1; }
-          # The browser extension carries the same version: a new one makes it reload its folder.
-          perl -pi -e 's/("version":\s*")[^"]*"/${1}$ENV{VERSION}"/' extension/chrome/manifest.json
-          grep -q "\"version\": \"$VERSION\"" extension/chrome/manifest.json || { echo "::error::could not set the version in the extension's manifest"; exit 1; }
-      - name: Build (Linux)
-        if: matrix.kind == 'linux'
-        run: |
-          cargo build --release -p bascule -p bascule-app
-          test "$(target/release/bascule --version)" = "bascule $VERSION"
-          dist/package.sh linux target/release out
-      - name: Build (macOS, universal)
-        if: matrix.kind == 'macos'
-        run: |
-          cargo build --release -p bascule -p bascule-app --target aarch64-apple-darwin
-          cargo build --release -p bascule -p bascule-app --target x86_64-apple-darwin
-          mkdir -p universal
-          for b in bascule bascule-app; do
-            lipo -create -output universal/$b target/aarch64-apple-darwin/release/$b target/x86_64-apple-darwin/release/$b
+          for version in "$VERSION" "$NEXT"; do
+            out=out; [ "$version" = "$VERSION" ] || out=next
+            # Windows checkouts have CRLF line endings.
+            V=$version perl -0pi -e 's/(\[workspace\.package\]\r?\nversion = ")[^"]*"/${1}$ENV{V}"/' Cargo.toml
+            grep -q "^version = \"$version\"" Cargo.toml || { echo "::error::could not set the version in Cargo.toml"; exit 1; }
+            bin=target/release
+            if [ "${{ matrix.kind }}" = macos ]; then
+              cargo build --release -p bascule -p bascule-app --target aarch64-apple-darwin
+              cargo build --release -p bascule -p bascule-app --target x86_64-apple-darwin
+              bin=universal
+              mkdir -p "$bin"
+              for b in bascule bascule-app; do
+                lipo -create -output "$bin/$b" target/aarch64-apple-darwin/release/$b target/x86_64-apple-darwin/release/$b
+              done
+            else
+              cargo build --release -p bascule -p bascule-app
+            fi
+            said=$("$bin/bascule" --version | tr -d '\r')
+            [ "$said" = "bascule $version" ] || { echo "::error::built version is '$said', expected $version"; exit 1; }
+            # The browser extension carries the same version: a new one makes it reload its folder.
+            if [ "${{ matrix.kind }}" = windows ]; then pwsh -NoProfile -File dist/package.ps1 "$bin" "$out" "$version"
+            else dist/package.sh "${{ matrix.kind }}" "$bin" "$out" "$version"; fi
           done
-          test "$(universal/bascule --version)" = "bascule $VERSION"
-          dist/package.sh macos universal out "$VERSION"
-      - name: Build (Windows)
-        if: matrix.kind == 'windows'
-        shell: pwsh
-        run: |
-          cargo build --release -p bascule -p bascule-app
-          $v = & target/release/bascule.exe --version
-          if ($v -ne "bascule $env:VERSION") { throw "built version is '$v', expected $env:VERSION" }
-          New-Item -ItemType Directory -Force out | Out-Null
-          New-Item -ItemType Directory -Force stage | Out-Null
-          Copy-Item target/release/bascule.exe, target/release/bascule-app.exe stage/
-          Copy-Item -Recurse extension/chrome stage/chrome-extension
-          Compress-Archive -Path stage/* -DestinationPath out/claude-bascule-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: build-${{ matrix.kind }}
           path: out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: next-${{ matrix.kind }}
+          path: next/*
+          retention-days: 1
+
+  # The packages themselves, on computers that live with them: installed from scratch, as the update
+  # of the version people have (by its own automatic update), left for a later version, and back from
+  # one that does not work. A release that fails here is not published.
+  try:
+    name: Try it (${{ matrix.os }})
+    needs: [plan, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            kind: linux
+          - os: macos-15-intel
+            kind: macos
+          - os: windows-latest
+            kind: windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-${{ matrix.kind }}
+          path: dl/new
+      - uses: actions/download-artifact@v4
+        with:
+          name: next-${{ matrix.kind }}
+          path: dl/next
+      - name: The life of a machine through this release
+        shell: bash
+        run: |
+          python=python3; command -v python3 >/dev/null || python=python
+          $python -u tools/update-lab.py --new dl/new --next dl/next --only scratch,bad-first,published,later,next
 
   publish:
-    needs: [plan, build]
+    needs: [plan, test, build, try]
+    if: ${{ !inputs.try_only && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -116,16 +196,33 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+      # GitHub lets no workflow publish a commit whose workflows are not the ones of `main` any more.
+      # The merge that changed them has a run of its own, which waits for this one to end.
+      - name: Whether main still has these workflows
+        id: main
+        run: |
+          git fetch -q --depth 1 origin main
+          if git diff --quiet HEAD FETCH_HEAD -- .github/workflows; then echo "same=yes" >> "$GITHUB_OUTPUT"
+          else echo "::warning::main has other workflows since: its own run publishes what this one would have, with the rest"; fi
       - uses: actions/download-artifact@v4
+        if: steps.main.outputs.same == 'yes'
         with:
           path: dl
       - name: Publish the release
+        if: steps.main.outputs.same == 'yes'
         run: |
           mkdir release
           cp dl/build-*/* release/
           cp dist/install.sh dist/install.ps1 release/
-          (cd release && sha256sum * > SHA256SUMS)
+          (cd release && sha256sum -- * > SHA256SUMS)
           gh release create "v$VERSION" release/* \
             --target "$GITHUB_SHA" \
             --title "Claude Bascule $VERSION" \
             --notes-file dl/notes/notes.md
+          echo "$VERSION" > published
+      # For apple-silicon.yml, which tries what is out.
+      - uses: actions/upload-artifact@v4
+        if: steps.main.outputs.same == 'yes'
+        with:
+          name: published
+          path: published

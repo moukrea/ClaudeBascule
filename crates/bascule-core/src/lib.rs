@@ -20,6 +20,7 @@ pub mod observe;
 pub mod paths;
 pub mod platform;
 pub mod popup;
+pub mod proxy;
 pub mod renew;
 pub mod store;
 pub mod update;

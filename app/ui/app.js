@@ -1198,12 +1198,8 @@ function showUpdate(why) {
     { label: why ? tr("retry") : tr("update_go"), primary: true, icon: "download", onClick: async () => {
       m.close();
       installing(up.latest);
-      try {
-        await call("update.install", { version: up.latest });
-      } catch (e) {
-        // A service that does not answer, or is older than this button, does not install it: the window does.
-        try { if (!/not running|unknown method/.test(String(e))) throw e; await invoke("apply_update", { version: up.latest }); } catch (e2) { if (updating) notInstalled(String(e2)); }
-      }
+      // The service does it; without one that answers, the window's program does.
+      try { await invoke("apply_update", { version: up.latest }); } catch (e) { if (updating) notInstalled(String(e)); }
       refresh();
     } },
   ] });
@@ -1223,7 +1219,7 @@ function notInstalled(why) {
   // One the service started on its own is tried again on its own: said, not asked.
   if (auto) toast(tr("update_failed_auto", { v: to }), "bad", why); else { raise(); showUpdate(why); }
 }
-const INSTALL_LIMIT = 11 * 60000; // the service gives an installer 10 minutes
+const INSTALL_LIMIT = 21 * 60000; // the service gives an installer 20 minutes
 function updateNotices(st) {
   const up = st.update || {};
   const done = up.installed;
@@ -1414,7 +1410,7 @@ function renderSessions(root) {
 let filter = "all";
 const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.withdrawn": "warn", "resume.needs_you": "lim", all_exhausted: "lim",
   "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "cic.switched": "sw", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn",
-  "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim", "update.error": "lim", "update.waits": "warn", "renew.done": "ok", "renew.failed": "lim",
+  "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim", "update.error": "lim", "update.waits": "warn", "update.repaired": "ok", "update.went_back": "lim", "update.check_failed": "warn", "claude.missing": "lim", "renew.done": "ok", "renew.failed": "lim",
   "notify.failed": "warn", error: "lim" };
 const group = (k) => (k.startsWith("switch") ? "switch" : k.includes("limit") || k === "all_exhausted" || k.startsWith("anticipate.") ? "limit" : k.startsWith("resume") ? "resume" : "system");
 // The pages an event names (artifacts published again), as links opened in the browser.
@@ -1461,6 +1457,10 @@ function evText(e) {
     case "update.installing": return tr("ev_update_installing", { v: d.to });
     case "update.installed": return tr("ev_update_installed", { v: d.to });
     case "update.failed": case "update.error": return tr("ev_update_failed", { v: d.to });
+    case "update.repaired": return tr("ev_update_repaired", { v: d.to });
+    case "update.went_back": return tr("ev_update_back", { v: d.to, p: d.back_to });
+    case "update.check_failed": return tr("ev_check_failed");
+    case "claude.missing": return tr("mod_tip_no_claude");
     case "update.waits": return tr("ev_update_waits", { v: d.to, w: known("waits_", d.for) });
     case "renew.done": return tr("ev_renew_done", { a: lab(d.account) });
     case "renew.failed": return tr("ev_renew_failed", { a: lab(d.account) });

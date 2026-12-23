@@ -79,16 +79,25 @@ fn open_folder(path: String) -> Result<(), String> {
     platform::open_folder(std::path::Path::new(&path)).map_err(|e| format!("{e:#}"))
 }
 
-/// Install `version` over this one when the service does not answer: with the release's installer,
-/// checked first, as the service does (`bascule_core::update::install`). It restarts the service and
-/// opens the window again.
+/// Install `version` over this one: the service does it, as it does its own updates
+/// (`update.install`); without a service that answers, this window does the same itself. The
+/// installer closes the window and opens it again on the new version.
 #[tauri::command]
 async fn apply_update(version: String) -> Result<(), String> {
     use bascule_core::update;
     off_main(move || {
         let paths = Paths::from_env();
+        match control::call(&paths, "update.install", json!({ "version": version })) {
+            Ok(_) => return Ok(()),
+            // One that answers has the last word, unless it is from before this method.
+            Err(e) if control::is_running(&paths) && !e.to_string().contains("unknown method") => {
+                return Err(e)
+            }
+            Err(_) => {}
+        }
+        let package = update::fetch(&paths, &version).map_err(|(why, _)| anyhow::anyhow!(why))?;
         update::begin(&paths, &version, false)?;
-        update::install(&paths, &version, true);
+        update::install(&paths, &package, true, true);
         // What stopped it before its installer ran; afterwards the file holds an exit code.
         match std::fs::read_to_string(update::exit_file(&paths)) {
             Ok(why) if why.trim().parse::<i32>().is_err() => anyhow::bail!("{}", why.trim()),
@@ -254,6 +263,7 @@ fn watch(w: tauri::WebviewWindow, mut held: window::Held, paths: Paths) {
 
 fn service() -> anyhow::Result<()> {
     let paths = Paths::from_env();
+    bascule_core::update::on_start(&paths);
     let list = AccountList::load(&paths.accounts_file())?;
     let settings = Settings::load(&paths.settings_file())?;
     bascule_core::daemon::run_service(paths, list, settings, false)
@@ -263,6 +273,12 @@ fn main() {
     // Started by Claude Code as `$BROWSER <address>` during a sign-in renewal the service runs:
     // hand the address over (login::take_url) and open nothing.
     if bascule_core::login::take_url() {
+        return;
+    }
+    // The installer tries the program before it puts it in place (a window has no output: it ended
+    // well, which is all there is to say).
+    if std::env::args().any(|a| a == "--version") {
+        println!("bascule-app {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     if std::env::args().any(|a| a == "--service") {

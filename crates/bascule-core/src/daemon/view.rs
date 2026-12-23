@@ -78,7 +78,7 @@ impl Daemon {
                 "version": env!("CARGO_PKG_VERSION"), "min_claude": crate::claude_mod::MIN_CLAUDE})
         };
         let mut v = json!({
-            "at": now_ms(), "version": env!("CARGO_PKG_VERSION"), "observe_only": self.observe_only,
+            "at": now_ms(), "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "observe_only": self.observe_only,
             "language": self.lang(), "system_language": crate::config::system_language(), "default_message": self.settings.resume_text(),
             "settings": self.settings, "active": active, "last_switch": self.last_switch,
             // What only the file has (a sign-in, an account added) is news for the Log too.

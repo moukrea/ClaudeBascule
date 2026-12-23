@@ -879,7 +879,7 @@ async def no_service(p):
 # ---------- what it says ----------
 @check("an update that the service refuses says why, and one it tries again by itself asks nothing")
 async def update_refused(p):
-    await p.evaluate("FAIL['update.install'] = 'GitHub unreachable: https://api.github.com/x: Dns Failed'; showUpdate()")
+    await p.evaluate("FAIL['apply_update'] = 'GitHub unreachable: https://api.github.com/x: Dns Failed'; showUpdate()")
     await p.click(".modal .btn.ink")
     await p.wait_for_timeout(300)
     text = await p.evaluate("document.querySelector('.modal').innerText")

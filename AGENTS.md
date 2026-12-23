@@ -73,4 +73,11 @@
   `tools/state-fields.txt`. The ring around a button is for whoever moves with the keyboard only (`.keys`).
   After a change there: `node tools/strings-check.js`, `tools/ui-behaviour.py`, `tools/ui-check.py --quick`,
   and `tools/sync-extension.sh` for the popup's copies.
-- PR titles follow Conventional Commits; every merge on `main` is released (CONTRIBUTING.md).
+- **An update never leaves a machine without its service** (docs/internals.md, "Updates"). The versions
+  already out run the next release's `dist/install.sh` and `dist/install.ps1`: these stay plain `sh`
+  and Windows PowerShell 5.1 (ASCII), check before they change anything, replace a program in one
+  step, keep what they replace, and stop processes of this install only, by their number, never by
+  name. Something added to what is installed goes in `put` (and before the extension's manifest).
+  Run them only on a throwaway machine: `tools/update-lab.py` on a CI runner.
+- PR titles follow Conventional Commits; every merge on `main` that changes what people run is released
+  (CONTRIBUTING.md).
