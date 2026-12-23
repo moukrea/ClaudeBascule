@@ -263,8 +263,6 @@ pub struct Daemon {
     say_auto_send: bool,
     /// The moment the last request to a session is named after.
     last_asked: i64,
-    #[cfg(test)]
-    told: std::cell::RefCell<Vec<(String, String)>>,
     /// The mod's code each open session was last asked to load, and when.
     mod_asked: HashMap<String, (String, i64)>,
     /// Artifacts to publish again after a switch, one run at a time.
@@ -291,6 +289,9 @@ pub struct Daemon {
     was_connected: bool,
     /// The last time claude.ai, found signed out, was put on the active account's saved session.
     web_tried: Option<(String, i64)>,
+    /// What the user was told, for the tests.
+    #[cfg(test)]
+    told: std::cell::RefCell<Vec<crate::platform::Notice>>,
 }
 
 impl Daemon {
@@ -367,8 +368,6 @@ impl Daemon {
             claude_checked: None,
             say_auto_send: false,
             last_asked: 0,
-            #[cfg(test)]
-            told: Default::default(),
             mod_asked: HashMap::new(),
             login: Default::default(),
             a11y_checked_ms: 0,
@@ -380,6 +379,8 @@ impl Daemon {
             access_prepared: false,
             was_connected: false,
             web_tried: None,
+            #[cfg(test)]
+            told: Default::default(),
             updates: Arc::new(Mutex::new(crate::update::UpdateState {
                 current: env!("CARGO_PKG_VERSION").into(),
                 ..Default::default()
@@ -423,20 +424,44 @@ impl Daemon {
         }
     }
 
+    /// Tell the user what Claude Bascule did. They may turn these notices off.
     fn notify(&self, title: &str, body: &str, open_app: bool) {
-        #[cfg(test)]
-        self.told.borrow_mut().push((title.into(), body.into()));
-        if !self.settings.notify {
-            return;
+        if self.settings.notify {
+            self.tell(title, body, open_app, false);
         }
-        let (title, body) = (title.to_string(), body.to_string());
-        let open_label = tr(&self.lang(), "open");
-        let paths = self.paths.clone();
-        let _ = alive::spawn("notification", move || {
-            if crate::platform::notify(&title, &body, open_app.then_some(open_label.as_str())) {
-                launch_app(&paths);
+    }
+
+    /// Tell the user what only they can do (a sign-in, a permission, a session to resume): always,
+    /// and until they close it. What waits for them would otherwise wait unseen.
+    fn notify_you(&self, title: &str, body: &str, open_app: bool) {
+        self.tell(title, body, open_app, true);
+    }
+
+    fn tell(&self, title: &str, body: &str, open_app: bool, for_you: bool) {
+        let hide = |t: &str| {
+            if self.settings.hide_emails {
+                crate::config::mask_emails(t)
+            } else {
+                t.to_string()
             }
-        });
+        };
+        let notice = crate::platform::Notice {
+            title: hide(title),
+            body: hide(body),
+            action: open_app.then(|| tr(&self.lang(), "open")),
+            for_you,
+        };
+        // The tests look at what would be shown; nothing of theirs reaches a desktop.
+        #[cfg(test)]
+        self.told.borrow_mut().push(notice);
+        #[cfg(not(test))]
+        {
+            let (paths, web) = (self.paths.clone(), self.web.clone());
+            let _ = alive::spawn("notification", move || {
+                let minute = Duration::from_secs(60);
+                deliver(&notice, &paths, &web, crate::platform::notify, minute)
+            });
+        }
     }
 
     /// An account as the user wants it shown (display name, email, or masked email).
@@ -465,6 +490,8 @@ impl Daemon {
                 self.follow_override = follow;
                 let r = self.do_switch(&to, "manual", true);
                 self.follow_override = None;
+                // Who asked looks at the state as soon as it has the answer.
+                self.publish();
                 match (&r, self.held_switch.as_mut()) {
                     // Answered once Claude Code lets it go on (`held_switch_tick`).
                     (Err(e), Some(h)) if crate::claude_locks::busy(e) => {
@@ -485,6 +512,8 @@ impl Daemon {
             }
             Cmd::Wake => {}
             Cmd::Restate => {
+                // Settings may have changed too: the state shown next has them.
+                self.reload_settings();
                 self.restate();
                 self.publish();
             }
@@ -523,6 +552,8 @@ impl Daemon {
                     .into_iter()
                     .partition(|s| self.send_now(s, texts.get(s).cloned()));
                 self.process_resume();
+                self.save_resume();
+                self.publish();
                 let _ = reply.send(Ok(json!({"ok": true, "sent": sent, "unknown": unknown})));
             }
             Cmd::Add { sessions, reply } => {
@@ -533,21 +564,25 @@ impl Daemon {
                     }
                 }
                 self.save_resume();
+                self.publish();
                 let _ = reply.send(Ok(json!({"added": added})));
             }
             Cmd::Dismiss { sessions, reply } => {
                 let (gone, unknown): (Vec<_>, Vec<_>) =
                     sessions.into_iter().partition(|s| self.dismiss_resume(s));
                 self.save_resume();
+                self.publish();
                 let answer = json!({"ok": true, "dismissed": gone, "unknown": unknown});
                 let _ = reply.send(Ok(answer));
             }
             Cmd::AdoptLogin { account, reply } => {
                 let r = self.adopt_login(&account);
+                self.publish();
                 let _ = reply.send(r.map_err(|e| format!("{e:#}")));
             }
             Cmd::Renew { account, reply } => {
                 let r = self.renew_now(&account);
+                self.publish();
                 let _ = reply.send(r.map_err(|e| format!("{e:#}")));
             }
             Cmd::Update { version, reply } => {
@@ -693,7 +728,7 @@ impl Daemon {
             None => wrong.to_string(),
         };
         let body = tr(&lang, "settings_unreadable").replace("{k}", &place);
-        self.notify("Claude Bascule", &body, true);
+        self.notify_you("Claude Bascule", &body, true);
     }
 
     pub fn run(&mut self, stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
@@ -775,20 +810,57 @@ fn left_alone(file: &std::path::Path, since: &mut Option<Instant>, held: bool) -
     since.get_or_insert_with(Instant::now).elapsed() < kept::LEFT
 }
 
-/// The mini-app writes its pid here while it runs.
+/// Whether the mini-app's window runs.
 pub fn app_running(paths: &Paths) -> bool {
-    std::fs::read_to_string(paths.state.join("app.pid"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .map(crate::platform::pid_alive)
-        .unwrap_or(false)
+    crate::window::running(paths)
 }
 
-/// Start the mini-app on its own, unless it already runs.
-pub fn launch_app(paths: &Paths) {
-    if !app_running(paths) && turns::may_open_window() {
-        // systemd is asked first, and may take a moment to answer.
-        let _ = alive::spawn("window", crate::platform::launch_app);
+/// Open the mini-app's window, or bring the one that runs forward. Whether either was possible. Not
+/// from the loop: systemd is asked first, and may take a moment to answer.
+pub fn launch_app(paths: &Paths) -> bool {
+    let on_its_way = !app_running(paths) && !turns::may_open_window();
+    on_its_way || crate::window::open(paths)
+}
+
+/// Show a notice (`show`), and open the window when it is clicked. The desktop may not be there yet
+/// (the service starts before it at login): a notice that could not be shown is tried again every
+/// minute (`pause`), for an hour when it waits for the user, a few minutes when it is only news. The
+/// first failure is journaled, and what was shown too: nobody could tell later otherwise.
+fn deliver(
+    notice: &crate::platform::Notice,
+    paths: &Paths,
+    web: &Arc<Mutex<crate::web::WebHub>>,
+    show: impl Fn(&crate::platform::Notice) -> anyhow::Result<bool>,
+    pause: Duration,
+) {
+    static FAILED: Mutex<Option<String>> = Mutex::new(None);
+    let last = || FAILED.lock().unwrap();
+    for _ in 0..if notice.for_you { 60 } else { 5 } {
+        match show(notice) {
+            Ok(clicked) => {
+                *last() = None;
+                log(
+                    paths,
+                    "notified",
+                    json!({"title": notice.title, "for_you": notice.for_you}),
+                );
+                if clicked {
+                    launch_app(paths);
+                }
+                return;
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                let new = last().as_deref() != Some(e.as_str());
+                if new {
+                    let note = json!({"error": e.clone(), "title": notice.title});
+                    let mut hub = web.lock().unwrap();
+                    hub.notes.push_back(("notify.failed".into(), note));
+                    *last() = Some(e);
+                }
+                std::thread::sleep(pause);
+            }
+        }
     }
 }
 

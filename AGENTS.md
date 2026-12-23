@@ -72,6 +72,14 @@
   mod never reads credentials and no token passes through it; it reads the prompt box only to see
   that it changes. What it says must stay readable by the service of another version, both ways:
   sessions stay open for days. Its tests run with `claude plugin test` in `mod/bascule`.
+- **The page never rebuilds what the person is touching** (`app/ui`, the Connector's popup): describe the
+  page from the state and let `draw()` (`dom.js`) change what differs; name repeated elements with
+  `data-k`; take the element from `ev.currentTarget` in a handler. An action goes through `act()` with a
+  `key` (its button waits meanwhile), a dialog that would lose something has `stays`. A new error of the
+  service gets words in `ERRORS` (`i18n.js`), a new event words in `evText`, a new field the page reads goes in
+  `tools/state-fields.txt`. The ring around a button is for whoever moves with the keyboard only (`.keys`).
+  After a change there: `node tools/strings-check.js`, `tools/ui-behaviour.py`, `tools/ui-check.py --quick`,
+  and `tools/sync-extension.sh` for the popup's copies.
 - **The service never stops for good and never hangs unseen** (docs/internals.md, « The service »).
   Nothing slow runs in its loop (`daemon/turns.rs`): what waits for a program, a disk or the network
   runs on a thread (`alive::spawn`), or has a limit of seconds (`platform::output_within`); a loop

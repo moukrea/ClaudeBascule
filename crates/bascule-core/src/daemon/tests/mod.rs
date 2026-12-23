@@ -8,6 +8,7 @@ mod mods;
 mod renewal;
 mod resume;
 mod updates;
+mod window;
 
 use super::*;
 use crate::usage::{Usage, Window};
@@ -73,7 +74,7 @@ fn daemon(tag: &str, auto_send: bool) -> (Daemon, Tmp) {
     pro.set_account(Some(&json!({"emailAddress": "pro@example.com"})))
         .unwrap();
     let settings = Settings {
-        notify: false,
+        notify: true,
         web_follow: false,
         cic_follow: false,
         read_resets: false,
@@ -314,7 +315,8 @@ fn later() -> i64 {
 /// What the person was told, since last asked.
 fn told(d: &Daemon) -> Vec<String> {
     let all = std::mem::take(&mut *d.told.borrow_mut());
-    all.into_iter().map(|(t, b)| format!("{t}: {b}")).collect()
+    let line = |n: crate::platform::Notice| format!("{}: {}", n.title, n.body);
+    all.into_iter().map(line).collect()
 }
 
 /// What Claude Code (2.1.352) leaves once a sign-in's 30 days are over.

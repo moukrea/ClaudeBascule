@@ -262,17 +262,19 @@ impl Daemon {
             };
             self.start_read(&name, MARGIN_MS);
         }
-        // « Re-read quotas »: answered once every read it asked for is over.
+        // « Re-read quotas »: answered once every read it asked for is over, and shown.
         let r = &mut self.reader;
         let (running, queue) = (&r.running, &r.queue);
-        r.rereads.retain(|(reply, names)| {
-            let left = |n: &String| running.contains_key(n) || queue.contains(n);
-            let over = !names.iter().any(left);
-            if over {
-                let _ = reply.send(Ok(json!({"ok": true})));
+        let left = |n: &String| running.contains_key(n) || queue.contains(n);
+        let all = std::mem::take(&mut r.rereads).into_iter();
+        let (wait, over): (Vec<_>, Vec<_>) = all.partition(|(_, names)| names.iter().any(left));
+        r.rereads = wait;
+        if !over.is_empty() {
+            self.publish();
+            for (reply, _) in over {
+                let _ = reply.send(Ok(self.read_report()));
             }
-            !over
-        });
+        }
     }
 
     /// Read `names` now, all at once, and wait for them a few seconds; what comes later is taken

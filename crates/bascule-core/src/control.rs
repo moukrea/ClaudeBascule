@@ -1,8 +1,10 @@
 //! The daemon's local socket for the mini-app and the CLI: `<state>/bascule.sock` (0600).
 //! One JSON object per line: `{id, method, params}` → `{id, ok, result|error}`.
-//! Methods: state, switch, reread, limit.report, resume.add, resume.send, resume.dismiss, settings.get,
-//! settings.set, renew.start, login.start, login.code, login.cancel, accounts.add, accounts.remove,
-//! accounts.export, accounts.import, update.check, update.install, window.used; the browser's (`BROWSER_METHODS`) and its popup's
+//! Methods: state (with `rev` and `wait_ms`: once something changed), journal, switch, reread,
+//! limit.report, resume.add, resume.send, resume.dismiss, settings.get, settings.set, renew.start,
+//! login.start, login.code, login.cancel, accounts.add, accounts.remove, accounts.export,
+//! accounts.import, update.check, update.install, window.used; the browser's (`BROWSER_METHODS`)
+//! and its popup's
 //! (`POPUP_METHODS`); the Claude Code mod's mod.* (its sessions' reports and polls; install,
 //! remove, status); ping (`answers`).
 
@@ -62,6 +64,58 @@ pub struct LoginState {
     pub url: Option<String>,
     pub lines: Vec<String>,
     pub message: Option<String>,
+}
+
+/// The sign-in under way as the window shows it.
+pub(crate) fn login_view(s: &LoginState) -> Value {
+    let mut v = json!(s);
+    // Its page is open already, or the user has to open it.
+    v["opened"] = json!(login::opens_browser());
+    // What Claude Code printed that says something of a sign-in that did not end well.
+    v["said"] = json!(login::said(&s.lines));
+    v
+}
+
+#[cfg(test)]
+#[path = "control_state_tests.rs"]
+mod state_tests;
+
+/// How long a client waits for a change, a minute at most: each holds a thread meanwhile.
+fn patience(p: &Value) -> Duration {
+    let ms = p.get("wait_ms").and_then(Value::as_u64).unwrap_or(0);
+    Duration::from_millis(ms.min(60_000))
+}
+
+/// A change of the sign-in under way: whoever waits for the state hears of it at once.
+fn login_now<T>(ctx: &Ctx, change: impl FnOnce(&mut LoginState) -> T) -> T {
+    let r = change(&mut ctx.login.lock().unwrap());
+    crate::live::wake();
+    r
+}
+
+/// An answer as it leaves. In demo mode (`hide_emails`) no address does, in an error or in what Claude
+/// Code said either; the settings go as they are, since the window sends them back, and so does what
+/// the browser and the sessions need whole.
+fn answered(ctx: &Ctx, method: &str, r: Result<Value>) -> Result<Value, String> {
+    let mut r = r.map_err(|e| format!("{e:#}"));
+    let hide = ctx.shared.lock().unwrap()["settings"]["hide_emails"] == true;
+    let whole = method.starts_with("settings.")
+        || method.starts_with("mod.")
+        || BROWSER_METHODS.contains(&method);
+    match &mut r {
+        _ if !hide => {}
+        Err(e) => *e = crate::config::mask_emails(e),
+        Ok(_) if whole => {}
+        Ok(Value::Object(o)) => {
+            for (k, part) in o {
+                if k != "settings" {
+                    crate::config::mask_value(part);
+                }
+            }
+        }
+        Ok(v) => crate::config::mask_value(v),
+    }
+    r
 }
 
 struct Ctx {
@@ -333,19 +387,19 @@ fn client(ctx: &Arc<Ctx>, stream: Stream, browser: bool) -> Result<()> {
                     .to_string();
                 let params = m.get("params").cloned().unwrap_or(json!({}));
                 if browser && !browser_may(&method) {
-                    (id, Err(anyhow::anyhow!("not allowed")))
+                    (id, Err("not allowed".to_string()))
                 } else {
                     if method == "mod.next" {
                         polled = params["session"].as_str().map(str::to_string);
                     }
-                    (id, dispatch(ctx, &method, &params))
+                    (id, answered(ctx, &method, dispatch(ctx, &method, &params)))
                 }
             }
-            Err(e) => (Value::Null, Err(anyhow::anyhow!("invalid JSON: {e}"))),
+            Err(e) => (Value::Null, Err(format!("invalid JSON: {e}"))),
         };
         let out = match reply {
             Ok(result) => json!({"id": id, "ok": true, "result": result}),
-            Err(e) => json!({"id": id, "ok": false, "error": format!("{e:#}")}),
+            Err(e) => json!({"id": id, "ok": false, "error": e}),
         };
         if let Err(e) = writeln!(w, "{out}") {
             // A session's link ended while it waited: the command is for the one after it.
@@ -516,12 +570,34 @@ fn strings(v: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
+/// What a client that waits for the next state waits on: the loop's own (`state`, its `rev`), the steps
+/// of a sign-in, and a loop that has been at one step for a minute: it publishes nothing then, and
+/// that it is stuck is news all the same.
+fn rev_of(state: &str, login: &LoginState, silence: Duration) -> String {
+    let stuck = silence >= Duration::from_secs(60);
+    format!("{state}.{}.{}.{stuck}", login.status, login.lines.len())
+}
+
 fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
     let long = Duration::from_secs(120);
     match method {
+        // With `rev` (the last answer's) and `wait_ms`: answered once something changed since, null
+        // when nothing did.
         "state" => {
+            let rev = || {
+                let state = ctx.shared.lock().unwrap()["rev"].to_string();
+                let silence = alive::pulse().silence().0;
+                rev_of(&state, &ctx.login.lock().unwrap(), silence)
+            };
+            if let Some(had) = p.get("rev").and_then(Value::as_str) {
+                if !crate::live::changed(had, patience(p), rev) {
+                    return Ok(Value::Null);
+                }
+            }
+            let rev = rev();
             let mut v = ctx.shared.lock().unwrap().clone();
-            v["login"] = serde_json::to_value(&*ctx.login.lock().unwrap())?;
+            v["login"] = login_view(&ctx.login.lock().unwrap());
+            v["rev"] = json!(rev);
             // How long the loop has been in the step it is at, once that is long: what is shown is
             // of before. (Given each time, a window of 0.18 would repaint at each poll.)
             let (busy, step) = alive::pulse().silence();
@@ -530,6 +606,14 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 v["step"] = json!(step);
             }
             Ok(v)
+        }
+        // The journal's last events, newest first, from its file (`journal::page`).
+        "journal" => {
+            let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(200);
+            let before = p.get("before").and_then(Value::as_i64);
+            let group = p.get("group").and_then(Value::as_str);
+            let limit = limit.clamp(1, 2000) as usize;
+            Ok(crate::journal::page(&ctx.paths, limit, before, group))
         }
         // Who is there (`answers`), without waiting for the loop or for a lock.
         "ping" => {
@@ -634,6 +718,8 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             }
             s.save(&file)?;
             log(&ctx.paths, "settings.set", serde_json::to_value(&s)?);
+            // The service reads them again now rather than at its next turn.
+            let _ = ctx.tx.lock().unwrap().send(Cmd::Restate);
             Ok(serde_json::to_value(s)?)
         }
         // Sign an account in again on the user's request: unattended when a way is there
@@ -687,6 +773,14 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 ),
             };
             crate::backup::write(&path, &backup)?;
+            // Accounts whose Claude Code sign-in ended or could not be read: the file has none.
+            let list = AccountList::load(&ctx.paths.accounts_file())?;
+            let without_cli: Vec<&str> = backup
+                .accounts
+                .iter()
+                .filter(|e| e.claude_code.is_none())
+                .filter_map(|e| Some(list.by_email(&e.email)?.name.as_str()))
+                .collect();
             let with_web = backup
                 .accounts
                 .iter()
@@ -698,7 +792,8 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 json!({"accounts": backup.accounts.len(), "with_web": with_web}),
             );
             Ok(
-                json!({"path": path, "dir": path.parent(), "accounts": backup.accounts.len(), "with_web": with_web}),
+                json!({"path": path, "dir": path.parent(), "accounts": backup.accounts.len(), "with_web": with_web,
+                    "without_cli": without_cli}),
             )
         }
         "accounts.import" => {
@@ -738,6 +833,12 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
                 crate::platform::keychain_delete(service, acc);
             }
             let _ = std::fs::remove_dir_all(&slot.dir);
+            // One that could not be deleted would stay on the disk with nothing to show it.
+            if slot.dir.exists() || slot.oauth().ok().flatten().is_some() {
+                bail!(
+                    "the sign-in of '{name}' could not be deleted: the account stays in the list"
+                );
+            }
             list.remove(name);
             list.save(&ctx.paths.accounts_file())?;
             log(&ctx.paths, "accounts.remove", json!({"name": name}));
@@ -822,7 +923,9 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             crate::popup::call(m, p, &ctx.paths, |m, p| dispatch(ctx, m, p))
         }
         "web.hello" => {
+            let browser = platform::chosen_browser(&ctx.paths).map(|b| b.id);
             let mut hub = ctx.web.lock().unwrap();
+            hub.here(&ctx.paths, browser, now_ms());
             hub.seen_ms = now_ms();
             hub.browser = p.get("browser").and_then(Value::as_str).map(str::to_string);
             hub.version = p.get("version").and_then(Value::as_str).map(str::to_string);
@@ -1130,8 +1233,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             if let Some(l) = ctx.child.lock().unwrap().as_mut() {
                 let _ = l.child.kill();
             }
-            let mut s = ctx.login.lock().unwrap();
-            s.status = "cancelled".into();
+            login_now(ctx, |s| s.status = "cancelled".into());
             Ok(json!({"ok": true}))
         }
         _ => bail!("unknown method '{method}'"),
@@ -1165,11 +1267,13 @@ fn login_start(ctx: &Arc<Ctx>, name: &str) -> Result<Value> {
         .clone();
     let l = Login::start(&ctx.paths, &account)?;
     let before = l.before.clone();
-    *ctx.login.lock().unwrap() = LoginState {
-        account: Some(name.into()),
-        status: "running".into(),
-        ..Default::default()
-    };
+    login_now(ctx, |s| {
+        *s = LoginState {
+            account: Some(name.into()),
+            status: "running".into(),
+            ..Default::default()
+        }
+    });
     *ctx.child.lock().unwrap() = Some(l);
     let ctx2 = ctx.clone();
     let ends = SignIn(ctx.clone());
@@ -1180,11 +1284,12 @@ fn login_start(ctx: &Arc<Ctx>, name: &str) -> Result<Value> {
             let mut g = ctx2.child.lock().unwrap();
             let Some(l) = g.as_mut() else { break None };
             while let Ok(line) = l.lines.try_recv() {
-                let mut s = ctx2.login.lock().unwrap();
-                if s.url.is_none() {
-                    s.url = Login::url_in(&line);
-                }
-                s.lines.push(line);
+                login_now(&ctx2, |s| {
+                    if s.url.is_none() {
+                        s.url = Login::url_in(&line);
+                    }
+                    s.lines.push(line);
+                });
             }
             if let Ok(Some(status)) = l.child.try_wait() {
                 break Some(status.success());
@@ -1214,11 +1319,8 @@ fn login_start(ctx: &Arc<Ctx>, name: &str) -> Result<Value> {
             let (tx, _rx) = channel();
             let _ = ctx2.tx.lock().unwrap().send(Cmd::Reread { reply: tx });
         }
-        let mut s = ctx2.login.lock().unwrap();
-        if s.status == "cancelled" {
-            return;
-        }
-        match result {
+        login_now(&ctx2, |s| match result {
+            _ if s.status == "cancelled" => {}
             Ok(st) => {
                 s.status = st;
                 log(&ctx2.paths, "login", json!({"account": account.name}));
@@ -1227,7 +1329,7 @@ fn login_start(ctx: &Arc<Ctx>, name: &str) -> Result<Value> {
                 s.status = "error".into();
                 s.message = Some(format!("{e:#}"));
             }
-        }
+        });
     })?;
     Ok(json!({"ok": true}))
 }

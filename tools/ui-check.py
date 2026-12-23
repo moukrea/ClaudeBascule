@@ -32,11 +32,12 @@ The real window is a WebView: WebKitGTK on Linux, WebKit on macOS, WebView2 (Chr
 --webkit measures in WebKitGTK instead (PyGObject and webkit2gtk 4.1, as for building the window,
 and a display: xvfb-run gives one). The fonts are bundled, so both engines measure alike.
 """
-import argparse, asyncio, json, sys, time
+import argparse, asyncio, json, re, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 INDEX = ROOT / "app/ui/index.html"
+STRINGS = ROOT / "crates/bascule-core/src/daemon/strings.rs"
 
 WIDTHS = [560, 640, 760, 900, 1080, 1280, 1600, 1920]
 HEIGHTS = [460, 700, 1000]
@@ -78,7 +79,7 @@ ACCOUNTS = [
          exhausted={"windows": ["five_hour"], "until_ms": NOW + 2 * DAY + 5 * HOUR}, usage_error="HTTP 429 Too Many Requests"),
     dict(name="research", email="maximilian.vandenberghe-oconnor@research-department.example.org", place="signed_out", tier="default_claude_max_5x",
          windows=None, ended="time_limit", renew={"running": False, "hold": "browser"}),
-    dict(name="ops", email="ops@example.com", place="resting", tier="default_claude_pro", subscription="pro", renew_by=NOW + 2 * DAY + 5 * HOUR,
+    dict(name="ops", email="firstname.lastname.consultant@subsidiary.company.example.com", place="resting", tier="default_claude_pro", subscription="pro", renew_by=NOW + 2 * DAY + 5 * HOUR,
          renew={"running": False, "hold": "sign_in"},
          windows=[win("five_hour", 45, 0.2), win("seven_day", 62, 4), win("seven_day_opus", 80, 4), win("seven_day_sonnet", 12, 4)], resets=None),
     dict(name="design", email="design.team@example.org", place="resting", tier="default_claude_max_5x",
@@ -115,11 +116,19 @@ SESSION_TITLES = [("Refactor the billing module and its invoice exports to the n
                   ("Answer review comments", "~/code/site", "busy")]
 
 
+def service_says(key, lang):
+    """A text of the service in the person's language (`tr`, daemon/strings.rs): what its state holds."""
+    row = re.search(rf'"{key}" => \[(.*?)\n        \]', STRINGS.read_text(), re.S)
+    texts = re.findall(r'"((?:[^"\\]|\\.)*)"', row[1])
+    return texts[LANGS.index(lang)]
+
+
 def fake_state(lang, n, variant=""):
     """The service's `state` answer, made up. variant: "" (all in rotation), "hidden" (one account out of
     rotation, shown), "banner" (every account out, waiting for one), "cic" (a Claude in Chrome move),
-    "offline" (the browser not reachable and the Claude Code mod to update: the top bar's longest labels),
-    "mod_absent" (Claude Code without the mod), "mod_broken" (it cannot load it), "a11y_<state>" (the unattended Claude in Chrome move's
+    "offline" (a browser that never had the Connector and the Claude Code mod to update: the top bar's
+    longest labels), "closed" (the browser had the Connector and is closed), "no_claude" (no Claude Code),
+    "mod_absent" (Claude Code without the mod), "mod_broken" (which it cannot load), "a11y_<state>" (the unattended Claude in Chrome move's
     readiness: ready, restart, permission), "renew" (the active account's sign-in ends in a day and is
     being renewed), "ended" (the active account's sign-in ended: Claude Code is signed out; its renewal
     failed and is tried again later)."""
@@ -148,9 +157,9 @@ def fake_state(lang, n, variant=""):
                               "reason": "limit" if i == 2 else None, "resets_at_ms": NOW + 2 * DAY if i == 2 else None}}
                 for i, (t, c, st) in enumerate(SESSION_TITLES)]
     resume = [{"session": "s0", "title": SESSION_TITLES[0][0], "cwd": SESSION_TITLES[0][1], "state": "ready", "blocked_at_ms": NOW - 2 * HOUR,
-               "note": "Sie haben die automatische Fortsetzung abgebrochen", "text": None},
+               "note": service_says("shown_cancelled", lang), "text": None},
               {"session": "s2", "title": SESSION_TITLES[2][0], "cwd": SESSION_TITLES[2][1], "state": "needs_you", "blocked_at_ms": NOW - 3 * HOUR,
-               "note": "die Sitzung ist beschäftigt: die Nachricht geht, sobald sie frei ist", "text": None},
+               "note": service_says("held_busy", lang), "text": None},
               {"session": "s3", "title": SESSION_TITLES[3][0], "cwd": SESSION_TITLES[3][1], "state": "resumed", "blocked_at_ms": NOW - 5 * HOUR, "note": None, "text": None}]
     a0, a1 = names[0], names[min(1, n - 1)]
     events = [{"at": NOW - 9 * HOUR, "kind": "daemon.start", "data": {}},
@@ -160,17 +169,19 @@ def fake_state(lang, n, variant=""):
                   {"title": "Quarterly planning board for the platform team", "url": "https://claude.ai/artifacts/0f6c2d8e-made-up-1"},
                   {"title": "Release checklist", "url": "https://claude.ai/artifacts/0f6c2d8e-made-up-2"},
                   {"title": "Incident review: the queue that never drained", "url": "https://claude.ai/artifacts/0f6c2d8e-made-up-3"}]}},
-              {"at": NOW - 5 * HOUR, "kind": "web.switch_failed", "data": {"account": a1, "error": "account_session_invalid: claude.ai refused the session"}},
-              {"at": NOW - 4 * HOUR, "kind": "cic.failed", "data": {"account": a1, "error": "Chrome did not answer within 60 s"}},
+              {"at": NOW - 5 * HOUR, "kind": "web.switch_failed", "data": {"account": a1, "error": "claude.ai did not accept the saved session"}},
+              {"at": NOW - 4 * HOUR, "kind": "cic.failed", "data": {"account": a1, "error": "Claude in Chrome did not offer to sign in"}},
               {"at": NOW - 3.5 * HOUR, "kind": "resume.retry", "data": {"session": "s1", "title": SESSION_TITLES[1][0], "next_ms": NOW}},
               {"at": NOW - 3 * HOUR, "kind": "session.limit", "data": {"session": "s2", "title": SESSION_TITLES[2][0], "lastTurn": {"limit_kind": "seven_day"}}}]
     events += [{"at": NOW - (2 - i * 0.3) * HOUR, "kind": "usage.rate_limited", "data": {"account": a0, "retry_after_s": 3600}} for i in range(3)]
     web = {"connected": True, "browser": "Mozilla/5.0 (X11; Linux x86_64) Chrome/141.0 Safari/537.36", "version": "1.0.0",
            "cic_account": a1, "cic_flow": None, "cdp": "connected", "a11y": "off", "account": a0, "unknown_email": None, "last_error": None,
-           "pending": False, "sessions": [a["name"] for a in accts if a["place"] != "signed_out"],
+           "known": True, "seen_ms": NOW, "browser_name": "Google Chrome", "pending": False, "sessions": [a["name"] for a in accts if a["place"] != "signed_out"],
            "extension_dir": "/home/user/.local/share/claude-bascule/extension/chrome-unpacked-connector"}
     if variant == "offline":
-        web.update(connected=False, cdp="off", account=None, cic_account=None)
+        web.update(connected=False, cdp="off", account=None, cic_account=None, sessions=[], version=None, known=False)
+    if variant == "closed":
+        web.update(connected=False, cdp="off", known=True, seen_ms=NOW - 3 * DAY)
     if variant.startswith("a11y_"):
         web["a11y"] = variant[len("a11y_"):]
         # A move Claude in Chrome still owes, and what it waits for (the longest line: a retry).
@@ -187,6 +198,8 @@ def fake_state(lang, n, variant=""):
         mod.update(installed="0.9.0", current=False)
     if variant == "mod_absent":
         mod.update(installed=None, enabled=False, current=False)
+    if variant == "no_claude":
+        mod.update(claude=None, supported=False, installed=None, enabled=False, current=False)
     if variant == "mod_broken":
         mod.update(error="hooks/register.js: this version of Claude Code has no $.prompt.submit (made-up)")
     notes = ("# 1.1.0\n## New\n- The window stays tidy with five accounts or more, at every size.\n- Claude in Chrome moves on macOS and Windows too.\n"
@@ -203,16 +216,18 @@ def fake_state(lang, n, variant=""):
 BROWSERS = [{"id": "chrome", "name": "Google Chrome", "page": "chrome://extensions",
              "extension_dir": "/home/user/.local/share/claude-bascule/extension/chrome-unpacked-connector"},
             {"id": "chromium-flatpak", "name": "Chromium (Flatpak)", "page": "chrome://extensions",
-             "extension_dir": "/home/user/.var/app/org.chromium.Chromium/data/claude-bascule/extension/chrome-unpacked-connector"}]
+             "extension_dir": "/home/user/.var/app/org.chromium.Chromium/data/claude-bascule/extension/chrome-unpacked-connector"},
+            {"id": "chromium", "name": "Chromium", "page": "chrome://extensions", "extension_dir": None, "works": False}]
 
 # Stands in for Tauri: `state` answers window.__STATE__, a few calls answer made-up results.
 SHIM = """
 localStorage.setItem('bascule.accent', 'coral'); localStorage.setItem('bascule.page', 'accounts');
 localStorage.setItem('bascule.wcorder', 'classic'); localStorage.setItem('bascule.wcside', 'right');
-window.__STATE__ = %s; window.__BROWSERS__ = %s; window.__CALLS__ = {};
+window.__STATE__ = %s; window.__BROWSERS__ = %s; window.__CALLS__ = {}; window.__FAIL__ = {};
 const __noop = () => Promise.resolve();
 window.__TAURI__ = {
   core: { invoke: (cmd, args) => {
+    if (cmd === 'call' && window.__FAIL__[args.method]) return Promise.reject(window.__FAIL__[args.method]);
     if (cmd === 'call') return Promise.resolve(args.method === 'state' ? JSON.parse(JSON.stringify(window.__STATE__)) : (window.__CALLS__[args.method] ?? null));
     if (cmd === 'browsers') return Promise.resolve(window.__BROWSERS__);
     return Promise.resolve(null);
@@ -222,12 +237,20 @@ window.__TAURI__ = {
 };
 """
 
+# A sign-in under way, for the last account.
+LOGIN = ("const last = S.accounts[S.accounts.length - 1]; __STATE__.login = { account: last.name, status: 'running', url: 'https://claude.ai/oauth/authorize?made-up' }; "
+         "startLogin(last); await new Promise((r) => setTimeout(r, 60)); %s")
 # Each view: JavaScript run in the page (it sees app.js's globals) once the state is loaded.
 VIEWS = {
     "accounts": "page = 'accounts'; showDisabled = false; render(true);",
     "accounts-hidden": "page = 'accounts'; showDisabled = true; render(true);",
     "accounts-banner": "page = 'accounts'; showDisabled = false; render(true);",
     "accounts-offline": "page = 'accounts'; showDisabled = false; render(true);",
+    "accounts-closed": "page = 'accounts'; showDisabled = false; render(true);",
+    "accounts-no-claude": "page = 'accounts'; showDisabled = false; render(true);",
+    # The service: on its way back, then away (with why it does not start).
+    "service-back": "away = { since: Date.now(), phase: 'back', why: null }; showBanner();",
+    "service-down": "away = { since: Date.now(), phase: 'down', why: 'it is not installed here' }; showBanner();",
     "accounts-renew": "page = 'accounts'; showDisabled = false; render(true);",
     "accounts-ended": "page = 'accounts'; showDisabled = false; render(true);",
     "menu": "page = 'accounts'; render(true); const b = document.querySelectorAll('.card .more'); b[b.length - 1].click();",
@@ -236,7 +259,7 @@ VIEWS = {
     **{f"settings:{t}": f"openSettings('{t}');" for t in SETTINGS_TABS},
     "settings:claude_code-absent": "openSettings('claude_code');",
     "settings:claude_code-broken": "openSettings('claude_code');",
-    **{f"settings:browser-{ax}": "openSettings('browser');" for ax in ("ready", "restart", "permission")},
+    **{f"settings:browser-{ax}": "openSettings('browser');" for ax in ("ready", "restart", "permission", "closed", "offline")},
     "switch": "confirmSwitch(S.accounts.find((a) => a.place === 'resting') || S.accounts[0]);",
     "cic": "",
     "resets": "openResets(S.accounts.find((a) => a.usage && a.usage.resets) || S.accounts[0]);",
@@ -244,8 +267,12 @@ VIEWS = {
     "icon": "openIconPicker(S.accounts[S.accounts.length - 1]);",
     "add": "openAddAccount();",
     "remove": "confirmRemove(S.accounts[S.accounts.length - 1]);",
-    "login": ("startLogin(S.accounts[S.accounts.length - 1]); S.login = { account: S.accounts[S.accounts.length - 1].name, status: 'running', "
-              "url: 'https://claude.ai/oauth/authorize?made-up', message: '' }; renderLogin();"),
+    "login": LOGIN % "",
+    "login-more": LOGIN % "login.more = true; paintLogin(login);",
+    "login-failed": "__FAIL__['login.start'] = 'run claude auth login: No such file or directory (os error 2)'; startLogin(S.accounts[S.accounts.length - 1]);",
+    # What an action says: that it runs, and why it failed (two at once).
+    "toasts": ("toast(tr('doing_switch', { a: S.accounts[0].label }), 'run'); complain('the browser is not connected'); "
+               "complain('no claude.ai session saved for x: sign it in in the browser once', S.accounts[S.accounts.length - 1].name);"),
     "guide": "await openBrowserGuide();",
     "update": "showUpdate();",
     "update-auto": "S.update = { ...S.update, installing: S.update.latest }; updateNotices(S);",
@@ -254,6 +281,7 @@ VIEWS = {
                "cli: ['restored_elsewhere', 'here', 'expired', 'none'][i % 4], web: ['restored', 'other_machine', 'here', 'none'][i % 4] })) });"),
 }
 VARIANT = {"accounts-hidden": "hidden", "accounts-banner": "banner", "accounts-offline": "offline", "cic": "cic",
+           "accounts-closed": "closed", "accounts-no-claude": "no_claude", "settings:browser-closed": "closed", "settings:browser-offline": "offline",
            "accounts-renew": "renew", "accounts-ended": "ended",
            "settings:claude_code-absent": "mod_absent", "settings:claude_code-broken": "mod_broken",
            **{f"settings:browser-{ax}": f"a11y_{ax}" for ax in ("ready", "restart", "permission")}}
@@ -264,8 +292,8 @@ PER_COUNT = ["accounts", "accounts-hidden", "accounts-renew", "accounts-ended", 
 # Expects st (the state), th (the theme) and code (the view's JavaScript).
 PREPARE = """
     closePop(); while (modals.length) modals[modals.length - 1].close();
+    document.getElementById('toasts').replaceChildren(); __FAIL__ = {}; updating = null; away = null;
     cicShown = 0; cicSignShown = 0;
-    modOffered = true; // the offer to install the mod is its own view ("mod-offer")
     window.__CALLS__ = { 'mod.status': st.claude_mod.status, 'accounts.export': { accounts: st.accounts.length, with_web: st.accounts.length - 1,
       path: '/home/user/Downloads/claude-bascule-backup-2026-12-05-made-up.json', dir: '/home/user/Downloads' } };
     theme = th; applyTheme();

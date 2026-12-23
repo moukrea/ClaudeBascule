@@ -175,7 +175,7 @@ impl Daemon {
         if locked {
             let lang = self.lang();
             let body = tr(&lang, "keychain_locked");
-            self.notify("Claude Bascule", &body, false);
+            self.notify_you("Claude Bascule", &body, false);
         }
     }
 

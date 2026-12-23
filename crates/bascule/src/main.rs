@@ -62,7 +62,7 @@ enum Cmd {
         #[arg(long)]
         request_at_ms: Option<i64>,
     },
-    /// Have Claude Code refresh a resting account's token now.
+    /// Have Claude Code refresh a resting account's token, when it expires within ten minutes.
     Refresh { name: String },
     /// The Claude Code sessions the mod connected to the service.
     Sessions,
@@ -189,10 +189,7 @@ fn load() -> Result<(Paths, AccountList, Settings)> {
     let paths = Paths::from_env();
     let list = AccountList::load(&paths.accounts_file())?;
     if list.accounts.is_empty() {
-        bail!(
-            "no accounts: list them in {}",
-            paths.accounts_file().display()
-        );
+        bail!("no account yet: open Claude Bascule and add one, or start its service, which takes the account Claude Code is signed in with");
     }
     let settings = Settings::load(&paths.settings_file())?;
     Ok((paths, list, settings))
@@ -387,12 +384,23 @@ fn run() -> Result<()> {
                 "accounts.export",
                 json!({"accounts": backup.accounts.len(), "with_web": with_web}),
             );
+            // Accounts whose Claude Code sign-in ended or could not be read: the file has none.
+            let without: Vec<&str> = backup
+                .accounts
+                .iter()
+                .filter(|e| e.claude_code.is_none())
+                .map(|e| e.email.as_str())
+                .collect();
             println!(
-                "{} account(s) saved to {} ({} with a claude.ai session).\nThe file holds these accounts' sign-ins: keep it like a password.",
+                "{} account(s) saved to {} ({} with a claude.ai session, {} with a Claude Code sign-in).\nThe file holds these sign-ins: keep it like a password.",
                 backup.accounts.len(),
                 path.display(),
-                with_web
+                with_web,
+                backup.accounts.len() - without.len()
             );
+            if !without.is_empty() {
+                println!("Without a Claude Code sign-in: {}.", without.join(", "));
+            }
         }
         Cmd::Import { file } => {
             let paths = Paths::from_env();
@@ -412,6 +420,7 @@ fn run() -> Result<()> {
                 let web = match i.web {
                     "restored" => "claude.ai restored",
                     "here" => "claude.ai already saved",
+                    "other_machine" => "claude.ai: sign in once in this computer's browser",
                     _ => "no claude.ai session",
                 };
                 println!("{:<10} {:<12} {cli}; {web}", i.status, i.name);
@@ -522,9 +531,26 @@ fn run() -> Result<()> {
             } else {
                 paths.account_slot(&name)
             };
+            if !list.accounts.iter().any(|a| a.name == name) {
+                bail!("'{name}' is not in the list of accounts");
+            }
+            let now = chrono::Utc::now().timestamp_millis();
+            match slot.oauth()? {
+                None => bail!("{name} is signed out of Claude Code: bascule login {name}"),
+                Some(o) => {
+                    if let Some(why) = bascule_core::store::sign_in_ended(&o, now) {
+                        bail!("{name}: {}", ended_note(&name, &why));
+                    }
+                }
+            }
             let before = vault::describe(&slot);
             vault::refresh(&slot, is_main, 10 * 60 * 1000)?;
-            println!("{name}: {before} → {}", vault::describe(&slot));
+            let after = vault::describe(&slot);
+            if after == before {
+                println!("{name}: {before}: still valid, nothing to refresh");
+            } else {
+                println!("{name}: {before} → {after}");
+            }
         }
         Cmd::Artifacts { publish } => {
             use bascule_core::artifacts;
@@ -655,16 +681,27 @@ fn run() -> Result<()> {
                     Some(t) => ids.iter().map(|i| (i.clone(), json!(t))).collect(),
                     None => Default::default(),
                 };
+                if ids.is_empty() {
+                    bail!("no session waits to be resumed");
+                }
                 let r = control::call(
                     &paths,
                     "resume.send",
                     json!({"sessions": ids, "texts": texts}),
                 )?;
-                let count = |k: &str| r[k].as_array().map_or(0, Vec::len);
-                println!("sent to {} session(s)", count("sent"));
-                if count("unknown") > 0 {
-                    println!("not on the list any more: {}", count("unknown"));
+                let left: Vec<&str> = r["unknown"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.as_str())
+                    .collect();
+                if !left.is_empty() {
+                    eprintln!("not waiting to be resumed: {}", left.join(", "));
                 }
+                if left.len() == ids.len() {
+                    bail!("nothing was sent");
+                }
+                println!("sent to {} session(s)", ids.len() - left.len());
             } else {
                 for e in entries {
                     println!(
@@ -682,6 +719,10 @@ fn run() -> Result<()> {
             let paths = Paths::from_env();
             let state = control::call(&paths, "state", json!({}))?;
             let out = usage_view(&state, chrono::Utc::now().timestamp_millis());
+            let none = |v: &serde_json::Value| v.as_array().is_none_or(Vec::is_empty);
+            if none(&out["accounts"]) && !none(&state["accounts"]) {
+                bail!("the service has just started and does not know its accounts yet: ask again in a moment");
+            }
             if json {
                 println!("{}", serde_json::to_string(&out)?);
             } else {
@@ -887,7 +928,7 @@ fn mod_link(paths: &Paths) -> Result<()> {
 }
 
 /// `bascule usage`: numbers only. A window whose reset time has passed counts as 0 % (the service
-/// may not have read the account again since).
+/// may not have read the account again since). An account whose place is not known yet is left out.
 fn usage_view(state: &serde_json::Value, now_ms: i64) -> serde_json::Value {
     use serde_json::Value;
     let iso = |ms: i64| {
@@ -899,6 +940,7 @@ fn usage_view(state: &serde_json::Value, now_ms: i64) -> serde_json::Value {
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|a| a["place"] != "unknown")
         .map(|a| {
             let place = if a["place"].as_str() == Some("active") { "active" } else { "rest" };
             let fetched = a["usage"]["fetched_at"].as_i64();
@@ -956,7 +998,8 @@ mod tests {
              "token": {"expires_at": 1}, "usage": {"fetched_at": 1795000000000i64, "windows": [
                 {"name": "seven_day", "percent": 71.0, "resets_at": "2026-11-24T07:00:00+00:00", "severity": "warning", "active": true},
                 {"name": "model:Fable", "percent": 100.0, "resets_at": "2026-11-01T00:00:00+00:00"}]}},
-            {"name": "work", "email": "w@example.com", "place": "resting", "usage": null}]});
+            {"name": "work", "email": "w@example.com", "place": "resting", "usage": null},
+            {"name": "new", "email": "n@example.com", "place": "unknown", "usage": null}]});
         let now = chrono::DateTime::parse_from_rfc3339("2026-11-20T00:00:00+00:00")
             .unwrap()
             .timestamp_millis();
@@ -980,6 +1023,7 @@ mod tests {
             "2026-11-24T07:00:00Z"
         );
         assert_eq!(v["accounts"][0]["windows"][1]["percent"], 0.0); // reset already passed
+        assert_eq!(v["accounts"].as_array().unwrap().len(), 2);
         assert_eq!(v["accounts"][1]["place"], "rest");
         assert_eq!(v["accounts"][1]["windows"].as_array().unwrap().len(), 0);
         assert!(v["fetched_at"].as_str().unwrap().starts_with("2026-11-18T"));
