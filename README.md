@@ -109,8 +109,8 @@ once. In each Claude Code session of a terminal, the mod:
   session you went on with, interrupted or dismissed is left alone. One you open again more than a
   day after its limit waits for your word;
 - keeps Claude Code's usage-limit menu ("What do you want to do?") from holding the session when
-  Claude Bascule takes the limit on: the session shows what happens instead, and
-  `/rate-limit-options` still opens the menu. A menu that is open waits for you: the session
+  Claude Bascule takes the limit on: the session shows what happens instead. Typing
+  `/rate-limit-options` yourself still opens the menu. A menu that is open waits for you: the session
   resumes as soon as you close it, and the app says so meanwhile.
 
 The mod is installed with Claude Code's own plugin command, for your user only, and follows the

@@ -29,6 +29,7 @@ class Account:
         self.org = f"{digit * 8}-{digit * 4}-4{digit * 3}-9{digit * 3}-{digit * 12}"
         self.used = {"five_hour": used, "seven_day": used}
         self.models = {}  # when the week of a model resets, by a word of its name: it is over until then
+        self.trouble = None  # what its prompts end with, as `Api.trouble` for every account's
         self.resets = {"five_hour": time.time() + 3 * HOUR, "seven_day": time.time() + 4 * DAY}
 
     def access(self):
@@ -100,7 +101,8 @@ class Api:
     def __init__(self, accounts, flags, cert, key, say):
         self.accounts, self.flags, self.say = accounts, flags, say
         self.calls, self.lock = [], threading.Lock()
-        # What a scenario can have the Messages API do: fail (`overloaded`), refuse for a moment though no limit is
+        # What a scenario can have the Messages API do: fail (`overloaded`, `broken`: 500, `expired`: 401, `cut`: no
+        # network), refuse for a moment though no limit is
         # reached (`throttled`), take its time (seconds), start so many agents in its next answer, or take the
         # account each session worked with 30 s ago for its own, as Claude Code does with macOS's keychain.
         self.trouble, self.slow, self.agents, self.keeps = None, 0, 0, 0
@@ -189,11 +191,19 @@ class Api:
                 self.kept[session] = account, time.time()
             account = self.kept[session][0]
             call["account"] = account.name
-        if self.trouble:
-            say(self.trouble)
-        if self.trouble == "overloaded":
+        trouble = self.trouble or account.trouble
+        if trouble:
+            say(trouble)
+        if trouble == "overloaded":
             return self.send(h, call, 529, error("overloaded_error", "Overloaded"))
-        if self.trouble == "throttled":
+        if trouble == "broken":
+            return self.send(h, call, 500, error("api_error", "Internal server error"))
+        if trouble == "expired":
+            return self.send(h, call, 401, error("authentication_error", "OAuth token has expired."))
+        if trouble == "cut":  # no network: the connection ends with no answer
+            call["status"], h.close_connection = 0, True
+            return
+        if trouble == "throttled":
             return self.send(h, call, 429, error("rate_limit_error", "Rate limited. Please try again later."),
                              {"x-should-retry": "false"})
         if call["kind"] == "prompt":

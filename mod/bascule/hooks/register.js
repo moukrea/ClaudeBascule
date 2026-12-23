@@ -12,12 +12,13 @@
 // - Keeps Claude Code's usage-limit menu out of the way when the service takes the session on:
 //   after a limit, Claude Code may run /rate-limit-options by itself, and a menu then holds the
 //   session until someone answers it. The mod answers that command in its place, with the
-//   service's message. A menu that is open anyway (opened by hand, or with the service gone) is
-//   never answered for the person: the resume waits for it to close, then goes.
+//   service's message, until Claude answers a turn: the menu can come behind a resumed turn that
+//   failed. One typed by hand opens. A menu that is open (opened by hand, or with the service
+//   gone) is never answered for the person: the resume waits for it to close, then goes.
 //
 // It never reads credentials: the service and `bascule` own them, and no token passes here. The
-// prompt box is read only to see whether its text changes (someone is typing); the text is not
-// sent anywhere.
+// prompt box is read only to see whether its text changes (someone is typing), or that Enter
+// emptied it; the text is not sent anywhere.
 import { BASCULE, CODE, STATE, VERSION } from './where.js'
 
 /** What the reports say (docs/internals.md): since 2, each one says where the session stands. */
@@ -48,6 +49,8 @@ const MENU_WAIT_MS = 8000
 const TELL_AGAIN_MS = 1000
 /** /rate-limit-options run this soon after a turn of the main loop is Claude Code's own. */
 const OWN_MENU_MS = 2000
+/** A command typed by hand runs at the moment Enter empties the prompt box: they are told this close. */
+const HAND_MS = 100
 /** A submit still pending after this is held behind a dialog: the service is told. */
 const SLOW_SUBMIT_MS = 3000
 /** How long the session stays idle after a dialog closed before a held resume goes. */
@@ -81,6 +84,11 @@ let request = null
  * usage-limit menu was already met after it.
  */
 let turn = newTurn(null)
+/**
+ * The turn a limit stopped last, until Claude answers one. Claude Code can open its menu for it as late as
+ * the end of a turn that came to nothing since: it waits for the one that runs, then looks again.
+ */
+let refused = null
 /** A turn of the main loop runs. The session is `busy` with a command or a background agent too. */
 let running = false
 /** The last limit a subagent met: the service's answer to it (`{ answered }`). */
@@ -89,6 +97,8 @@ let aside = null
 let turns = 0
 /** Claude Code's usage-limit menu is open (its command runs). */
 let menuOpen = false
+/** When the prompt box was last emptied (a promise); null: this Claude Code told nothing of it yet. */
+let emptied = null
 /** The resume request being sent or held. */
 let current = null
 /** The request whose submit Claude Code has not answered yet: another one would be a second message. */
@@ -128,6 +138,13 @@ export function register(on) {
     return result
   })
 
+  // Enter empties the prompt box as it runs a command typed by hand. Nothing does when Claude Code
+  // runs one itself.
+  on('prompt.change', ($, e, next) => {
+    if (e.origin && e.origin.kind === 'clear') emptied = now($)
+    return next(e)
+  })
+
   // A turn of the main loop is what ends a limit: a command (/usage, Claude Code's own
   // /rate-limit-options) or a background agent makes the session busy too.
   on('turn.start', ($, e, next) => {
@@ -161,10 +178,10 @@ export function register(on) {
 
   // Claude Code opens its usage-limit menu by running /rate-limit-options itself, as if typed,
   // right after the turn a limit stopped (with "Continue automatically at usage limit" off, or
-  // when the limit resets more than a day later). The menu holds the session (`waiting`, `dialog
-  // open`) and every prompt submitted until someone answers it. The first such run after a limit
-  // the service takes on is answered here instead, with the service's message: no menu opens and
-  // the session stays idle for the resume. Any other run opens the menu as usual.
+  // when the limit resets more than a day later), or behind the turn that follows. The menu holds
+  // the session (`waiting`, `dialog open`) and every prompt submitted until someone answers it.
+  // While the service takes the limit on, such a run is answered here instead, with the service's
+  // message: no menu opens and the session stays idle for the resume. One typed by hand opens it.
   on('command.run', async ($, e, next) => {
     if (e.command !== LIMIT_MENU) return next(e)
     const text = await maybe(() => menuAnswer($, e), null)
@@ -319,9 +336,12 @@ async function prompted($, e, result) {
 
 /** A turn of the main loop: the limit before it is over, and a resume still held is not needed. */
 function turnStarted($, e) {
+  const before = turn
   const t = (turn = newTurn(e.turnId))
   // The service waits for this turn; it learns any other with the next change of state.
   t.awaited = stop !== null || current !== null
+  // Claude answered the one before, or the person stopped it: that limit is over.
+  if (before.ended !== null && before.ended !== 'error') refused = null
   turns += 1
   running = true
   stop = null
@@ -362,6 +382,7 @@ async function follow($) {
   me.titled = false
   me.title = titleOf('', me.cwd)
   stop = null
+  refused = null
   wake()
   if (!me.interactive) return
   const before = await stoppedBefore($, await now($))
@@ -418,6 +439,7 @@ async function limitCheck($, t, how, message) {
 async function tellStop($, t) {
   const { how, claim, resets_at_ms, at_ms } = stop
   t.limited = true
+  refused = t
   const tell = async () => {
     t.answer = await report($, { kind: 'limit', how, claim, resets_at_ms, at_ms })
     if (t.answer && typeof t.answer.message === 'string' && t.answer.message) $.ui.toast(t.answer.message)
@@ -469,33 +491,44 @@ function windowOf(full) {
 
 /** What answers Claude Code's usage-limit menu in its place; null lets it open. */
 async function menuAnswer($, e) {
+  const ran = now($)
   // A stopped conversation opens (`--resume`, `/resume`): its menu comes with it, before the mod
   // started or saw that it changed.
   if (!me) await within($, ready, MENU_WAIT_MS)
   await follow($)
+  if (!e.origin || e.origin.kind !== 'composer' || (await byHand(ran))) return null
   const t = turn
-  if (t.menu || !e.origin || e.origin.kind !== 'composer') return null
-  const own = t.ended !== null && (t.endedAt === undefined || (await now($)) - t.endedAt < OWN_MENU_MS)
-  // A subagent met the limit, and the main loop is done: Claude Code opens its menu then too.
-  if (!t.check && aside && own) {
-    t.menu = true
-    const r = await within($, aside.answered, MENU_WAIT_MS)
-    return menuOf(r)
-  }
-  if (!t.check) return null
+  // Where nothing tells a command typed by hand, only the first run after a turn is Claude Code's.
+  if (t.menu && emptied === null) return null
   t.menu = true
-  await within($, t.check, MENU_WAIT_MS)
-  // Claude Code runs it on a limit only: a limit neither hook could name (a model's weekly limit
-  // is not in the session's rate limits, where settings hooks are skipped).
-  if (!t.limited && own && t.ended === 'error' && (!t.error || t.error === 'rate_limit')) {
-    await within($, limitHit($, 'menu'), MENU_WAIT_MS)
+  const own = t.ended !== null && (t.endedAt === undefined || (await ran) - t.endedAt < OWN_MENU_MS)
+  if (t.check) {
+    await within($, t.check, MENU_WAIT_MS)
+    // Claude Code runs it on a limit only: a limit neither hook could name (a model's weekly limit
+    // is not in the session's rate limits, where settings hooks are skipped).
+    if (!t.limited && own && t.ended === 'error' && (!t.error || t.error === 'rate_limit')) {
+      await within($, limitHit($, 'menu'), MENU_WAIT_MS)
+    }
+    // Nothing stands yet for a service that restarts: the mod just started.
+    if (!t.answer && standing === undefined) await within($, t.again, MENU_WAIT_MS)
   }
-  // Nothing stands yet for a service that restarts: the mod just started.
-  if (!t.answer && standing === undefined) await within($, t.again, MENU_WAIT_MS)
-  if (!t.limited || turn !== t) return null
-  // Its menu ran: Claude Code does not continue the session by itself at the reset.
-  if (stop) stop.menu = true
-  return menuOf(t.answer)
+  // This turn's limit, else the last one's, which this turn did not get over: until it is answered,
+  // and a moment more, for as long as the service is there and takes limits on.
+  const over = t.ended !== null && t.ended !== 'error' && !own
+  const met = t.limited ? t : over || standing === null ? null : refused
+  if (met) {
+    // Its menu ran: Claude Code does not continue the session by itself at the reset.
+    if (stop) stop.menu = true
+    return menuOf(met.answer)
+  }
+  // A subagent met the limit, and the main loop is done: Claude Code opens its menu then too.
+  return aside && own ? menuOf(await within($, aside.answered, MENU_WAIT_MS)) : null
+}
+
+/** Whether the person typed the command that ran then: Enter had just emptied the prompt box, and no turn began. */
+async function byHand(ran) {
+  const [at, then, began] = await Promise.all([ran, emptied, turn.began])
+  return then !== null && Math.abs(at - then) < HAND_MS && then > (began || 0)
 }
 
 /** A service that is silent for a moment (it restarts) goes on doing what it said it does. */

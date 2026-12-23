@@ -22,7 +22,7 @@ type Opts = {
   /** `$.session.version()` fails. */
   noVersion?: boolean
   /** What `bascule mod report` answers to anything but a limit. */
-  says?: string
+  says?: string | (() => string)
   /** What `$.session.messages()` answers. */
   rows?: { role: string; text: string }[] | (() => { role: string; text: string }[])
   /** What stands in the prompt box. */
@@ -40,6 +40,13 @@ function deferred<T = void>() {
   let resolve!: (v: T) => void
   const promise = new Promise<T>((r) => (resolve = r))
   return { promise, resolve }
+}
+
+/** The person runs a slash command: their Enter empties the prompt box just before. */
+async function byHand($: any, clock: any, command: string) {
+  await clock.advance(1000)
+  await $.prompt.change({ text: '', cursor: 0, origin: { kind: 'clear' } })
+  return { run: $.command.run(typed(command)) }
 }
 
 /** What the engine raises when it runs a slash command as typed. */
@@ -71,6 +78,7 @@ function stubs(on: any, o: Opts = {}, engine: any = null) {
     })
   on('session.start', () => ({ cwd: '/work/project' }))
   on('session.state', ($: any, e: any) => ({ status: e.status }))
+  on('prompt.change', ($: any, e: any) => ({ text: e.text, cursor: e.cursor }))
   on('turn.start', ($: any, e: any) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
   on('classic.StopFailure', () => ({}))
@@ -88,7 +96,7 @@ function stubs(on: any, o: Opts = {}, engine: any = null) {
     const body = JSON.parse(e.init.stdin)
     if (o.down && o.down()) return { value: { exitCode: 1, stdout: '', stderr: 'bascule: the Claude Bascule service is not running' } }
     reports.push(body)
-    const out = body.kind === 'limit' ? (o.answer ?? '{"switched":true,"message":"Switched to the next account."}') : (o.says ?? '{"ok":true}')
+    const out = body.kind === 'limit' ? (o.answer ?? '{"switched":true,"message":"Switched to the next account."}') : ((typeof o.says === 'function' ? o.says() : o.says) ?? '{"ok":true}')
     if (body.kind === 'limit' && o.slowLimit) await o.slowLimit
     return { value: { exitCode: 0, stdout: out + '\n', stderr: '' } }
   })
@@ -622,13 +630,106 @@ test('answers the usage-limit menu Claude Code opens after a limit the service t
   await $.session.state({ status: 'idle' })
   await s.clock.settle()
   expect(last(s).stop.menu).toBe(true)
-  // Only the first run after the limit is answered: typed again, the menu opens.
+  // Typed again, the menu opens. (This Claude Code never told of the prompt box: only the first run
+  // after a limit is known to be its own.)
   const again = $.command.run(typed('rate-limit-options'))
   await s.clock.settle()
   expect(s.commands.map((c) => c.command)).toEqual(['rate-limit-options'])
   s.closeMenu()
   await again
 })
+
+const SWITCHED = 'Usage limit: Claude Bascule switched to max. This session resumes on its own.'
+
+/** Claude Code runs its menu by itself; or it opens, and is closed again. */
+async function itsMenu($: any, s: any) {
+  const before = s.commands.length
+  const run = $.command.run(typed('rate-limit-options'))
+  await s.clock.settle()
+  const opened = s.commands.length > before
+  if (opened) s.closeMenu()
+  return opened ? 'it opens' : (await run).text
+}
+
+test('the menu is the person\'s when they type it, and Claude Code\'s own is answered each time', async ($, on) => {
+  const s = stubs(on, { limits: WEEK, answer: TAKEN })
+  await start($, s.clock)
+  // Enter on the prompt empties the box too: what is refused at once is no command typed by hand.
+  await $.prompt.change({ text: '', cursor: 0, origin: { kind: 'clear' } })
+  await limited($, s.clock)
+  expect(await itsMenu($, s)).toBe(SWITCHED)
+  await s.clock.advance(600000)
+  expect(await itsMenu($, s)).toBe(SWITCHED)
+  const { run } = await byHand($, s.clock, 'rate-limit-options')
+  await s.clock.settle()
+  expect(s.commands).toHaveLength(1)
+  s.closeMenu()
+  await run
+  // A plugin's text put in the box, a recalled prompt: no Enter.
+  await s.clock.advance(1000)
+  await $.prompt.change({ text: 'x', cursor: 1, origin: { kind: 'plugin', name: 'other' } })
+  expect(await itsMenu($, s)).toBe(SWITCHED)
+})
+
+// Claude Code opens it once a turn that already ran is over, when that one brought no news of the limit: an
+// overloaded API, no network, a refused sign-in. The limit is the account's Claude Bascule left.
+test('a menu that comes after the resumed turn failed is answered, for as long as the session is tried again', async ($, on) => {
+  const s = stubs(on, { limits: WEEK, answer: TAKEN, later: [resumeLine('r1')] }, $)
+  await start($, s.clock)
+  await $.prompt.change({ text: '', cursor: 0, origin: { kind: 'clear' } })
+  await limited($, s.clock)
+  await s.clock.advance(10000)
+  expect(s.prompts).toHaveLength(1)
+  // While its turn runs, as it fails, and long after: the next try can be an hour away.
+  expect(await itsMenu($, s)).toBe(SWITCHED)
+  await $.classic.StopFailure({ error: 'server_error', last_assistant_message: 'API Error: 529' })
+  await $.turn.complete({ turnId: 'p1', reason: 'error', answer: '', durationMs: 5, isAborted: false })
+  expect(await itsMenu($, s)).toBe(SWITCHED)
+  await s.clock.advance(3000000)
+  expect(await itsMenu($, s)).toBe(SWITCHED)
+  // The next try fails too.
+  await $.turn.start({ text: 'Continue.', turnId: 'p2' })
+  await $.turn.complete({ turnId: 'p2', reason: 'error', answer: '', durationMs: 5, isAborted: false })
+  expect(await itsMenu($, s)).toBe(SWITCHED)
+  expect(s.commands).toEqual([])
+})
+
+test('once the service is gone, or takes no limit on any more, a menu that comes late opens', async ($, on) => {
+  let says = STANDING
+  const s = stubs(on, { limits: WEEK, answer: `${TAKEN.slice(0, -1)},${STANDING.slice(1)}`, says: () => says, later: [resumeLine('r1')] }, $)
+  await start($, s.clock)
+  await $.prompt.change({ text: '', cursor: 0, origin: { kind: 'clear' } })
+  await limited($, s.clock)
+  await s.clock.advance(10000)
+  await $.classic.StopFailure({ error: 'server_error', last_assistant_message: 'API Error: 529' })
+  await $.turn.complete({ turnId: 'p1', reason: 'error', answer: '', durationMs: 5, isAborted: false })
+  expect(await itsMenu($, s)).toBe(SWITCHED)
+  // Automatic switching is turned off meanwhile.
+  says = '{"ok":true,"standing":null}'
+  await $.session.state({ status: 'idle' })
+  await s.clock.settle()
+  expect(await itsMenu($, s)).toBe('it opens')
+})
+
+for (const [how, end] of [
+  ['Claude answered', { reason: 'answer', answer: 'Done.', isAborted: false }],
+  ['the person stopped it', { reason: 'answer', answer: '', isAborted: true }],
+] as const) {
+  test(`once ${how}, that limit is over: a menu just behind is answered, a later one opens`, async ($, on) => {
+    const s = stubs(on, { answer: TAKEN, later: [resumeLine('r1')] }, $)
+    await start($, s.clock)
+    await $.prompt.change({ text: '', cursor: 0, origin: { kind: 'clear' } })
+    await limited($, s.clock)
+    await s.clock.advance(10000)
+    await $.turn.complete({ turnId: 'p1', durationMs: 5, ...end })
+    expect(await itsMenu($, s)).toBe(SWITCHED)
+    await s.clock.advance(3000)
+    expect(await itsMenu($, s)).toBe('it opens')
+    await $.turn.start({ text: 'more', turnId: 't9' })
+    await $.turn.complete({ turnId: 't9', reason: 'answer', answer: 'Done.', durationMs: 5, isAborted: false })
+    expect(await itsMenu($, s)).toBe('it opens')
+  })
+}
 
 test('lets the menu open when the service does not take the session on', async ($, on) => {
   const s = stubs(on, { limits: WEEK, answer: '{"switched":false,"reason":"auto_off"}', says: STANDING })
