@@ -115,7 +115,7 @@ const VALUES = {
   imp_cli_: every(body(all, "fn restore_cli("), /Ok\("(\w+)"\)/g),
   imp_web_: every(core[`${CORE}/backup.rs`], /web_done = "(\w+)"/g),
   import_: every(core[`${CORE}/backup.rs`], /"(added|completed|unchanged)"/g),
-  renew_hold_: every(body(core[`${CORE}/renew.rs`], "pub fn decide("), /(?:Hold\(|\{\s*)"([a-z_]+)"/g),
+  renew_hold_: every(body(all, "fn renew_view("), /v\["hold"\] = json!\("([a-z_]+)"\)/g),
   err_: every(body(core[`${CORE}/popup.rs`], "fn error_kind("), /\{\s*"([a-z_]+)"\s*\}/g).filter((k) => k !== "rate_limited"), // err429
   waits_: every(body(all, "fn update_blocker("), /Some\("(\w+)"\)/g),
   // Where an "error" event comes from; one with no words of its own has ev_error.
@@ -191,6 +191,11 @@ const INTERNAL = [
   // Claude Code's own words, quoted as they are (mod_failed), and the numbers of a quota read's refusal.
   /^claude (7|plugin list): |^claude 7$|^usage: HTTP/,
   /^no answer$/, // a reason the service gives in words (`in_words`)
+  // A renewal's own error, passed on: « 7 » has the words.
+  /^7: not kept|^7 \(7\)$/,
+  // The browser that does not open for a sign-in: the window then has the other way (sit_by_hand).
+  /^no command$|^not an application$|^the browser did not open$/,
+  /^notifications take no click here|^start the program that asks|^a test names the program/,
   /unexpected sign-in address|the installer is not text|no release published yet|a page without file|supporting file outside/,
   /^a new sign-in is made in a folder|^there is no new sign-in to move/,
   /^no release in its address|^swap the folders|^which version/,

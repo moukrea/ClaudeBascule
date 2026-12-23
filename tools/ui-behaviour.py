@@ -282,12 +282,27 @@ async def sign_in_again_once(p):
     await p.wait_for_timeout(700)
     waits, line = await p.evaluate("[document.querySelector('.notice .btn').disabled, (document.querySelector('.toast') || {}).innerText || '']")
     # Pressed again while it runs, from the menu, then once its dialog is open.
-    await p.evaluate("renewNow(S.accounts[0])")
+    await p.evaluate("signIn(S.accounts[0])")
     await p.wait_for_timeout(1600)
-    await p.evaluate("STATE.login = { account: 'alex', status: 'running', url: 'https://claude.ai/x', opened: true, lines: [], message: null }; renewNow(S.accounts[0]); startLogin(S.accounts[0])")
+    await p.evaluate("STATE.login = { account: 'alex', status: 'running', url: 'https://claude.ai/x', opened: true, lines: [], message: null }; signIn(S.accounts[0]); startLogin(S.accounts[0])")
     await p.wait_for_timeout(2 * POLL)
     calls = await p.evaluate("LOG.map((c) => c[0]).filter((m) => /renew|login/.test(m))")
     return waits and "sign-in page" in line and calls == ["renew.start", "login.start"], f"button waits {waits}, line {line!r}, calls {calls}"
+
+
+@check("one click in the banner signs every account in again, and the sitting can go on without one", st=state(5, variant="ended"))
+async def banner_signs_in(p):
+    await p.evaluate("RESULT['renew.start'] = { mode: 'auto' }")
+    asks = await p.evaluate("document.getElementById('ask').innerText")
+    await p.click("#ask .btn")
+    await p.wait_for_timeout(200)
+    await p.evaluate("Object.assign(STATE, { sign_in: null, sitting: { account: 'alex', n: 1, of: 3 } }); refresh()")
+    await p.wait_for_timeout(POLL)
+    goes_on = await p.evaluate("document.getElementById('ask').innerText")
+    await p.click("#ask .btn:has-text('Skip')")
+    await p.wait_for_timeout(200)
+    calls = await p.evaluate("LOG.filter((c) => /^renew/.test(c[0])).map((c) => [c[0], (c[1] || {}).account ?? null])")
+    return "to sign in again" in asks and "(1 of 3)" in goes_on and calls == [["renew.start", None], ["renew.skip", None]], f"{asks!r}, then {goes_on!r}, {calls}"
 
 
 @check("an update that installed is not called unfinished by the window that saw it install")
