@@ -544,6 +544,7 @@ impl Daemon {
                 self.learn_speed(kept.as_ref(), u);
             }
             self.unmark(&name, u);
+            self.rules.unread.retain(|(n, _), _| *n != name);
         }
         if let Some(t) = state.token.as_ref().and_then(|t| t.tier.clone()) {
             self.tiers.insert(name.clone(), t);

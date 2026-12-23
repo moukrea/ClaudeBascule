@@ -36,10 +36,11 @@ fn has(d: &mut Daemon, name: &str, u: Usage) {
     d.accounts.get_mut(name).unwrap().usage = Some(u);
 }
 
-/// perso is active; pro and third rest. Nobody reads their quotas.
+/// perso is active; pro and third rest. Nobody reads their quotas. Somebody worked here a moment ago.
 pub(super) fn three(tag: &str, perso: Usage, pro: Usage, third: Usage) -> (Daemon, Tmp) {
     let (mut d, t) = daemon(&format!("rules-{tag}"), true);
     d.settings.collect_seconds = 30;
+    d.rules.worked_ms = now_ms();
     third_account(&mut d, "third");
     for (n, u) in [("perso", perso), ("pro", pro), ("third", third)] {
         has(&mut d, n, u);
@@ -106,9 +107,7 @@ fn stopped(
     d.handle(Cmd::ModLimit {
         session: id.into(),
         agent: false,
-        claim: claim.map(str::to_string),
-        resets_at_ms,
-        at_ms: at,
+        by: LastTurn::limit(claim.map(str::to_string), resets_at_ms, at),
         reply: tx,
     });
     rx.recv().unwrap().unwrap()
@@ -735,8 +734,95 @@ fn what_the_session_is_told_says_what_becomes_of_it() {
             "{r}"
         );
         assert!(message.ends_with(words) && menu.contains(words), "{r}");
+        // More may have stopped by the time it is read: the notice goes out with the first one's report.
         let said = told(&d);
-        assert!(said[0].contains("1 session waits"), "{said:?}");
+        let waits = "The stopped sessions wait";
+        assert!(said[0].contains(waits), "{said:?}");
+    }
+}
+
+/// Seen for real on 20 December: the others only needed a sign-in, the person worked from afar, and the
+/// sessions said « Next back: Monday » for 32 hours. What would get them going now is said in them too.
+#[test]
+fn a_stopped_session_says_what_would_get_it_going_now() {
+    for agent in [false, true] {
+        let offered = with_a_reset(full(4 * DAY));
+        let (mut d, _t) = three(&format!("help-{agent}"), offered, full(DAY), full(5 * DAY));
+        let pro = d.paths.account_slot("pro");
+        pro.set_oauth(Some(&ended())).unwrap();
+        d.read_account("pro");
+        hello(&d, "s1", true);
+        d.mod_tick();
+        // For an answer the loop cannot give in time; nothing of it while another account has room.
+        let help = |d: &mut Daemon| {
+            d.rules.look_again = true;
+            d.accounts_tick();
+            d.mods.lock().unwrap().help.clone()
+        };
+        let now = help(&mut d);
+        assert!(
+            now.starts_with("To go on now, sign in again: pro@example.com. Offered"),
+            "{now}"
+        );
+        let out = d.accounts.get_mut("perso").unwrap().usage.replace(roomy());
+        has(&mut d, "third", roomy());
+        assert_eq!(help(&mut d), "");
+        d.accounts.get_mut("perso").unwrap().usage = out;
+        has(&mut d, "third", full(5 * DAY));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let by = LastTurn::limit(Some("seven_day".into()), Some(now_ms() + 4 * DAY), now_ms());
+        report(
+            &d,
+            json!({"kind": if agent { "state" } else { "limit" }, "session": "s1",
+            "claim": "seven_day", "resets_at_ms": by.resets_at_ms, "at_ms": by.ended_at_ms}),
+        );
+        d.handle(Cmd::ModLimit {
+            session: "s1".into(),
+            agent,
+            by,
+            reply: tx,
+        });
+        let r = rx.recv().unwrap().unwrap();
+        let menu = r["menu"].as_str().unwrap();
+        for words in [
+            "No account left. Next back: perso@example.com, ",
+            "To go on now, sign in again: pro@example.com. Offered reset: perso@example.com (ends: ",
+        ] {
+            assert!(menu.contains(words), "{menu}");
+        }
+        let next =
+            "on that account. This session goes on by itself as soon as an account has room.";
+        assert_eq!(menu.contains(next), !agent, "{menu}");
+    }
+}
+
+/// Other computers use up the account in use here, where nobody works, nor did for an hour: the switch is in
+/// the Log, and shows no notice.
+#[test]
+fn a_computer_where_nobody_works_switches_in_silence() {
+    let near = windows(&[("five_hour", 99.0, HOUR), ("seven_day", 30.0, 4 * DAY)]);
+    for (tag, minutes, status, notices) in [
+        ("never", None, "idle", 0),
+        ("long-ago", Some(70), "idle", 0),
+        ("lately", Some(50), "idle", 1),
+        ("a-question", Some(70), "waiting", 1),
+    ] {
+        let (mut d, _t) = three(&format!("quiet-{tag}"), roomy(), roomy(), full(DAY));
+        d.rules.worked_ms = 0;
+        if let Some(m) = minutes {
+            hello(&d, "s1", true);
+            works(&d, "s1");
+            d.mod_tick();
+            d.accounts_tick();
+            d.rules.worked_ms -= m * 60_000;
+        }
+        let its = json!({"kind": "state", "session": "s1", "status": status, "at_ms": now_ms()});
+        report(&d, its);
+        d.mod_tick();
+        has(&mut d, "perso", near.clone());
+        assert_eq!(d.review(), Moved::To("pro".into()), "{tag}");
+        assert_eq!(told(&d).len(), notices, "{tag}: {:?}", told(&d));
+        assert_eq!(switches(&d).len(), 1);
     }
 }
 

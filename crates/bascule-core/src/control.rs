@@ -63,6 +63,9 @@ pub struct LoginState {
     pub url: Option<String>,
     pub lines: Vec<String>,
     pub message: Option<String>,
+    /// Which one it is: what ends the one before says nothing of it.
+    #[serde(skip)]
+    number: u64,
 }
 
 /// The sign-in under way as the window shows it.
@@ -430,16 +433,15 @@ fn client(ctx: &Arc<Ctx>, stream: Stream, browser: bool) -> Result<()> {
 fn standing(ctx: &Ctx, session: Option<&str>) -> Option<Value> {
     let watching = ctx.shared.lock().unwrap()["observe_only"] == true;
     let s = settings(ctx).value;
-    let interactive = {
+    let (interactive, help) = {
         let hub = ctx.mods.lock().unwrap();
-        session
-            .and_then(|id| hub.sessions.get(id))
-            .is_some_and(|s| s.interactive)
+        let its = session.and_then(|id| hub.sessions.get(id));
+        (its.is_some_and(|s| s.interactive), hub.help.clone())
     };
     if watching || !interactive || !s.auto_switch || !s.switch_on_limit {
         return None;
     }
-    let (text, menu) = strings::limit_taken(&s);
+    let (text, menu) = strings::limit_taken(&s, false, &help);
     let lang = s.lang();
     let hint = strings::tr(&lang, "limit_menu_hint");
     let away = format!("{} {hint}", strings::tr(&lang, "service_away"));
@@ -459,31 +461,26 @@ fn take_limit(ctx: &Ctx, p: &Value, standing: Option<Value>) -> Result<Value> {
         .take(100)
         .collect();
     let agent = p.get("agent").and_then(Value::as_bool) == Some(true);
-    let claim = p
-        .get("claim")
-        .and_then(Value::as_str)
-        .map(|c| c.chars().filter(|c| !c.is_control()).take(40).collect());
-    let resets_at_ms = p.get("resets_at_ms").and_then(Value::as_i64);
-    let at_ms = p
-        .get("at_ms")
-        .and_then(Value::as_i64)
-        .unwrap_or_else(now_ms);
+    let by = claude_mod::limit_of(p, now_ms());
     let done = ask(
         ctx,
         |reply| Cmd::ModLimit {
             session,
             agent,
-            claim,
-            resets_at_ms,
-            at_ms,
+            by,
             reply,
         },
         LIMIT_ANSWER,
     );
     let mut answer = done.unwrap_or_else(|_| json!({"switched": false, "reason": "taken"}));
     if let Some(s) = standing {
+        if agent && answer["reason"] == "taken" {
+            let help = ctx.mods.lock().unwrap().help.clone();
+            let (text, menu) = strings::limit_taken(&settings(ctx).value, true, &help);
+            answer["message"] = json!(text);
+            answer["menu"] = json!(menu);
         // Not answered in time, or a limit told again.
-        if matches!(answer["reason"].as_str(), Some("taken" | "duplicate")) {
+        } else if matches!(answer["reason"].as_str(), Some("taken" | "duplicate")) {
             answer["menu"] = s["menu"].clone();
             if answer["reason"] == "taken" {
                 answer["message"] = s["message"].clone();
@@ -1346,10 +1343,16 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             Ok(json!({"ok": true}))
         }
         "login.cancel" => {
-            if let Some(l) = ctx.child.lock().unwrap().as_mut() {
-                platform::end(&mut l.child);
+            let mut child = ctx.child.lock().unwrap();
+            // Told late, once the next one began: not that one.
+            let name = p.get("account").and_then(Value::as_str);
+            let its = |s: &LoginState| name.is_none() || s.account.as_deref() == name;
+            if its(&ctx.login.lock().unwrap()) {
+                if let Some(l) = child.as_mut() {
+                    platform::end(&mut l.child);
+                }
+                login_now(ctx, |s| s.status = "cancelled".into());
             }
-            login_now(ctx, |s| s.status = "cancelled".into());
             Ok(json!({"ok": true}))
         }
         _ => bail!("unknown method '{method}'"),
@@ -1418,15 +1421,21 @@ fn web_next(ctx: &Ctx, p: &Value, gone: &dyn Fn() -> bool) -> Value {
 /// A sign-in by hand nobody finishes is given up after this long without a code: `claude auth login`
 /// goes on waiting (docs/internals.md), and holds every renewal meanwhile.
 const LOGIN_PATIENCE: Duration = Duration::from_secs(15 * 60);
+/// How long the next one waits for the end of one that is left behind.
+const LOGIN_ENDS: Duration = Duration::from_secs(5);
 
-/// A sign-in's thread: however it ends, no sign-in is left « running » (nothing else would ever
-/// start another one).
-struct SignIn(Arc<Ctx>);
+/// The thread of a sign-in, by its number: however it ends, that sign-in is not left « running » (nothing
+/// else would ever start another one).
+struct SignIn(Arc<Ctx>, u64);
 
 impl Drop for SignIn {
     fn drop(&mut self) {
-        *self.0.child.lock().unwrap() = None;
+        let mut child = self.0.child.lock().unwrap();
         let mut s = self.0.login.lock().unwrap();
+        if s.number != self.1 {
+            return;
+        }
+        *child = None;
         if s.status == "running" {
             s.status = "error".into();
             s.message = Some(FAILED.into());
@@ -1434,29 +1443,58 @@ impl Drop for SignIn {
     }
 }
 
+/// The turn of a sign-in by hand. One that still runs was left behind (its dialog went with the window):
+/// the person is at this one now, and that one ends.
+fn turn_by_hand(ctx: &Ctx, name: &str) -> Result<login::Turn> {
+    let cut = {
+        let mut child = ctx.child.lock().unwrap();
+        child.as_mut().map(|l| {
+            let runs = matches!(l.child.try_wait(), Ok(None));
+            platform::end(&mut l.child);
+            runs
+        })
+    };
+    let before = ctx.login.lock().unwrap().account.clone();
+    let until = Instant::now() + LOGIN_ENDS;
+    let turn = loop {
+        let turn = ctx.web.lock().unwrap().signing.take(name);
+        if turn.is_ok() || cut.is_none() || Instant::now() >= until {
+            break turn?;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // What it left in its folder: its own thread cannot any more. One that had just worked keeps it.
+    if let Some(other) = before.filter(|o| cut == Some(true) && o != name) {
+        login::forget(&ctx.paths.signin_slot(&other));
+    }
+    Ok(turn)
+}
+
 fn login_start(ctx: &Arc<Ctx>, name: &str) -> Result<Value> {
     not_updating(ctx)?;
-    if ctx.child.lock().unwrap().is_some() {
-        bail!("a sign-in is already running");
-    }
     let list = AccountList::load(&ctx.paths.accounts_file())?;
     let account = list
         .by_name(name)
         .with_context(|| format!("unknown account '{name}'"))?
         .clone();
-    let turn = ctx.web.lock().unwrap().signing.take(name)?;
+    let turn = turn_by_hand(ctx, name)?;
     let l = Login::start(&ctx.paths, &account, None, Some(turn), &ctx.program)?;
     *ctx.touched.lock().unwrap() = std::time::Instant::now();
-    login_now(ctx, |s| {
-        *s = LoginState {
-            account: Some(name.into()),
-            status: "running".into(),
-            ..Default::default()
-        }
-    });
-    *ctx.child.lock().unwrap() = Some(l);
+    let number = {
+        let mut child = ctx.child.lock().unwrap();
+        *child = Some(l);
+        login_now(ctx, |s| {
+            *s = LoginState {
+                account: Some(name.into()),
+                status: "running".into(),
+                number: s.number + 1,
+                ..Default::default()
+            };
+            s.number
+        })
+    };
     let ctx2 = ctx.clone();
-    let ends = SignIn(ctx.clone());
+    let ends = SignIn(ctx.clone(), number);
     alive::spawn("sign-in", move || {
         let _ends = ends;
         let mut late = false;
@@ -1477,10 +1515,10 @@ fn login_start(ctx: &Arc<Ctx>, name: &str) -> Result<Value> {
                 });
             }
             if let Ok(Some(status)) = l.child.try_wait() {
+                *g = None;
                 break Some(status.success());
             }
         };
-        *ctx2.child.lock().unwrap() = None;
         let mut result = match finished {
             Some(true) => login::verify(&ctx2.paths, &account).map(|_| "done".to_string()),
             _ if late => Err(anyhow::anyhow!("nobody finished the sign-in: given up")),
@@ -1511,7 +1549,7 @@ fn login_start(ctx: &Arc<Ctx>, name: &str) -> Result<Value> {
             let _ = ctx2.tx.lock().unwrap().send(Cmd::Reread { reply: tx });
         }
         login_now(&ctx2, |s| match result {
-            _ if s.status == "cancelled" => {}
+            _ if s.number != number || s.status == "cancelled" => {}
             Ok(st) => {
                 s.status = st;
                 log(&ctx2.paths, "login", json!({"account": account.name}));

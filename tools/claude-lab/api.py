@@ -105,9 +105,11 @@ class Api:
         self.calls, self.lock = [], threading.Lock()
         # What a scenario can have the Messages API do: fail (`overloaded`, `broken`: 500, `expired`: 401, `cut`: no
         # network), refuse for a moment though no limit is
-        # reached (`throttled`), take its time (seconds), start so many agents in its next answer, or take the
+        # reached (`throttled`), take its time (seconds), start so many agents in its next answer (on
+        # another model than the session's: `agents_model`), or take the
         # account each session worked with 30 s ago for its own, as Claude Code does with macOS's keychain.
         self.trouble, self.slow, self.agents, self.keeps = None, 0, 0, 0
+        self.agents_model = None
         self.kept = {}
         api = self
 
@@ -240,7 +242,8 @@ class Api:
         h.end_headers()
         blocks = [({"type": "text", "text": ""}, {"type": "text_delta", "text": text})]
         for n in range(starts):
-            work = json.dumps({"description": f"part {n}", "prompt": f"Agent work number {n}."})
+            work = json.dumps({"description": f"part {n}", "prompt": f"Agent work number {n}.",
+                               **({"model": self.agents_model} if self.agents_model else {})})
             blocks.append(({"type": "tool_use", "id": f"toolu_{time.time_ns()}{n}", "name": "Agent", "input": {}},
                            {"type": "input_json_delta", "partial_json": work}))
         parts = [part for n, (block, delta) in enumerate(blocks) for part in (

@@ -29,7 +29,8 @@ pub(super) enum Why {
     /// These windows were read at their wall, or over their threshold.
     Wall(Vec<String>),
     Over(Vec<(String, f64)>),
-    /// A limit was met: by a session, or as another program (`source`) reports.
+    /// A limit was met: by a session, or as another program (`source`) reports. The window it names, and
+    /// those the account is out on; none when nothing says it.
     Limit {
         source: Option<String>,
         claim: Option<String>,
@@ -50,11 +51,19 @@ impl std::fmt::Display for Why {
                 let all = over.iter().map(|(w, p)| format!("{w} {p:.0}%"));
                 write!(f, "anticipate: {}", all.collect::<Vec<_>>().join(", "))
             }
-            Why::Limit { source, claim, .. } => {
-                let claim = claim.as_deref().unwrap_or("unknown");
+            Why::Limit {
+                source,
+                claim,
+                windows,
+            } => {
+                let what = match claim {
+                    Some(c) => c.clone(),
+                    None if windows.is_empty() => "unknown".into(),
+                    None => windows.join(", "),
+                };
                 match source {
-                    Some(s) => write!(f, "limit ({s}): {claim}"),
-                    None => write!(f, "limit: {claim}"),
+                    Some(s) => write!(f, "limit ({s}): {what}"),
+                    None => write!(f, "limit: {what}"),
                 }
             }
         }
@@ -191,23 +200,20 @@ impl Daemon {
     /// notice of their own.)
     fn sessions_words(&self, lang: &str, now: bool) -> String {
         let active = self.active().unwrap_or_default();
-        let goes = |e: &&super::Entry| {
+        let goes = |e: &super::Entry| {
             let named: Vec<String> = e.limit_kind.iter().cloned().collect();
             let room = || self.room_for(&active, self.model_of(e).as_deref(), &named);
             e.waits() && (!now || !matches!(room(), Room::Until(_)))
         };
-        let n = self.resume.values().filter(goes).count();
-        let how = if self.settings.auto_send && !self.observe_only {
-            "go"
-        } else {
-            "ask"
-        };
-        let when = if now { "now" } else { "later" };
-        match n {
-            _ if now && how == "ask" => String::new(),
-            0 => String::new(),
-            1 => tr(lang, &format!("sessions_{when}_{how}_one")),
-            n => tr(lang, &format!("sessions_{when}_{how}_other")).replace("{n}", &n.to_string()),
+        if !self.resume.values().any(goes) {
+            return String::new();
+        }
+        // Without their number: a notice goes out with the first one's report, and more stop meanwhile.
+        match (now, self.settings.auto_send && !self.observe_only) {
+            (true, true) => tr(lang, "sessions_now_go"),
+            (true, false) => String::new(),
+            (false, true) => tr(lang, "sessions_later_go"),
+            (false, false) => tr(lang, "sessions_later_ask"),
         }
     }
 
@@ -221,6 +227,11 @@ impl Daemon {
         trust: Trust,
         asks: bool,
     ) {
+        // Other computers use the account up, and nobody works here: it is in the journal.
+        let by_numbers = matches!(why, Why::Wall(_) | Why::Over(_) | Why::Return);
+        if by_numbers && !asks && !self.used_lately() {
+            return;
+        }
         let lang = self.lang();
         let title = tr(&lang, "switched").replace("{a}", &self.label(to));
         let unread = match trust {
@@ -270,20 +281,21 @@ impl Daemon {
         back.unwrap_or_default()
     }
 
-    /// The same, in the session a limit just stopped, with what becomes of it.
-    pub(super) fn no_account_text(&self, lang: &str) -> String {
+    /// The same, in the session a limit just stopped, with what would get it going now (the person may be
+    /// far from this computer) and what becomes of it: nothing after an `agent`'s, which left it at work.
+    pub(super) fn no_account_text(&self, lang: &str, agent: bool) -> String {
         let goes = self.settings.auto_send && !self.observe_only;
-        let next = if goes {
-            "limit_waits_auto"
-        } else {
-            "limit_waits_app"
+        let next = match (agent, goes) {
+            (true, _) => String::new(),
+            (_, true) => tr(lang, "limit_waits_auto"),
+            (_, false) => tr(lang, "limit_waits_app"),
         };
-        sentences(&[self.no_account_words(lang), tr(lang, next)])
+        sentences(&[self.no_account_words(lang), self.help_words(lang), next])
     }
 
     /// What would give the sessions somewhere to go: a sign-in only the person can make, a reset
     /// Anthropic offers.
-    fn help_words(&self, lang: &str) -> String {
+    pub(super) fn help_words(&self, lang: &str) -> String {
         let all: Vec<String> = self.list.accounts.iter().map(|a| a.name.clone()).collect();
         let rotation = engine::rotation(&self.settings, &all);
         let out = |n: &&String| {
@@ -635,7 +647,9 @@ mod tests {
                 "near_title",
                 "offered_until",
                 "help_sign_in",
-                "sessions_later_go_other",
+                "sessions_now_go",
+                "sessions_later_go",
+                "sessions_later_ask",
                 "unseen_body",
             ] {
                 assert_ne!(tr(lang, key), key, "{lang}: no words for {key}");

@@ -423,7 +423,7 @@ fn a_sign_in_that_stops_on_an_error_is_over() {
     let (tx, _rx) = channel();
     let ctx = ctx(&p, tx, None);
     ctx.login.lock().unwrap().status = "running".into();
-    let guard = SignIn(ctx.clone());
+    let guard = SignIn(ctx.clone(), 0);
     let ended = std::thread::spawn(move || {
         let _guard = guard;
         panic!("a bug");
@@ -519,6 +519,18 @@ fn a_limit_is_answered_at_once_whatever_the_loop_is_at() {
     assert_eq!(r["menu"], standing["menu"]);
     // It names no account: which one takes over is not known yet.
     assert_eq!(r["message"], standing["message"]);
+    // With no account left, as far as the loop knew, what would help now is said at once too.
+    s.mods.lock().unwrap().help = "To go on now, sign in again: b.".into();
+    let again = call(&s.paths, "mod.report", limit()).unwrap();
+    let said = format!(
+        "{} To go on now, sign in again: b.",
+        standing["message"].as_str().unwrap()
+    );
+    assert_eq!(again["message"], said);
+    assert!(
+        again["menu"].as_str().unwrap().starts_with(&said),
+        "{again}"
+    );
     // The hub knows the stop, and the loop finds the command when it comes back.
     assert!(s.mods.lock().unwrap().sessions["s1"].hit_limit());
     let Ok(Cmd::ModLimit { session, reply, .. }) = s.rx.try_recv() else {
@@ -527,6 +539,27 @@ fn a_limit_is_answered_at_once_whatever_the_loop_is_at() {
     assert_eq!(session, "s1");
     // Its answer comes too late for the mod: nobody waits for it.
     assert!(reply.send(Ok(json!({}))).is_err());
+}
+
+/// An agent's limit: the session itself is not stopped, and nothing says that it goes on.
+#[test]
+fn an_agents_limit_is_answered_at_once_too() {
+    let s = service("busy-agent");
+    call(&s.paths, "mod.report", stands(json!({}))).unwrap();
+    let words = "You've hit your Fable limit · resets Dec 26";
+    let its = json!({"kind": "limit", "agent": true, "claim": null, "resets_at_ms": null, "at_ms": 5,
+        "message": words, "model": "claude-fable-5-2"});
+    let r = call(&s.paths, "mod.report", stands(its)).unwrap();
+    assert_eq!(r["reason"], "taken", "{r}");
+    let menu = r["menu"].as_str().unwrap();
+    assert!(menu.ends_with("/rate-limit-options."), "{menu}");
+    assert!(!menu.contains("his session"), "{menu}");
+    let Ok(Cmd::ModLimit { agent, by, .. }) = s.rx.try_recv() else {
+        panic!("no command for the loop");
+    };
+    assert!(agent && by.ended_at_ms == Some(5));
+    assert_eq!(by.message.as_deref(), Some(words));
+    assert_eq!(by.model.as_deref(), Some("claude-fable-5-2"));
 }
 
 #[test]

@@ -1334,7 +1334,7 @@ fn the_user_is_asked_once_for_all_when_they_are_there() {
     let told = l.told();
     assert_eq!(told.len(), 1, "{told:?}");
     // What one click does: both, and before when.
-    assert!(told[0].starts_with("2 accounts to sign in again before "));
+    assert!(told[0].starts_with("2 accounts to sign in again on this computer before "));
     assert!(told[0].contains("work@example.com, perso@example.com"));
     assert!(told[0].contains("a minute each") && told[0].contains("does the rest"));
     // Once, even after an update restarts the service.
@@ -1377,7 +1377,7 @@ fn accounts_signed_in_one_after_the_other_make_one_question() {
         told.extend(l.told());
     }
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].starts_with("3 accounts to sign in again before "));
+    assert!(told[0].starts_with("3 accounts to sign in again on this computer before "));
     // On the last day, once; when they ended, once.
     for left in [2 * DAY + HOUR, 3 * DAY + MIN] {
         for t in (0..40).map(|i| now + left + i * 10_000) {

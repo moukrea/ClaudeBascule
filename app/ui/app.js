@@ -1265,7 +1265,7 @@ function startLogin(a) {
   const under = () => me.stage === "starting" || me.stage === "running";
   me.m = modal({ title: tr("login_title", { a: a.label }), body: null, stays: (how) => how !== "cross" && under(),
     onClose: () => {
-      if (under()) { me.stopped = true; call("login.cancel").catch(() => {}); }
+      if (under()) { me.stopped = true; call("login.cancel", { account: me.account }).catch(() => {}); }
       if (login === me) login = null;
     } });
   beginLogin(me);
@@ -1275,7 +1275,7 @@ async function beginLogin(me) {
   paintLogin(me);
   try {
     await call("login.start", { account: me.account });
-    if (me.stopped) call("login.cancel").catch(() => {}); // closed before it had started
+    if (me.stopped) call("login.cancel", { account: me.account }).catch(() => {}); // closed before it had started
     me.stage = "running";
     setTimeout(() => { if (me.stage === "running" && !me.more) { me.more = true; paintLogin(me); } }, 60000);
   } catch (e) { me.stage = "failed"; me.why = String(e); }

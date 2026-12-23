@@ -174,7 +174,7 @@ export function register(on) {
   on('classic.StopFailure', async ($, e, next) => {
     let check = null
     if (e.agent_id !== undefined) {
-      if (e.error === 'rate_limit') check = agentLimit($)
+      if (e.error === 'rate_limit') check = agentLimit($, e)
     } else {
       turn.error = e.error
       if (e.error === 'rate_limit') check = limitHit($, 'stop_failure', e.last_assistant_message)
@@ -490,8 +490,7 @@ async function limitCheck($, t, how, message) {
     at_ms: Math.max(at, (began || 0) + 1),
     how,
     ...windowOf(full),
-    // Claude Code's words (« You've hit your weekly limit · resets … »).
-    message: message ? String(message).slice(0, 200) : null,
+    message: wordsOf(message),
     menu: false,
   }
   await tellStop($, t)
@@ -522,12 +521,14 @@ async function tellAgain($, t, tell) {
 
 /**
  * A subagent met the limit: the account is handled, and the main loop is left alone. It works on,
- * or stops by itself.
+ * or stops by itself. The agent can use another model than the session: its refusal names it.
  */
-async function agentLimit($) {
+async function agentLimit($, e) {
   const at = await now($)
   const full = await fullWindow($, at)
-  const answered = report($, { kind: 'limit', how: 'agent', agent: true, ...windowOf(full), at_ms: at })
+  const model = typeof e.model === 'string' ? e.model : null
+  const its = { ...windowOf(full), message: wordsOf(e.last_assistant_message), model }
+  const answered = report($, { kind: 'limit', how: 'agent', agent: true, ...its, at_ms: at })
   aside = { answered }
   await answered
 }
@@ -545,6 +546,11 @@ async function fullWindow($, at) {
     if (!best || (w.resetsAt || '') > (best.resetsAt || '')) best = w
   }
   return best
+}
+
+/** Claude Code's words for a limit (« You've hit your weekly limit · resets … »). */
+function wordsOf(message) {
+  return message ? String(message).slice(0, 200) : null
 }
 
 function windowOf(full) {

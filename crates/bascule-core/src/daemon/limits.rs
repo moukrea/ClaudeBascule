@@ -25,18 +25,28 @@ enum Out {
     Unknown,
 }
 
-/// What was refused, as far as it is known: the model of the session's last answer, and Claude Code's
-/// words, which name the model when the person took another since (« You've hit your Fable limit »).
+/// What was refused, as far as it is known: the model of the session's last answer, or its agent's, and
+/// Claude Code's words, which name the model when the person took another since (« You've hit your Fable
+/// limit »).
 #[derive(Default)]
 struct Refused {
     model: Option<String>,
     words: Option<String>,
+    /// The window it names (`five_hour`, `seven_day`), and its reset.
+    claim: Option<String>,
+    resets_at_ms: Option<i64>,
+    /// The session whose agent it was.
+    agent_of: Option<String>,
 }
 
 /// The full windows that stop a session: the five hours, the week, else the model's that the refusal
 /// names, else its own model's (any model's when it is not known).
 fn walls(u: &Usage, what: &Refused) -> Out {
-    let full = engine::at_wall(u);
+    let words = what.words.as_slice();
+    let full = engine::at_wall(u, |w| {
+        let model = || engine::window_model(w).is_some() && engine::window_in_use(w, words);
+        what.claim.as_deref() == Some(w) || model()
+    });
     let (global, models): (Vec<_>, Vec<_>) = full
         .into_iter()
         .partition(|(w, _)| engine::GLOBAL_WINDOWS.contains(&w.as_str()));
@@ -139,8 +149,12 @@ impl Daemon {
             "limit.reported",
             json!({"source": source, "account": active, "claim": claim, "resets_at": resets_at_ms}),
         );
-        let what = Refused::default();
-        Ok(self.refused(&active, claim.as_deref(), now, &what, Some(source)))
+        let what = Refused {
+            claim,
+            resets_at_ms,
+            ..Default::default()
+        };
+        Ok(self.refused(&active, now, &what, Some(source)))
     }
 
     /// A usage limit refused a request of the account in use, and its own numbers decide. A
@@ -149,27 +163,57 @@ impl Daemon {
     fn refused(
         &mut self,
         active: &str,
-        claim: Option<&str>,
         at_ms: i64,
         what: &Refused,
         source: Option<String>,
     ) -> Value {
+        let mut known = true;
         let (windows, until) = match self.is_out(active, at_ms, what) {
             Out::Until(windows, until) => (windows, until),
             Out::No => return json!({"switched": false, "reason": "room", "active": active}),
-            // The window it names, for a while.
+            // The window it names.
             Out::Unknown => {
                 let model = (what.words.as_ref()).and_then(|w| self.window_in_words(w));
+                let claim = what.claim.as_deref();
+                known = claim.is_some() || model.is_some();
                 let window = model.unwrap_or_else(|| engine::window_of_claim(claim).into());
-                (vec![window], now_ms() + UNREAD_MARK_MS)
+                let until = self.out_unread(active, &window, what.resets_at_ms);
+                (vec![window], until)
             }
         };
+        if let Some(session) = &what.agent_of {
+            let its = windows.iter().filter_map(|w| engine::window_model(w));
+            self.agents_use(session, its.chain(what.model.clone()).collect());
+        }
         let why = Why::Limit {
             source,
-            claim: claim.map(str::to_string),
-            windows: windows.clone(),
+            claim: what.claim.clone(),
+            // Nothing names it, and the numbers cannot be had: the week is a guess, not to be told.
+            windows: if known { windows.clone() } else { vec![] },
         };
         self.limit_met(active, windows, until, why)
+    }
+
+    /// Until when an account whose numbers cannot be had is left, on a refusal's word: for a while; until the
+    /// reset it names (of the five hours or the week) when that window refuses again once the account was
+    /// taken back. Several sessions refused at one moment say no more than one.
+    fn out_unread(&mut self, account: &str, window: &str, resets_at_ms: Option<i64>) -> i64 {
+        let now = now_ms();
+        let brief = now + UNREAD_MARK_MS;
+        let named = resets_at_ms.filter(|t| *t > now && engine::GLOBAL_WINDOWS.contains(&window));
+        let Some(reset) = named else {
+            return brief;
+        };
+        let its = (account.to_string(), window.to_string());
+        let before = self.rules.unread.get(&its);
+        match before.filter(|(r, _)| (r - reset).abs() < 60_000) {
+            Some((_, at)) if now - at > LEFT_MS => reset,
+            Some(_) => brief,
+            None => {
+                self.rules.unread.insert(its, (reset, now));
+                brief
+            }
+        }
     }
 
     /// Whether the account is out, as it says itself: by the numbers read since that moment, or a
@@ -232,8 +276,8 @@ impl Daemon {
     }
 
     /// What the mod shows in the session after a limit: where Claude Bascule went, and how the
-    /// session goes on.
-    fn limit_message(&self, answer: &Value) -> Option<String> {
+    /// session goes on. After an `agent`'s, it was not stopped: nothing is said of it.
+    fn limit_message(&self, answer: &Value, agent: bool) -> Option<String> {
         let lang = self.lang();
         // A straggler of the account Claude Bascule just left: the session is on the new one.
         let to = if answer["switched"] == true || answer["reason"] == "switching" {
@@ -244,19 +288,20 @@ impl Daemon {
             None
         };
         if let Some(to) = to {
+            let switched = tr(&lang, "limit_switched").replace("{a}", &self.label(to));
+            if agent {
+                return Some(switched);
+            }
             let next = if self.settings.auto_send && !self.observe_only {
                 "limit_resume_auto"
             } else {
                 "limit_resume_app"
             };
-            return Some(format!(
-                "{} {}",
-                tr(&lang, "limit_switched").replace("{a}", &self.label(to)),
-                tr(&lang, next)
-            ));
+            return Some(format!("{switched} {}", tr(&lang, next)));
         }
         match answer["reason"].as_str() {
-            Some("none_available") => Some(self.no_account_text(&lang)),
+            Some("none_available") => Some(self.no_account_text(&lang, agent)),
+            Some("room") if agent => Some(tr(&lang, "limit_agent_room")),
             Some("room") => Some(tr(&lang, "limit_with_room")),
             // An account has room and could not be taken.
             Some("failed") => {
@@ -317,8 +362,16 @@ impl Daemon {
         };
         let at = by.ended_at_ms.unwrap_or(now);
         let what = Refused {
-            model: self.session_model(s.conversation()),
+            // An agent's own: it can be another one than its session's.
+            model: if agent {
+                by.model.clone()
+            } else {
+                self.session_model(s.conversation())
+            },
             words: by.message.clone(),
+            claim: by.limit_kind.clone(),
+            resets_at_ms: by.resets_at_ms,
+            agent_of: agent.then(|| s.session.clone()),
         };
         // Met since the switch, on an account whose window resets at the same minute as the last one's:
         // the account in use says whether it is out itself.
@@ -344,8 +397,7 @@ impl Daemon {
             }
             json!({"switched": false, "reason": "reset", "active": active})
         } else {
-            let kind = by.limit_kind.as_deref();
-            self.refused(&active, kind, at, &what, None)
+            self.refused(&active, at, &what, None)
         };
         // Refused with room, or once more with the previous sign-in: tried again, later each time.
         let listed = self.resume.get(s.conversation()).filter(|_| s.interactive);
@@ -357,7 +409,7 @@ impl Daemon {
         if again {
             self.refused_with_room(s);
         }
-        let message = self.limit_message(&answer);
+        let message = self.limit_message(&answer, agent);
         // Claude Bascule takes the session on (it switched, or resumes it when an account comes
         // back): the mod answers Claude Code's usage-limit menu with this text instead of letting
         // the menu hold the session (docs/internals.md, "The usage-limit menu").

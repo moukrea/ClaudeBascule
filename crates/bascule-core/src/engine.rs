@@ -174,12 +174,14 @@ pub fn threshold_key(w: &str) -> &str {
     }
 }
 
-/// Windows at their wall (100 %), with their reset time in ms when known.
-pub fn at_wall(usage: &Usage) -> Vec<(String, Option<i64>)> {
+/// Windows at their wall (100 %), with their reset time in ms when known; from 98 % on, one that a refusal
+/// `named`: the usage API lags behind the last points when several computers use them.
+pub fn at_wall(usage: &Usage, named: impl Fn(&str) -> bool) -> Vec<(String, Option<i64>)> {
+    let late = |w: &Window| w.percent >= WALL - NEAR_WALL && named(&w.name);
     usage
         .windows
         .iter()
-        .filter(|w| w.percent >= WALL)
+        .filter(|w| w.percent >= WALL || late(w))
         .map(|w| (w.name.clone(), reset_of(w)))
         .collect()
 }

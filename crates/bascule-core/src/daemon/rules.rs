@@ -18,7 +18,8 @@ const NOW_MS: i64 = 120_000;
 /// An account that could not be taken is left out for this long (minutes), the first time and the next
 /// ones: the fault may pass, and be nobody's (a full disk).
 const UNFIT: [u64; 3] = [1, 5, 30];
-/// A model counts as used lately for this long after its last answer.
+/// A model counts as used lately for this long after its last answer, and as at work after the refusal of
+/// an agent.
 const LATELY_MS: i64 = 3_600_000;
 /// A service that starts waits this long for the first numbers of the account in use, before it decides
 /// on the ones the last run left.
@@ -38,6 +39,13 @@ pub(super) struct Rules {
     pub stuck: Option<Stuck>,
     /// The windows a report of another program named, until an account has room on them.
     named: Vec<String>,
+    /// When a session was last seen at work.
+    pub worked_ms: i64,
+    /// The windows accounts nobody could read refused a session on: the reset they named, and when.
+    pub unread: HashMap<(String, String), (i64, i64)>,
+    /// The models agents were refused on, with their session, and when: nothing tells of the agents that
+    /// are answered.
+    agents: HashMap<(String, String), i64>,
     unfit: HashMap<String, Unfit>,
     /// The windows over their threshold when the person chose the account in use.
     accepted: Vec<String>,
@@ -131,6 +139,9 @@ impl Daemon {
     fn look_at_rules(&mut self) {
         self.mods.lock().unwrap().watch = self.watch_from();
         let now = now_ms();
+        if self.at_work() {
+            self.rules.worked_ms = now;
+        }
         // An account is back: read first, another computer may have used it since.
         let back = self.waiting_return.clone().filter(|(_, at)| now >= *at);
         let minute = Duration::from_secs(60);
@@ -146,7 +157,18 @@ impl Daemon {
         if (self.rules.look_again || back.is_some() || old) && !first {
             self.review();
             self.tell_unread();
+            self.keep_help();
         }
+    }
+
+    /// What a session stopped now is told of what would get it going, when the loop cannot answer in time
+    /// (`control::standing`): nothing while another account has room.
+    fn keep_help(&self) {
+        let help = match self.active() {
+            Some(a) if !self.room_elsewhere(&a) => self.help_words(&self.lang()),
+            _ => String::new(),
+        };
+        self.mods.lock().unwrap().help = help;
     }
 
     // ---- what is known ----------------------------------------------------------------------
@@ -170,6 +192,11 @@ impl Daemon {
                 need.lately.push(model.clone());
             }
         }
+        for ((session, model), at) in &self.rules.agents {
+            if now - at < LATELY_MS && self.sessions.contains_key(session) {
+                need.working.push(model.clone());
+            }
+        }
         for e in self.resume.values().filter(|e| e.waits()) {
             need.waiting.extend(self.model_of(e));
         }
@@ -178,6 +205,14 @@ impl Daemon {
             models.dedup();
         }
         need
+    }
+
+    /// An agent of this session was refused, and asked for these models: they are at work.
+    pub(super) fn agents_use(&mut self, session: &str, models: Vec<String>) {
+        let now = now_ms();
+        self.rules.agents.retain(|_, at| now - *at < LATELY_MS);
+        let its = models.into_iter().map(|m| ((session.to_string(), m), now));
+        self.rules.agents.extend(its);
     }
 
     /// The model's window a refusal's words name (« You've hit your Fable limit »), among those the
@@ -203,6 +238,15 @@ impl Daemon {
     pub(super) fn at_work(&self) -> bool {
         let busy = |s: &crate::claude_mod::Session| s.status == "busy";
         self.sessions.values().any(busy) || self.unseen.count > 0
+    }
+
+    /// Whether somebody works with Claude Code here, waits for it, or did within the hour.
+    pub(super) fn used_lately(&self) -> bool {
+        let need = self.need(&[]);
+        let asks = self.sessions.values().any(|s| s.status == "waiting");
+        let waits = self.resume.values().any(|e| e.waits());
+        let worked = !need.working.is_empty() || !need.lately.is_empty();
+        asks || waits || worked || now_ms() - self.rules.worked_ms < LATELY_MS || self.at_work()
     }
 
     /// An account's numbers. For the one in use, what its sessions were told with their last answers
@@ -824,6 +868,22 @@ impl Daemon {
 impl Daemon {
     pub fn left_out_for(&self, name: &str) -> Duration {
         self.rules.unfit[name].until - Instant::now()
+    }
+
+    /// The while an account nobody can read is left for is over.
+    pub fn taken_back_unread(&mut self) {
+        self.exhausted.clear();
+        self.rules
+            .unread
+            .values_mut()
+            .for_each(|(_, at)| *at -= 600_000);
+    }
+
+    pub fn an_hour_without_agents(&mut self) {
+        self.rules
+            .agents
+            .values_mut()
+            .for_each(|at| *at -= LATELY_MS);
     }
 
     pub fn left_out_no_more(&mut self, name: &str) {

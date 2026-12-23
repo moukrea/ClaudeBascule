@@ -872,6 +872,8 @@ fn switches_before_the_wall() {
     );
     w.reread();
     assert_eq!(w.state()["active"], "perso", "94 % is under the threshold");
+    // Somebody works here: they are told of the switch.
+    w.report(stands(json!({"kind": "hello", "status": "busy"})));
     w.usage(
         "perso",
         &[("five_hour", 96.0, HOUR), ("seven_day", 20.0, DAY)],

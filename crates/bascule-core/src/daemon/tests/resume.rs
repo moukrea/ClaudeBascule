@@ -1030,6 +1030,55 @@ fn a_message_that_comes_to_nothing_is_tried_again_then_told() {
 }
 
 /// Asked again within a millisecond, or once the clock was set back.
+/// Six tries refused on an account whose numbers show room (they lag behind, or it was no usage limit): the
+/// session is given up. Another account takes it on, or the reset its limit named; else it would stay stopped
+/// for days beside an account with room.
+#[test]
+fn a_session_given_up_on_refusals_goes_on_once_that_can_help() {
+    for way in ["switch", "reset", "a-models-reset"] {
+        let (mut d, _t) = daemon(&format!("given-up-{way}"), true);
+        d.settings.reset_margin_seconds = 0;
+        numbers(&mut d, "perso", &[("five_hour", 40.0), ("seven_day", 20.0)]);
+        let resets = now_ms() + HOUR;
+        let refused = |d: &mut Daemon| {
+            let at = later();
+            let mut stop =
+                json!({"at_ms": at, "claim": "five_hour", "resets_at_ms": resets, "menu": true});
+            // Only the transcript says when a model's week starts again.
+            if way == "a-models-reset" {
+                (stop["claim"], stop["resets_at_ms"]) = (Value::Null, Value::Null);
+                writes(d, "abc", &[refusal(at)]);
+            }
+            stands(d, "s1", json!({"conversation": "abc", "stop": stop}));
+            turn(d);
+        };
+        for _ in 0..6 {
+            refused(&mut d);
+            due(&mut d, "s1");
+            asked(&d, "s1");
+        }
+        refused(&mut d);
+        assert_eq!(state(&mut d, "s1"), EntryState::Failed);
+        assert_eq!(told(&d).len(), 1);
+        assert!(listed(&mut d, "s1").resets_at_ms > Some(now_ms()), "{way}");
+        // Nothing has changed: it is left to the person.
+        turn(&mut d);
+        assert_eq!(requests(&d, "s1"), 0);
+        if way == "switch" {
+            d.do_switch("pro", "", false).unwrap();
+            told(&d);
+        } else {
+            listed(&mut d, "s1").resets_at_ms = Some(now_ms() - 1);
+        }
+        turn(&mut d);
+        turn(&mut d);
+        asked(&d, "s1");
+        let e = listed(&mut d, "s1");
+        assert_eq!((e.tries, e.note.clone()), (0, None), "{way}");
+        assert!(told(&d).is_empty(), "{way}");
+    }
+}
+
 #[test]
 fn each_request_has_a_name_of_its_own() {
     let (mut d, _t) = daemon("names", true);
