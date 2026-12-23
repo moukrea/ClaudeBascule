@@ -5,16 +5,16 @@ use crate::resume::{DAY_MS, OWN_CONTINUE_WAIT_MS};
 
 const HOUR: i64 = 3_600_000;
 
-fn dismiss(d: &mut Daemon, id: &str) {
+fn dismiss(d: &mut Daemon, id: &str) -> Value {
     let (tx, rx) = std::sync::mpsc::channel();
     d.handle(Cmd::Dismiss {
         sessions: vec![id.into()],
         reply: tx,
     });
-    rx.recv().unwrap().unwrap();
+    rx.recv().unwrap().unwrap()
 }
 
-fn send(d: &mut Daemon, id: &str, text: Option<&str>) {
+fn send(d: &mut Daemon, id: &str, text: Option<&str>) -> Value {
     let (tx, rx) = std::sync::mpsc::channel();
     let texts = text.map(|t| (id.to_string(), t.to_string()));
     d.handle(Cmd::Send {
@@ -22,7 +22,7 @@ fn send(d: &mut Daemon, id: &str, text: Option<&str>) {
         texts: texts.into_iter().collect(),
         reply: tx,
     });
-    rx.recv().unwrap().unwrap();
+    rx.recv().unwrap().unwrap()
 }
 
 /// The mod says what became of a request.
@@ -953,8 +953,7 @@ fn a_message_that_comes_to_nothing_is_tried_again_then_told() {
     // Refused, then gone nowhere, then a turn the API failed.
     for round in 0..6 {
         let id = asked(&d, "s1")["id"].clone();
-        // Never the last one's, even at the same millisecond: its answer would pass for that one's.
-        ids.push(id.as_str().unwrap().rsplit_once('.').unwrap().0.to_string());
+        ids.push(id.as_str().unwrap().to_string());
         match round {
             0 => {
                 answers(&mut d, "s1", &id, "sent", None);
@@ -993,7 +992,58 @@ fn a_message_that_comes_to_nothing_is_tried_again_then_told() {
     assert_eq!(listed(&mut d, "s1").tries, 0);
 }
 
+/// Two requests within a millisecond: the same answer to both would pass for one said again.
+#[test]
+fn each_request_has_a_name_of_its_own() {
+    let (mut d, _t) = daemon("names", true);
+    stands(&d, "s1", json!({"stop": week(now_ms() - 10_000)}));
+    turn(&mut d);
+    asked(&d, "s1");
+    let e = listed(&mut d, "s1");
+    let last = now_ms() + 900;
+    (e.asked_ms, e.request, e.state) = (last, None, EntryState::Pending);
+    due(&mut d, "s1");
+    let id = asked(&d, "s1")["id"].as_str().unwrap().to_string();
+    assert!(id.ends_with(&format!(".{:x}", last + 1)), "{id}");
+}
+
 // ---- in the window --------------------------------------------------------------------------
+
+/// What the person typed is for the stop they saw: not for the next one, on whichever account.
+#[test]
+fn a_message_typed_for_one_stop_is_not_sent_at_the_next() {
+    let (mut d, _t) = daemon("old-text", true);
+    let at = now_ms() - 10_000;
+    stands(&d, "s1", json!({"stop": week(at)}));
+    turn(&mut d);
+    send(&mut d, "s1", Some("Yes, drop the old table."));
+    assert_eq!(asked(&d, "s1")["text"], "Yes, drop the old table.");
+    // They answer the session themselves, and it stops again: that message never went.
+    let t = later();
+    stands(&d, "s1", json!({"turn_at_ms": t, "stop": week(t + 90)}));
+    // The new account is out, and the first one has room again.
+    d.handle(Cmd::Restate);
+    numbers(&mut d, "pro", &[("five_hour", 100.0)]);
+    numbers(&mut d, "perso", &[("five_hour", 1.0), ("seven_day", 40.0)]);
+    d.exhausted.clear();
+    turn(&mut d);
+    assert_eq!(d.active().as_deref(), Some("perso"));
+    assert_eq!(asked(&d, "s1")["text"], d.settings.resume_text());
+}
+
+/// A page drawn a moment ago can name a session that left the list since: who asked is told.
+#[test]
+fn a_session_that_left_the_list_is_said_so() {
+    let (mut d, _t, _) = waits("left-the-list");
+    assert_eq!(send(&mut d, "none", None)["unknown"], json!(["none"]));
+    let r = send(&mut d, "s1", None);
+    assert_eq!((&r["sent"], &r["unknown"]), (&json!(["s1"]), &json!([])));
+    assert_eq!(dismiss(&mut d, "s1")["dismissed"], json!(["s1"]));
+    // Dismissed: no longer there for either.
+    assert_eq!(dismiss(&mut d, "s1")["unknown"], json!(["s1"]));
+    assert_eq!(send(&mut d, "s1", None)["unknown"], json!(["s1"]));
+    assert_eq!(state(&mut d, "s1"), EntryState::Dismissed);
+}
 
 #[test]
 fn without_auto_send_the_user_resumes_it_by_hand() {
@@ -1143,6 +1193,11 @@ fn the_journal_does_not_keep_what_was_typed() {
     let file = std::fs::read_to_string(d.paths.log_file()).unwrap();
     assert!(file.contains("session.limit") && file.contains("resume.asked"));
     assert!(!file.contains("hunter2"), "{file}");
-    // The window shows which session it was.
-    assert_eq!(events_of(&d, "session.limit")[0]["data"]["title"], title);
+    // The window shows which session it was, and where.
+    assert!(!file.contains("\"/w\""), "{file}");
+    let shown = &events_of(&d, "session.limit")[0]["data"];
+    assert_eq!(
+        (&shown["title"], &shown["cwd"]),
+        (&json!(title), &json!("/w"))
+    );
 }

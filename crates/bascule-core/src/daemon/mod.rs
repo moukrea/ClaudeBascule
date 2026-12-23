@@ -295,15 +295,19 @@ impl Daemon {
     }
 
     /// An event of a session. The journal's file names it by its id: its title is the first line
-    /// of what the person typed, which only the window shows.
+    /// of what the person typed, which only the window shows, with its folder.
     fn session_event(&mut self, kind: &str, session: &str, mut data: Value) {
         data["session"] = json!(session);
         log(&self.paths, kind, data.clone());
-        let mut listed = self.resume.values().filter(|e| e.session == session);
-        let listed = listed.next().map(|e| e.title.clone());
-        let title = listed.or_else(|| self.sessions.get(session).map(|s| s.title.clone()));
-        if let Some(t) = title {
-            data["title"] = json!(t);
+        let listed = self.resume.values().find(|e| e.session == session);
+        let listed = listed.map(|e| (e.title.clone(), e.cwd.clone()));
+        let open = || {
+            let s = self.sessions.get(session)?;
+            Some((s.title.clone(), s.cwd.clone()))
+        };
+        if let Some((title, cwd)) = listed.or_else(open) {
+            data["title"] = json!(title);
+            data["cwd"] = json!(cwd);
         }
         self.show_event(kind, data);
     }
@@ -445,11 +449,11 @@ impl Daemon {
                 texts,
                 reply,
             } => {
-                for s in &sessions {
-                    self.send_now(s, texts.get(s).cloned());
-                }
+                let (sent, unknown): (Vec<_>, Vec<_>) = sessions
+                    .into_iter()
+                    .partition(|s| self.send_now(s, texts.get(s).cloned()));
                 self.process_resume();
-                let _ = reply.send(Ok(json!({"ok": true})));
+                let _ = reply.send(Ok(json!({"ok": true, "sent": sent, "unknown": unknown})));
             }
             Cmd::Add { sessions, reply } => {
                 let mut added = vec![];
@@ -462,11 +466,11 @@ impl Daemon {
                 let _ = reply.send(Ok(json!({"added": added})));
             }
             Cmd::Dismiss { sessions, reply } => {
-                for s in &sessions {
-                    self.dismiss_resume(s);
-                }
+                let (gone, unknown): (Vec<_>, Vec<_>) =
+                    sessions.into_iter().partition(|s| self.dismiss_resume(s));
                 self.save_resume();
-                let _ = reply.send(Ok(json!({"ok": true})));
+                let answer = json!({"ok": true, "dismissed": gone, "unknown": unknown});
+                let _ = reply.send(Ok(answer));
             }
             Cmd::AdoptLogin { account, reply } => {
                 let r = self.adopt_login(&account);

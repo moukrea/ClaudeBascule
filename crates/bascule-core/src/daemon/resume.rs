@@ -277,11 +277,12 @@ impl Daemon {
 
     // ---- the person -------------------------------------------------------------------------
 
-    /// The conversation on the list the window names, by its session or by itself.
+    /// The conversation on the list the window names, by its session or by itself; None once it left.
     fn listed(&self, id: &str) -> Option<String> {
         let shown = self.sessions.get(id).map(|s| s.conversation());
-        let is = |e: &&Entry| e.session == id || e.conversation == id;
-        let one = self.resume.get(shown.unwrap_or(id));
+        let open = |e: &&Entry| !e.dismissed();
+        let one = self.resume.get(shown.unwrap_or(id)).filter(open);
+        let is = |e: &&Entry| open(e) && (e.session == id || e.conversation == id);
         one.or_else(|| self.resume.values().find(is))
             .map(|e| e.conversation.clone())
     }
@@ -310,9 +311,12 @@ impl Daemon {
         true
     }
 
-    /// « Send »: now, with this message, whatever the account's numbers say.
-    pub(super) fn send_now(&mut self, id: &str, text: Option<String>) {
-        let Some(c) = self.listed(id) else { return };
+    /// « Send »: now, with this message, whatever the account's numbers say. False when it left the
+    /// list since the page was drawn.
+    pub(super) fn send_now(&mut self, id: &str, text: Option<String>) -> bool {
+        let Some(c) = self.listed(id) else {
+            return false;
+        };
         let e = self.resume.get_mut(&c).unwrap();
         e.text = text.or(e.text.take());
         e.state = EntryState::Sending;
@@ -320,17 +324,20 @@ impl Daemon {
         e.request = None;
         e.tries = 0;
         e.told = false;
+        true
     }
 
     /// « Dismiss »: that stop is over for good. The list keeps it, unseen, whatever starts again; the
-    /// mod forgets it, and the message it may hold.
-    pub(super) fn dismiss_resume(&mut self, id: &str) {
-        let Some(c) = self.listed(id) else { return };
+    /// mod forgets it, and the message it may hold. False when it left the list already.
+    pub(super) fn dismiss_resume(&mut self, id: &str) -> bool {
+        let Some(c) = self.listed(id) else {
+            return false;
+        };
         let mut e = self.resume.remove(&c).unwrap();
         self.session_event("resume.dropped", &e.session, json!({"why": "dismissed"}));
         self.withdraw(&e, true);
         if e.by_hand {
-            return;
+            return true;
         }
         let row = self.end_of(&c).and_then(|end| end.stop);
         e.stop_id = row.filter(|r| e.is(r)).map(|r| r.id).or(e.stop_id);
@@ -339,6 +346,7 @@ impl Daemon {
         e.text = None;
         e.updated_ms = now_ms();
         self.resume.insert(c, e);
+        true
     }
 
     /// Take a request back from the session's mod; with `stop`, it forgets the stop too.
@@ -643,8 +651,13 @@ impl Daemon {
     /// Ask the session's mod to submit the resume message. It sends one per stop, only while the
     /// session is idle, and answers (`resume_answer`); Claude's answer confirms it.
     fn ask(&mut self, e: &mut Entry) {
-        let now = now_ms();
-        e.request = Some(format!("{}.{}.{now:x}", e.blocked_at_ms, e.tries));
+        let mut now = now_ms();
+        // A name of its own, even asked twice within a millisecond: the same answer to both would
+        // pass for one said again.
+        if (now..now + 1_000).contains(&e.asked_ms) {
+            now = e.asked_ms + 1;
+        }
+        e.request = Some(format!("{}.{now:x}", e.blocked_at_ms));
         e.state = EntryState::Sending;
         e.held = false;
         e.taken = false;

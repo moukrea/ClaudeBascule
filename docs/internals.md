@@ -446,7 +446,8 @@ session silent for two minutes is closed and leaves the list; its transcript is 
 when it is opened again. The journal has a line for each step (`session.limit`, `resume.asked`,
 `resume.sent`, `resume.resumed` with `by`, `resume.needs_you`, `resume.retry`, `resume.moved`,
 `resume.dropped` with `why`, `resume.failed`), with the session's id: its title is the first line of
-what the person typed, which only the app shows.
+what the person typed, which only the app shows, with its folder. `resume.send` and `resume.dismiss`
+answer which sessions they found on the list (`sent`, `dismissed`) and which had left it (`unknown`).
 
 **The usage-limit menu** (Claude Code 2.1.352, observed with a throwaway `CLAUDE_CONFIG_DIR` and
 `HOME`, fake credentials and a local stand-in for the Messages API answering 429 with the

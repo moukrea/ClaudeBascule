@@ -615,12 +615,16 @@ fn run() -> Result<()> {
                     Some(t) => ids.iter().map(|i| (i.clone(), json!(t))).collect(),
                     None => Default::default(),
                 };
-                control::call(
+                let r = control::call(
                     &paths,
                     "resume.send",
                     json!({"sessions": ids, "texts": texts}),
                 )?;
-                println!("sent to {} session(s)", ids.len());
+                let count = |k: &str| r[k].as_array().map_or(0, Vec::len);
+                println!("sent to {} session(s)", count("sent"));
+                if count("unknown") > 0 {
+                    println!("not on the list any more: {}", count("unknown"));
+                }
             } else {
                 for e in entries {
                     println!(
