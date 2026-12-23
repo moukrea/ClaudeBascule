@@ -1,15 +1,456 @@
 //! Notification strings in the six languages, and the time as they show it.
 
-/// Notification strings in the six languages; {n}, {a}, {t} are filled by the caller.
+/// Notification strings in the six languages; {n}, {a}, {t}… are filled by the caller. The windows'
+/// names (`w_*`) come after « of »: `why_over`, `why_wall`.
 pub(crate) fn tr(lang: &str, key: &str) -> String {
     let row: [&str; 6] = match key {
         "switched" => [
-            "Claude account switched",
-            "Compte Claude changé",
-            "Claude-Konto gewechselt",
-            "Cuenta de Claude cambiada",
-            "Account Claude cambiato",
-            "Conta Claude trocada",
+            "Claude Bascule · now on {a}",
+            "Claude Bascule · passe sur {a}",
+            "Claude Bascule · jetzt auf {a}",
+            "Claude Bascule · ahora en {a}",
+            "Claude Bascule · ora su {a}",
+            "Claude Bascule · agora em {a}",
+        ],
+        "w_five_hour" => [
+            "the 5 hours",
+            "des 5 heures",
+            "der 5 Stunden",
+            "de las 5 horas",
+            "delle 5 ore",
+            "das 5 horas",
+        ],
+        "w_seven_day" => [
+            "the week",
+            "de la semaine",
+            "der Woche",
+            "de la semana",
+            "della settimana",
+            "da semana",
+        ],
+        "w_model" => [
+            "the {m} week",
+            "de la semaine {m}",
+            "der {m}-Woche",
+            "de la semana de {m}",
+            "della settimana {m}",
+            "da semana do {m}",
+        ],
+        "why_over" => [
+            "{a}: {p} % of {w} used.",
+            "{a} : {p} % {w} utilisés.",
+            "{a}: {p} % {w} verbraucht.",
+            "{a}: {p} % {w} usado.",
+            "{a}: {p} % {w} usato.",
+            "{a}: {p} % {w} usados.",
+        ],
+        "why_near" => [
+            "{a} is close to a usage limit.",
+            "{a} approche d'une limite d'usage.",
+            "{a} nähert sich einem Nutzungslimit.",
+            "{a} se acerca a un límite de uso.",
+            "{a} si avvicina a un limite di utilizzo.",
+            "{a} aproxima-se de um limite de utilização.",
+        ],
+        "why_wall" => [
+            "{a} reached its limit for {w}.",
+            "{a} a atteint sa limite {w}.",
+            "{a} hat das Limit {w} erreicht.",
+            "{a} ha alcanzado su límite {w}.",
+            "{a} ha raggiunto il suo limite {w}.",
+            "{a} atingiu o seu limite {w}.",
+        ],
+        "why_limit" => [
+            "{a} reached a usage limit.",
+            "{a} a atteint une limite d'usage.",
+            "{a} hat ein Nutzungslimit erreicht.",
+            "{a} ha alcanzado un límite de uso.",
+            "{a} ha raggiunto un limite di utilizzo.",
+            "{a} atingiu um limite de utilização.",
+        ],
+        "why_signed_out" => [
+            "The Claude Code sign-in of {a} ended.",
+            "La connexion Claude Code de {a} a pris fin.",
+            "Die Claude-Code-Anmeldung von {a} ist abgelaufen.",
+            "La sesión de Claude Code de {a} ha terminado.",
+            "L'accesso a Claude Code di {a} è terminato.",
+            "A sessão do Claude Code de {a} terminou.",
+        ],
+        "signed_out_alone" => [
+            "Claude Bascule renews it by itself.",
+            "Claude Bascule la renouvelle tout seul.",
+            "Claude Bascule erneuert sie selbst.",
+            "Claude Bascule la renueva solo.",
+            "Claude Bascule lo rinnova da solo.",
+            "O Claude Bascule renova-a sozinho.",
+        ],
+        "why_return" => [
+            "{a} is available again.",
+            "{a} est de nouveau disponible.",
+            "{a} ist wieder verfügbar.",
+            "{a} vuelve a estar disponible.",
+            "{a} è di nuovo disponibile.",
+            "{a} está de novo disponível.",
+        ],
+        "why_first" => [
+            "{a} is signed in, and Claude Code uses it.",
+            "{a} est connecté, et Claude Code l'utilise.",
+            "{a} ist angemeldet, und Claude Code nutzt es.",
+            "{a} tiene la sesión iniciada y Claude Code la usa.",
+            "{a} ha effettuato l'accesso e Claude Code lo usa.",
+            "{a} tem a sessão iniciada e o Claude Code usa-a.",
+        ],
+        "numbers_old" => [
+            "Its quotas were last read: {t}.",
+            "Ses quotas ont été lus pour la dernière fois : {t}.",
+            "Seine Kontingente wurden zuletzt gelesen: {t}.",
+            "Sus cuotas se leyeron por última vez: {t}.",
+            "Le sue quote sono state lette l'ultima volta: {t}.",
+            "As suas quotas foram lidas pela última vez: {t}.",
+        ],
+        "numbers_none" => [
+            "Its quotas are not known yet.",
+            "Ses quotas ne sont pas encore connus.",
+            "Seine Kontingente sind noch nicht bekannt.",
+            "Sus cuotas aún no se conocen.",
+            "Le sue quote non sono ancora note.",
+            "As suas quotas ainda não são conhecidas.",
+        ],
+        "sessions_now_go_one" => [
+            "1 stopped session goes on by itself.",
+            "1 session arrêtée repart toute seule.",
+            "1 gestoppte Sitzung läuft von selbst weiter.",
+            "1 sesión detenida se reanuda sola.",
+            "1 sessione fermata riprende da sola.",
+            "1 sessão parada retoma sozinha.",
+        ],
+        "sessions_now_go_other" => [
+            "{n} stopped sessions go on by themselves.",
+            "{n} sessions arrêtées repartent toutes seules.",
+            "{n} gestoppte Sitzungen laufen von selbst weiter.",
+            "{n} sesiones detenidas se reanudan solas.",
+            "{n} sessioni fermate riprendono da sole.",
+            "{n} sessões paradas retomam sozinhas.",
+        ],
+        "sessions_later_go_one" => [
+            "1 session waits, and goes on by itself as soon as an account has room.",
+            "1 session attend, et repart toute seule dès qu'un compte a de la place.",
+            "1 Sitzung wartet und läuft von selbst weiter, sobald ein Konto Platz hat.",
+            "1 sesión espera y se reanuda sola en cuanto una cuenta tenga margen.",
+            "1 sessione attende e riprende da sola appena un account ha spazio.",
+            "1 sessão espera e retoma sozinha assim que uma conta tenha margem.",
+        ],
+        "sessions_later_go_other" => [
+            "{n} sessions wait, and go on by themselves as soon as an account has room.",
+            "{n} sessions attendent, et repartent toutes seules dès qu'un compte a de la place.",
+            "{n} Sitzungen warten und laufen von selbst weiter, sobald ein Konto Platz hat.",
+            "{n} sesiones esperan y se reanudan solas en cuanto una cuenta tenga margen.",
+            "{n} sessioni attendono e riprendono da sole appena un account ha spazio.",
+            "{n} sessões esperam e retomam sozinhas assim que uma conta tenha margem.",
+        ],
+        "sessions_later_ask_one" => [
+            "1 session waits: Claude Bascule offers it to you as soon as an account has room.",
+            "1 session attend : Claude Bascule vous la propose dès qu'un compte a de la place.",
+            "1 Sitzung wartet: Claude Bascule bietet sie Ihnen an, sobald ein Konto Platz hat.",
+            "1 sesión espera: Claude Bascule te la propone en cuanto una cuenta tenga margen.",
+            "1 sessione attende: Claude Bascule te la propone appena un account ha spazio.",
+            "1 sessão espera: o Claude Bascule propõe-na assim que uma conta tenha margem.",
+        ],
+        "sessions_later_ask_other" => [
+            "{n} sessions wait: Claude Bascule offers them to you as soon as an account has room.",
+            "{n} sessions attendent : Claude Bascule vous les propose dès qu'un compte a de la place.",
+            "{n} Sitzungen warten: Claude Bascule bietet sie Ihnen an, sobald ein Konto Platz hat.",
+            "{n} sesiones esperan: Claude Bascule te las propone en cuanto una cuenta tenga margen.",
+            "{n} sessioni attendono: Claude Bascule te le propone appena un account ha spazio.",
+            "{n} sessões esperam: o Claude Bascule propõe-nas assim que uma conta tenha margem.",
+        ],
+        "all_out_title" => [
+            "Claude Bascule · no account left",
+            "Claude Bascule · plus aucun compte",
+            "Claude Bascule · kein Konto mehr frei",
+            "Claude Bascule · ninguna cuenta libre",
+            "Claude Bascule · nessun account libero",
+            "Claude Bascule · nenhuma conta livre",
+        ],
+        "all_out_model_title" => [
+            "Claude Bascule · no account left for {m}",
+            "Claude Bascule · plus aucun compte pour {m}",
+            "Claude Bascule · kein Konto mehr frei für {m}",
+            "Claude Bascule · ninguna cuenta libre para {m}",
+            "Claude Bascule · nessun account libero per {m}",
+            "Claude Bascule · nenhuma conta livre para {m}",
+        ],
+        "choose_another" => [
+            "Claude Bascule does not switch by itself, as you asked: choose another account in its window.",
+            "Claude Bascule ne bascule pas tout seul, comme vous l'avez demandé : choisissez un autre compte dans sa fenêtre.",
+            "Claude Bascule wechselt nicht von selbst, wie Sie es eingestellt haben: Wählen Sie in seinem Fenster ein anderes Konto.",
+            "Claude Bascule no cambia por sí solo, como pediste: elige otra cuenta en su ventana.",
+            "Claude Bascule non cambia da solo, come hai chiesto: scegli un altro account nella sua finestra.",
+            "O Claude Bascule não troca sozinho, como pediu: escolha outra conta na sua janela.",
+        ],
+        "all_out" => [
+            "No account left.",
+            "Plus aucun compte disponible.",
+            "Kein Konto mehr verfügbar.",
+            "No queda ninguna cuenta.",
+            "Nessun account disponibile.",
+            "Nenhuma conta disponível.",
+        ],
+        "all_out_model" => [
+            "No account left for {m}.",
+            "Plus aucun compte disponible pour {m}.",
+            "Kein Konto mehr verfügbar für {m}.",
+            "No queda ninguna cuenta para {m}.",
+            "Nessun account disponibile per {m}.",
+            "Nenhuma conta disponível para {m}.",
+        ],
+        "back_at" => [
+            "Next back: {a}, {t}.",
+            "Prochain retour : {a}, {t}.",
+            "Als Nächstes zurück: {a}, {t}.",
+            "Próxima vuelta: {a}, {t}.",
+            "Prossimo ritorno: {a}, {t}.",
+            "Próximo regresso: {a}, {t}.",
+        ],
+        "limit_switch_failed" => [
+            "Usage limit: another account has room ({a}), and Claude Bascule could not switch to it. It tries again; its log says why.",
+            "Limite d'usage : un autre compte a de la place ({a}), et Claude Bascule n'a pas pu passer dessus. Il réessaie ; son journal dit pourquoi.",
+            "Nutzungslimit: Ein anderes Konto hat Platz ({a}), und Claude Bascule konnte nicht darauf wechseln. Es versucht es erneut; sein Protokoll sagt, warum.",
+            "Límite de uso: otra cuenta tiene margen ({a}) y Claude Bascule no ha podido pasar a ella. Vuelve a intentarlo; su registro dice por qué.",
+            "Limite di utilizzo: un altro account ha spazio ({a}) e Claude Bascule non ha potuto passarci. Riprova; il suo registro dice perché.",
+            "Limite de utilização: outra conta tem margem ({a}) e o Claude Bascule não conseguiu passar para ela. Volta a tentar; o registo diz porquê.",
+        ],
+        "limit_waits_auto" => [
+            "This session goes on by itself as soon as an account has room.",
+            "Cette session repart toute seule dès qu'un compte a de la place.",
+            "Diese Sitzung läuft von selbst weiter, sobald ein Konto Platz hat.",
+            "Esta sesión se reanuda sola en cuanto una cuenta tenga margen.",
+            "Questa sessione riprende da sola appena un account ha spazio.",
+            "Esta sessão retoma sozinha assim que uma conta tenha margem.",
+        ],
+        "limit_waits_app" => [
+            "Claude Bascule offers this session to you as soon as an account has room.",
+            "Claude Bascule vous propose cette session dès qu'un compte a de la place.",
+            "Claude Bascule bietet Ihnen diese Sitzung an, sobald ein Konto Platz hat.",
+            "Claude Bascule te propone esta sesión en cuanto una cuenta tenga margen.",
+            "Claude Bascule ti propone questa sessione appena un account ha spazio.",
+            "O Claude Bascule propõe-lhe esta sessão assim que uma conta tenha margem.",
+        ],
+        "help_sign_in" => [
+            "To go on now, sign in again: {a}.",
+            "Pour continuer dès maintenant, reconnectez : {a}.",
+            "Um jetzt weiterzumachen, melden Sie neu an: {a}.",
+            "Para seguir ahora, vuelve a iniciar sesión con: {a}.",
+            "Per continuare ora, accedi di nuovo con: {a}.",
+            "Para continuar já, inicie sessão de novo com: {a}.",
+        ],
+        "offered" => [
+            "Offered reset: {a}. Use it with /limit-reset in Claude Code, on that account.",
+            "Remise à zéro offerte : {a}. Utilisez-la avec /limit-reset dans Claude Code, sur ce compte.",
+            "Angebotener Reset: {a}. Nutzen Sie ihn mit /limit-reset in Claude Code, auf diesem Konto.",
+            "Reinicio ofrecido: {a}. Úsalo con /limit-reset en Claude Code, en esa cuenta.",
+            "Reset offerto: {a}. Usalo con /limit-reset in Claude Code, su quell'account.",
+            "Reposição oferecida: {a}. Use-a com /limit-reset no Claude Code, nessa conta.",
+        ],
+        "offered_until" => [
+            "Offered reset: {a} (ends: {t}). Use it with /limit-reset in Claude Code, on that account.",
+            "Remise à zéro offerte : {a} (fin : {t}). Utilisez-la avec /limit-reset dans Claude Code, sur ce compte.",
+            "Angebotener Reset: {a} (endet: {t}). Nutzen Sie ihn mit /limit-reset in Claude Code, auf diesem Konto.",
+            "Reinicio ofrecido: {a} (termina: {t}). Úsalo con /limit-reset en Claude Code, en esa cuenta.",
+            "Reset offerto: {a} (scade: {t}). Usalo con /limit-reset in Claude Code, su quell'account.",
+            "Reposição oferecida: {a} (termina: {t}). Use-a com /limit-reset no Claude Code, nessa conta.",
+        ],
+        "near_title" => [
+            "Claude Bascule · {a} is close to its limit",
+            "Claude Bascule · {a} approche de sa limite",
+            "Claude Bascule · {a} ist fast am Limit",
+            "Claude Bascule · {a}, cerca de su límite",
+            "Claude Bascule · {a} vicino al limite",
+            "Claude Bascule · {a} perto do limite",
+        ],
+        "near_resets" => [
+            "It resets: {t}.",
+            "Remise à zéro : {t}.",
+            "Zurückgesetzt wird es: {t}.",
+            "Se reinicia: {t}.",
+            "Azzeramento: {t}.",
+            "Reposição: {t}.",
+        ],
+        "nobody_else" => [
+            "No other account can take over.",
+            "Aucun autre compte ne peut prendre le relais.",
+            "Kein anderes Konto kann übernehmen.",
+            "Ninguna otra cuenta puede tomar el relevo.",
+            "Nessun altro account può subentrare.",
+            "Nenhuma outra conta pode assumir.",
+        ],
+        "signed_out_title" => [
+            "Claude Bascule · Claude Code is signed out",
+            "Claude Bascule · Claude Code est déconnecté",
+            "Claude Bascule · Claude Code ist abgemeldet",
+            "Claude Bascule · Claude Code no tiene sesión",
+            "Claude Bascule · Claude Code è disconnesso",
+            "Claude Bascule · o Claude Code está sem sessão",
+        ],
+        "logged_out_body" => [
+            "{a} was signed out in Claude Code. To go on with one of your accounts, switch to it in Claude Bascule.",
+            "{a} a été déconnecté dans Claude Code. Pour continuer avec un de vos comptes, basculez dessus dans Claude Bascule.",
+            "{a} wurde in Claude Code abgemeldet. Um mit einem Ihrer Konten weiterzumachen, wechseln Sie in Claude Bascule dorthin.",
+            "Se cerró la sesión de {a} en Claude Code. Para seguir con una de tus cuentas, cambia a ella en Claude Bascule.",
+            "{a} è stato disconnesso in Claude Code. Per continuare con uno dei tuoi account, passa a quello in Claude Bascule.",
+            "A sessão de {a} foi terminada no Claude Code. Para continuar com uma das suas contas, mude para ela no Claude Bascule.",
+        ],
+        "unfit_title" => [
+            "Claude Bascule · {a} cannot be used",
+            "Claude Bascule · {a} inutilisable",
+            "Claude Bascule · {a} nicht nutzbar",
+            "Claude Bascule · {a} no se puede usar",
+            "Claude Bascule · {a} non utilizzabile",
+            "Claude Bascule · {a} não pode ser usada",
+        ],
+        "unfit_body" => [
+            "It has room, but Claude Code could not be moved to it. The log says why.",
+            "Ce compte a de la place, mais Claude Code n'a pas pu passer dessus. Le journal dit pourquoi.",
+            "Dieses Konto hat Platz, aber Claude Code konnte nicht darauf wechseln. Das Protokoll sagt, warum.",
+            "Esta cuenta tiene margen, pero Claude Code no ha podido pasar a ella. El registro dice por qué.",
+            "Questo account ha spazio, ma Claude Code non ha potuto passarci. Il registro dice perché.",
+            "Esta conta tem margem, mas o Claude Code não conseguiu passar para ela. O registo diz porquê.",
+        ],
+        "no_switch_title" => [
+            "Claude Bascule · no switch before the limit",
+            "Claude Bascule · pas de bascule avant la limite",
+            "Claude Bascule · kein Wechsel vor dem Limit",
+            "Claude Bascule · sin cambio antes del límite",
+            "Claude Bascule · nessun cambio prima del limite",
+            "Claude Bascule · sem troca antes do limite",
+        ],
+        "no_switch_body" => [
+            "Claude Code's own file .claude.json cannot be written: after a switch, each open session would stop with a question. Claude Code changes account once a limit has stopped them. The log says why.",
+            "Le fichier .claude.json de Claude Code ne peut pas être écrit : après une bascule, chaque session ouverte s'arrêterait sur une question. Claude Code changera de compte une fois qu'une limite les aura arrêtées. Le journal dit pourquoi.",
+            "Die Datei .claude.json von Claude Code kann nicht geschrieben werden: Nach einem Wechsel würde jede offene Sitzung mit einer Frage anhalten. Claude Code wechselt das Konto, sobald ein Limit sie angehalten hat. Das Protokoll sagt, warum.",
+            "El archivo .claude.json de Claude Code no se puede escribir: tras un cambio, cada sesión abierta se detendría con una pregunta. Claude Code cambiará de cuenta cuando un límite las haya detenido. El registro dice por qué.",
+            "Il file .claude.json di Claude Code non può essere scritto: dopo un cambio, ogni sessione aperta si fermerebbe con una domanda. Claude Code cambierà account quando un limite le avrà fermate. Il registro dice perché.",
+            "O ficheiro .claude.json do Claude Code não pode ser escrito: depois de uma troca, cada sessão aberta pararia com uma pergunta. O Claude Code muda de conta quando um limite as tiver parado. O registo diz porquê.",
+        ],
+        "limit_title" => [
+            "Claude Bascule · {a} reached its limit",
+            "Claude Bascule · {a} a atteint sa limite",
+            "Claude Bascule · {a} hat das Limit erreicht",
+            "Claude Bascule · {a} ha llegado a su límite",
+            "Claude Bascule · {a} ha raggiunto il suo limite",
+            "Claude Bascule · {a} chegou ao limite",
+        ],
+        "back_title" => [
+            "Claude Bascule · {a} has room again",
+            "Claude Bascule · {a} a de nouveau de la place",
+            "Claude Bascule · {a} hat wieder Platz",
+            "Claude Bascule · {a} vuelve a tener margen",
+            "Claude Bascule · {a} ha di nuovo spazio",
+            "Claude Bascule · {a} tem margem de novo",
+        ],
+        "unlisted_title" => [
+            "Claude Bascule · Claude Code uses an account it does not know",
+            "Claude Bascule · Claude Code utilise un compte inconnu",
+            "Claude Bascule · Claude Code nutzt ein unbekanntes Konto",
+            "Claude Bascule · Claude Code usa una cuenta desconocida",
+            "Claude Bascule · Claude Code usa un account sconosciuto",
+            "Claude Bascule · o Claude Code usa uma conta desconhecida",
+        ],
+        "unlisted_body" => [
+            "Claude Code is signed in with an account that is not in your list, though it goes by {a}. Claude Bascule does not follow it: a limit there moves nothing. Switch to one of your accounts to go on with them.",
+            "Claude Code est connecté avec un compte qui n'est pas dans votre liste, bien qu'il porte le nom de {a}. Claude Bascule ne le suit pas : une limite n'y déclenche rien. Basculez sur l'un de vos comptes pour continuer avec eux.",
+            "Claude Code ist mit einem Konto angemeldet, das nicht in Ihrer Liste steht, obwohl es den Namen {a} trägt. Claude Bascule folgt ihm nicht: Ein Limit löst dort nichts aus. Wechseln Sie zu einem Ihrer Konten, um mit ihnen weiterzuarbeiten.",
+            "Claude Code tiene iniciada la sesión con una cuenta que no está en tu lista, aunque lleva el nombre de {a}. Claude Bascule no la sigue: un límite ahí no cambia nada. Cambia a una de tus cuentas para seguir con ellas.",
+            "Claude Code è connesso con un account che non è nel tuo elenco, anche se porta il nome di {a}. Claude Bascule non lo segue: un limite lì non cambia nulla. Passa a uno dei tuoi account per continuare con quelli.",
+            "O Claude Code tem sessão iniciada com uma conta que não está na sua lista, embora tenha o nome de {a}. O Claude Bascule não a segue: um limite aí não muda nada. Mude para uma das suas contas para continuar com elas.",
+        ],
+        "adopted_title" => [
+            "Claude Bascule · {a} added",
+            "Claude Bascule · {a} ajouté",
+            "Claude Bascule · {a} hinzugefügt",
+            "Claude Bascule · {a} añadida",
+            "Claude Bascule · {a} aggiunto",
+            "Claude Bascule · {a} adicionada",
+        ],
+        "adopted_in" => [
+            "Claude Code was signed in to this account: it is now one of your accounts, and Claude Bascule uses it like the others.",
+            "Claude Code a été connecté à ce compte : il fait maintenant partie de vos comptes, et Claude Bascule l'utilise comme les autres.",
+            "Claude Code wurde bei diesem Konto angemeldet: Es gehört jetzt zu Ihren Konten, und Claude Bascule nutzt es wie die anderen.",
+            "Se inició sesión en Claude Code con esta cuenta: ya es una de tus cuentas y Claude Bascule la usa como las demás.",
+            "In Claude Code è stato effettuato l'accesso con questo account: ora è uno dei tuoi account e Claude Bascule lo usa come gli altri.",
+            "Foi iniciada sessão no Claude Code com esta conta: agora é uma das suas contas e o Claude Bascule usa-a como as outras.",
+        ],
+        "adopted_out" => [
+            "Claude Code was signed in to this account: it is now one of your accounts. Your rotation does not have it: add it there for Claude Bascule to come back to it.",
+            "Claude Code a été connecté à ce compte : il fait maintenant partie de vos comptes. Il n'est pas dans votre rotation : ajoutez-l'y pour que Claude Bascule y revienne.",
+            "Claude Code wurde bei diesem Konto angemeldet: Es gehört jetzt zu Ihren Konten. In Ihrer Rotation fehlt es: Fügen Sie es dort hinzu, damit Claude Bascule darauf zurückkommt.",
+            "Se inició sesión en Claude Code con esta cuenta: ya es una de tus cuentas. No está en tu rotación: añádela para que Claude Bascule vuelva a ella.",
+            "In Claude Code è stato effettuato l'accesso con questo account: ora è uno dei tuoi account. Non è nella tua rotazione: aggiungilo perché Claude Bascule ci torni.",
+            "Foi iniciada sessão no Claude Code com esta conta: agora é uma das suas contas. Não está na sua rotação: adicione-a para que o Claude Bascule volte a ela.",
+        ],
+        "claude_missing_title" => [
+            "Claude Bascule · Claude Code not found",
+            "Claude Bascule · Claude Code introuvable",
+            "Claude Bascule · Claude Code nicht gefunden",
+            "Claude Bascule · no se encuentra Claude Code",
+            "Claude Bascule · Claude Code non trovato",
+            "Claude Bascule · Claude Code não encontrado",
+        ],
+        "claude_missing_body" => [
+            "The service does not find the command « claude »: it cannot keep your accounts signed in nor read their quotas. Run Claude Bascule's install command again from a terminal where « claude » works.",
+            "Le service ne trouve pas la commande « claude » : il ne peut ni garder vos comptes connectés ni lire leurs quotas. Relancez la commande d'installation de Claude Bascule depuis un terminal où « claude » fonctionne.",
+            "Der Dienst findet den Befehl « claude » nicht: Er kann weder Ihre Konten angemeldet halten noch ihre Kontingente lesen. Führen Sie den Installationsbefehl von Claude Bascule erneut in einem Terminal aus, in dem « claude » funktioniert.",
+            "El servicio no encuentra el comando « claude »: no puede mantener conectadas tus cuentas ni leer sus cuotas. Vuelve a ejecutar el comando de instalación de Claude Bascule desde un terminal donde « claude » funcione.",
+            "Il servizio non trova il comando « claude »: non può mantenere connessi i tuoi account né leggere le loro quote. Esegui di nuovo il comando di installazione di Claude Bascule da un terminale in cui « claude » funziona.",
+            "O serviço não encontra o comando « claude »: não pode manter as suas contas ligadas nem ler as quotas. Execute de novo o comando de instalação do Claude Bascule num terminal onde « claude » funcione.",
+        ],
+        "unread_title" => [
+            "Claude Bascule · quotas of {a} unknown",
+            "Claude Bascule · quotas de {a} inconnus",
+            "Claude Bascule · Kontingente von {a} unbekannt",
+            "Claude Bascule · cuotas de {a} desconocidas",
+            "Claude Bascule · quote di {a} sconosciute",
+            "Claude Bascule · quotas de {a} desconhecidas",
+        ],
+        "unread_body" => [
+            "They could not be read for an hour while sessions work here: a limit may come before Claude Bascule sees it. The account's card says why.",
+            "Ils n'ont pas pu être lus depuis une heure alors que des sessions travaillent : une limite peut arriver avant que Claude Bascule la voie. La carte du compte dit pourquoi.",
+            "Seit einer Stunde konnten sie nicht gelesen werden, während Sitzungen arbeiten: Ein Limit kann kommen, bevor Claude Bascule es sieht. Die Karte des Kontos sagt, warum.",
+            "No se han podido leer desde hace una hora mientras hay sesiones trabajando: un límite puede llegar antes de que Claude Bascule lo vea. La tarjeta de la cuenta dice por qué.",
+            "Da un'ora non è stato possibile leggerle mentre delle sessioni lavorano: un limite può arrivare prima che Claude Bascule lo veda. La scheda dell'account dice perché.",
+            "Não foi possível lê-las há uma hora enquanto há sessões a trabalhar: um limite pode chegar antes de o Claude Bascule o ver. O cartão da conta diz porquê.",
+        ],
+        "unread_all_title" => [
+            "Claude Bascule · quotas not read",
+            "Claude Bascule · quotas non lus",
+            "Claude Bascule · Kontingente nicht gelesen",
+            "Claude Bascule · cuotas sin leer",
+            "Claude Bascule · quote non lette",
+            "Claude Bascule · quotas não lidas",
+        ],
+        "unread_all_body" => [
+            "The quotas of your resting accounts could not be read for six hours: a switch would rely on older numbers. Their cards say why.",
+            "Les quotas de vos comptes au repos n'ont pas pu être lus depuis six heures : une bascule se ferait sur des chiffres plus anciens. Leurs cartes disent pourquoi.",
+            "Die Kontingente Ihrer ruhenden Konten konnten seit sechs Stunden nicht gelesen werden: Ein Wechsel würde sich auf ältere Zahlen stützen. Ihre Karten sagen, warum.",
+            "Las cuotas de tus cuentas en reposo no se han podido leer desde hace seis horas: un cambio se basaría en cifras más antiguas. Sus tarjetas dicen por qué.",
+            "Da sei ore non è stato possibile leggere le quote dei tuoi account a riposo: un cambio si baserebbe su numeri più vecchi. Le loro schede dicono perché.",
+            "Não foi possível ler há seis horas as quotas das suas contas em repouso: uma troca basear-se-ia em números mais antigos. Os seus cartões dizem porquê.",
+        ],
+        "unseen_title" => [
+            "Claude Bascule · sessions it cannot see",
+            "Claude Bascule · des sessions qu'il ne voit pas",
+            "Claude Bascule · Sitzungen, die es nicht sieht",
+            "Claude Bascule · sesiones que no ve",
+            "Claude Bascule · sessioni che non vede",
+            "Claude Bascule · sessões que não vê",
+        ],
+        "unseen_body" => [
+            "Claude Code conversations at work on this computer that Claude Bascule does not see: {n}. A usage limit would stop them, and they would not go on by themselves. Settings → Claude Code says whether its mod is there; a session opened before it connects at its next start.",
+            "Conversations Claude Code au travail sur cet ordinateur que Claude Bascule ne voit pas : {n}. Une limite d'usage les arrêterait, et elles ne repartiraient pas toutes seules. Réglages → Claude Code dit si son mod est là ; une session ouverte avant lui se relie à son prochain démarrage.",
+            "Claude-Code-Unterhaltungen, die auf diesem Computer arbeiten und die Claude Bascule nicht sieht: {n}. Ein Nutzungslimit würde sie stoppen, und sie liefen nicht von selbst weiter. Einstellungen → Claude Code zeigt, ob der Mod da ist; eine vorher geöffnete Sitzung verbindet sich beim nächsten Start.",
+            "Conversaciones de Claude Code en marcha en este ordenador que Claude Bascule no ve: {n}. Un límite de uso las detendría y no se reanudarían solas. Ajustes → Claude Code dice si su mod está ahí; una sesión abierta antes se conecta en su próximo inicio.",
+            "Conversazioni di Claude Code al lavoro su questo computer che Claude Bascule non vede: {n}. Un limite di utilizzo le fermerebbe e non riprenderebbero da sole. Impostazioni → Claude Code dice se il suo mod c'è; una sessione aperta prima si collega al prossimo avvio.",
+            "Conversas do Claude Code em curso neste computador que o Claude Bascule não vê: {n}. Um limite de utilização pará-las-ia e não retomariam sozinhas. Definições → Claude Code diz se o seu mod está lá; uma sessão aberta antes liga-se no próximo arranque.",
         ],
         "switched_asks" => [
             "Each open session asks before it goes on with this account.",
@@ -283,30 +724,6 @@ pub(crate) fn tr(lang: &str, key: &str) -> String {
             "{n} sesiones por reanudar",
             "{n} sessioni da riprendere",
             "{n} sessões por retomar",
-        ],
-        "all_out" => [
-            "No account left.",
-            "Plus aucun compte disponible.",
-            "Kein Konto mehr verfügbar.",
-            "No queda ninguna cuenta.",
-            "Nessun account disponibile.",
-            "Nenhuma conta disponível.",
-        ],
-        "back_at" => [
-            "Next back: {a}, {t}.",
-            "Prochain retour : {a}, {t}.",
-            "Als Nächstes zurück: {a}, {t}.",
-            "Próxima vuelta: {a}, {t}.",
-            "Prossimo ritorno: {a}, {t}.",
-            "Próximo regresso: {a}, {t}.",
-        ],
-        "offered" => [
-            "Offered reset available: {a}.",
-            "Remise à zéro offerte disponible : {a}.",
-            "Angebotener Reset verfügbar: {a}.",
-            "Reinicio ofrecido disponible: {a}.",
-            "Reset offerto disponibile: {a}.",
-            "Reposição oferecida disponível: {a}.",
         ],
         "limit_switched" => [
             "Usage limit: Claude Bascule switched to {a}.",
@@ -662,11 +1079,105 @@ pub(crate) fn tr(lang: &str, key: &str) -> String {
         ],
         _ => [key; 6],
     };
-    let i = crate::config::LANGUAGES
+    row[row_of(lang)].to_string()
+}
+
+fn row_of(lang: &str) -> usize {
+    crate::config::LANGUAGES
         .iter()
         .position(|l| *l == lang)
-        .unwrap_or(0);
-    row[i].to_string()
+        .unwrap_or(0)
+}
+
+/// A date as each language writes it.
+fn date(lang: &str) -> &'static str {
+    match lang {
+        "en" => "%-d %b",
+        "de" => "%d.%m.",
+        _ => "%d/%m",
+    }
+}
+
+/// A coming day (« before the 25/12 »), with the hour when it is less than a day away.
+pub(super) fn day(lang: &str, ms: i64, now: i64) -> String {
+    let hour = if ms - now < 86_400_000 { " %H:%M" } else { "" };
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| d.with_timezone(&chrono::Local))
+        .map(|d| d.format(&format!("{}{hour}", date(lang))).to_string())
+        .unwrap_or_default()
+}
+
+/// A moment as a sentence names it: the hour today, the weekday and the hour within six days, else
+/// the date and the hour.
+pub(super) fn when(lang: &str, ms: i64) -> String {
+    when_from(lang, ms, chrono::Local::now())
+}
+
+fn when_from(lang: &str, ms: i64, now: chrono::DateTime<chrono::Local>) -> String {
+    use chrono::Datelike;
+    const DAYS: [[&str; 7]; 6] = [
+        [
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
+        ],
+        [
+            "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche",
+        ],
+        [
+            "Montag",
+            "Dienstag",
+            "Mittwoch",
+            "Donnerstag",
+            "Freitag",
+            "Samstag",
+            "Sonntag",
+        ],
+        [
+            "lunes",
+            "martes",
+            "miércoles",
+            "jueves",
+            "viernes",
+            "sábado",
+            "domingo",
+        ],
+        [
+            "lunedì",
+            "martedì",
+            "mercoledì",
+            "giovedì",
+            "venerdì",
+            "sabato",
+            "domenica",
+        ],
+        [
+            "segunda-feira",
+            "terça-feira",
+            "quarta-feira",
+            "quinta-feira",
+            "sexta-feira",
+            "sábado",
+            "domingo",
+        ],
+    ];
+    let Some(t) = chrono::DateTime::from_timestamp_millis(ms) else {
+        return String::new();
+    };
+    let t = t.with_timezone(&chrono::Local);
+    let days = (t.date_naive() - now.date_naive()).num_days();
+    if days == 0 {
+        return t.format("%H:%M").to_string();
+    }
+    if days.abs() > 6 {
+        return t.format(&format!("{} %H:%M", date(lang))).to_string();
+    }
+    let day = DAYS[row_of(lang)][t.weekday().num_days_from_monday() as usize];
+    format!("{day} {}", t.format("%H:%M"))
 }
 
 /// What a limit Claude Bascule takes on is answered with before it is known how: the message, and
@@ -681,23 +1192,6 @@ pub(crate) fn limit_taken(s: &crate::config::Settings) -> (String, String) {
     let text = tr(&lang, next);
     let menu = format!("{text} {}", tr(&lang, "limit_menu_hint"));
     (text, menu)
-}
-
-/// A coming day as each language writes it, with the hour when it is less than a day away.
-pub(super) fn day(lang: &str, ms: i64, now: i64) -> String {
-    let date = match lang {
-        "en" => "%-d %b",
-        "de" => "%d.%m.",
-        _ => "%d/%m",
-    };
-    let format = if ms - now < 86_400_000 {
-        format!("{date} %H:%M")
-    } else {
-        date.to_string()
-    };
-    chrono::DateTime::from_timestamp_millis(ms)
-        .map(|d| d.with_timezone(&chrono::Local).format(&format).to_string())
-        .unwrap_or_default()
 }
 
 pub(crate) fn hhmm(ms: i64) -> String {

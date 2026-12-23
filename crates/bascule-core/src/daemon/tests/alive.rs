@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::daemon::reads::{Job, Read};
+use crate::daemon::rules::Moved;
 use crate::kept;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
@@ -239,26 +240,27 @@ fn a_switch_looks_at_the_account_it_takes_only() {
         .unwrap();
     d.handle(Cmd::Restate);
     let full = usage(&[("five_hour", 100.0), ("seven_day", 100.0)]);
+    d.accounts.get_mut("perso").unwrap().usage = Some(full.clone());
     d.accounts.get_mut("third").unwrap().usage = Some(full);
     let n = reads(&mut d, 0, room);
     // All of them old.
     d.read_at.clear();
-    assert!(d.switch_away(
-        "perso",
-        &["five_hour".into()],
-        &|_| 100.0,
-        "wall: five_hour"
-    ));
+    for v in d.accounts.values_mut() {
+        v.usage.as_mut().unwrap().fetched_at -= 10 * 60_000;
+    }
+    assert_eq!(d.review(), Moved::To("pro".into()));
     assert_eq!(d.active().as_deref(), Some("pro"));
     assert_eq!(n.load(Ordering::SeqCst), 1);
 }
 
-/// Nobody has room with the numbers known, and the others' come too late: they are looked at when
-/// they come, not at the next regular read.
+/// Before a limit, only known numbers count, and the others' come late: they are looked at when they
+/// come, not at the next regular read.
 #[test]
 fn numbers_that_come_late_still_find_an_account() {
     let (mut d, _t) = daemon("late", false);
     d.accounts.get_mut("pro").unwrap().usage = None;
+    let near = usage(&[("five_hour", 96.0), ("seven_day", 20.0)]);
+    d.accounts.get_mut("perso").unwrap().usage = Some(near);
     d.read_at.remove("pro");
     let go = Arc::new(AtomicBool::new(false));
     let wait = go.clone();
@@ -270,21 +272,18 @@ fn numbers_that_come_late_still_find_an_account() {
         Read::made(job, room(""))
     });
     d.reader.patience = Duration::from_millis(200);
-    assert!(!d.switch_away(
-        "perso",
-        &["five_hour".into()],
-        &|_| 100.0,
-        "wall: five_hour"
-    ));
+    d.accounts_tick();
+    assert_eq!(d.review(), Moved::Stays);
     assert_eq!(d.active().as_deref(), Some("perso"));
     go.store(true, Ordering::SeqCst);
     let until = Instant::now() + Duration::from_secs(20);
     while d.active().as_deref() != Some("pro") {
         assert!(Instant::now() < until, "the switch never comes");
-        d.take_reads();
+        d.accounts_tick();
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(d.last_switch.as_ref().unwrap().reason, "wall: five_hour");
+    let reason = &d.last_switch.as_ref().unwrap().reason;
+    assert_eq!(reason, "anticipate: five_hour 96%");
 }
 
 /// Claude Code is renewing the token of the account asked for: moved now, the new token would land
@@ -338,14 +337,14 @@ fn a_dead_network_is_tried_once() {
 }
 
 #[test]
-fn a_wait_past_what_a_clock_holds_is_a_day() {
+fn a_wait_past_what_a_clock_holds_is_an_hour() {
     let (mut d, _t) = daemon("wait-long", false);
     reads(&mut d, 0, |_| {
         Err(format!("usage: HTTP 429, retry after {}s", u64::MAX))
     });
     d.read_account("pro");
     let wait = d.backoff["pro"].duration_since(Instant::now());
-    assert!(wait <= Duration::from_secs(86_400) && wait > Duration::from_secs(86_000));
+    assert!(wait <= Duration::from_secs(3_600) && wait > Duration::from_secs(3_500));
 }
 
 /// `accounts.toml` was cut to nothing (a power cut) while the service was down, or runs.
@@ -452,12 +451,16 @@ fn a_clock_set_back_an_hour_stops_no_timer() {
         manual: false,
     });
     d.web_tried = Some(("pro".into(), ahead - 1000));
+    d.mark_exhausted("pro", vec!["model:Fable".into()], ahead + 86_400_000);
+    let e = d.exhausted.get_mut("pro").unwrap();
+    e.ends.get_mut("model:Fable").unwrap().at_ms = ahead - 1000;
     d.look_at_clock();
     let near = |t: i64, off: i64| (t - (now_ms() + off)).abs() < 5_000;
     assert_eq!(events_of(&d, "clock.set").len(), 1);
     assert!(near(d.a11y_checked_ms, -1000));
     assert!(near(d.last_switch.as_ref().unwrap().at_ms, -1000));
     assert!(near(d.web_tried.as_ref().unwrap().1, -1000));
+    assert!(near(d.exhausted["pro"].ends["model:Fable"].at_ms, -1000));
     // Nothing more to put right.
     d.look_at_clock();
     assert_eq!(events_of(&d, "clock.set").len(), 1);

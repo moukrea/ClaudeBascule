@@ -2,6 +2,9 @@
 //! middle, a new sign-in that nobody moved in.
 
 use super::*;
+use crate::daemon::notices::Why;
+#[cfg(unix)]
+use crate::engine::Trust;
 
 fn token(slot: &crate::store::Slot) -> String {
     let o = slot.oauth().unwrap();
@@ -48,7 +51,7 @@ fn a_switch_claude_code_holds_up_goes_on_by_itself_and_answers_then() {
     std::fs::create_dir(&lock).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     // As after the first try, which waits longer.
-    d.hold_switch("pro", "manual", true, "test");
+    d.hold_switch("pro", &Why::Manual, true, "test");
     d.handle(Cmd::Switch {
         to: "pro".into(),
         follow: None,
@@ -72,7 +75,7 @@ fn all_who_ask_for_a_switch_that_waits_hear_how_it_ends() {
     let (mut d, _t) = daemon("held-twice", false);
     let lock = d.paths.main.dir.join(".oauth_refresh.lock");
     std::fs::create_dir(&lock).unwrap();
-    d.hold_switch("pro", "manual", true, "test");
+    d.hold_switch("pro", &Why::Manual, true, "test");
     let ask = |d: &mut Daemon| {
         let (tx, rx) = std::sync::mpsc::channel();
         d.handle(Cmd::Switch {
@@ -92,11 +95,11 @@ fn all_who_ask_for_a_switch_that_waits_hear_how_it_ends() {
 #[test]
 fn another_switch_takes_the_place_of_one_that_waits() {
     let (mut d, _t) = daemon("held2", false);
-    d.hold_switch("pro", "limit: five_hour", false, "test");
+    d.hold_switch("pro", &Why::Return, false, "test");
     d.do_switch("pro", "manual", true).unwrap();
-    d.hold_switch("perso", "limit: five_hour", false, "test");
+    d.hold_switch("perso", &Why::Return, false, "test");
     // Claude Code changed account by itself (a `/login`): what was asked is about the past.
-    d.hold_switch("perso", "limit: five_hour", false, "test");
+    d.hold_switch("perso", &Why::Return, false, "test");
     d.paths.main.set_oauth(Some(&oauth("RT-perso-9"))).unwrap();
     named(&d, "perso@example.com");
     d.held_switch_tick();
@@ -202,7 +205,7 @@ fn a_sign_in_that_cannot_be_read_just_now_is_not_signed_out() {
         assert!(d.read_at.contains_key(n));
     }
     d.settings.auto_switch = true;
-    d.after_active_read("perso");
+    d.review();
     assert_eq!(d.accounts["perso"].state.place, Where::Active);
     assert_eq!(d.accounts["pro"].state.place, Where::Resting);
     assert_eq!(d.active().as_deref(), Some("perso"), "by its name");
@@ -232,7 +235,7 @@ fn a_service_that_starts_on_sign_ins_it_cannot_read_takes_none_for_ended() {
     for n in ["perso", "pro"] {
         d.read_account(n);
     }
-    d.after_active_read("perso");
+    d.review();
     d.renew_drive();
     for (n, place) in [("perso", "active"), ("pro", "resting")] {
         let a = published(&d, n);
@@ -241,8 +244,7 @@ fn a_service_that_starts_on_sign_ins_it_cannot_read_takes_none_for_ended() {
         let e = a["usage_error"].as_str().unwrap();
         assert!(e.starts_with("states: "), "{e}");
     }
-    let all = d.candidates(Duration::from_secs(3600));
-    assert!(all.iter().all(|c| !c.available));
+    assert!(!d.candidate("pro", false).available);
     assert_eq!(d.active().as_deref(), Some("perso"));
     for f in &files {
         std::fs::remove_dir(f).unwrap();
@@ -269,6 +271,7 @@ fn an_account_that_cannot_be_read_leaves_its_turn_to_the_others() {
     assert_eq!(limit(&mut d)["to"], "third");
     assert_eq!(d.accounts["pro"].state.place, Where::Resting, "still known");
     // Nobody else: it has room, and that is not said to be no account left.
+    d.last_switch.as_mut().unwrap().at_ms -= 60_000;
     let r = limit(&mut d);
     assert_eq!(r["reason"], "failed", "{r}");
     assert!(events_of(&d, "all_exhausted").is_empty());
@@ -276,6 +279,7 @@ fn an_account_that_cannot_be_read_leaves_its_turn_to_the_others() {
     std::fs::remove_dir(&creds).unwrap();
     std::fs::rename(creds.with_extension("away"), &creds).unwrap();
     d.handle(Cmd::Restate);
+    d.last_switch.as_mut().unwrap().at_ms -= 60_000;
     assert_eq!(limit(&mut d)["to"], "pro");
 }
 
@@ -351,8 +355,9 @@ fn a_switch_that_would_stop_every_session_touches_nothing() {
     assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
     assert_eq!(events_of(&d, "switch.failed").len(), 1);
     assert_eq!(d.active().as_deref(), Some("perso"));
-    let near = d.switch_away("perso", &[], &|_| 100.0, "anticipate: five_hour 96%");
-    assert!(!near && events_of(&d, "switch.failed").len() == 2);
+    let over = Why::Over(vec![("five_hour".into(), 96.0)]);
+    let near = d.take("pro", &over, false, Trust::Fresh);
+    assert!(near.is_err() && events_of(&d, "switch.failed").len() == 2);
     assert_eq!(places(&d), ["RT-perso", "", "RT-pro"]);
     // At a limit they are stopped already: it is made, and says that each session asks.
     let claim = Some("five_hour".to_string());

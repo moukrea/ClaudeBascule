@@ -280,9 +280,21 @@ pub fn quiet(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+/// What tells Claude Code to work with something else than the sign-in in its folder. With one of
+/// them in the service's own environment (a desktop session hands it the person's), its runs would
+/// end well and renew nothing (2.1.352).
+pub const OTHER_SIGN_INS: [&str; 5] = [
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_SIMPLE",
+];
+
 /// `claude`, found on PATH (on Windows also npm's `claude.cmd`), else where Claude Code is usually
 /// installed: the service keeps the PATH it was started with, which an install run from ssh, or made
 /// before Claude Code's, leaves without it. It is told of the proxy the service found.
+/// It works with the sign-in in its folder and nothing else.
 pub fn claude() -> Command {
     let names: &[&str] = if cfg!(windows) {
         &["claude.exe", "claude.cmd"]
@@ -309,6 +321,9 @@ pub fn claude() -> Command {
         }
     }
     c.envs(crate::proxy::for_claude());
+    for name in OTHER_SIGN_INS {
+        c.env_remove(name);
+    }
     c
 }
 
@@ -1035,10 +1050,15 @@ pub fn claude_that_opens() -> Command {
     if cfg!(windows) || !crate::stop::listens() {
         return plain;
     }
-    // Where it is and the proxy it goes through (`claude`) come too.
+    // Where it is, the proxy it goes through and what it must not see (`claude`) come too.
     let mut c = apart(plain.get_program());
     c.args(plain.get_args());
-    c.envs(plain.get_envs().filter_map(|(k, v)| Some((k, v?))));
+    for (k, v) in plain.get_envs() {
+        match v {
+            Some(v) => c.env(k, v),
+            None => c.env_remove(k),
+        };
+    }
     c
 }
 
@@ -1540,6 +1560,21 @@ pub fn open_in_browser(id: &str, url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A desktop session hands the service its environment: none of what replaces the sign-in may
+    /// reach Claude Code, whose runs would then end well and renew nothing.
+    #[test]
+    fn claude_code_is_run_with_its_folders_sign_in() {
+        let c = claude();
+        let gone: Vec<&str> = c
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .filter_map(|(k, _)| k.to_str())
+            .collect();
+        for name in OTHER_SIGN_INS {
+            assert!(gone.contains(&name), "{name}");
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

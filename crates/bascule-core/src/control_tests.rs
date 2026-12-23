@@ -604,3 +604,37 @@ fn a_limit_claude_bascule_leaves_alone_has_no_menu() {
         assert_eq!(r["menu"], Value::Null, "{off}: {r}");
     }
 }
+
+// ---- the accounts ---------------------------------------------------------------------------
+
+/// Seen for real on 27 November: a new account signed in while the active one was at its limit;
+/// nothing switched until the settings were changed by hand.
+#[test]
+fn the_rotation_the_person_made_follows_the_accounts() {
+    let (p, _t) = folders("rotation");
+    let mut list = AccountList::default();
+    list.add("perso@example.com").unwrap();
+    list.add("pro@example.com").unwrap();
+    list.save(&p.accounts_file()).unwrap();
+    let ctx = ctx(&p, channel().0, None);
+    let made = |names: &[&str]| {
+        let rotation = names.iter().map(|n| n.to_string()).collect();
+        let s = Settings {
+            rotation,
+            ..Default::default()
+        };
+        s.save(&p.settings_file()).unwrap();
+    };
+    let rotation = || Settings::load(&p.settings_file()).unwrap().rotation;
+    let add = |email: &str| dispatch(&ctx, "accounts.add", &json!({ "email": email })).unwrap();
+    made(&["pro", "perso"]);
+    add("third@example.com");
+    add("third@example.com");
+    assert_eq!(rotation(), ["pro", "perso", "third"]);
+    dispatch(&ctx, "accounts.remove", &json!({"name": "pro"})).unwrap();
+    assert_eq!(rotation(), ["perso", "third"]);
+    // Every account, in the list's order: nothing to write.
+    made(&[]);
+    add("four@example.com");
+    assert!(rotation().is_empty());
+}

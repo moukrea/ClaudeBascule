@@ -5,8 +5,10 @@ mod alive;
 mod custody;
 mod limits;
 mod mods;
+mod reads;
 mod renewal;
 mod resume;
+mod rules;
 mod updates;
 mod window;
 
@@ -22,9 +24,11 @@ impl Drop for Tmp {
     }
 }
 
+/// A sign-in of these tests; each one ends at a time of its own.
 fn oauth(rt: &str) -> Value {
+    let own: i64 = rt.bytes().map(i64::from).sum();
     json!({"accessToken": format!("A-{rt}"), "refreshToken": rt, "expiresAt": 4102444800000_i64,
-        "refreshTokenExpiresAt": 4102444800000_i64})
+        "refreshTokenExpiresAt": 4102444800000_i64 + own * 1000})
 }
 
 fn usage(ws: &[(&str, f64)]) -> Usage {
@@ -81,6 +85,7 @@ fn daemon(tag: &str, auto_send: bool) -> (Daemon, Tmp) {
         auto_send,
         collect_seconds: 0,
         spontaneous_restart_seconds: 0,
+        language: "en".into(),
         ..Default::default()
     };
     (start(p, list, settings), tmp)
@@ -98,8 +103,10 @@ fn start(p: Paths, list: AccountList, settings: Settings) -> Daemon {
         Arc::new(Mutex::new(json!({}))),
         rx,
     );
+    d.reader.source = nobody_answers();
     d.hands = quiet_hands();
     d.quiet_start_ms = 0;
+    d.reader.apart = Duration::ZERO;
     d.handle(Cmd::Restate);
     for n in ["perso", "pro"] {
         d.read_at.insert(n.into(), Instant::now());
@@ -114,10 +121,13 @@ fn start(p: Paths, list: AccountList, settings: Settings) -> Daemon {
 }
 
 /// The service stops (a crash, an update) and another one starts in its place.
-fn restarted(d: Daemon) -> Daemon {
+fn restarted(mut d: Daemon) -> Daemon {
+    d.remember();
     let (paths, list, settings) = (d.paths.clone(), d.list.clone(), d.settings.clone());
     drop(d);
-    start(paths, list, settings)
+    let mut d = start(paths, list, settings);
+    d.recall();
+    d
 }
 
 /// No account has room but the active one's own, once its window resets.
@@ -170,6 +180,34 @@ fn next(d: &Daemon, id: &str) -> Option<Value> {
 fn asked(d: &Daemon, id: &str) -> Value {
     let c = std::iter::from_fn(|| next(d, id)).find(|c| c["type"] == "resume");
     c.expect("no resume request")
+}
+
+/// Quota reads that reach nothing: the token is the slot's, Claude Code renews none, and Anthropic
+/// does not answer.
+fn nobody_answers() -> crate::daemon::reads::Source {
+    crate::daemon::reads::Source {
+        token: Arc::new(|slot, _, _| {
+            Ok(slot
+                .oauth()?
+                .as_ref()
+                .and_then(crate::store::access_token)
+                .map(str::to_string))
+        }),
+        renew: Arc::new(|_, _| Ok(())),
+        fetch: Arc::new(|_, _| anyhow::bail!("usage: request failed: no network in the tests")),
+    }
+}
+
+/// The service's reads are over, and taken.
+fn read_all(d: &mut Daemon) {
+    for _ in 0..5_000 {
+        d.take_reads();
+        if d.reader.is_quiet() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("a read never ended");
 }
 
 /// A third account that rests with some room, less than pro.

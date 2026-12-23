@@ -108,6 +108,12 @@ impl Entry {
         self.state == EntryState::Dismissed
     }
 
+    /// Whether it has still to go on.
+    pub fn waits(&self) -> bool {
+        use EntryState::{Dismissed, Failed, Resumed};
+        !matches!(self.state, Resumed | Failed | Dismissed)
+    }
+
     /// Whether a request may still be in the session's mod.
     pub fn asked(&self) -> bool {
         self.request.is_some() && matches!(self.state, EntryState::Sending | EntryState::NeedsYou)
