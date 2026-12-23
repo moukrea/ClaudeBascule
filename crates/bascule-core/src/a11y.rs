@@ -188,7 +188,11 @@ pub fn state() -> String {
 /// looked at: None.
 pub fn browser_open(family: &str) -> Option<bool> {
     #[cfg(target_os = "linux")]
-    return Some(browsers_running().iter().any(|(_, p)| is_of(p, family)));
+    return Some(
+        browsers_running()
+            .iter()
+            .any(|(pid, cmd)| is_of(&cmd[0], family) && of_the_person(*pid, cmd)),
+    );
     #[cfg(not(target_os = "linux"))]
     {
         let _ = family;
@@ -208,15 +212,29 @@ fn is_of(program: &str, family: &str) -> bool {
     }
 }
 
+/// Whether it is the person's own: a test or a tool runs one with a profile of its own, or without a
+/// window, and another user has theirs. They say nothing of the person's.
+#[cfg(target_os = "linux")]
+fn of_the_person(pid: u32, cmd: &[String]) -> bool {
+    let apart = ["--user-data-dir=", "--headless", "--remote-debugging-pipe"];
+    let user = |pid: &str| {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let line = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
+        line.split_whitespace().next().map(str::to_string)
+    };
+    !cmd.iter().any(|a| apart.iter().any(|o| a.starts_with(o)))
+        && user(&pid.to_string()) == user("self")
+}
+
 #[cfg(target_os = "linux")]
 fn browser_pids() -> Vec<u32> {
     browsers_running().into_iter().map(|(pid, _)| pid).collect()
 }
 
 /// The main processes of the Chromium-based browsers running (renderers and helpers carry
-/// `--type=...`) and their programs, sorted.
+/// `--type=...`) and their command lines, the program first; sorted.
 #[cfg(target_os = "linux")]
-fn browsers_running() -> Vec<(u32, String)> {
+fn browsers_running() -> Vec<(u32, Vec<String>)> {
     let mut out = Vec::new();
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return out;
@@ -228,9 +246,12 @@ fn browsers_running() -> Vec<(u32, String)> {
         let Ok(cmd) = std::fs::read(e.path().join("cmdline")) else {
             continue;
         };
-        let mut parts = cmd.split(|b| *b == 0).filter(|p| !p.is_empty());
-        let Some(prog) = parts.next() else { continue };
-        let prog = String::from_utf8_lossy(prog);
+        let cmd: Vec<String> = cmd
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).to_string())
+            .collect();
+        let Some(prog) = cmd.first() else { continue };
         let base = prog.rsplit('/').next().unwrap_or("");
         if !matches!(
             base,
@@ -244,10 +265,10 @@ fn browsers_running() -> Vec<(u32, String)> {
         ) {
             continue;
         }
-        if parts.any(|a| a.starts_with(b"--type=")) {
+        if cmd.iter().any(|a| a.starts_with("--type=")) {
             continue;
         }
-        out.push((pid, prog.to_string()));
+        out.push((pid, cmd));
     }
     out.sort_unstable();
     out
@@ -678,6 +699,27 @@ mod tests {
                 assert_eq!(is_of(program, other), other == family, "{program} {other}");
             }
         }
+    }
+
+    #[test]
+    fn a_browser_of_a_test_is_not_the_persons() {
+        let me = std::process::id();
+        let cmd = |args: &str| -> Vec<String> {
+            let line = format!("/opt/google/chrome/chrome {args}");
+            line.split_whitespace().map(str::to_string).collect()
+        };
+        for args in ["", "--restore-last-session https://claude.ai/"] {
+            assert!(of_the_person(me, &cmd(args)), "{args}");
+        }
+        for args in [
+            "--headless=new",
+            "--user-data-dir=/tmp/throwaway",
+            "--remote-debugging-pipe",
+        ] {
+            assert!(!of_the_person(me, &cmd(args)), "{args}");
+        }
+        // One that is gone meanwhile is nobody's.
+        assert!(!of_the_person(u32::MAX, &cmd("")));
     }
 
     #[test]

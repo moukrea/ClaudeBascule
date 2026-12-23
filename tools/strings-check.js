@@ -11,7 +11,8 @@
 //   Portuguese) and one word for each thing (BANNED).
 // - A time stands alone in its sentence: it can be an hour, a weekday or a date.
 // - The service's errors have words of their own (ERRORS in i18n.js), or are named here as ones
-//   that no person meets (INTERNAL).
+//   that no person meets (INTERNAL). So have an update's reasons, the installers' included
+//   (UPDATE_ERRORS), or they are named here as « the installer stopped » (PLAIN).
 //
 // No dependency: node alone.
 "use strict";
@@ -23,8 +24,8 @@ const wrong = (text) => problems.push(text);
 
 const page = {};
 vm.createContext(page);
-vm.runInContext(read("app/ui/i18n.js") + ";this.out = { I18N, ERRORS, USAGE_ERRORS };", page);
-const { I18N, ERRORS, USAGE_ERRORS } = page.out;
+vm.runInContext(read("app/ui/i18n.js") + ";this.out = { I18N, ERRORS, USAGE_ERRORS, UPDATE_ERRORS };", page);
+const { I18N, ERRORS, USAGE_ERRORS, UPDATE_ERRORS } = page.out;
 const LANGS = Object.keys(I18N), EN = I18N.en;
 const app = read("app/ui/app.js");
 const scripts = [app, ...fs.readdirSync(path.join(ROOT, "extension/chrome")).filter((f) => f.endsWith(".js")).map((f) => read(`extension/chrome/${f}`))].join("\n");
@@ -43,6 +44,10 @@ function rust(dir) {
   return out;
 }
 const core = rust(CORE);
+// A module of the tests in a file of its own.
+for (const [f, text] of Object.entries(core)) {
+  for (const m of text.matchAll(/#\[cfg\((?:all\()?test\b.*\n(?:#\[.*\n)*(?:pub(?:\(\w+\))? )?mod (\w+);/g)) delete core[`${f.replace(/\.rs$/, "")}/${m[1]}.rs`];
+}
 const all = Object.values(core).join("\n");
 const body = (text, start) => { // from `start` to the brace that closes what it opens
   const i = text.indexOf(start);
@@ -72,7 +77,8 @@ for (const k of Object.keys(EN)) {
 }
 
 // ---------- every text asked for is there, and every text is asked for ----------
-const literals = new Set(every(scripts + JSON.stringify(ERRORS.map((e) => e[1])) + JSON.stringify(USAGE_ERRORS.map((e) => e[1])), /"([A-Za-z0-9_]+)"/g));
+const TABLES = ERRORS.concat(USAGE_ERRORS, UPDATE_ERRORS);
+const literals = new Set(every(scripts + JSON.stringify(TABLES.map((e) => e[1])), /"([A-Za-z0-9_]+)"/g));
 const used = new Set();
 const has = (k) => k in EN || (`${k}_one` in EN && `${k}_other` in EN);
 const use = (k) => [k, `${k}_one`, `${k}_other`].forEach((x) => used.add(x));
@@ -82,7 +88,7 @@ for (const m of scripts.matchAll(/\btrn?\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)
   const first = m[1].split(/,(?![^{([]*[})\]])/)[0];
   for (const [, k, more] of first.matchAll(/(?:^|[?:(]\s*)"([a-z0-9][a-z0-9_]*)"(\s*\+)?/g)) if (!more && !has(k)) wrong(`a script asks for ${k}, which no language has`);
 }
-for (const [, k] of ERRORS.concat(USAGE_ERRORS)) if (!has(k)) wrong(`i18n.js names ${k} for an error, which no language has`);
+for (const [, k] of TABLES) if (!has(k)) wrong(`i18n.js names ${k} for an error, which no language has`);
 // Texts named after a value: the values, from where they are decided.
 const list = (name) => every((scripts.match(new RegExp(`const ${name} = \\[(.*?)\\];`, "s")) || ["", ""])[1], /"(\w+)"/g);
 const snake = (s) => s.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
@@ -195,16 +201,40 @@ const text = (s) => s.replace(/\\\s*\n\s*/g, "").replace(/\\"/g, '"').replace(/\
 const said = [];
 for (const [f, t] of Object.entries(core)) {
   for (const re of [/(?:bail!|anyhow!|\b(?:Err|Failed)\(\s*format!)\(\s*"((?:[^"\\]|\\.|\\\n)*)"/g, /\b(?:Err|Failed)\(\s*"((?:[^"\\]|\\.)*)"/g, /\.context\(\s*"((?:[^"\\]|\\.)*)"/g, /with_context\(\|\|[\s{]*format!\(\s*"((?:[^"\\]|\\.|\\\n)*)"/g]) {
-    for (const m of t.matchAll(re)) said.push([path.basename(f), text(m[1])]);
+    for (const m of t.matchAll(re)) said.push([f, text(m[1])]);
+  }
+  // The text of an `ensure!` is its last one: what it checks may have some too.
+  for (const m of t.matchAll(/\bensure!\(([\s\S]*?)\);/g)) {
+    const last = every(m[1], /"((?:[^"\\]|\\.|\\\n)*)"/g).pop();
+    if (last) said.push([f, text(last)]);
   }
 }
 for (const m of read(`${CORE}/a11y_linux.py`).matchAll(/return "([A-Za-z][^"]{14,})"/g)) said.push(["a11y_linux.py", m[1].replace("%s", "x")]);
 if (said.length < 60) wrong("tools/strings-check.js cannot read the service's errors any more");
 const words = (table, e) => table.some(([re]) => re.test(e));
-const quota = USAGE_ERRORS.slice(0, -1); // the last line takes all
+const quota = USAGE_ERRORS.slice(0, -1), update = UPDATE_ERRORS.slice(0, -1); // the last line takes all
+// What an update stops at that « The installer stopped before the end » says well enough.
+const PLAIN = [/^the installer |^curl or wget|^not found:|^the release has no checksum|is already installed, newer|^Claude Bascule 7 is not installed: |extension's folder could not/];
+const ofUpdate = (f) => /\/(updates?|net)\.rs$|\/update\//.test(f) || f.startsWith("dist/");
+for (const f of ["dist/install.sh", "dist/install.ps1"]) {
+  // What it fills in is a 7, as for the service; a reason between brackets is a `why` or a `what`.
+  const bare = (s) => s.replace(/\$\((?:[^()]|\([^()]*\))*\)|\$\{[^}]*\}|\$\w+/g, "7").replace(/`"/g, '"');
+  const t = read(f), fails = [...t.matchAll(/^(?!\s*#).*?\bfail \d+ (?:"((?:[^"\\`]|[\\`].)*)"|'([^']*)')/gim)].map((m) => bare(m[1] ?? m[2]));
+  const whys = [...t.matchAll(/^(?!\s*#).*?\bwhy = ?'([^']+)'|^(?!\s*#).*?\bwhy="([^"$]+[^"]*)"/gim)].map((m) => bare(m[1] ?? m[2]));
+  if (fails.length < 12 || !whys.length) wrong(`tools/strings-check.js cannot read the reasons of ${f} any more (${fails.length}, ${whys.length})`);
+  const key = (e) => UPDATE_ERRORS.find(([re]) => re.test(e))[1];
+  for (const e of fails) {
+    said.push([f, e]);
+    // Whatever the reason it quotes, the sentence keeps its words.
+    for (const why of whys) for (const full of [e.replace("(7)", `(${why})`), e.replace(/: 7$/, `: ${why}`), e.replace(/, but 7$/, `, but ${why}`)]) if (key(full) !== key(e)) wrong(`${f}: « ${full} » says « ${EN[key(full)]} » and « ${e} » says « ${EN[key(e)]} »`);
+  }
+}
 for (const [f, e] of said) {
   if (/^7*$/.test(e.replace(/[\s:]/g, ""))) continue; // another error, passed on
-  if (!words(ERRORS, e) && !words(quota, e) && !INTERNAL.some((re) => re.test(e))) wrong(`${f}: « ${e} » has no words of its own: ERRORS in app/ui/i18n.js, or INTERNAL here when nobody can meet it`);
+  if (INTERNAL.some((re) => re.test(e))) continue;
+  if (ofUpdate(f) ? !words(update, e) && !PLAIN.some((re) => re.test(e)) : !words(ERRORS, e) && !words(quota, e)) {
+    wrong(`${path.basename(f)}: « ${e} » has no words of its own: ${ofUpdate(f) ? "UPDATE_ERRORS" : "ERRORS"} in app/ui/i18n.js, or ${ofUpdate(f) ? "PLAIN" : "INTERNAL"} here when ${ofUpdate(f) ? "« The installer stopped » says it" : "nobody can meet it"}`);
+  }
 }
 // ---------- the Log ----------
 // Each event the service journals has words in the Log, or is one that `journal.rs` leaves out.

@@ -446,15 +446,16 @@ async function act(fn, ok, { key, doing, account } = {}) {
 }
 // An error in the person's words (ERRORS, i18n.js), about `account` when it names one. `bare`: after
 // a text that says what failed, so an error with no words of its own is only quoted.
-function sayError(e, account, bare) {
+function sayError(e, account, bare, table = ERRORS) {
   const raw = String(e && e.message ? e.message : e);
-  const found = ERRORS.find(([re]) => re.test(raw));
+  const found = table.find(([re]) => re.test(raw));
   if (!found) return bare ? raw : tr("e_other", { m: raw });
   const [, x, y] = raw.match(found[0]);
   if (account) return tr(found[1], { a: lab(account), x, y });
   const text = tr(found[1], { a: tr("this_account"), x, y });
   return text.startsWith(tr("this_account")) ? text[0].toUpperCase() + text.slice(1) : text;
 }
+const sayUpdate = (e) => sayError(e, null, false, UPDATE_ERRORS);
 // The window in front of the others, for what waits on the person.
 function raise() {
   const w = win();
@@ -1180,7 +1181,7 @@ function openUpdate() {
     if (fresh && fresh.error && !fresh.latest) fresh = { ...S.update, error: fresh.error };
     if (fresh) S.update = fresh;
     if (S.update && S.update.available && S.update.latest) showUpdate();
-    else if (fresh && fresh.error) modal({ title: tr("update_avail_title"), body: el("p", { text: sayError(fresh.error), "data-tip": fresh.error }), actions: [{ label: tr("close"), onClick: (mm) => mm.close() }, { label: tr("retry"), primary: true, onClick: (mm) => { mm.close(); openUpdate(); } }] });
+    else if (fresh && fresh.error) modal({ title: tr("update_avail_title"), body: el("p", { text: sayUpdate(fresh.error), "data-tip": fresh.error }), actions: [{ label: tr("close"), onClick: (mm) => mm.close() }, { label: tr("retry"), primary: true, onClick: (mm) => { mm.close(); openUpdate(); } }] });
     else modal({ title: tr("update_none_title"), body: el("p", { text: tr("update_none", { v: (fresh || {}).current || "" }) }), actions: [{ label: tr("close"), primary: true, onClick: (mm) => mm.close() }] });
   });
 }
@@ -1192,7 +1193,7 @@ function showUpdate(why) {
   const follow = () => { const { installing: now, installed } = S.update || {}; if (now || (installed && installed.to === up.latest)) m.close(); };
   const m = modal({ title: tr("update_avail_title"), follow, body: el("div", { class: "upd" },
     updHero(`Claude Bascule ${up.latest}`, why ? tr("update_failed") : tr("update_body", { c: up.current })),
-    why ? el("p", { class: "muted small", text: sayError(why), "data-tip": why }) : up.error ? el("p", { class: "muted small", text: sayError(up.error), "data-tip": up.error }) : null,
+    why ? el("p", { class: "muted small", text: sayUpdate(why), "data-tip": why }) : up.error ? el("p", { class: "muted small", text: sayUpdate(up.error), "data-tip": up.error }) : null,
     up.notes && !why ? el("div", { class: "upd-notes" }, el("div", { class: "upd-h", text: tr("update_notes") }), notesView(up.notes)) : null), actions: [
     { label: tr("update_later"), onClick: () => m.close() },
     { label: why ? tr("retry") : tr("update_go"), primary: true, icon: "download", onClick: async () => {
@@ -1480,6 +1481,13 @@ function evText(e) {
 // Why, for an event that is a failure: the service's own error (`why` is one for the updates only: it
 // is a code elsewhere).
 const evWhy = (e) => { const d = e.data || {}; return String(d.error || (e.kind.startsWith("update.") && d.why) || ""); };
+// Its reason is in the tooltip only: the line says it, or the reason is the system's own words.
+const LINE_SAYS_IT = ["update.went_back", "update.check_failed", "notify.failed"];
+function evReason(e, why) {
+  if (!why || LINE_SAYS_IT.includes(e.kind)) return "";
+  const d = e.data || {};
+  return " · " + (e.kind.startsWith("update.") ? sayUpdate(why) : sayError(why, d.account || d.to, true));
+}
 // The Log comes from the journal's file: the service holds the last events only, since its start.
 let journal = null; // { events, more, seen, filter }: its part `filter`, read when the journal was `seen`
 let reading = false;
@@ -1492,9 +1500,11 @@ async function readJournal(older) {
     const r = await call("journal", { limit: older ? 200 : Math.max(200, have.length), before: older && last ? last.first ?? last.at : undefined, group: part === "all" ? undefined : part });
     journal = { events: older ? [...have, ...r.events] : r.events, more: r.more, seen: older ? journal.seen : seen, filter: part };
   } catch (e) {
-    // A service without it shows what it holds; one that is away keeps what is on the page.
-    if (/unknown method/.test(String(e))) journal = { events: null, more: false, seen, filter: part };
-    else { if (older) complain(e); journal = { ...(journal || { events: null, more: false, filter: part }), seen }; }
+    // A service without it shows what it holds; one that is away keeps what is on the page. Either way
+    // it was asked for this part: not again before the journal changes, or before it is back (`take`).
+    const without = /unknown method/.test(String(e));
+    if (older && !without) complain(e);
+    journal = { events: null, more: false, ...(without || !journal || journal.filter !== part ? null : journal), seen, filter: part, missed: !without };
   }
   reading = false;
   if (S && page === "journal") render(true);
@@ -1516,7 +1526,7 @@ function renderJournal(root) {
     const d = new Date(e.at), why = evWhy(e);
     const dl = d.toDateString() === new Date().toDateString() ? tr("today") : d.toLocaleDateString(lang, { weekday: "long", day: "numeric", month: "long" });
     if (dl !== day) { day = dl; panel.append(el("div", { class: "day", text: dl })); }
-    const text = evText(e) + (why ? ` · ${sayError(why, (e.data || {}).account || (e.data || {}).to, true)}` : "");
+    const text = evText(e) + evReason(e, why);
     panel.append(el("div", { class: "ev", "data-k": e.at + e.kind }, el("time", { text: fmtTime(e.at) }), el("span", { class: "k " + (KIND[e.kind] || "") }),
       el("span", { text, "data-tip": why || (e.data || {}).cwd || null }, e.count > 1 ? el("span", { class: "times", text: "× " + e.count }) : null), evLinks(e)));
   }
@@ -1723,12 +1733,12 @@ function openSettings(startTab = "switch", focusKeys = []) {
     advanced: () => [tg("notify"), tg("read_resets"), tg("hide_emails")],
     about: () => {
       const up = S.update || {};
-      const status = up.source ? tr("update_source") : up.available ? tr("update_avail", { v: up.latest }) : up.error ? sayError(up.error) : up.checked_at ? tr("up_to_date") : "";
+      const status = up.source ? tr("update_source") : up.available ? tr("update_avail", { v: up.latest }) : up.error ? sayUpdate(up.error) : up.checked_at ? tr("up_to_date") : "";
       const when = up.checked_at && !up.source ? tr("checked_at", { t: fmtSeen(up.checked_at) }) : "";
       // The last update that did not install, and what the next one waits for.
       const bad = up.failed && up.failed.failed && !up.installing ? up.failed : null;
       const more = bad && bad.back ? [tr("update_back", { v: bad.to, p: bad.from })]
-        : bad ? [tr("update_failed_v", { v: bad.to }), sayError(bad.failed), bad.again_ms > Date.now() && d.auto_update ? tr("update_again", { t: fmtWhen(bad.again_ms) }) : null]
+        : bad ? [tr("update_failed_v", { v: bad.to }), sayUpdate(bad.failed), bad.again_ms > Date.now() && d.auto_update ? tr("update_again", { t: fmtWhen(bad.again_ms) }) : null]
         : up.waits && d.auto_update ? [tr("ev_update_waits", { v: up.waits.to, w: known("waits_", up.waits.for) }) + "."] : [];
       const checking = runs("check");
       const checkBtn = el("button", { class: "btn", type: "button", disabled: checking, onclick: () => act(async () => { S.update = await call("update.check") || S.update; }, null, { key: "check", doing: tr("update_checking") }) },
@@ -1863,6 +1873,7 @@ function take(st, always, e) {
   if (!st || !st.accounts || !st.settings) { lost(/did not answer/.test(String(e))); return; }
   const back = !!away;
   away = null;
+  if (back && journal && journal.missed) journal = { ...journal, seen: null };
   if (!everOk) {
     everOk = true;
     frame.classList.remove("booting");

@@ -561,7 +561,8 @@ fn notify_with(linux: &str, n: &Notice) -> Result<bool> {
         let base = || {
             let mut c = Command::new(linux);
             c.args(["-a", "Claude Bascule", "-i", "system-switch-user"]);
-            c.args(["-u", if n.for_you { "critical" } else { "low" }]);
+            // GNOME shows no low one: it only files it under the clock.
+            c.args(["-u", if n.for_you { "critical" } else { "normal" }]);
             c
         };
         if let Some(label) = &n.action {
@@ -1164,14 +1165,17 @@ mod tests {
             let said = move || std::fs::read_to_string(&said).unwrap_or_default();
             (file.display().to_string(), said)
         };
-        let n = Notice {
+        let mut n = Notice {
             title: "Title".into(),
             body: "Body".into(),
             action: Some("Open".into()),
-            for_you: true,
+            for_you: false,
         };
-        let (new, _) = stub("new", "echo open");
+        let (new, news) = stub("new", "echo open");
         assert!(notify_with(&new, &n).unwrap(), "clicked");
+        // Never `low`: GNOME files such a one without showing it.
+        assert!(news().contains("-u normal"), "{}", news());
+        n.for_you = true;
         let (old, said) = stub("old", r#"case "$*" in *--action*) exit 1;; esac"#);
         assert!(!notify_with(&old, &n).unwrap());
         let said = said();

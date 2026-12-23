@@ -964,7 +964,8 @@ away. After 12 s (2 minutes during an update) the window starts the service as t
 **The browser**: `web-seen.json` keeps when the Connector was last there, and in which browser. Without it,
 the window says that the browser is closed or its extension is off: it cannot tell. On Linux, where the
 browser's processes can be seen, one that has been open for three minutes without a word from the
-Connector (`web.silent`) is something to repair: an orange lamp, and the guide.
+Connector (`web.silent`) is something to repair: an orange lamp, and the guide. One that a test or a tool
+runs (without a window, or with a profile of its own) is not the person's, and does not count.
 
 **One window per state folder** (`window.rs`). It holds a lock on `app.lock` for as long as it lives;
 whoever wants it in front (a notification, the popup, a second start of the app) touches `app.show`,

@@ -486,6 +486,8 @@ OLDER = "[...document.querySelectorAll('.hidden-note .btn')].some((b) => /Older/
 @check("the Log goes back page by page, each from where the last one ends")
 async def log_older(p):
     await p.evaluate(journal(450))
+    # The first page ends with a line that stands for several: what comes before the first of them.
+    first = await p.evaluate("Object.assign(JOURNAL[199], { count: 3, first: JOURNAL[199].at - 40000 }).first")
     await p.wait_for_timeout(600)
     seen = [await p.evaluate(LINES)]
     for _ in range(2):
@@ -493,7 +495,8 @@ async def log_older(p):
         await p.wait_for_timeout(500)
         seen.append(await p.evaluate(LINES))
     twice = await p.evaluate("new Set(journal.events.map((e) => e.at)).size !== journal.events.length")
-    return seen == [200, 400, 450] and not twice and not await p.evaluate(OLDER), f"{seen} lines, some twice: {twice}"
+    before = await p.evaluate("LOG.filter((c) => c[0] === 'journal' && c[1].before).map((c) => c[1].before)[0]")
+    return seen == [200, 400, 450] and before == first and not twice and not await p.evaluate(OLDER), f"{seen} lines, some twice: {twice}, from {before} ({first})"
 
 
 @check("a filter of the Log finds what is older than its last lines, and never says « Nothing yet » while there is more")
@@ -503,7 +506,11 @@ async def log_filter(p):
     await p.click(".seg2 button >> nth=1")
     await p.wait_for_timeout(600)
     lines, text = await p.evaluate(f"[{LINES}, document.getElementById('page-in').innerText]")
-    return lines == 1 and "Nothing yet" not in text, f"{lines} line(s): {text[-120:]!r}"
+    # A page of lines this window has no words for (a newer service): not nothing, there is more.
+    await p.evaluate("JOURNAL.forEach((e) => { e.kind = 'something.new'; }); STATE.journal = 2; filter = 'all'; render(true)")
+    await p.wait_for_timeout(POLL)
+    none, older, page = await p.evaluate(f"[{LINES}, {OLDER}, document.getElementById('page-in').innerText]")
+    return lines == 1 and "Nothing yet" not in text and none == 0 and older and "Nothing yet" not in page, f"{lines} line(s): {text[-120:]!r}; then {none}: {page[-120:]!r}"
 
 
 @check("« Older » while the service is away keeps the lines and says why; they go on after")
@@ -540,6 +547,55 @@ async def log_words(p):
     text = await p.evaluate("document.getElementById('page-in').innerText")
     raw = [w for w in ("no restart", "not connected", "silent", "update", "did not") if w in text]
     return not raw and "n'a pas affiché la page attendue" in text, f"{raw} in {text!r}"
+
+
+@check("a filter of the Log pressed while the service is away is asked once, and again when it is back", waits=True)
+async def log_filter_away(p):
+    await p.evaluate(journal(50))
+    await p.wait_for_timeout(600)
+    await p.evaluate("FAIL.state = FAIL.journal = 'the Claude Bascule service is not running'; DELAY.journal = 2; LOG.length = 0; refresh()")
+    await p.wait_for_timeout(300)
+    await p.evaluate("document.querySelectorAll('.seg2 button')[1].click()")
+    await p.wait_for_timeout(2000)
+    asked = "LOG.filter((c) => c[0] === 'journal').length"
+    away = await p.evaluate(asked)
+    await p.evaluate("delete FAIL.state; delete FAIL.journal; LOG.length = 0")
+    await p.wait_for_timeout(2 * POLL)
+    back, group = await p.evaluate(f"[{asked}, (LOG.find((c) => c[0] === 'journal') || [0, {{}}])[1].group]")
+    return 1 <= away <= 2 and back >= 1 and group == "switch", f"{away} reads while away, {back} once back ({group})"
+
+
+@check("why an update did not install is about the update: never about a sign-in or the quotas, never raw")
+async def update_reasons(p):
+    wrong = []
+    for why, key in (
+        ("the new programs could not be written: nothing was changed", "e_files"),
+        ("nothing can be written in /home/x/.local/state/bascule: nothing was changed", "e_files"),
+        ("systemd does not answer here for now: nothing was changed, try again in a moment", "e_system"),
+        ("Claude Bascule 1.1.0 does not work here (its service did not answer within 90 seconds): version 1.0.0 is back", "e_back"),
+        ("Claude Bascule 1.1.0 is installed, but its service did not answer within 90 seconds", "e_not_restarted"),
+        ("neither Claude Bascule 1.1.0 nor 1.0.0 works here: its service keeps ending", "e_reinstall"),
+        ("an update is already being installed", "e_install_runs"),
+        ("the installer stopped (exit code 1)", "e_installer"),
+    ):
+        said, dialog = await p.evaluate("""([why, key]) => { while (modals.length) modals.at(-1).close();
+          STATE.update = { ...STATE.update, installing: null, available: true, latest: '1.1.0', failed: { from: '1.0.0', to: '1.1.0', at_ms: Date.now(), auto: false, failed: why, back: false, again_ms: null } };
+          return refresh().then(() => { showUpdate(); return [tr(key, { x: '1.0.0' }), document.querySelector('.modal').innerText]; }); }""", [why, key])
+        await p.evaluate("modals.at(-1).close(); openSettings('about')")
+        about = await p.evaluate("document.querySelector('.about').innerText")
+        if said not in dialog or said not in about:
+            wrong.append((why, said, dialog, about))
+    await p.evaluate("modals.at(-1).close()")
+    await p.evaluate(journal(0))
+    await p.evaluate("""() => { JOURNAL = [
+      ['update.went_back', { to: '1.2.0', back_to: '1.0.0', why: 'its service did not answer within 90 seconds' }],
+      ['update.failed', { to: '1.1.0', why: 'the programs in place could not be kept: nothing was changed' }],
+      ['notify.failed', { error: 'the desktop did not show the notification (GDBus.Error: x)' }],
+    ].map(([kind, data], i) => ({ at: Date.now() - i, first: Date.now() - i, count: 1, kind, data })); STATE.journal = 9; }""")
+    await p.wait_for_timeout(POLL)
+    log = await p.evaluate("[...document.querySelectorAll('.ev')].map((e) => e.innerText).join(' | ')")
+    raw = [w for w in ("answer within", "nothing was changed", "GDBus", "quotas", "sign-in") if w in log]
+    return not wrong and log and not raw, f"{wrong} {raw} {log!r}"
 
 
 # ---------- dialogs ----------
