@@ -744,7 +744,8 @@ refusal and does not any more. Where the refusal never showed, the message goes.
   `confirm_seconds`, a turn the API failed, a refusal although the account has room) is made again
   after 15 seconds, then 1, 5, 15, 30 and 60 minutes. Tries made with no account left do not count.
   Then the session is given up: the card, the journal and one notification say why; at once when no
-  try can help (`invalid_request`, `billing_error`). A dialog that holds a session for 30 seconds is
+  try can help (`invalid_request`, `billing_error`). Given up on refusals, it goes again after a switch, or
+  once the reset its limit named has passed on an account with room. A dialog that holds a session for 30 seconds is
   told too.
 - Dismissing a session sends its mod `{"type": "cancel", "id", "at_ms"}`: it drops the message it
   may hold, and that stop.

@@ -377,7 +377,13 @@ impl Daemon {
     pub(super) fn collect_after_switch(&mut self, now: i64) {
         let (gathered, ready) = (now + self.settle_ms(), now + self.paths.main.keeps_ms());
         for e in self.resume.values_mut() {
-            if matches!(e.state, EntryState::Waiting | EntryState::Pending) {
+            // Given up on the refusals of the account just left, too.
+            let again = e.state == EntryState::Failed && e.refused;
+            if again {
+                e.note = None;
+                e.updated_ms = now;
+            }
+            if again || matches!(e.state, EntryState::Waiting | EntryState::Pending) {
                 e.state = EntryState::Pending;
                 e.tries = 0;
                 let by_itself = self.settings.auto_send || e.go;
@@ -514,6 +520,7 @@ impl Daemon {
             now,
             connected: s.is_some(),
             out,
+            reset: e.resets_at_ms.is_some_and(|t| now >= t + margin),
             same_account: e.account.is_some() && e.account == *active,
             auto_send: self.settings.auto_send && !self.observe_only,
             spontaneous_ms: self.settings.spontaneous_restart_seconds as i64 * 1000,
@@ -637,6 +644,7 @@ impl Daemon {
                 // Tries made while no account had room say nothing of this one.
                 Step::At(t) => {
                     e.state = EntryState::Pending;
+                    e.note = None;
                     e.tries = 0;
                     e.ready_at_ms = t;
                     e.updated_ms = now;
@@ -721,11 +729,18 @@ impl Daemon {
     fn give_up(&mut self, e: &mut Entry, why: &str) {
         e.state = EntryState::Failed;
         e.note = Some(self.in_words(why));
+        e.refused = why == "limit";
         e.request = None;
         e.held = false;
         e.told = false;
         e.updated_ms = now_ms();
         e.failed_ms = Some(e.updated_ms);
+        // The mod does not say when a model's week starts again; the refusal's row does.
+        if e.refused && e.resets_at_ms.is_none() {
+            let row = self.end_of(&e.conversation).and_then(|end| end.stop);
+            let reset = row.and_then(|r| r.resets_at_ms);
+            e.resets_at_ms = reset.filter(|t| *t > e.updated_ms);
+        }
         let data = json!({"why": why, "tries": e.tries + 1});
         self.session_event("resume.failed", &e.session, data);
     }

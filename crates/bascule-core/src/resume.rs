@@ -82,6 +82,9 @@ pub struct Entry {
     /// comes after it counts.
     pub tries: u32,
     pub failed_ms: Option<i64>,
+    /// Given up on a refusal, not on a fault of the session's: another account, or the reset its limit
+    /// named, takes it up again.
+    pub refused: bool,
     /// The person was told that it is ready, held or given up.
     pub told: bool,
     /// Since when no session shows it.
@@ -162,6 +165,8 @@ pub struct Look {
     pub busy: bool,
     /// The account in use has no room.
     pub out: bool,
+    /// The reset its limit named has passed.
+    pub reset: bool,
     /// The account in use is the one the session stopped on.
     pub same_account: bool,
     /// Settings: send without asking, and the delays.
@@ -279,8 +284,10 @@ pub fn next<'a>(e: &Entry, l: &'a Look) -> Step<'a> {
         }
     };
     let by_itself = l.auto_send && e.shown.is_none();
+    // It waits for an account; or it was given up on a limit that is over.
+    let back = e.state == Waiting || (e.state == Failed && e.refused && l.reset);
     match e.state {
-        Waiting if !l.out => {
+        _ if back && !l.out => {
             let soon = e.resets_at_ms.is_none_or(|t| t - e.blocked_at_ms < DAY_MS);
             let own = l.same_account && soon && !e.menu && !e.by_hand && !l.cancelled;
             let wait = if own { OWN_CONTINUE_WAIT_MS } else { 0 };
@@ -410,6 +417,27 @@ mod tests {
             ..same
         };
         assert_eq!(next(&entry(Waiting), &cancelled), Step::At(30_000));
+    }
+
+    #[test]
+    fn given_up_on_a_limit_it_goes_again_once_that_limit_is_over() {
+        let e = Entry {
+            refused: true,
+            ..entry(Failed)
+        };
+        let over = Look {
+            reset: true,
+            ..look(20_000)
+        };
+        assert_eq!(next(&e, &over), Step::At(30_000));
+        assert_eq!(next(&e, &look(20_000)), Step::Stay);
+        // On an account with room; and a session of which something else is wrong stays the person's.
+        let out = Look {
+            out: true,
+            ..over.clone()
+        };
+        assert_eq!(next(&e, &out), Step::Stay);
+        assert_eq!(next(&entry(Failed), &over), Step::Stay);
     }
 
     #[test]
