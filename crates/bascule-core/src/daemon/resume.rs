@@ -651,13 +651,11 @@ impl Daemon {
     /// Ask the session's mod to submit the resume message. It sends one per stop, only while the
     /// session is idle, and answers (`resume_answer`); Claude's answer confirms it.
     fn ask(&mut self, e: &mut Entry) {
-        let mut now = now_ms();
-        // A name of its own, even asked twice within a millisecond: the same answer to both would
-        // pass for one said again.
-        if (now..now + 1_000).contains(&e.asked_ms) {
-            now = e.asked_ms + 1;
-        }
-        e.request = Some(format!("{}.{now:x}", e.blocked_at_ms));
+        let now = now_ms();
+        // A name of its own, even within a millisecond or once the clock was set back: the same answer
+        // to two of one name would pass for one said again.
+        self.last_asked = now.max(self.last_asked + 1);
+        e.request = Some(format!("{}.{:x}", e.blocked_at_ms, self.last_asked));
         e.state = EntryState::Sending;
         e.held = false;
         e.taken = false;

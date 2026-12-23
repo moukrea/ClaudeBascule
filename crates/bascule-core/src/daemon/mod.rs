@@ -177,6 +177,8 @@ pub struct Daemon {
     claude_checked: Option<Instant>,
     /// « Resume without asking » was turned on, and the person does not know yet.
     say_auto_send: bool,
+    /// The moment the last request to a session is named after.
+    last_asked: i64,
     #[cfg(test)]
     told: std::cell::RefCell<Vec<(String, String)>>,
     /// The mod's code each open session was last asked to load, and when.
@@ -270,6 +272,7 @@ impl Daemon {
             mod_looked: None,
             claude_checked: None,
             say_auto_send: false,
+            last_asked: 0,
             #[cfg(test)]
             told: Default::default(),
             mod_asked: HashMap::new(),

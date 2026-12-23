@@ -992,19 +992,21 @@ fn a_message_that_comes_to_nothing_is_tried_again_then_told() {
     assert_eq!(listed(&mut d, "s1").tries, 0);
 }
 
-/// Two requests within a millisecond: the same answer to both would pass for one said again.
+/// Asked again within a millisecond, or once the clock was set back.
 #[test]
 fn each_request_has_a_name_of_its_own() {
     let (mut d, _t) = daemon("names", true);
     stands(&d, "s1", json!({"stop": week(now_ms() - 10_000)}));
     turn(&mut d);
-    asked(&d, "s1");
-    let e = listed(&mut d, "s1");
-    let last = now_ms() + 900;
-    (e.asked_ms, e.request, e.state) = (last, None, EntryState::Pending);
-    due(&mut d, "s1");
-    let id = asked(&d, "s1")["id"].as_str().unwrap().to_string();
-    assert!(id.ends_with(&format!(".{:x}", last + 1)), "{id}");
+    let mut names = vec![asked(&d, "s1")["id"].clone()];
+    for _ in 0..5 {
+        let e = listed(&mut d, "s1");
+        (e.request, e.state) = (None, EntryState::Pending);
+        due(&mut d, "s1");
+        names.push(asked(&d, "s1")["id"].clone());
+    }
+    let all: std::collections::HashSet<_> = names.iter().map(Value::to_string).collect();
+    assert_eq!(all.len(), names.len(), "{names:?}");
 }
 
 // ---- in the window --------------------------------------------------------------------------
