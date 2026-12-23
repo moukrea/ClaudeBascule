@@ -345,6 +345,43 @@ fn a_read_of_a_moment_ago_does_not_leave_the_account_signed_in_again() {
     assert_eq!(d.active().as_deref(), Some("perso"));
 }
 
+/// A limit is reported in the second where a read of the account has ended and the service has not taken it
+/// yet. Its numbers are of a moment before the limit: they are no answer, and no reason to do without one.
+#[test]
+fn a_read_that_has_just_ended_does_not_stand_for_the_one_a_limit_needs() {
+    let (mut d, _t) = daemon("reads-ended", false);
+    d.backoff.clear();
+    d.accounts.get_mut("perso").unwrap().usage = Some(good());
+    let (made, go) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (count, may) = (made.clone(), go.clone());
+    d.reader.how = Arc::new(move |job: &Job| {
+        job.renewing(false);
+        while may.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let read = Read::made(job, Ok(good()));
+        let own = usize::from(job.name() == "perso");
+        count.fetch_add(own, Ordering::SeqCst);
+        read
+    });
+    d.read_at.clear();
+    let _ = d.read_due(true);
+    d.take_reads();
+    assert!(d.reader.reading("perso"));
+    go.store(1, Ordering::SeqCst);
+    while made.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    let reset = Some(now_ms() + 3_600_000);
+    let claim = Some("five_hour".to_string());
+    let r = d.limit_report("proxy", claim, reset, Some(now_ms()));
+    let r = r.unwrap();
+    assert_eq!(r["reason"], "room", "{r}");
+    assert_eq!(made.load(Ordering::SeqCst), 2, "read again for the limit");
+    assert!(d.exhausted.is_empty(), "{:?}", d.exhausted.keys());
+}
+
 /// With nobody free, the resting accounts are read as often as the one in use.
 #[test]
 fn while_everybody_waits_the_resting_accounts_are_read_more_often() {
