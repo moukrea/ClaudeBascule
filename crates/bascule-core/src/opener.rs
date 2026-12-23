@@ -345,18 +345,25 @@ mod start {
         Ok(())
     }
 
+    /// `systemd-run` for the browser, in a unit of its own: an update restarts the service, and systemd ends all that
+    /// runs in the service's. When the session ends, `KillMode=process` asks its main process alone to quit, which
+    /// keeps its windows; and when that one ends by itself, nothing else does: Chrome's own « Relaunch » starts the
+    /// next one first, and a launcher may start it and be done.
+    pub(super) fn unit(name: &str) -> Command {
+        let mut c = Command::new("systemd-run");
+        c.args(["--user", "--collect", "--quiet", "--unit", name])
+            .arg("--description=The browser, opened by Claude Bascule on a click")
+            .args(["-p", "KillMode=process"]);
+        c
+    }
+
     /// Start the browser with this command, on its own.
     pub fn run(argv: Vec<String>, env: &[(String, String)]) -> Result<()> {
-        // In a unit of its own: an update restarts the service, and systemd ends all that runs in
-        // the service's. `mixed`: when the session ends, its main process quits by itself, with its
-        // windows kept. Out of memory, one of its pages may go without the others.
-        let unit = format!("claude-bascule-browser-{}", crate::observe::now_ms());
+        let name = format!("claude-bascule-browser-{}", crate::observe::now_ms());
+        // Out of memory, one of its pages may go without the others.
         for policy in [&["-p", "OOMPolicy=continue"][..], &[]] {
-            let mut c = Command::new("systemd-run");
-            c.args(["--user", "--collect", "--quiet", "--unit", &unit])
-                .arg("--description=The browser, opened by Claude Bascule on a click")
-                .args(["-p", "KillMode=mixed"])
-                .args(policy);
+            let mut c = unit(&name);
+            c.args(policy);
             for (k, v) in env {
                 c.arg(format!("--setenv={k}={v}"));
             }
@@ -701,6 +708,18 @@ mod tests {
             };
             assert_eq!(connector_in(&t.0), want, "{entry} {developer}");
         }
+    }
+
+    /// With another mode, systemd ends the browser that Chrome's own « Relaunch » has just started, or that a
+    /// launcher started before it was done (seen with systemd 259 and Chrome 159).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_browsers_unit_ends_nothing_that_follows_its_first_process() {
+        let c = start::unit("claude-bascule-browser-1");
+        let args: Vec<_> = c.get_args().map(|a| a.to_string_lossy()).collect();
+        let modes: Vec<_> = args.iter().filter(|a| a.starts_with("KillMode=")).collect();
+        assert_eq!(modes, ["KillMode=process"]);
+        assert!(!args.iter().any(|a| a == "--scope"), "it is not our child");
     }
 
     #[test]

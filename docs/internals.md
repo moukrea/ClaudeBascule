@@ -422,8 +422,10 @@ keyring would drop every cookie) and its accessibility on (`launcher::command`).
 - Chrome writes over its own command line: `/proc/<pid>/cmdline` becomes one text, its words separated by spaces
   (`a11y::words` reads both).
 
-On Linux it runs in a systemd unit of its own (`systemd-run --user --collect`, `KillMode=mixed`): an update
-restarts the service, and systemd ends everything in the service's own unit.
+On Linux it runs in a systemd unit of its own (`systemd-run --user --collect`): an update restarts the service, and
+systemd ends everything in the service's own unit. `KillMode=process`: with `mixed` or the default, systemd ends all
+that is in the unit once its first process has, which is the next Chrome when somebody presses Chrome's own
+« Relaunch », and any Chrome that a launcher starts before it ends itself (seen with systemd 259 and Chrome 159).
 
 #### How it is tested
 

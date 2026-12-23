@@ -72,7 +72,8 @@ FAKE = {
     "gsettings": "#!/bin/sh\nexit 0\n",
     "update-desktop-database": "#!/bin/sh\nexit 0\n",
     "systemctl": '#!/bin/sh\n[ "$2" = show-environment ] && env | grep -E "^(DISPLAY|WAYLAND_DISPLAY|XDG_CURRENT_DESKTOP|XDG_SESSION_TYPE)="\n',
-    # A unit of its own is a process group of its own here.
+    # A unit of its own is a process group of its own here. What systemd does when the unit's first process ends (Chrome's
+    # own « Relaunch », a launcher that starts it and is done) is not played: `opener::start::unit`.
     "systemd-run": '''#!/usr/bin/python3 -I
 import os, subprocess, sys
 args = sys.argv[1:]
