@@ -235,6 +235,14 @@ impl Settings {
         }
         default_resume_message(&self.lang())
     }
+
+    /// The same for a session no limit stopped: the API failed its turn (an outage, a sign-in that ended).
+    pub fn cut_text(&self) -> String {
+        if !self.resume_message.trim().is_empty() {
+            return self.resume_message.trim().to_string();
+        }
+        default_cut_message(&self.lang())
+    }
 }
 
 /// `someone@gmail.com` → `s•••@g•••.com`: enough to tell accounts apart in a demo, nothing more.
@@ -329,6 +337,19 @@ pub fn default_resume_message(lang: &str) -> String {
         "it" => "Riprendi da dove ti eri fermato: un limite di utilizzo ti ha interrotto. Controlla prima che cosa è rimasto a metà.",
         "pt" => "Continua onde paraste: um limite de utilização interrompeu-te. Verifica primeiro o que ficou a meio.",
         _ => "Continue where you stopped: a usage limit cut you off. First check what was left half done.",
+    }
+    .into()
+}
+
+/// The same after an error of the API: no answer at all, a server's error, a refused sign-in.
+pub fn default_cut_message(lang: &str) -> String {
+    match lang {
+        "fr" => "Reprends là où tu t'étais arrêté : une erreur de l'API t'a interrompu. Vérifie d'abord ce qui est resté à moitié fait.",
+        "de" => "Mach dort weiter, wo du aufgehört hast: Ein API-Fehler hat dich unterbrochen. Prüfe zuerst, was halb fertig geblieben ist.",
+        "es" => "Continúa donde lo dejaste: un error de la API te interrumpió. Comprueba primero qué quedó a medias.",
+        "it" => "Riprendi da dove ti eri fermato: un errore dell'API ti ha interrotto. Controlla prima che cosa è rimasto a metà.",
+        "pt" => "Continua onde paraste: um erro da API interrompeu-te. Verifica primeiro o que ficou a meio.",
+        _ => "Continue where you stopped: an API error cut you off. First check what was left half done.",
     }
     .into()
 }
@@ -489,6 +510,24 @@ mod tests {
                 assert!(!m.contains(untrue), "{lang}: {m}");
             }
         }
+    }
+
+    /// No limit cut it: its message speaks of none.
+    #[test]
+    fn the_message_after_an_outage_says_so() {
+        for lang in LANGUAGES {
+            let m = default_cut_message(lang).to_lowercase();
+            assert!(
+                m.contains("api") && !m.contains("limit") && !m.contains("límit"),
+                "{lang}: {m}"
+            );
+            assert_ne!(default_cut_message(lang), default_resume_message(lang));
+        }
+        let s = Settings {
+            resume_message: "Go on.".into(),
+            ..Default::default()
+        };
+        assert_eq!(s.cut_text(), "Go on.");
     }
 
     #[test]

@@ -140,6 +140,9 @@ once. In each Claude Code session of a terminal, the mod:
   typing; it is tried again until Claude answers, and Claude Bascule tells you if it gives up. A
   session you went on with, interrupted or dismissed is left alone. One you open again more than a
   day after its limit waits for your word;
+- does the same for a session an outage cut (no network, Anthropic's servers in trouble, a computer that
+  slept) or a sign-in that ended, once Claude Code has stopped trying by itself: it goes on as soon as the API
+  answers again, or with another account;
 - keeps Claude Code's usage-limit menu ("What do you want to do?") from holding the session when
   Claude Bascule takes the limit on: the session shows what happens instead. Typing
   `/rate-limit-options` yourself still opens the menu. A menu that is open waits for you: the session

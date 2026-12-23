@@ -561,6 +561,10 @@ pub struct Session {
     /// Its process, and when the mod started in it.
     pub pid: Option<u32>,
     pub started_ms: i64,
+    /// Since when it shows its conversation: its start, or a `/clear` or `/resume` since. A mod that loads
+    /// again in the same process changes nothing of it.
+    #[serde(skip)]
+    pub shown_ms: i64,
     /// What its mod's reports say (`PROTOCOL`).
     pub protocol: u32,
     #[serde(skip)]
@@ -610,6 +614,11 @@ impl Session {
     /// itself, and forgets a limit once told.
     pub fn older_mod(&self) -> bool {
         self.protocol < PROTOCOL
+    }
+
+    /// Whether it opened the conversation it shows, and had no turn of its own there.
+    pub fn opened(&self) -> bool {
+        self.turn_at_ms.is_none_or(|t| t < self.shown_ms)
     }
 
     /// Whether its process still runs: a closed session stays in the hub for a minute.
@@ -773,9 +782,22 @@ impl ModHub {
     /// Where a session stands: an introduction, or any report since protocol 2.
     fn stands(&mut self, id: &str, r: &Value, protocol: u32, now: i64) {
         let known = self.sessions.contains_key(id);
+        let said = |key: &str| r.get(key).and_then(Value::as_i64);
+        let pid = said("pid").and_then(|p| u32::try_from(p).ok());
+        // Another conversation than the one its process started with, and its mod loads again: it takes
+        // another name.
+        let shown = |s: &&Session| {
+            s.pid.is_some() && s.pid == pid && s.conversation() == conversation_of(r, id)
+        };
+        let before = self.sessions.values().find(shown).map(|s| s.shown_ms);
         let s = self.sessions.entry(id.to_string()).or_default();
         let conversation = text(r, "conversation", 100);
         let moved = known && conversation.is_some() && s.conversation() != conversation_of(r, id);
+        if moved {
+            s.shown_ms = now;
+        } else if !known {
+            s.shown_ms = before.or(said("started_ms")).unwrap_or(now);
+        }
         s.session = id.to_string();
         s.conversation = conversation;
         // A mod that reloaded (or restarted) no longer knows the first prompt: it says so with
@@ -792,9 +814,8 @@ impl ModHub {
         s.code = text(r, "code", 40);
         s.is(text(r, "status", 20), text(r, "waiting_for", 40), now);
         s.seen_ms = now;
-        let said = |key: &str| r.get(key).and_then(Value::as_i64);
         s.started_ms = said("started_ms").unwrap_or(now);
-        s.pid = said("pid").and_then(|p| u32::try_from(p).ok());
+        s.pid = pid;
         if protocol >= 2 {
             // All there is to know, whatever was said before: its clock can be set back.
             s.busy_at_ms = said("busy_at_ms");
@@ -1019,6 +1040,30 @@ mod tests {
             r[k] = v.clone();
         }
         r
+    }
+
+    /// Whether a session opened the conversation it shows is known whatever its mod does.
+    #[test]
+    fn since_when_a_session_shows_its_conversation() {
+        let mut h = ModHub::default();
+        let start = json!({"kind": "hello", "pid": 7, "started_ms": 500});
+        h.report(&stands(start), 1_000);
+        assert!(h.sessions["c1.7"].opened() && h.sessions["c1.7"].shown_ms == 500);
+        h.report(&stands(json!({"pid": 7, "turn_at_ms": 1_200})), 1_210);
+        assert!(!h.sessions["c1.7"].opened());
+        // Its mod loads again: it forgot its turns, not the conversation it shows.
+        let again = json!({"kind": "hello", "pid": 7, "started_ms": 2_000});
+        h.report(&stands(again.clone()), 2_010);
+        assert_eq!(h.sessions["c1.7"].shown_ms, 500);
+        // /resume: another conversation, whatever turn it had in the one before.
+        let other = json!({"pid": 7, "conversation": "c2", "turn_at_ms": 2_500});
+        h.report(&stands(other), 3_000);
+        assert!(h.sessions["c1.7"].opened() && h.sessions["c1.7"].shown_ms == 3_000);
+        // Its mod loads again there, and takes another name.
+        let mut named = stands(again);
+        (named["session"], named["conversation"]) = (json!("c2.7"), json!("c2"));
+        h.report(&named, 4_000);
+        assert_eq!(h.sessions["c2.7"].shown_ms, 3_000);
     }
 
     #[test]

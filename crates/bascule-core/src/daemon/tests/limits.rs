@@ -1,5 +1,6 @@
 //! A usage limit stops a session: the switch, and what the session is told.
 
+use super::resume::due;
 use super::*;
 
 #[test]
@@ -265,7 +266,7 @@ fn a_refusal_told_before_sent_is_a_try_too() {
     numbers(&mut d, "perso", &[("five_hour", 40.0), ("seven_day", 20.0)]);
     let mut waits = vec![];
     for n in 0..6 {
-        stopped(&d, "s1", now_ms() + n, None, None, json!({}));
+        stopped(&d, "s1", now_ms() + n, Some("five_hour"), None, json!({}));
         turn(&mut d);
         waits.push((listed(&mut d, "s1").ready_at_ms - now_ms() + 500) / 1000);
         listed(&mut d, "s1").ready_at_ms = 0;
@@ -276,7 +277,7 @@ fn a_refusal_told_before_sent_is_a_try_too() {
     assert_eq!(waits, [15, 60, 300, 900, 1_800, 3_600]);
     // Then the person is told.
     told(&d);
-    stopped(&d, "s1", now_ms() + 9, None, None, json!({}));
+    stopped(&d, "s1", now_ms() + 9, Some("five_hour"), None, json!({}));
     turn(&mut d);
     assert_eq!(state(&mut d, "s1"), EntryState::Failed);
     assert_eq!(told(&d).len(), 1);
@@ -394,8 +395,7 @@ fn a_refusal_the_account_does_not_confirm_marks_nobody() {
             // It is tried again on the same account, later each time.
             assert_eq!(state(&mut d, "s1"), EntryState::Pending, "{tag}");
             waits.push(listed(&mut d, "s1").ready_at_ms - now_ms());
-            listed(&mut d, "s1").ready_at_ms = 0;
-            d.process_resume();
+            due(&mut d, "s1");
             let id = asked(&d, "s1")["id"].clone();
             let request = json!({"id": id, "outcome": "sent", "note": null});
             stands(&d, "s1", json!({"request": request}));

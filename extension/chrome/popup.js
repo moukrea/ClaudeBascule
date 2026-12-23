@@ -324,6 +324,8 @@ const goneSaid = (entries) => (r) => {
   return gone.length ? { bad: tr("resume_gone", { s: gone.join(", ") }) } : null;
 };
 
+// A try that is not for this minute.
+const later = (e) => e.state === "pending" && e.ready_at_ms - Date.now() > 60000;
 function resumeList(entries) {
   const sendable = entries.filter((e) => ["ready", "needs_you", "failed"].includes(e.state));
   const left = entries.filter((e) => e.state !== "resumed").length;
@@ -336,7 +338,7 @@ function resumeList(entries) {
     const key = "send:" + e.session, going = busy.has(key) || busy.has("send");
     return el("div", { class: "tile", "data-k": e.session },
       el("div", { style: "min-width:0;display:grid;gap:1px" },
-        el("div", { class: "t" }, el("span", { class: "ellipsis", text: e.title || e.session, "data-tip": e.title || e.session }), el("span", { class: "state " + cls, text: tr("st_" + e.state) })),
+        el("div", { class: "t" }, el("span", { class: "ellipsis", text: e.title || e.session, "data-tip": e.title || e.session }), el("span", { class: "state " + cls, text: later(e) ? fmtWhen(e.ready_at_ms) : tr("st_" + e.state) })),
         e.blocked_at_ms ? el("div", { class: "s ellipsis", text: tr("blocked", { t: fmtWhen(e.blocked_at_ms) }) }) : null),
       can ? el("button", { class: "icon-btn", type: "button", "data-tip": tr("popup_resume"), "aria-label": tr("popup_resume"),
         disabled: going, onclick: () => act(() => call("resume", { sessions: [e.session] }), goneSaid([e]), { key }) }, going ? el("span", { class: "spinner" }) : icon("send")) : el("span"),

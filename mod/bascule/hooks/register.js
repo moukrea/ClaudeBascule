@@ -6,6 +6,7 @@
 // - Says that a usage limit stopped the session. The service handles it as any limit report: it
 //   switches accounts, or marks the account exhausted. The stop is kept here until a turn starts,
 //   and every report carries it: a service that restarted, or missed a report, learns it again.
+// - Says how each turn ended: the service has a session the API cut go on too.
 // - Resumes the session when the service asks: the resume message is submitted as the user's own,
 //   once per stop, only while the session is idle, never over a dialog, a turn or a prompt being
 //   typed. A request that cannot go yet is held here until it can.
@@ -86,7 +87,7 @@ let started = null
 const ready = new Promise((resolve) => (started = resolve))
 /** The usage limit that stopped the last main-loop turn, until a turn starts. */
 let stop = null
-/** The stops the conversation showed as its last answer (`takenBack`). */
+/** The stops, and the turns the API failed, the conversation showed as its last answer (`takenBack`). */
 const ended = new WeakSet()
 /** The last resume request and what became of it, as every report says it. */
 let request = null
@@ -202,6 +203,7 @@ export function register(on) {
       if (e.error === 'rate_limit') check = agentLimit($, e)
     } else {
       turn.error = e.error
+      turn.message = wordsOf(e.last_assistant_message)
       if (e.error === 'rate_limit') check = limitHit($, 'stop_failure', e.last_assistant_message)
     }
     const result = await next(e)
@@ -246,7 +248,7 @@ export function register(on) {
 }
 
 function newTurn(id) {
-  return { id, began: null, ended: null, awaited: false, error: null, limited: false, check: null, again: null, answer: null, menu: false }
+  return { id, began: null, ended: null, awaited: false, error: null, message: null, limited: false, check: null, again: null, answer: null, menu: false }
 }
 
 // ---- small helpers --------------------------------------------------------------------------
@@ -417,7 +419,10 @@ async function turnEnded($, e) {
   if (me) me.turn_end = t.ended
   if (t.ended === 'error') await limitHit($, 'turn_error')
   t.endedAt = await now($)
-  if (t.awaited && !t.limited) void report($, { kind: 'turn', at_ms: t.endedAt })
+  const failed = t.ended === 'error'
+  // The service starts a session the API cut again: it hears of it at once.
+  if ((t.awaited || failed) && !t.limited) void report($, { kind: 'turn', at_ms: t.endedAt })
+  if (failed) void takenBack($)
 }
 
 /**
@@ -720,12 +725,12 @@ async function deliver($, req) {
 }
 
 /**
- * Whether the person took the conversation back to before the refusal (Escape twice): it ended on it, and
- * ends on something else now. Where it never showed the refusal, it says nothing of the kind: Claude Code
- * may show it another way one day, and the session has to go on.
+ * Whether the person took the conversation back to before the refusal, or the error, its last turn ended on
+ * (Escape twice): it ended on it, and ends on something else now. Where it never showed it, it says nothing
+ * of the kind: Claude Code may show it another way one day, and the session has to go on.
  */
 async function takenBack($) {
-  const it = stop
+  const it = stop || (turn.ended === 'error' && !turn.limited ? turn : null)
   const last = it && (await lastAnswer($))
   if (!it || last === null) return false
   if (!last.startsWith(it.message ? it.message.slice(0, 60) : REFUSAL)) return ended.has(it)

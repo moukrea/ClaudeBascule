@@ -5,7 +5,7 @@ use crate::resume::{DAY_MS, OWN_CONTINUE_WAIT_MS};
 
 const HOUR: i64 = 3_600_000;
 
-fn dismiss(d: &mut Daemon, id: &str) -> Value {
+pub(super) fn dismiss(d: &mut Daemon, id: &str) -> Value {
     let (tx, rx) = std::sync::mpsc::channel();
     d.handle(Cmd::Dismiss {
         sessions: vec![id.into()],
@@ -14,7 +14,7 @@ fn dismiss(d: &mut Daemon, id: &str) -> Value {
     rx.recv().unwrap().unwrap()
 }
 
-fn send(d: &mut Daemon, id: &str, text: Option<&str>) -> Value {
+pub(super) fn send(d: &mut Daemon, id: &str, text: Option<&str>) -> Value {
     let (tx, rx) = std::sync::mpsc::channel();
     let texts = text.map(|t| (id.to_string(), t.to_string()));
     d.handle(Cmd::Send {
@@ -26,19 +26,26 @@ fn send(d: &mut Daemon, id: &str, text: Option<&str>) -> Value {
 }
 
 /// The mod says what became of a request.
-fn answers(d: &mut Daemon, id: &str, request: &Value, outcome: &str, note: Option<&str>) {
+pub(super) fn answers(
+    d: &mut Daemon,
+    id: &str,
+    request: &Value,
+    outcome: &str,
+    note: Option<&str>,
+) {
     let request = json!({"id": request, "outcome": outcome, "note": note});
     stands(d, id, json!({"request": request}));
     d.mod_tick();
 }
 
 /// The delay before the conversation goes, from now.
-fn wait(d: &mut Daemon, id: &str) -> i64 {
+pub(super) fn wait(d: &mut Daemon, id: &str) -> i64 {
     listed(d, id).ready_at_ms - now_ms()
 }
 
 /// The time comes for the next try.
-fn due(d: &mut Daemon, id: &str) {
+pub(super) fn due(d: &mut Daemon, id: &str) {
+    d.cuts.next_ms = 0;
     listed(d, id).ready_at_ms = 0;
     d.process_resume();
 }
@@ -53,13 +60,13 @@ fn back(d: &mut Daemon) {
 }
 
 /// The transcript is read at the next turn.
-fn look_again(d: &mut Daemon) {
+pub(super) fn look_again(d: &mut Daemon) {
     d.resume.values_mut().for_each(|e| e.looked_ms = 0);
     turn(d);
 }
 
 /// The sessions the window shows on the list.
-fn shown(d: &Daemon) -> Vec<String> {
+pub(super) fn shown(d: &Daemon) -> Vec<String> {
     d.publish();
     let v = d.shared.lock().unwrap().clone();
     let all = v["resume"].as_array().unwrap().iter();
@@ -68,7 +75,7 @@ fn shown(d: &Daemon) -> Vec<String> {
 }
 
 /// What the session's mod was asked, all of it.
-fn requests(d: &Daemon, id: &str) -> usize {
+pub(super) fn requests(d: &Daemon, id: &str) -> usize {
     let all = std::iter::from_fn(|| next(d, id));
     all.filter(|c| c["type"] == "resume").count()
 }
@@ -99,7 +106,7 @@ fn opens(d: &Daemon, id: &str, conversation: &str, more: Value) {
     stands(d, id, hello);
 }
 
-fn closes(d: &Daemon, id: &str) {
+pub(super) fn closes(d: &Daemon, id: &str) {
     let mut hub = d.mods.lock().unwrap();
     hub.sessions.remove(id);
     hub.queue.remove(id);
@@ -239,7 +246,8 @@ fn an_outage_keeps_the_stop_until_claude_answers() {
     assert_eq!(events_of(&d, "resume.resumed")[0]["data"]["by"], "message");
 }
 
-/// The turn worked for a while, then the API failed it: that is no usage limit's doing any more.
+/// The turn worked for a while, then the API failed it: that is no usage limit's doing any more, and a cut
+/// of its own.
 #[test]
 fn an_answer_before_the_api_failed_is_one_all_the_same() {
     let (mut d, _t) = daemon("answer-first", true);
@@ -255,8 +263,11 @@ fn an_answer_before_the_api_failed_is_one_all_the_same() {
     );
     stands(&d, "s1", json!({"turn_at_ms": t, "turn_end": "error"}));
     turn(&mut d);
-    assert_eq!(state(&mut d, "s1"), EntryState::Resumed);
-    assert!(events_of(&d, "resume.retry").is_empty());
+    assert_eq!(events_of(&d, "resume.resumed").len(), 1);
+    assert_eq!(events_of(&d, "resume.cut").len(), 1);
+    let e = listed(&mut d, "s1");
+    assert_eq!((e.state.clone(), e.tries), (EntryState::Pending, 1));
+    assert_eq!(e.limit_kind, None);
 }
 
 #[test]
@@ -807,6 +818,24 @@ fn a_closed_conversation_goes_on_where_it_is_opened_again() {
     assert_eq!(requests(&d, "s3"), 0);
 }
 
+/// `/resume` in a session that worked in another conversation since the limit: that turn is no answer to this
+/// one, and the conversation goes on there.
+#[test]
+fn a_stopped_conversation_goes_on_in_a_session_that_had_turns_of_its_own() {
+    let (mut d, _t, _) = waits("inside");
+    closes(&d, "s1");
+    d.resume.clear();
+    let worked = json!({"conversation": "c-s2", "turn_at_ms": later(), "turn_end": "answer"});
+    stands(&d, "s2", worked.clone());
+    turn(&mut d);
+    std::thread::sleep(Duration::from_millis(5));
+    let its = json!({"turn_at_ms": worked["turn_at_ms"], "turn_end": "answer"});
+    opens(&d, "s2", "c-s1", its);
+    turn(&mut d);
+    turn(&mut d);
+    assert_eq!(state(&mut d, "s2"), EntryState::Waiting);
+}
+
 /// The same conversation in two terminals: one message, to the first one that says the stop.
 #[test]
 fn one_conversation_gets_one_message_however_many_sessions_show_it() {
@@ -1059,6 +1088,7 @@ fn a_session_given_up_on_refusals_goes_on_once_that_can_help() {
             // Only the transcript says when a model's week starts again.
             if way == "a-models-reset" {
                 (stop["claim"], stop["resets_at_ms"]) = (Value::Null, Value::Null);
+                stop["message"] = json!("You've hit your Fable limit · resets Dec 26");
                 writes(d, "abc", &[refusal(at)]);
             }
             stands(d, "s1", json!({"conversation": "abc", "stop": stop}));

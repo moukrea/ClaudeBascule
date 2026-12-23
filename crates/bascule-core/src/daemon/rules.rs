@@ -347,6 +347,12 @@ impl Daemon {
         self.rules.named = windows.to_vec();
     }
 
+    /// Whether Claude Code has no usable sign-in with this account: it ended, or Anthropic refuses it.
+    pub(super) fn signed_out(&self, name: &str) -> bool {
+        let out = |v: &AccountView| v.state.place == Where::SignedOut;
+        self.is_refused(name) || self.accounts.get(name).is_some_and(out)
+    }
+
     /// Whether an account cannot be taken now: a switch to it failed, Anthropic refuses its sign-in,
     /// or this computer's company does not accept its organization.
     fn left_out(&self, name: &str) -> bool {
@@ -458,9 +464,8 @@ impl Daemon {
             let own = self.candidate(&active, true);
             let others = self.others(Some(&active));
             let state = self.accounts.get(&active).map(|v| &v.state);
-            // Refused for good, its sign-in works for no session either.
             let refused = self.is_refused(&active);
-            let signed_out = refused || state.is_some_and(|s| s.place == Where::SignedOut);
+            let signed_out = self.signed_out(&active);
             let ended = state.and_then(|s| s.ended.clone());
             let ended = ended.or(refused.then(|| "refused".into()));
             let gap = self.settings.min_switch_gap_seconds as i64 * 1000;

@@ -1405,6 +1405,8 @@ for (const k of Object.keys(drafts)) if (Date.now() - k.split("@").pop() > 14 * 
 const stopOf = (e) => e.session + "@" + e.blocked_at_ms;
 const draft = (e, text) => { if (text === undefined) delete drafts[stopOf(e)]; else drafts[stopOf(e)] = text; store.set("drafts", JSON.stringify(drafts)); };
 const canSend = (e) => ["ready", "needs_you", "failed"].includes(e.state);
+// Where it stands; for a try that is not for this minute, when it comes.
+const resumeState = (e) => (e.state === "pending" && e.ready_at_ms - Date.now() > 60000 ? fmtWhen(e.ready_at_ms) : known("st_", e.state));
 async function sendResume(entries, key) {
   // A field left blank is the usual message, as in the settings.
   const texts = Object.fromEntries(entries.filter((e) => (drafts[stopOf(e)] || "").trim()).map((e) => [e.session, drafts[stopOf(e)]]));
@@ -1433,11 +1435,11 @@ function renderSessions(root) {
       const key = "send:" + e.session, going = runs(key) || running.has("send");
       list.append(el("div", { class: "tile", "data-k": e.session },
         el("div", { style: "min-width:0;display:grid;gap:4px" },
-          el("div", { class: "t" }, el("span", { class: "ellipsis", text: e.title || e.session, "data-tip": e.title || e.session, "data-tip-sub": e.cwd || null }), el("span", { class: "state " + cls, text: known("st_", e.state) })),
+          el("div", { class: "t" }, el("span", { class: "ellipsis", text: e.title || e.session, "data-tip": e.title || e.session, "data-tip-sub": e.cwd || null }), el("span", { class: "state " + cls, text: resumeState(e) })),
           el("div", { class: "s ellipsis", text: [tr("blocked", { t: fmtSeen(e.blocked_at_ms) }), e.note].filter(Boolean).join(" · "), "data-tip": e.note || null })),
         more,
         canSend(e) ? el("div", { class: "composer" },
-          el("input", { type: "text", value: drafts[stopOf(e)] ?? e.text ?? S.default_message, "aria-label": tr("s_resume_message"),
+          el("input", { type: "text", value: drafts[stopOf(e)] ?? e.text ?? e.usual ?? S.default_message, "aria-label": tr("s_resume_message"),
             oninput: (ev) => draft(e, ev.currentTarget.value), onkeydown: (ev) => { if (ev.key === "Enter" && !going) sendResume([e], key); } }),
           el("button", { class: "btn ink", type: "button", disabled: going, onclick: () => sendResume([e], key) }, going ? el("span", { class: "spinner" }) : icon("send"), tr("send"))) : null));
     }
@@ -1469,7 +1471,7 @@ function renderSessions(root) {
 
 // ---------- journal ----------
 let filter = "all";
-const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.retry": "warn", "claude_mod.broken": "lim", "resume.needs_you": "lim", all_exhausted: "lim", "all_exhausted.over": "ok", "reset.used": "ok", "reset.failed": "warn", "reset.unclear": "warn",
+const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.cut": "warn", "resume.retry": "warn", "claude_mod.broken": "lim", "resume.needs_you": "lim", all_exhausted: "lim", "all_exhausted.over": "ok", "reset.used": "ok", "reset.failed": "warn", "reset.unclear": "warn",
   "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "usage.unreadable": "warn", "usage.readable": "ok", "claude.signed_out": "warn", "claude.unlisted": "warn", "claude.replaced": "warn", "cic.switched": "sw", "cic.signed_out": "warn", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn",
   "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim", "update.error": "lim", "update.waits": "warn", "update.repaired": "ok", "update.went_back": "lim", "update.check_failed": "warn", "claude.missing": "lim", "renew.done": "ok", "renew.failed": "lim", "renew.again": "warn", "renew.ask": "warn", "sitting.end": "ok", "login.failed": "lim",
   "notify.failed": "warn", "file.unreadable": "warn", "accounts.rebuilt": "warn", "service.revived": "warn", keychain: "warn", credential_manager: "warn", obstacle: "warn", "step.failing": "lim", error: "lim" };
@@ -1503,6 +1505,7 @@ function evText(e) {
     case "resume.sent": return tr("ev_resume_sent", { s });
     case "resume.resumed": return tr("ev_resume_resumed", { s });
     case "resume.failed": return tr("ev_resume_failed", { s });
+    case "resume.cut": return tr("ev_resume_cut", { s });
     case "resume.retry": return tr("ev_resume_retry", { s, t: fmtWhen(d.next_ms) });
     case "settings.auto_send": return tr("ev_auto_send");
     case "claude_mod.broken": return tr("mod_tip_broken", { e: d.error || "" });

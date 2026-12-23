@@ -7,6 +7,7 @@ mod artifacts;
 mod auth;
 mod browser;
 mod custody;
+mod cuts;
 mod imports;
 mod limits;
 mod memory;
@@ -265,6 +266,8 @@ pub struct Daemon {
     /// transcript was read as they came.
     handled_limits: HashMap<String, i64>,
     looked_at: HashSet<String>,
+    /// The turns the API failed (`cuts.rs`).
+    cuts: cuts::Cuts,
     /// Last known plan tier per account.
     tiers: HashMap<String, String>,
     /// Model each conversation last answered with (from its transcript): (file mtime, model id).
@@ -505,6 +508,7 @@ impl Daemon {
             seen: HashMap::new(),
             handled_limits: HashMap::new(),
             looked_at: HashSet::new(),
+            cuts: Default::default(),
             tiers: HashMap::new(),
             models: HashMap::new(),
             transcripts: HashMap::new(),
@@ -876,6 +880,7 @@ impl Daemon {
         self.exhausted.retain(|k, _| names.contains(k));
         self.backoff.retain(|k, _| names.contains(k));
         self.reader.forget(&names);
+        self.look_for_a_new_sign_in();
     }
 
     /// The account list, read again when its file changed. One that is gone or cannot be read is

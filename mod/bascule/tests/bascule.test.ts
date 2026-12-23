@@ -444,7 +444,8 @@ test('an API error that is no usage limit is not reported as one', async ($, on)
   await $.turn.complete({ turnId: 't1', reason: 'error', answer: '', durationMs: 5, isAborted: false })
   await s.clock.settle()
   expect(s.reports.filter((r) => r.kind === 'limit')).toEqual([])
-  expect(last(s).stop).toBe(null)
+  // The service hears at once how the turn ended: it has the session go on.
+  expect(last(s)).toMatchObject({ kind: 'turn', turn_end: 'error', stop: null })
 })
 
 test('a full window whose reset has passed is no limit, and names none', async ($, on) => {
@@ -1069,6 +1070,40 @@ for (const [what, atFirst, later] of [
     expect(s.prompts).toHaveLength(1)
   })
 }
+
+/** The API fails the turn, in the words the conversation shows then; what it shows later on; the message to send. */
+async function cutThen($: any, on: any, words: string | null, later: any[]) {
+  let rows: any[] = WORKED
+  const s = stubs(on, { rows: () => rows, later: [resumeLine('r1', { at_ms: 1001, conversation: 'conv-1' })] }, $)
+  await start($, s.clock)
+  await $.turn.start({ text: 'Go on', turnId: 't1' })
+  rows = [...WORKED, { role: 'user', text: 'Go on' }, { role: 'assistant', text: 'API Error: 529 Overloaded. Try again.' }]
+  if (words) await $.classic.StopFailure({ error: 'server_error', last_assistant_message: words })
+  await $.turn.complete({ turnId: 't1', reason: 'error', answer: '', durationMs: 5, isAborted: false })
+  await s.clock.settle()
+  if (later.length) rows = later
+  await s.clock.advance(10000)
+  return s
+}
+
+const OVERLOADED = 'API Error: 529 Overloaded. Try again.'
+
+test('the message goes to a session the API cut', async ($, on) => {
+  const s = await cutThen($, on, OVERLOADED, [])
+  expect(outcomes(s)).toEqual([['sent', null]])
+  expect(s.prompts).toHaveLength(1)
+})
+
+test('nothing is sent into a conversation the person took back to before the error that cut it', async ($, on) => {
+  const s = await cutThen($, on, OVERLOADED, WORKED)
+  expect(outcomes(s)).toEqual([['gone', null]])
+  expect(s.prompts).toEqual([])
+})
+
+test('where Claude Code does not say its words for the error, the message goes', async ($, on) => {
+  const s = await cutThen($, on, null, WORKED)
+  expect(outcomes(s)).toEqual([['sent', null]])
+})
 
 test('a conversation that moved to another process is not refused there', async ($, on) => {
   const moved = () => ({ drop: '$.prompt.submit is not available in this mode: no session is bound in this process' })
