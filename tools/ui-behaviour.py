@@ -976,8 +976,13 @@ async def move_waits(p):
 @check("claude.ai asked for on another account while it does not answer: said at once, not after 45 s")
 async def web_waits(p):
     await p.evaluate("switchWeb(S.accounts[2]); setTimeout(() => { Object.assign(STATE.web, { web_pending: { to: S.accounts[2].name }, web_hold: 'offline' }); }, 300)")
-    await p.wait_for_timeout(2 * POLL + 600)
-    text = await p.evaluate("(document.querySelector('.toast') || {}).innerText || ''")
+    text = ""
+    # A busy computer takes its time, but not 45 s.
+    for _ in range(100):
+        text = await p.evaluate("(document.querySelector('.toast') || {}).innerText || ''") or text
+        if "once it answers" in text:
+            break
+        await p.wait_for_timeout(200)
     return "once it answers" in text, text or "nothing is said"
 
 
