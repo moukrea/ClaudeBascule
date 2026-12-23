@@ -31,7 +31,8 @@
   it needs. libatspi loads a whole application's tree first and hangs on a browser with many tabs.
   On Windows and macOS (`a11y_win.rs`, `a11y_mac.rs`) too, only the browser's windows are walked,
   down to the pages they show, never into the tab strip. Never change a macOS privacy setting:
-  only the user grants the Accessibility permission.
+  only the user grants the Accessibility permission. They grant it to who signed the app: the releases
+  keep the one certificate of `dist/macos-certificate.pem` (docs/internals.md, "Signing the macOS app").
 - **Only `security` writes Claude Code's keychain items** (`keychain.rs`), their text on its standard
   input: written by any other program, Claude Code can no longer read them.
 - **Windows' Credential Manager** (`credman.rs`): once Claude Code keeps its sign-in there, none is written

@@ -688,8 +688,8 @@ buttons' names are Claude in Chrome's and claude.ai's in all their languages (`c
 - **macOS** (`a11y_mac.rs`, the Accessibility API): Claude Bascule's service needs the
   Accessibility permission, which only the user grants (`AXIsProcessTrustedWithOptions` shows
   macOS's prompt; Settings → Browser shows its state, and its **Allow** opens the page of System
-  Settings too), and grants again after each update (see
-  [Updates](#what-an-update-leaves-alone-and-what-it-takes-away)). For a move, the service sets
+  Settings too), once for all versions (see [Signing the macOS app](#signing-the-macos-app)). For a
+  move, the service sets
   `AXEnhancedUserInterface` (what VoiceOver sets) on the browser's application element, which
   makes Chrome build its pages' tree without a launcher flag; AppKit answers that the attribute is
   not implemented, but Chrome acts on it. `AXManualAccessibility` (Electron's) is tried first;
@@ -952,21 +952,43 @@ four. Only `http://` proxies can be used; another kind is said in the journal an
 Claude Code the service runs in an account's own folder, where the user's settings are not, is told
 of them.
 
-### What an update leaves alone, and what it takes away
+### What an update leaves alone
 
-- **The connection to Chrome stays** (`cdp.rs`). Chrome asks for each new DevTools connection, so one
+- **The connection to Chrome** (`cdp.rs`). Chrome asks for each new DevTools connection, so one
   is kept open by a small process, `bascule cdp-keeper`, for as long as Chrome runs. No update stops it:
   it has a systemd unit of its own on Linux and a process group of its own on macOS (launchd stops the
   service's); on Windows the installer stops `bascule-app.exe` only, and renames the file of a
   `bascule.exe` that runs. The next service finds it where it was; what it relays does not change with
   versions.
-- **The Accessibility permission on a Mac is lost.** macOS gives it to a program it knows by its
-  signature: it keeps the app's designated requirement as it was when the person allowed it, and the app
-  must still meet it. The service runs from inside the app and counts as the app
-  (`io.github.moukrea.bascule` in macOS 26's own list). The requirement of an ad-hoc signature is the
-  hash of that very build, so each update is another program for macOS. The old line stays ticked, gives
-  nothing, and ticking it again is not enough: it has to be removed (**−**) and Claude Bascule allowed
-  again, which the notification and the window say.
+- **The Accessibility permission on a Mac**, below.
+
+### Signing the macOS app
+
+macOS gives the Accessibility permission to a program it knows by its signature: it keeps the app's
+designated requirement as it was when the person allowed it, and the app must still meet it. The
+service runs from inside the app and counts as the app (`io.github.moukrea.bascule` in macOS 26's own
+list). The requirement of an ad-hoc signature is the hash of that very build: before the certificate,
+each update was another program for macOS, and the permission was gone while its line stayed ticked.
+
+The releases are signed with one self-signed certificate instead, which needs no Apple account
+(`dist/package.sh`): the requirement becomes `identifier "io.github.moukrea.bascule" and certificate
+leaf = H"…"`, the same for every release. Its key is in the repository's secrets
+(`MACOS_CERTIFICATE`), given to the packaging step alone (no crate's build script can read it), and
+nowhere else; its public part is in `dist/macos-certificate.pem`. `tools/macos-certificate.sh` made
+both, once. `tools/macos-permission-test.sh`, in CI, packages two versions with a throwaway certificate
+and checks on a real macOS that the second one has the permission given to the first.
+
+What this does not do:
+
+- A permission given to a version from before the certificate is lost one last time, and ticking its
+  old line again is not enough: that line has to be removed (**−**) and Claude Bascule allowed again.
+- Another certificate would lose it again, on every Mac: this one is never replaced.
+- It is no Apple signature: a downloaded app is still refused by Gatekeeper (the installer removes the
+  quarantine mark, as before), and whoever holds the key could make a program that macOS takes for
+  Claude Bascule. An identity made on each Mac instead would leave such a key within reach of every
+  program there; naming the app alone as its requirement, with no certificate, would let any program
+  take the permission.
+- A build from source has an ad-hoc signature: macOS asks again after each build.
 
 ## For other programs
 

@@ -110,34 +110,46 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           if [ "${{ matrix.kind }}" = macos ]; then rustup target add x86_64-apple-darwin aarch64-apple-darwin; fi
-      - name: Build and package both versions
+      - name: Build both versions
         shell: bash
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           NEXT: ${{ needs.plan.outputs.next }}
         run: |
           for version in "$VERSION" "$NEXT"; do
-            out=out; [ "$version" = "$VERSION" ] || out=next
             # Windows checkouts have CRLF line endings.
             V=$version perl -0pi -e 's/(\[workspace\.package\]\r?\nversion = ")[^"]*"/${1}$ENV{V}"/' Cargo.toml
             grep -q "^version = \"$version\"" Cargo.toml || { echo "::error::could not set the version in Cargo.toml"; exit 1; }
-            bin=target/release
+            bin=built/$version
+            mkdir -p "$bin"
             if [ "${{ matrix.kind }}" = macos ]; then
               cargo build --release -p bascule -p bascule-app --target aarch64-apple-darwin
               cargo build --release -p bascule -p bascule-app --target x86_64-apple-darwin
-              bin=universal
-              mkdir -p "$bin"
               for b in bascule bascule-app; do
                 lipo -create -output "$bin/$b" target/aarch64-apple-darwin/release/$b target/x86_64-apple-darwin/release/$b
               done
             else
               cargo build --release -p bascule -p bascule-app
+              exe=; [ "${{ matrix.kind }}" != windows ] || exe=.exe
+              cp "target/release/bascule$exe" "target/release/bascule-app$exe" "$bin/"
             fi
             said=$("$bin/bascule" --version | tr -d '\r')
             [ "$said" = "bascule $version" ] || { echo "::error::built version is '$said', expected $version"; exit 1; }
+          done
+      # Apart: what is built (each crate's build script) never sees the key.
+      - name: Package both versions
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          NEXT: ${{ needs.plan.outputs.next }}
+          # Signs the macOS app (dist/package.sh); made by tools/macos-certificate.sh.
+          MACOS_CERTIFICATE: ${{ matrix.kind == 'macos' && secrets.MACOS_CERTIFICATE || '' }}
+        run: |
+          for version in "$VERSION" "$NEXT"; do
+            out=out; [ "$version" = "$VERSION" ] || out=next
             # The browser extension carries the same version: a new one makes it reload its folder.
-            if [ "${{ matrix.kind }}" = windows ]; then pwsh -NoProfile -File dist/package.ps1 "$bin" "$out" "$version"
-            else dist/package.sh "${{ matrix.kind }}" "$bin" "$out" "$version"; fi
+            if [ "${{ matrix.kind }}" = windows ]; then pwsh -NoProfile -File dist/package.ps1 "built/$version" "$out" "$version"
+            else dist/package.sh "${{ matrix.kind }}" "built/$version" "$out" "$version"; fi
           done
       - uses: actions/upload-artifact@v4
         with:

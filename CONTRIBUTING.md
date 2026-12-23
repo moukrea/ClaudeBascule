@@ -61,3 +61,5 @@ Linux needs `libwebkit2gtk-4.1-dev` (Debian/Ubuntu) or `webkit2gtk4.1-devel` (Fe
   Machines that have not installed it leave it alone, from their next look at GitHub on; those that
   have keep it until a newer one. Never delete its tag, and never publish the same version twice: a
   machine where a version did not work never installs it again.
+- The macOS app is signed with a self-signed certificate kept in the repository's secrets
+  (`tools/macos-certificate.sh` made it, once): macOS knows Claude Bascule by it.

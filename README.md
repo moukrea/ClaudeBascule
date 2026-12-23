@@ -141,9 +141,9 @@ switch:
   start. Claude Bascule never closes Chrome.
 - **macOS**: only you can allow Claude Bascule to use the accessibility. The first time it is
   needed, Claude Bascule asks once (a notification and macOS's prompt, or **Settings → Browser →
-  Allow**), then moves Claude in Chrome as soon as you allowed it. macOS ties that permission to one
-  version: after an update Claude Bascule asks again. Remove its old line from the list (**−**) first:
-  ticking it again is not enough.
+  Allow**), then moves Claude in Chrome as soon as you allowed it. Updates keep that permission. An older
+  version lost it at each update: if Claude Bascule asks although it is ticked in the list, remove it
+  there (**−**) and allow it once more.
 
 A move that cannot run yet (Chrome closed, or started before its accessibility was on) waits and
 runs at the next chance; one that failed is tried again by itself. The only other thing Claude
