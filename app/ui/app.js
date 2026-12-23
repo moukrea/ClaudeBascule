@@ -588,6 +588,7 @@ const fmtSeen = (ms) => {
 function usageError(e, readAt) {
   const t = readAt ? fmtSeen(readAt) : tr("read_never");
   if (/^refresh:/.test(e)) return tr("err_refresh", { t });
+  if (/^states:/.test(e)) return tr("err_unread");
   if (/429/.test(e)) return tr("err429", { t });
   if (/HTTP 40[13]|no token/.test(e)) return tr("err_auth");
   return tr("err_network");

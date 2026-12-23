@@ -103,6 +103,8 @@ fn settings(p: &Value) -> Result<Map<String, Value>> {
 fn error_kind(e: &str) -> &'static str {
     if e.starts_with("refresh:") {
         "refresh"
+    } else if e.starts_with("states:") {
+        "unread"
     } else if e.contains("429") {
         "rate_limited"
     } else if e.contains("HTTP 401") || e.contains("HTTP 403") || e.contains("no token") {

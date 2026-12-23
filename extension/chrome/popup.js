@@ -108,7 +108,7 @@ function thresholdFor(name) {
 const winName = (w) => (w.startsWith("model:") ? w.slice(6) : tr("w_" + w));
 function usageError(a) {
   const t = a.read_at ? fmtWhen(a.read_at) : tr("read_never");
-  return { refresh: tr("err_refresh", { t }), rate_limited: tr("err429", { t }), auth: tr("err_auth") }[a.error] || tr("err_network");
+  return { refresh: tr("err_refresh", { t }), rate_limited: tr("err429", { t }), auth: tr("err_auth"), unread: tr("err_unread") }[a.error] || tr("err_network");
 }
 
 // ---------- tooltip, toasts ----------
