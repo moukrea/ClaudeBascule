@@ -2,14 +2,15 @@
 //! logout, a shutdown, `systemctl stop`; or Ctrl-C) and when its own watchdog does (`alive::watch`).
 //!
 //! It starts nothing more, lets what must not be cut finish (`hold`: a token Claude Code is renewing,
-//! a switch), and ends. With nothing of the kind under way it ends at once: whoever starts it again
-//! may not wait (launchd refuses a service that has not ended yet, and the installer of an older
-//! version takes one that still answers for its own).
+//! a switch), and ends. With nothing of the kind under way it ends at once, within some tens of
+//! milliseconds: whoever starts it again may not wait for long (launchd refuses a service that has not
+//! ended yet).
 
 use crate::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::Duration;
 
+static LISTENS: AtomicBool = AtomicBool::new(false);
 static ASKED: AtomicBool = AtomicBool::new(false);
 static CODE: AtomicI32 = AtomicI32::new(0);
 static HELD: AtomicUsize = AtomicUsize::new(0);
@@ -17,6 +18,11 @@ static WAKE: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
 
 /// How long what is under way may take from then on; the unit files give a little more.
 pub const GRACE: Duration = Duration::from_secs(60);
+
+/// Whether this program is the service (it called `listen`), rather than one a person runs.
+pub fn listens() -> bool {
+    LISTENS.load(Ordering::SeqCst)
+}
 
 /// Whether the service was asked to end: nothing new starts.
 pub fn asked() -> bool {
@@ -68,6 +74,7 @@ pub fn held() -> bool {
 /// still does.
 #[cfg(unix)]
 pub fn listen() {
+    LISTENS.store(true, Ordering::SeqCst);
     use std::io::Read;
     use std::os::fd::IntoRawFd;
     static PIPE: AtomicI32 = AtomicI32::new(-1);
@@ -107,7 +114,9 @@ pub fn listen() {
 
 /// Windows has no such request for a program without a window: it is ended.
 #[cfg(not(unix))]
-pub fn listen() {}
+pub fn listen() {
+    LISTENS.store(true, Ordering::SeqCst);
+}
 
 #[cfg(test)]
 mod tests {

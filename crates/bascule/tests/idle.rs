@@ -80,9 +80,15 @@ impl Service {
             .spawn()
             .unwrap();
         let s = Service { root, child };
-        let end = Instant::now() + Duration::from_secs(30);
-        while UnixStream::connect(s.root.join("state/bascule.sock")).is_err() {
-            assert!(Instant::now() < end, "the service did not start");
+        // Its first state is written: its start is over, whatever time the disk took for it.
+        let end = Instant::now() + Duration::from_secs(60);
+        while !s.root.join("state/snapshot.json").exists() {
+            let journal = std::fs::read_to_string(s.root.join("state/events.jsonl"));
+            assert!(
+                Instant::now() < end,
+                "the service did not start: {}",
+                journal.unwrap_or_default()
+            );
             std::thread::sleep(Duration::from_millis(100));
         }
         s

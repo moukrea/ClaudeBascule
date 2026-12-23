@@ -186,9 +186,9 @@ pub(super) fn owner<'a>(
     Some(named)
 }
 
-/// The account whose vault entry holds this very sign-in too. Refreshed in between, it is told by its
-/// end alone: it must be the only one, and the account `.claude.json` names must have one of its own
-/// back in its entry (that switch put it there first).
+/// The account whose vault entry holds this very sign-in too. Refreshed in between (its access token
+/// ends later), it is told by its end alone: it must be the only one, and the account `.claude.json`
+/// names must have one of its own back in its entry (that switch put it there first).
 fn twin<'a>(
     paths: &Paths,
     list: &'a AccountList,
@@ -212,7 +212,7 @@ fn twin<'a>(
     }
     let mut same = kept
         .iter()
-        .filter(|(_, k)| k.live() && k.same_sign_in(m) == Some(true));
+        .filter(|(_, k)| k.live() && k.expires < m.expires && k.same_sign_in(m) == Some(true));
     let first = same.next()?;
     same.next().is_none().then_some(first.0)
 }

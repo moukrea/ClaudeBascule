@@ -791,20 +791,33 @@ fn put_by_an_older_version<'a>(
     if m.who.is_some() || !m.live() {
         return None;
     }
-    let (to, at) = crate::observe::last_switch(paths)?;
-    let to = list.by_name(&to)?;
     let made = |m: &Mark| m.ends.map(|e| e - SIGN_IN_MS);
-    let kept = |a: &Account| {
+    // The usable sign-in in an account's entry, when it is another one than that.
+    let own = |a: &Account| {
         let there = held(&paths.account_slot(&a.name)).ok().flatten();
-        there.filter(usable).as_ref().map(Mark::of)
+        let there = there.filter(usable).as_ref().map(Mark::of);
+        there.filter(|k| k.same_sign_in(m) != Some(true))
     };
+    // The only account whose sign-in left its entry, which still says who it is: nothing at all is there,
+    // where one that ended leaves a block.
+    let out = || {
+        let gone = |a: &&Account| {
+            let there = held(&paths.account_slot(&a.name));
+            there.is_ok_and(|o| o.is_none()) && whose::kept_account(paths, a).is_some()
+        };
+        let mut all = list.accounts.iter().filter(gone);
+        all.next().filter(|_| all.next().is_none())
+    };
+    let Some((to, at)) = crate::observe::last_switch(paths) else {
+        // Its first switch ever, cut halfway: the account `.claude.json` still names has its own back.
+        let named = paths.main.email().and_then(|e| list.by_email(&e))?;
+        return own(named).and_then(|_| out());
+    };
+    let to = list.by_name(&to)?;
     // The one it put there is back in its own entry: a later switch began, which its journal does not
-    // have. The sign-in it brought left the entry of an account that has none now.
-    let back = kept(to)
-        .is_some_and(|k| k.same_sign_in(m) != Some(true) && made(&k).is_some_and(|made| made < at));
-    if back {
-        let mut without = list.accounts.iter().filter(|a| kept(a).is_none());
-        return without.next().filter(|_| without.next().is_none());
+    // have.
+    if own(to).is_some_and(|k| made(&k).is_some_and(|made| made < at)) {
+        return out();
     }
     // Made before that switch: it is the one it brought. A later one is a `/login`'s.
     made(m).is_some_and(|made| made < at).then_some(to)
