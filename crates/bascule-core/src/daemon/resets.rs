@@ -186,11 +186,14 @@ impl Daemon {
             if let Some(c) = c.filter(|c| c.request == id) {
                 let step = c.heard(said, now);
                 let (name, error) = (c.account.clone(), c.error.clone().or(c.refused.clone()));
+                let unclear = c.error.is_some() || c.sent > 1;
                 match step {
                     Some(step) => return self.claim_ends(step),
                     None => {
-                        let said = json!({"account": name, "error": error});
-                        self.event("reset.unclear", said);
+                        if unclear {
+                            let said = json!({"account": name, "error": error});
+                            self.event("reset.unclear", said);
+                        }
                         self.claims.read_ms = 0;
                         self.save_claims();
                     }
@@ -321,7 +324,8 @@ impl Daemon {
         self.read_at.remove(&c.account);
         self.event(
             "reset.used",
-            json!({"account": c.account, "by": c.by, "clears": c.clears, "left": left, "tries": c.sent}),
+            json!({"account": c.account, "by": c.by, "clears": c.clears, "left": left, "tries": c.sent,
+                "refused": c.refused}),
         );
         if c.by != "person" {
             self.tell_reset_used(&c, left);

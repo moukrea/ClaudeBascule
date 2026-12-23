@@ -56,6 +56,9 @@ const LOST_MS: i64 = 3_600_000;
 const WANTED_MS: i64 = 10 * 60_000;
 /// How long after a try that said nothing it goes again, the same request: this many times at most.
 const AGAIN_MS: [i64; 3] = [15_000, 60_000, 300_000];
+/// Numbers read this short a time before it was asked for are of then: read twice in a row, an account may
+/// be refused to us for minutes.
+pub const JUST_MS: i64 = 5_000;
 /// The window it refills may have moved by this much (points) since it was asked for: less full than
 /// that, it started again by itself, and the reset would be wasted.
 const SAME: f64 = 10.0;
@@ -85,7 +88,8 @@ pub struct Claim {
     pub back_ms: i64,
     /// It does not go again before this.
     pub next_ms: i64,
-    /// Sent again, Anthropic refused it: the first time may have gone through.
+    /// Anthropic refused it, and why. The account may have been refilled all the same: by the time before
+    /// this one, or by another computer signed in with it.
     pub refused: Option<String>,
     /// Why the last try said nothing.
     pub error: Option<String>,
@@ -210,11 +214,13 @@ impl Claim {
             Said::Used => Some(Step::Used),
             // The one before went through, and its answer was lost.
             Said::Already if !first => Some(Step::Used),
-            Said::Already => Some(Step::Over("already_used".into())),
-            Said::Refused(why) if first => Some(Step::Over(why)),
-            // « Another reset was just started » can be this very one.
-            Said::Refused(why) => {
-                self.refused = Some(why);
+            // Its numbers of a moment ago had it: used elsewhere since. « Another reset was just started »
+            // can be that one, or this very one sent again.
+            Said::Already | Said::Refused(_) => {
+                self.refused = Some(match said {
+                    Said::Refused(why) => why,
+                    _ => "already_used".into(),
+                });
                 self.next_ms = now + AGAIN_MS[0];
                 None
             }
@@ -237,16 +243,18 @@ impl Claim {
         }
     }
 
-    /// What it needs now. `u`: its account's last good numbers. Nothing is sent but on numbers read since
-    /// it was asked for, and since the last time it went: they say whether that time went through, and
+    /// What it needs now. `u`: its account's last good numbers. Nothing is sent but on numbers read when it
+    /// was asked for or since, and since the last time it went: they say whether that time went through, and
     /// whether there is still something to refill.
     pub fn next(&self, u: Option<&Usage>, now: i64) -> Step {
         let over = |why: &str| Step::Over(why.into());
-        let since = self.asked_ms.max(self.back_ms);
+        let since = (self.asked_ms - JUST_MS).max(self.back_ms);
         let Some(u) = u.filter(|u| u.fetched_at >= since) else {
-            return match self.went() {
-                false if now - self.asked_ms >= UNREAD_MS => over("unread"),
-                true if now - self.back_ms >= LOST_MS => over("unsure"),
+            return match &self.refused {
+                // Nothing of its own can have gone through.
+                Some(why) if self.sent <= 1 && now - self.back_ms >= UNREAD_MS => over(why),
+                _ if !self.went() && now - self.asked_ms >= UNREAD_MS => over("unread"),
+                _ if self.went() && now - self.back_ms >= LOST_MS => over("unsure"),
                 _ => Step::Read,
             };
         };
@@ -516,12 +524,14 @@ mod tests {
     }
 
     #[test]
-    fn nothing_goes_but_on_numbers_read_since_it_was_asked_for() {
+    fn nothing_goes_but_on_numbers_of_the_moment() {
         let c = asked(1);
         let full = |at| numbers(at, 100.0, Some(weekly(1)));
         assert_eq!(c.next(None, T + 1000), Step::Read);
-        assert_eq!(c.next(Some(&full(T - 1)), T + 1000), Step::Read);
-        assert_eq!(c.next(Some(&full(T)), T + 1000), Step::Send);
+        let before = full(T - JUST_MS - 1);
+        assert_eq!(c.next(Some(&before), T + 1000), Step::Read);
+        assert_eq!(c.next(Some(&full(T - JUST_MS)), T + 1000), Step::Send);
+        assert_eq!(c.next(Some(&full(T + 500)), T + 1000), Step::Send);
         // Nobody can say: nothing was used, and it is over.
         assert_eq!(c.next(None, T + UNREAD_MS), over("unread"));
     }
@@ -577,16 +587,38 @@ mod tests {
             c.heard(said, T + 1000)
         };
         assert_eq!(hears(Said::Used), Some(Step::Used));
-        // By somebody else.
-        assert_eq!(hears(Said::Already), Some(over("already_used")));
-        for why in ["not_limited", "ineligible", "cooldown"] {
-            assert_eq!(hears(Said::Refused(why.into())), Some(over(why)));
-        }
         assert_eq!(
             hears(Said::NotSent("signed_out".into())),
             Some(over("signed_out"))
         );
         assert_eq!(hears(Said::Unclear("HTTP 503".into())), None);
+    }
+
+    /// Refused the first time, although its numbers had it: another computer may have used it since. The
+    /// account's numbers say so, at once or a moment later; nothing goes again either way.
+    #[test]
+    fn a_first_refusal_is_settled_by_the_numbers() {
+        for (said, why) in [
+            (Said::Already, "already_used"),
+            (Said::Refused("cooldown".into()), "cooldown"),
+            (Said::Refused("not_limited".into()), "not_limited"),
+            (Said::Refused("ineligible".into()), "ineligible"),
+        ] {
+            let mut c = asked(1);
+            c.goes(&numbers(T, 100.0, Some(weekly(1))), T);
+            assert_eq!(c.heard(said, T + 1000), None);
+            let (at, later) = (T + 2000, T + 1000 + AGAIN_MS[0]);
+            let read = |t, week, left| numbers(t, week, Some(weekly(left)));
+            // Numbers of before the answer say nothing.
+            assert_eq!(c.next(Some(&read(T + 500, 100.0, 1)), at), Step::Read);
+            assert_eq!(c.next(Some(&read(at, 0.0, 0)), at), Step::Used, "{why}");
+            assert_eq!(c.next(Some(&read(at, 100.0, 1)), at), Step::Wait);
+            assert_eq!(c.next(Some(&read(later, 0.0, 0)), later), Step::Used);
+            assert_eq!(c.next(Some(&read(later, 100.0, 1)), later), over(why));
+            // Nobody can read the account: nothing of this one is in doubt.
+            assert_eq!(c.next(None, later), Step::Read);
+            assert_eq!(c.next(None, T + 1000 + UNREAD_MS), over(why));
+        }
     }
 
     /// The answer is lost: the numbers say whether the reset was used, and nothing goes before they do.

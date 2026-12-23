@@ -127,11 +127,15 @@ fn answers(d: &mut Daemon, server: &Server) {
     d.backoff.clear();
 }
 
-/// perso is in use, pro and third rest; each with these numbers, there and at Anthropic.
+/// perso is in use, pro and third rest; each with these numbers, there and at Anthropic. They were read a
+/// minute ago.
 fn world(tag: &str, mode: &str, all: [Usage; 3]) -> (Daemon, Tmp, Server) {
     let [perso, pro, third] = all.clone();
     let (mut d, t) = three(&format!("resets-{tag}"), perso, pro, third);
     d.settings.use_resets = mode.into();
+    for v in d.accounts.values_mut() {
+        v.usage.as_mut().unwrap().fetched_at -= 60_000;
+    }
     let server = Server::default();
     for (name, u) in ["perso", "pro", "third"].iter().zip(all) {
         let mut s = server.lock().unwrap();
@@ -315,6 +319,152 @@ fn at_its_limit_an_account_keeps_the_sessions_with_its_own_reset() {
         );
         assert_eq!(heard(&server).len(), usize::from(own), "{mode}");
         goes_on(&mut d, "s1");
+    }
+}
+
+/// The id of a request another computer sends.
+const ELSEWHERE: &str = "of another computer";
+
+/// A computer signed in with the same accounts uses the reset offered to this one.
+fn used_elsewhere(s: &mut Anthropic, account: &str) {
+    let said = s.claim(&Claim {
+        account: account.into(),
+        grant: "weekly".into(),
+        request: ELSEWHERE.into(),
+        ..Default::default()
+    });
+    assert_eq!(said, Said::Used);
+}
+
+/// How many resets were used on these accounts, which had one each.
+fn spent(s: &Anthropic, accounts: &[&str]) -> u64 {
+    accounts.iter().map(|a| 1 - s.left(a)).sum()
+}
+
+/// The same accounts on two computers, whose sessions stop together, and each may use a reset by itself.
+/// The other one was first: long before, once this one had begun, or a moment before its request, when its
+/// numbers could not show it. One reset for the need they share, and the sessions go on where it was used.
+#[test]
+fn what_another_computer_refilled_is_seen_before_a_reset_is_used() {
+    for (tag, mode, when, account) in [
+        ("before", "none_left", "before", "pro"),
+        ("before-another", "none_left", "before", "third"),
+        ("during", "none_left", "during", "pro"),
+        ("together", "none_left", "together", "pro"),
+        ("own-before", "at_limit", "before", "perso"),
+        ("own-during", "at_limit", "during", "perso"),
+        ("own-together", "at_limit", "together", "perso"),
+    ] {
+        let offered = || with_weekly(week(100.0), 1);
+        let (perso, all) = match mode {
+            "at_limit" => (offered(), &["perso", "pro", "third"][..]),
+            _ => (week(100.0), &["pro", "third"][..]),
+        };
+        let (mut d, _t, server) = world(tag, mode, [perso, offered(), offered()]);
+        if when == "before" {
+            used_elsewhere(&mut server.lock().unwrap(), account);
+        }
+        if when == "together" {
+            let s = server.clone();
+            d.hands.claim = Arc::new(move |_, _, c| {
+                let mut s = s.lock().unwrap();
+                if s.heard.is_empty() {
+                    used_elsewhere(&mut s, &c.account);
+                }
+                s.claim(c)
+            });
+        }
+        meets_the_limit(&mut d, "s1");
+        if when == "during" {
+            used_elsewhere(&mut server.lock().unwrap(), account);
+        }
+        ends(&mut d);
+        turns(&mut d);
+        ends(&mut d);
+        let s = server.lock().unwrap();
+        let ours = s.heard.iter().filter(|(_, id)| id != ELSEWHERE).count();
+        // Asked for on numbers that had it, Anthropic says that it was used.
+        let expected = (usize::from(when != "before"), 1);
+        assert_eq!((ours, spent(&s, all)), expected, "{tag}: {:?}", s.heard);
+        drop(s);
+        assert_eq!(d.active().as_deref(), Some(account), "{tag}");
+        assert_eq!(percent(&d, account), 0.0, "{tag}");
+        // Refused although there was room already, a session is tried again fifteen seconds later.
+        for e in d.resume.values_mut() {
+            e.ready_at_ms = e.ready_at_ms.min(now_ms());
+        }
+        goes_on(&mut d, "s1");
+        let said = told(&d);
+        let wrong = ["no account left", "was not used", "not confirmed"];
+        assert!(
+            !said.iter().any(|s| wrong.iter().any(|w| s.contains(w))),
+            "{tag}: {said:?}"
+        );
+    }
+}
+
+/// Two whole computers with the same accounts, their turns mixed in every way. Nobody has quota left on
+/// either: one reset. Two resets about to be lost: each is used, once.
+#[test]
+fn two_computers_use_no_more_resets_than_one() {
+    let mut dice = 7_u64;
+    for run in 0..12 {
+        for (need, resets) in [("nobody", 1), ("ending", 2)] {
+            let offered = || {
+                let mut u = with_weekly(week(100.0), 1);
+                if need == "ending" {
+                    let g = &mut u.resets.as_mut().unwrap().grants[0];
+                    g.ends_at = Some(iso(now_ms() + 20 * HOUR));
+                }
+                u
+            };
+            let perso = || week(if need == "ending" { 47.0 } else { 100.0 });
+            let all = || [perso(), offered(), offered()];
+            let (mut a, _a, server) = world(&format!("two-a-{need}-{run}"), "none_left", all());
+            let (mut b, _b, _) = world(&format!("two-b-{need}-{run}"), "none_left", all());
+            answers(&mut b, &server);
+            if need == "nobody" {
+                meets_the_limit(&mut a, "s1");
+                meets_the_limit(&mut b, "s1");
+            }
+            for turn in 0..400 {
+                dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let d = if dice >> 63 == 0 { &mut a } else { &mut b };
+                d.rules.look_again |= turn < 40;
+                d.accounts_tick();
+                d.claims.hurry();
+                if let Some(c) = d.claims.kept.now.as_mut() {
+                    c.next_ms = c.next_ms.min(now_ms());
+                }
+                std::thread::sleep(Duration::from_micros((dice >> 40) % 700));
+            }
+            let s = server.lock().unwrap();
+            assert_eq!(
+                spent(&s, &["pro", "third"]),
+                resets,
+                "{need} {run}: {:?}",
+                s.heard
+            );
+            // Each computer asks once at most for each of them.
+            assert!(
+                s.heard.len() as u64 <= 2 * resets,
+                "{need} {run}: {:?}",
+                s.heard
+            );
+            drop(s);
+            for d in [&mut a, &mut b] {
+                assert!(d.claims.kept.now.is_none(), "{need} {run}");
+                let active = d.active().unwrap();
+                assert_eq!(
+                    active == "perso",
+                    need == "ending",
+                    "{need} {run}: {active}"
+                );
+                assert!(percent(d, &active) < 50.0, "{need} {run}: {active}");
+                let said = told(d);
+                assert!(!said.iter().any(|s| s.contains("was not used")), "{said:?}");
+            }
+        }
     }
 }
 
