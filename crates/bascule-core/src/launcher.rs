@@ -8,10 +8,15 @@
 //! - An entry the user wrote is theirs. Its command stays as it is, whatever wraps the browser
 //!   (`prime-run chrome`, `env -u A chrome`); the variable only goes in front.
 //! - The system's entries are never changed, nor anything written through a link.
+//!
+//! A browser from Flatpak has it another way: from Flatpak's own file about that application (`override_of`), which
+//! counts whatever starts it, its entries or another program. The desktop's switch does nothing for that one: its bus is
+//! filtered.
 
 use crate::flatpak;
 use crate::platform::Browser;
 use crate::store::atomic_write_text;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Chromium joins the bus at its start when this is in its environment
@@ -75,6 +80,11 @@ pub struct Places {
     pub system: Vec<PathBuf>,
     /// Flatpak's among them.
     pub flatpak: Vec<PathBuf>,
+    /// What people change of an application from Flatpak, a file for each (`flatpak override --user`, Flatseal).
+    pub overrides: PathBuf,
+    /// Those where the variable is ours, one on each line: Flatpak writes these files whole again, without what a line
+    /// of ours would say of it.
+    pub noted: PathBuf,
 }
 
 impl Places {
@@ -102,6 +112,8 @@ impl Places {
             autostart: dir("XDG_CONFIG_HOME", ".config").join("autostart"),
             system: data.iter().map(entries).collect(),
             flatpak: flatpak.iter().map(entries).collect(),
+            overrides: dir("XDG_DATA_HOME", ".local/share").join("flatpak/overrides"),
+            noted: (crate::paths::Paths::from_env().state).join("flatpak-overrides"),
         }
     }
 
@@ -118,15 +130,166 @@ impl Places {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let dirs = [&self.own, &self.autostart];
-        for dir in dirs.into_iter().chain(&self.system).chain(&self.flatpak) {
-            for (_, id) in all() {
-                if let Ok(m) = std::fs::metadata(dir.join(id)) {
-                    (dir, id, m.len(), m.modified().ok()).hash(&mut h);
-                }
+        let entries = dirs.into_iter().chain(&self.system).chain(&self.flatpak);
+        let entries = entries.flat_map(|dir| all().map(move |(_, id)| dir.join(id)));
+        let apps = flatpak::APPS.iter().map(|a| self.overrides.join(a.id));
+        for path in entries.chain(apps) {
+            if let Ok(m) = std::fs::metadata(&path) {
+                (path, m.len(), m.modified().ok()).hash(&mut h);
             }
         }
         h.finish()
     }
+
+    /// The application from Flatpak the entry `id` is of, when it is installed.
+    fn application(&self, id: &str) -> Option<&'static str> {
+        let app = flatpak::APPS
+            .iter()
+            .find(|a| id.strip_suffix(".desktop") == Some(a.id))?;
+        // `<folder>/exports/share/applications`, and `<folder>/exports/bin/<id>`.
+        let there = |d: &PathBuf| {
+            let exports = d.ancestors().nth(2);
+            exports.is_some_and(|e| e.join("bin").join(app.id).is_file())
+        };
+        self.flatpak.iter().any(there).then_some(app.id)
+    }
+
+    /// Whether the browser of the entry `id` has the variable from Flatpak, whatever starts it.
+    fn by_flatpak(&self, id: &str) -> bool {
+        self.application(id).is_some_and(|app| {
+            let text = std::fs::read_to_string(self.overrides.join(app)).unwrap_or_default();
+            said(&text) == ENV.split_once('=').map(|(_, v)| v)
+        })
+    }
+}
+
+// ---- Flatpak's file about an application ---------------------------------------------------------
+
+const GROUP: &str = "[Environment]";
+
+/// What the text of such a file says of the variable: its last word counts. None: nothing.
+fn said(text: &str) -> Option<&str> {
+    let name = ENV.split_once('=').map(|(n, _)| n);
+    let (mut inside, mut last) = (false, None);
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            inside = line == GROUP;
+        } else if let Some((k, v)) = line.split_once('=').filter(|_| inside) {
+            last = (Some(k.trim_end()) == name)
+                .then(|| v.trim_start())
+                .or(last);
+        }
+    }
+    last
+}
+
+/// The text with the variable, in a group of its own after theirs: Flatpak takes both.
+fn with_variable(text: &str) -> String {
+    let end = if text.is_empty() || text.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let apart = if text.trim().is_empty() { "" } else { "\n" };
+    format!("{text}{end}{apart}{GROUP}\n{ENV}\n")
+}
+
+/// The text without it, nor the group it leaves empty.
+fn without_variable(text: &str) -> String {
+    let mut out: Vec<&str> = vec![];
+    // Where the group begins, once the variable was taken out of it.
+    let (mut inside, mut emptied) = (None, None);
+    let close = |out: &mut Vec<&str>, emptied: Option<usize>| {
+        let Some(i) = emptied.filter(|i| out[i + 1..].iter().all(|l| l.trim().is_empty())) else {
+            return;
+        };
+        out.truncate(i);
+        if i > 0 && out[i - 1].trim().is_empty() {
+            out.pop();
+        }
+    };
+    for line in text.split_inclusive('\n') {
+        if line.trim().starts_with('[') {
+            close(&mut out, emptied.take());
+            inside = (line.trim() == GROUP).then_some(out.len());
+        } else if inside.is_some() && line.trim() == ENV {
+            emptied = inside;
+            continue;
+        }
+        out.push(line);
+    }
+    close(&mut out, emptied);
+    out.concat()
+}
+
+/// Each browser from Flatpak of the families `wanted` has the variable, unless they say something of it themselves; no
+/// other one has it from us. The files written, and those it was taken out of.
+fn overrides(p: &Places, wanted: impl Fn(&str) -> bool) -> Done {
+    let mut done = Done::default();
+    let noted = std::fs::read_to_string(&p.noted).unwrap_or_default();
+    let mut ours: BTreeSet<&str> = noted.lines().filter(|l| !l.is_empty()).collect();
+    let before = ours.clone();
+    let note = |ours: &BTreeSet<&str>| {
+        if ours.is_empty() {
+            let _ = std::fs::remove_file(&p.noted);
+            return Ok(());
+        }
+        let all: String = ours.iter().map(|id| format!("{id}\n")).collect();
+        atomic_write_text(&p.noted, &all, 0o600)
+    };
+    for (family, id) in all() {
+        let Some(app) = flatpak::APPS
+            .iter()
+            .find(|a| id.strip_suffix(".desktop") == Some(a.id))
+        else {
+            continue;
+        };
+        let path = p.overrides.join(app.id);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => continue,
+        };
+        if is_link(&path) {
+            continue;
+        }
+        let mode = path.metadata().map_or(0o644, |m| {
+            use std::os::unix::fs::PermissionsExt;
+            m.permissions().mode() & 0o777
+        });
+        let (name, needed) = (
+            format!("flatpak/{}", app.id),
+            wanted(family) && p.application(id).is_some(),
+        );
+        let r = if needed && said(&text).is_none() {
+            // Noted first: a service that stops in between knows what is its own.
+            ours.insert(app.id);
+            let r =
+                note(&ours).and_then(|()| atomic_write_text(&path, &with_variable(&text), mode));
+            r.map(|()| done.written.push(name.clone()))
+        } else if !needed && ours.remove(app.id) {
+            let bare = without_variable(&text);
+            let r = if bare == text {
+                continue;
+            } else if bare.trim().is_empty() {
+                std::fs::remove_file(&path).map_err(Into::into)
+            } else {
+                atomic_write_text(&path, &bare, mode)
+            };
+            r.map(|()| done.removed.push(name.clone()))
+        } else {
+            continue;
+        };
+        if let Err(e) = r {
+            // Still ours: tried again at the next look.
+            ours.insert(app.id);
+            done.error = Some(format!("{name}: {e:#}"));
+        }
+    }
+    if ours != before && note(&ours).is_err() && done.error.is_none() {
+        done.error = Some(format!("{}", p.noted.display()));
+    }
+    done
 }
 
 // ---- what is written ---------------------------------------------------------------------------
@@ -422,9 +585,10 @@ fn is_link(p: &Path) -> bool {
 
 /// Bring the entries up to date: a copy for each browser of the families `wanted` that has none, the ones
 /// there are as their package has them now, the user's own with the variable. A link (dotfiles kept
-/// elsewhere) is left alone.
+/// elsewhere) is left alone. Those of a browser from Flatpak have nothing of ours, once it has the variable from
+/// there (`overrides`).
 pub fn prepare(p: &Places, wanted: impl Fn(&str) -> bool) -> Done {
-    let mut done = Done::default();
+    let mut done = overrides(p, &wanted);
     let mut write =
         |path: &Path, text: &str, name: String| match atomic_write_text(path, text, 0o644) {
             Ok(()) => done.written.push(name),
@@ -442,6 +606,17 @@ pub fn prepare(p: &Places, wanted: impl Fn(&str) -> bool) -> Done {
             continue;
         }
         let ours = mine.as_deref().is_none_or(|t| is_ours(t, &path, &sources));
+        if p.by_flatpak(id) {
+            match &mine {
+                Some(_) if ours => gone.push((path, id)),
+                Some(t) if touched(t) => {
+                    let bare = commands(unmarked(t), without_access);
+                    write(&path, &bare, id.to_string());
+                }
+                _ => {}
+            }
+            continue;
+        }
         let text = match (&mine, sources.first()) {
             // Theirs, with nothing of ours in it, and nobody needs it.
             (Some(t), _) if !ours && !wanted(family) && !touched(t) => continue,
@@ -469,7 +644,11 @@ pub fn prepare(p: &Places, wanted: impl Fn(&str) -> bool) -> Done {
         if !wanted(family) && !touched(&text) {
             continue;
         }
-        let new = patched(&text, family);
+        let new = if p.by_flatpak(id) {
+            commands(&text, without_access)
+        } else {
+            patched(&text, family)
+        };
         if new != text {
             write(&path, &new, format!("autostart/{id}"));
         }
@@ -513,7 +692,7 @@ pub fn take_over(p: &Places) -> (bool, Vec<String>) {
 /// Take out all that `prepare` wrote, this version or an older one: the copies go, the user's own entries
 /// are as they were.
 pub fn undo(p: &Places) -> Vec<String> {
-    let mut out = vec![];
+    let mut out = overrides(p, |_| false).removed;
     for (_, id) in all() {
         for (dir, name) in [(&p.own, ""), (&p.autostart, "autostart/")] {
             let path = dir.join(id);
@@ -545,11 +724,12 @@ fn refresh(own: &Path) {
     let _ = crate::platform::output_within(c.arg(own), std::time::Duration::from_secs(20));
 }
 
-/// Whether the user's own entries start a browser of this family with the variable.
+/// Whether a browser of this family starts with the variable: by the user's own entries, or from Flatpak.
 pub fn prepared(p: &Places, family: &str) -> bool {
-    all()
-        .filter(|(f, _)| *f == family)
-        .any(|(_, id)| std::fs::read_to_string(p.own.join(id)).is_ok_and(|t| t.contains(ENV)))
+    all().filter(|(f, _)| *f == family).any(|(_, id)| {
+        let mine = std::fs::read_to_string(p.own.join(id));
+        mine.is_ok_and(|t| t.contains(ENV)) || p.by_flatpak(id)
+    })
 }
 
 // ---- starting a browser ------------------------------------------------------------------------
@@ -788,6 +968,8 @@ mod tests {
                     at("usr/share/applications"),
                 ],
                 flatpak: vec![at("flatpak/exports/share/applications")],
+                overrides: at("home/flatpak/overrides"),
+                noted: at("state/flatpak-overrides"),
             };
             for d in p.system.iter().chain([&p.own, &p.autostart]) {
                 std::fs::create_dir_all(d).unwrap();
@@ -959,6 +1141,130 @@ mod tests {
         assert!(!d.own(id).unwrap().contains("accessibility"));
     }
 
+    const FLATPAK: &str = "com.google.Chrome";
+
+    impl Desk {
+        /// Flatpak's file about Chrome, as they have it, then as it is.
+        fn say(&self, text: &str) {
+            std::fs::create_dir_all(&self.p.overrides).unwrap();
+            std::fs::write(self.p.overrides.join(FLATPAK), text).unwrap();
+        }
+
+        fn says(&self) -> Option<String> {
+            std::fs::read_to_string(self.p.overrides.join(FLATPAK)).ok()
+        }
+    }
+
+    /// Its entries start it with the variable, but a web app's own, a terminal or another program do not.
+    #[test]
+    fn a_browser_from_flatpak_has_the_variable_whatever_starts_it() {
+        let d = Desk::new("flatpak");
+        d.flatpak(FLATPAK);
+        let entry = format!("{FLATPAK}.desktop");
+        assert!(!prepared(&d.p, "chrome"));
+        assert!(prepare(&d.p, |f| f == "brave").nothing() && d.says().is_none());
+        // As up to 0.20.0: a copy of ours, and an entry of theirs with our option in it.
+        let from = d.p.flatpak[0].join(&entry);
+        let text = std::fs::read_to_string(&from).unwrap();
+        d.put(&d.p.own.join(&entry), &copy(&text, &from));
+        let theirs = format!("[Desktop Entry]\nExec=/usr/bin/flatpak run {FLATPAK} --incognito\n");
+        let auto = d.p.autostart.join(&entry);
+        d.put(&auto, &commands(&theirs, with_access));
+        let done = d.prepare();
+        assert_eq!(
+            done.written,
+            [format!("flatpak/{FLATPAK}"), format!("autostart/{entry}")]
+        );
+        assert_eq!(done.removed, std::slice::from_ref(&entry));
+        assert_eq!(
+            d.says().unwrap(),
+            "[Environment]\nACCESSIBILITY_ENABLED=1\n"
+        );
+        assert_eq!(std::fs::read_to_string(&auto).unwrap(), theirs);
+        assert!(prepared(&d.p, "chrome") && d.prepare().nothing());
+        // Another start of ours says it all the same: this one may have changed since.
+        let b = Browser {
+            id: "chrome-flatpak".into(),
+            name: String::new(),
+            exe: PathBuf::new(),
+            page: String::new(),
+            extension_dir: None,
+            works: true,
+        };
+        assert!(command(&exec(&d.p, &b), &[]).contains(&format!("--env={ENV}")));
+        // No move needs it any more, it is not there any more, or Claude Bascule goes.
+        let gone = |done: Vec<String>| {
+            assert_eq!(done, [format!("flatpak/{FLATPAK}")]);
+            assert!(d.says().is_none() && !d.p.noted.exists());
+        };
+        gone(prepare(&d.p, |_| false).removed);
+        d.prepare();
+        let program = d.root.join("flatpak/exports/bin").join(FLATPAK);
+        std::fs::remove_file(&program).unwrap();
+        gone(d.prepare().removed);
+        std::fs::write(&program, "").unwrap();
+        d.prepare();
+        gone(undo(&d.p));
+    }
+
+    #[test]
+    fn what_they_changed_of_a_browser_from_flatpak_stays_as_it_is() {
+        for theirs in [
+            "# mine\n[Context]\nfilesystems=~/Work;!home;\n",
+            "[Context]\nshared=network;\n\n",
+            "[Environment]\nGTK_THEME = Adwaita:dark\n\n[Context]\nshared=network;\n",
+            "[Environment]\nFOO=1",
+            "[Environment]\n[Context]\nshared=network;\n",
+        ] {
+            let d = Desk::new("theirs");
+            d.flatpak(FLATPAK);
+            d.say(theirs);
+            d.prepare();
+            let text = d.says().unwrap();
+            assert_eq!(said(&text), Some("1"), "{text}");
+            assert!(text.starts_with(theirs), "{text}");
+            undo(&d.p);
+            // But for the end of their last line, which Flatpak itself always writes.
+            assert_eq!(d.says().unwrap().trim_end(), theirs.trim_end());
+            assert!(!theirs.ends_with('\n') || d.says().as_deref() == Some(theirs));
+        }
+        // Flatpak wrote it whole again since, as when they allow it something else.
+        let d = Desk::new("whole");
+        d.flatpak(FLATPAK);
+        d.prepare();
+        d.say("[Context]\nfilesystems=home;\n\n[Environment]\nACCESSIBILITY_ENABLED=1\nFOO=1\n");
+        undo(&d.p);
+        let left = "[Context]\nfilesystems=home;\n\n[Environment]\nFOO=1\n";
+        assert_eq!(d.says().as_deref(), Some(left));
+        // They said something of it themselves: that stands, and its launcher has it, as another browser's.
+        for value in ["1", "0", ""] {
+            let d = Desk::new("said");
+            d.flatpak(FLATPAK);
+            let theirs = format!("[Environment]\nACCESSIBILITY_ENABLED={value}\n");
+            d.say(&theirs);
+            d.prepare();
+            let copied = d.own(&format!("{FLATPAK}.desktop"));
+            assert_eq!(copied.is_some(), value != "1", "{value}");
+            if let Some(text) = copied {
+                let exec = "/usr/bin/flatpak run --env=ACCESSIBILITY_ENABLED=1 ";
+                assert!(execs(&text)[0].starts_with(exec));
+                let program = main_value(&text, "TryExec").unwrap();
+                assert!(program.ends_with(&format!("exports/bin/{FLATPAK}")));
+            }
+            undo(&d.p);
+            assert_eq!(d.says(), Some(theirs));
+        }
+        // Dotfiles kept elsewhere.
+        let d = Desk::new("linked");
+        d.flatpak(FLATPAK);
+        std::fs::create_dir_all(&d.p.overrides).unwrap();
+        std::fs::write(d.root.join("elsewhere"), "").unwrap();
+        std::os::unix::fs::symlink(d.root.join("elsewhere"), d.p.overrides.join(FLATPAK)).unwrap();
+        d.prepare();
+        assert_eq!(d.says().as_deref(), Some(""));
+        assert!(d.own(&format!("{FLATPAK}.desktop")).is_some());
+    }
+
     #[test]
     fn a_copy_the_user_changed_becomes_theirs() {
         let d = Desk::new("changed");
@@ -1044,14 +1350,11 @@ mod tests {
         d.install(id, "google-chrome-stable", "NoDisplay=true\n");
         d.prepare();
         assert!(d.own(id).unwrap().contains("NoDisplay=true"));
-        // The Flatpak comes: the copy becomes its own.
-        d.flatpak("com.google.Chrome");
-        assert_eq!(d.prepare().written, [id]);
-        let text = d.own(id).unwrap();
-        assert!(!text.contains("NoDisplay"));
-        assert!(execs(&text)[0].starts_with("/usr/bin/flatpak run --env=ACCESSIBILITY_ENABLED=1 "));
-        assert!(main_value(&text, "TryExec")
-            .is_some_and(|p| p.ends_with("exports/bin/com.google.Chrome")));
+        // The Flatpak comes, and has the variable from there: the entry of that name is its own, without a copy.
+        d.flatpak(FLATPAK);
+        let done = d.prepare();
+        assert_eq!(done.written, [format!("flatpak/{FLATPAK}")]);
+        assert_eq!(done.removed, [id]);
         // As 0.20.0 left it: made from the package's, though the Flatpak was there.
         let alias = std::fs::read_to_string(d.p.system[1].join(id)).unwrap();
         d.put(
@@ -1059,7 +1362,7 @@ mod tests {
             &format!("{MARK}\n{}", commands(&alias, |c| format!("env {ENV} {c}"))),
         );
         d.prepare();
-        assert!(execs(&d.own(id).unwrap())[0].contains("flatpak run"));
+        assert!(d.own(id).is_none());
         // It goes: the package's hidden entry again.
         std::fs::remove_dir_all(d.root.join("flatpak/exports")).unwrap();
         d.prepare();

@@ -382,19 +382,22 @@ def rewound(w):
 
 def takes_back(s, ends):
     """The person takes the conversation back to before its last prompt, which ended on these words."""
-    s.key("Escape")
-    time.sleep(0.3)
-    s.key("Escape")
-    time.sleep(2)
-    s.key("Up")
-    time.sleep(0.5)
-    s.key("Enter")
-    time.sleep(2)
-    if s.info()["status"] != "idle":
-        s.key("Enter")  # what to restore: the conversation
-    s.rests()
-    if s.shows(ends):
-        raise Failed("the conversation was not taken back")
+    for _ in range(3):
+        s.key("Escape")
+        time.sleep(0.3)
+        s.key("Escape")
+        time.sleep(2)
+        s.key("Up")
+        time.sleep(0.5)
+        s.key("Enter")
+        time.sleep(2)
+        if s.info()["status"] != "idle":
+            s.key("Enter")  # what to restore: the conversation
+        s.rests()
+        if not s.shows(ends):
+            return
+        # A busy computer took « Up » after « Enter »: the list closed on where the conversation is. They do it again.
+    raise Failed("the conversation was not taken back")
 
 
 @scenario("Escape on « set to continue automatically »: shown as ready, and sent nothing when the account is back")
@@ -562,6 +565,27 @@ def agents_on_another_model(w):
         raise Failed("Claude Bascule's message went to a session no limit stopped")
 
 
+@scenario("A workflow's agents meet the limit while their session waits: a switch, the next ones work there, nothing is sent to the session")
+def workflow(w):
+    write(f"{HOME}/.claude/settings.json", {"permissions": {"allow": ["Workflow"], "defaultMode": "default"}})
+    s = w.ready()
+    script = """export const meta = { name: 'parts', description: 'Eight parts, one after the other' }
+for (let n = 0; n < 8; n++) await agent(`Workflow part ${n}.`)
+"""
+    w.api.acts["Start the workflow."], w.api.slow = ("Workflow", {"script": script}), 2
+    s.type("Start the workflow.")
+    w.wait("its second agent is at work", lambda: w.api.prompts("Workflow part 1."), 60)
+    w.one.limit("seven_day", 3 * DAY)
+    w.wait("an agent is refused", lambda: w.api.prompts("Workflow part", "one", ok=False), 30)
+    w.wait("the last one works on the second account", lambda: w.api.prompts("Workflow part 7.", "two", ok=True), 60)
+    w.wait("the session is told of its end", lambda: any("<task-notification>" in c.get("told", "") and c["account"] == "two" for c in list(w.api.calls)), 30)
+    s.rests()
+    s.ask("And the next step.", "two")
+    nobody_else_is_out(w, "one")
+    if w.api.prompts(RESUME):
+        raise Failed("Claude Bascule's message went to a session no limit stopped")
+
+
 @scenario("The session keeps its sign-in for 30 seconds after a switch, as on macOS: only the first account is out")
 def old_sign_in(w):
     s = w.ready()
@@ -630,12 +654,15 @@ def after_a_refused_sign_in(w):
 
 def one_message(s):
     """Claude Bascule sent one, however many requests Claude Code made of it."""
-    rows = []
-    for f in glob.glob(f"{HOME}/.claude/projects/*/{s.id}.jsonl"):
-        rows += [json.loads(line) for line in open(f) if line.strip()]
-    sent = [r for r in rows if (r.get("origin") or {}).get("name") == "bascule"]
-    if len(sent) != 1:
-        raise Failed(f"{len(sent)} messages went out")
+    def sent():
+        rows = []
+        for f in glob.glob(f"{HOME}/.claude/projects/*/{s.id}.jsonl"):
+            rows += [json.loads(line) for line in open(f).read().split("\n")[:-1]]  # without a line it is writing
+        return [r for r in rows if (r.get("origin") or {}).get("name") == "bascule"]
+    # Claude Code can write it a moment after the server answered it.
+    s.world.wait(f"a message for {s.name} is in its transcript", sent, 10)
+    if len(sent()) != 1:
+        raise Failed(f"{len(sent())} messages went out")
 
 
 def gives_up(w, s):
@@ -1570,7 +1597,8 @@ def pages_refused(w):
     w.api.artifacts.refuses = 503
     w.run("bascule", "switch", "two", "--yes")
     waits = lambda: [d for _, kind, d in w.journal() if kind == "artifacts.waits"]
-    said = w.wait("the service will try again", waits, 60)[0]
+    # Three tries, once Claude Code has started: forty seconds on a computer that does four of these at once.
+    said = w.wait("the service will try again", waits, 120)[0]
     if "503" not in said["error"] or w.api.artifacts.of("two"):
         raise Failed(f"the journal says {said}; account two has {w.api.artifacts.of('two')}")
     w.api.artifacts.refuses = 0

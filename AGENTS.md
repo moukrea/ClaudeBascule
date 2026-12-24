@@ -29,7 +29,8 @@
   exports, imports, account removal, sign-in: `popup.sign_in` only opens claude.ai's sign-in window
   in the browser, for the user). A popup method sends only what the popup shows
   (`popup::view`) and takes only narrowed parameters (`popup::call`). Never change a Flatpak app's
-  permissions.
+  permissions: Flatpak's file about it gets one variable of its environment from us, which opens nothing
+  (`launcher::overrides`).
 - **A sign-in that works is never replaced by one that does not.** A new one is made in a folder of its
   own; it reaches `vault::place` through `login::found`, `prove` and `place` only (`settle` for the three),
   once it is known to be the account's and Anthropic answered a request made with it.

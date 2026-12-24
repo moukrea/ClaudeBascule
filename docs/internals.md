@@ -1390,8 +1390,10 @@ open folder (`flatpak.rs`). A second service in the user's home, with a state fo
 sets none of this up: the browsers belong to the first one.
 The host uses the socket next to itself when there is one; that socket answers the browser's
 methods only (`web.hello`, `web.next`, `web.capture`, `web.result`, `web.page`, `web.cic_done`, and the
-popup's `popup.*`: `control::browser_may`). No Flatpak permission is changed. The browser Claude Bascule works with is the setting `browser`
-(`chrome`, `chrome-flatpak`...; Chrome first when empty).
+popup's `popup.*`: `control::browser_may`). No Flatpak permission is changed: what Claude Bascule writes in Flatpak's
+file about the application is a variable of its environment, which opens nothing (« How the browser is reached on
+Linux », below). The browser Claude Bascule works with is the setting `browser` (`chrome`, `chrome-flatpak`...; Chrome
+first when empty).
 
 #### How the pages are read and pressed
 
@@ -1465,6 +1467,11 @@ Browser on today's desktop » plays it on the last Fedora (`tools/today.Containe
 GNOME's compositor on Wayland, where a window can be minimized or covered, and an accessibility bus whose switch works
 otherwise.
 
+`tools/flatpak-e2e.py` (`--flatpak`) does it with Chrome from Flatpak, which has to be installed: no CI job has it, and it
+was last played on Fedora 43 with Chrome 159, on 24 December 2026. A whole move, its page handed over by a second
+start in the same Chrome; « Restart Chrome », with its pages back; Chrome started by another program; one that is stuck
+as a sign-in is asked for.
+
 `tools/winmac-e2e.py` does it on Windows and macOS, on a GitHub runner only since it works in the computer's own
 folders (CI job « Browser on Windows and macOS », the Chromium nearest to the stable version): a move while they are
 in another program, which has the keyboard again at the end; the same with that program in full screen (macOS); a
@@ -1498,13 +1505,23 @@ bus, so that the next move can press in it:
   Chrome 159, 2.60 and 2.62). A program that starts it from a stripped environment does that. « Restart Chrome » is
   then the way.
 - **The desktop entries**, for a Chrome started before the service: a copy of the system's entry in
-  `~/.local/share/applications`, which the desktop takes first, runs `env ACCESSIBILITY_ENABLED=1 <the command>`
-  (Flatpak: `flatpak run --env=…`). A copy follows its package, goes with the browser (`TryExec` names its
-  program: the desktop hides it even when Claude Bascule is gone), and is made from the entry the desktop
-  would take, Flatpak's before the hidden one of the same name in Google's package. Its first line says what
-  was written: one the user changed is theirs from then on. An entry of the user's, there or in
-  `~/.config/autostart`, keeps its command, whatever wraps the browser, with the variable in front. A link is
-  left alone. All this is read again only when one of these files changes.
+  `~/.local/share/applications`, which the desktop takes first, runs `env ACCESSIBILITY_ENABLED=1 <the command>`. A
+  copy follows its package, goes with the browser (`TryExec` names its program: the desktop hides it even when Claude
+  Bascule is gone), and is made from the entry the desktop would take, Flatpak's before the hidden one of the same
+  name in Google's package. Its first line says what was written: one the user changed is theirs from then on. An
+  entry of the user's, there or in `~/.config/autostart`, keeps its command, whatever wraps the browser, with the
+  variable in front. A link is left alone. All this is read again only when one of these files changes.
+- **A browser from Flatpak** does not go by the desktop's switch: its session bus is filtered, and `org.a11y.Bus` is not
+  in it (seen with Chrome 159, Flatpak 1.16.3, at-spi2-core 2.58.5, the switch turned on before its start and
+  while it ran). It has the variable from Flatpak's own file about the application,
+  `~/.local/share/flatpak/overrides/<id>` (what `flatpak override --user --env=…` writes, and Flatseal shows), which
+  counts whatever starts it: its icon, a web app's, a terminal, another program (`launcher::overrides`). Our lines are a
+  group of their own after theirs, written by hand: the command writes the whole file again, without their
+  comments. What they say of that variable themselves stands. The applications where it is ours are noted in the state
+  folder (`flatpak-overrides`), since a mark in the file would not last. It goes when Claude in Chrome no longer
+  follows, with the browser, and at an uninstall; the file too when nothing else is in it. The entries of that browser
+  then need nothing of ours, and lose what 0.20.0 had put there. Where the file cannot serve (a link, their own value),
+  they have it as before, in `flatpak run --env=…`.
 - Up to 0.20.0 the launchers also had `--force-renderer-accessibility`: right after the first word of the command
   up to 0.18.1 (which broke `prime-run chrome`: such an entry is repaired), then before the address, or last. In an
   entry of the user's, where it may be their own choice, it is taken out of there at the first start only
@@ -1644,6 +1661,7 @@ commands remove the programs after it, and only when it worked. The accounts and
 | The desktop's accessibility (Linux) | `org.a11y.Status.IsEnabled` | the same; turned off again only when it was off before, or an older version had turned it on (`accessibility-on`), and nobody listens to the bus (a screen reader) |
 | Native messaging hosts | the browser's folder; on Windows the registry | a browser is installed |
 | Flatpak browsers (Linux) | `~/.var/app/<id>/data/claude-bascule` and its host | one is installed |
+| Flatpak's file about such a browser (Linux) | `~/.local/share/flatpak/overrides/<id>`, two lines | Claude in Chrome follows |
 | The mod | Claude Code's plugins | the user installed it |
 
 ## Backups

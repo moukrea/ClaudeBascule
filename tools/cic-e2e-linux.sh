@@ -11,6 +11,8 @@
 #                                                  switch (tools/moves-e2e.py), the same way
 #   tools/cic-e2e-linux.sh --reach [scenario...]   the same, in a Chrome that others start, install or update
 #                                                  (tools/reach-e2e.py)
+#   tools/cic-e2e-linux.sh --flatpak [scenario...] the same, with Chrome from Flatpak, which has to be installed
+#                                                  (tools/flatpak-e2e.py)
 # BASCULE_E2E_DESKTOP=wayland: in GNOME's compositor without a screen (mutter), where a window can be
 # minimized or covered, rather than on a bare X server. BASCULE_E2E_LAUNCHER: another at-spi-bus-launcher.
 #
@@ -43,7 +45,7 @@ case "$rt" in
   /run/user/*) echo "refusing: $rt is in the desktop's runtime folder" >&2; exit 1 ;;
 esac
 
-case "${1:-}" in --renew | --moves | --reach) whole=1 ;; *) whole= ;; esac
+case "${1:-}" in --renew | --moves | --reach | --flatpak) whole=1 ;; *) whole= ;; esac
 if [ -n "$whole" ]; then
   command -v openssl >/dev/null || { echo "missing: openssl" >&2; exit 1; }
   [ -n "${BASCULE_BIN:-}" ] || { cargo build -p bascule; BASCULE_BIN="${CARGO_TARGET_DIR:-target}/debug/bascule"; }
