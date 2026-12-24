@@ -769,6 +769,8 @@ fn a_switch_that_waits_hears_of_the_plans() {
     waited(&mut d, 1);
     at_once(|| settles(&mut d));
     assert_eq!(active(&d), "third");
+    let went = events_of(&d, "switch");
+    assert_eq!(went.len(), 1, "{went:?}");
 }
 
 /// The computer's clock was an hour ahead, and the network puts it right.
