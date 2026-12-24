@@ -2232,14 +2232,14 @@ fn connector(w: &World, accounts: &[&str]) -> Arc<Mutex<Vec<String>>> {
             {"name": "sessionKey", "value": format!("web-{who}"), "domain": ".claude.ai"},
             {"name": "lastActiveOrg", "value": format!("o-{who}"), "domain": ".claude.ai"}]})
     };
-    w.call(
-        "web.hello",
-        json!({"client": "c1", "version": "0.0.0", "browser": "Chrome", "self_update": true,
-            "can": ["sign_in", "move"]}),
-    )
-    .unwrap();
+    let hello = json!({"client": "c1", "version": "0.0.0", "browser": "Chrome", "self_update": true,
+        "can": ["sign_in", "move"]});
     let fake = w.root.join("fake");
     for a in accounts {
+        // Nothing uses it before it said who it is and what it sees then: claude.ai is on the last one.
+        if Some(a) == accounts.last() {
+            w.call("web.hello", hello.clone()).unwrap();
+        }
         w.call("web.capture", capture(a)).unwrap();
         std::fs::write(fake.join("claude"), a).unwrap();
     }

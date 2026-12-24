@@ -6,8 +6,10 @@
 use crate::observe::now_ms;
 use crate::resume::Cut;
 use serde_json::Value;
+use std::fs::Metadata;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 /// How much of the end is read: a turn's rows, its attachments included, are far smaller.
 const TAIL: u64 = 512 * 1024;
@@ -53,6 +55,30 @@ pub struct End {
     pub error: Option<Failure>,
     /// Claude Code moved the conversation to the background: its id there.
     pub moved_to: Option<String>,
+}
+
+/// Whether a program of this computer was the last to write this file. One that a synchronized folder brought
+/// (Syncthing, rsync) keeps the date it had on the other computer, older than its arrival: what works there
+/// does not work here.
+pub fn written_here(file: &Metadata) -> bool {
+    let (Ok(arrived), Ok(written)) = (arrived(file), file.modified()) else {
+        return true;
+    };
+    arrived.duration_since(written).unwrap_or_default() < Duration::from_secs(2)
+}
+
+/// A write dates its file twice. What gives it the date it had elsewhere cannot give it this one.
+#[cfg(unix)]
+fn arrived(file: &Metadata) -> std::io::Result<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let since = Duration::new(file.ctime().max(0) as u64, file.ctime_nsec() as u32);
+    Ok(std::time::UNIX_EPOCH + since)
+}
+
+/// Windows has the day it was made: one that is brought is made each time.
+#[cfg(not(unix))]
+fn arrived(file: &Metadata) -> std::io::Result<SystemTime> {
+    file.created()
 }
 
 /// The end of a conversation's transcript; None when it cannot be read.
@@ -248,6 +274,24 @@ mod tests {
     }
 
     #[test]
+    fn a_file_another_computer_wrote_is_told_by_its_dates() {
+        let file = std::env::temp_dir().join(format!("bascule-here-{}", std::process::id()));
+        std::fs::write(&file, "a\n").unwrap();
+        let here = || written_here(&std::fs::metadata(&file).unwrap());
+        // Closed each time: on Windows, a file dated by hand keeps that date for as long as it stays open.
+        let open = || std::fs::File::options().append(true).open(&file).unwrap();
+        assert!(here());
+        // As a synchronized folder leaves it: written there a minute before it came.
+        let there = SystemTime::now() - Duration::from_secs(60);
+        open().set_modified(there).unwrap();
+        assert!(!here());
+        // The conversation goes on here.
+        std::io::Write::write_all(&mut open(), b"b\n").unwrap();
+        assert!(here());
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
     fn the_limits_answer_is_a_stop_with_its_window_and_reset() {
         let five = of("prompt five").stop.unwrap();
         assert_eq!(five.limit_kind.as_deref(), Some("five_hour"));
@@ -385,6 +429,29 @@ mod tests {
         assert_eq!(end_of(&dir, "c1", &ours()), None);
         std::fs::write(project.join("c1.jsonl"), rows("prompt week")).unwrap();
         assert!(end_of(&dir, "c1", &ours()).unwrap().stop.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_conversation_in_two_folders_is_read_where_it_went_on() {
+        let dir = std::env::temp_dir().join(format!("bascule-two-{}", std::process::id()));
+        let put = |folder: &str, ago: u64, names: &str| {
+            let project = dir.join("projects").join(folder);
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("c1.jsonl"), rows(names)).unwrap();
+            let file = std::fs::File::options()
+                .append(true)
+                .open(project.join("c1.jsonl"));
+            let at = SystemTime::now() - Duration::from_secs(ago);
+            file.unwrap().set_modified(at).unwrap();
+        };
+        // Whichever the disk names first.
+        for (left, now) in [("-a", "-b"), ("-b", "-a")] {
+            put(left, 3600, "prompt week");
+            put(now, 5, "prompt week prompt answer");
+            let end = end_of(&dir, "c1", &ours()).unwrap();
+            assert!(end.stop.is_none() && end.answered_ms.is_some(), "{end:?}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

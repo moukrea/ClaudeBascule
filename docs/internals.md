@@ -732,6 +732,10 @@ sign-in, and is refused.
 session shows, or showed a quarter of an hour ago (`daemon/unseen.rs`, their dates every five minutes,
 the end of the ones that count) are Claude Code at work without the mod. Their models count in the
 choice; after an hour the journal and one notification a week say that a limit would stop them for good.
+A conversation that a synchronized folder brought (Syncthing keeps `~/.claude/projects` the same on two
+computers, say) is at work on the other one: its file is dated from before it came
+(`transcript::written_here`). Counted, it made a computer where nobody works tell of sessions nobody sees,
+of each switch, and count as one where an offered reset is worth using.
 
 **What is told** (`daemon/notices.rs`), once per situation, restarts included (`state.json`): a switch,
 why, and what becomes of the stopped sessions; nobody left, who comes back and when, what would help; a
@@ -1226,8 +1230,8 @@ is over, after 45 seconds at most, and at once when none runs or when it waits f
 (`control::browser_ready`). A call has a move that failed tried again, five minutes after its last try at the earliest;
 a pause of a second and a half in what the user types is enough for it, and after twenty seconds it does not wait for
 them to leave claude.ai any more. What sessions did before, or with an older mod or none, is read in their transcripts
-(`cic::last_use`: the end of each one written to in the last day when Claude Code comes to an account, then what was
-written since). Else the move waits, at the service's start as after a switch; Settings → Browser says so, what it
+(`cic::last_use`: the end of each one written to here in the last day when Claude Code comes to an account, then what
+was written since). Else the move waits, at the service's start as after a switch; Settings → Browser says so, what it
 costs, and has a button to do it now. Where Claude in Chrome follows claude.ai by itself and claude.ai follows Claude
 Code, a move costs nothing and does not wait.
 

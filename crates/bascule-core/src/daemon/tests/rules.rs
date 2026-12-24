@@ -1981,14 +1981,18 @@ fn sessions_the_mod_does_not_see_are_counted_and_said() {
     answered_with(&d, "aaaa-1111", "claude-fable-5-2");
     answered_with(&d, "bbbb-2222", "claude-opus-5-5");
     answered_with(&d, "cccc-3333", "claude-opus-5-5");
-    // Two hours old, and a file with no answer: nobody works there.
+    answered_with(&d, "eeee-5555", "claude-sonnet-5-5");
+    // Two hours old, brought a minute later by a folder shared with another computer, and a file with no
+    // answer: nobody works there.
     let dir = d.paths.main.dir.join("projects/w");
-    let old = std::time::SystemTime::now() - Duration::from_secs(7200);
-    let f = std::fs::File::options()
-        .append(true)
-        .open(dir.join("cccc-3333.jsonl"))
-        .unwrap();
-    f.set_modified(old).unwrap();
+    for (id, ago) in [("cccc-3333", 7200), ("eeee-5555", 60)] {
+        let f = std::fs::File::options()
+            .append(true)
+            .open(dir.join(format!("{id}.jsonl")))
+            .unwrap();
+        let then = std::time::SystemTime::now() - Duration::from_secs(ago);
+        f.set_modified(then).unwrap();
+    }
     std::fs::write(dir.join("dddd-4444.jsonl"), "{\"type\":\"summary\"}\n").unwrap();
     d.count_unseen();
     assert_eq!(d.unseen.count, 2);

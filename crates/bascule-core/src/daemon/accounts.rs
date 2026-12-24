@@ -11,7 +11,7 @@ use crate::observe::AccountView;
 use crate::usage::Usage;
 use crate::vault;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 impl Daemon {
@@ -28,7 +28,7 @@ impl Daemon {
         let file = match known {
             Some(p) => p.clone(),
             None => {
-                let p = transcript(&self.paths.main.dir, conversation)?;
+                let p = crate::artifacts::transcript(&self.paths.main.dir, conversation)?;
                 self.transcripts.insert(conversation.to_string(), p.clone());
                 p
             }
@@ -206,22 +206,6 @@ impl Daemon {
         }
         done.map(drop)
     }
-}
-
-/// The transcript of a conversation, in the folder of whatever project it was started in.
-fn transcript(claude: &Path, conversation: &str) -> Option<PathBuf> {
-    let named = !conversation.is_empty()
-        && conversation
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() || c == '-');
-    if !named {
-        return None;
-    }
-    std::fs::read_dir(claude.join("projects"))
-        .ok()?
-        .flatten()
-        .map(|d| d.path().join(format!("{conversation}.jsonl")))
-        .find(|p| p.is_file())
 }
 
 /// The model of the last answer in a transcript, from its end.
