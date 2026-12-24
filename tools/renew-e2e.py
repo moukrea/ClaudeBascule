@@ -339,6 +339,11 @@ class Lab:
         return json.load(open(place + "/.credentials.json")).get("claudeAiOauth") or {}
 
     # ---- the browser, as the person used it before ----
+    def debugged(self, access):
+        """What starts it for `pipe`, and in what environment."""
+        env = {**self.env, "HOME": self.dir + "/elsewhere", **({"ACCESSIBILITY_ENABLED": access} if access else {})}
+        return [CHROME, *self.flags, "--user-data-dir=" + self.profiles], env
+
     def pipe(self, *args, access="0"):
         """Chrome driven through its DevTools pipe (this test's own steps only). It refuses that on a
         user's usual folder: from another home, this one is not. `access`: its accessibility variable."""
@@ -351,8 +356,8 @@ class Lab:
             os.dup2(b, 4)
 
         log = open(self.dir + "/chrome.log", "a")
-        p = subprocess.Popen([CHROME, *self.flags, "--user-data-dir=" + self.profiles, "--remote-debugging-pipe", "--enable-unsafe-extension-debugging", *args],
-            env={**self.env, "HOME": self.dir + "/elsewhere", **({"ACCESSIBILITY_ENABLED": access} if access else {})},
+        argv, env = self.debugged(access)
+        p = subprocess.Popen([*argv, "--remote-debugging-pipe", "--enable-unsafe-extension-debugging", *args], env=env,
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, preexec_fn=fds, close_fds=False, start_new_session=True)
         os.close(r3)
         os.close(w4)
