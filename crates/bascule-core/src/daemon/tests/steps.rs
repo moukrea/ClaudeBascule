@@ -327,13 +327,13 @@ fn the_account_is_read_once_for_all() {
     }
     assert_eq!(reads.load(Ordering::SeqCst), 1);
     // Then less and less often, as long as nothing is found.
-    for (secs, n) in [(9, 1), (2, 2), (15, 2), (10, 3)] {
+    for (secs, n) in [(5, 1), (6, 2), (12, 2), (9, 3)] {
         d.steps_age(secs * 1000);
         let answer = asks(&mut d, "s1", unknown("claude-opus-5-5"));
         assert_eq!(again(&mut d, &answer), Some(false));
         assert_eq!(reads.load(Ordering::SeqCst), n);
     }
-    d.steps_age(300_000);
+    d.steps_looked = None;
     let answer = asks(&mut d, "s1", unknown("claude-opus-5-5"));
     d.steps_age(9_000);
     d.steps_tick();
@@ -581,22 +581,24 @@ fn a_sign_in_that_ended_has_the_request_go_elsewhere() {
     assert_eq!(active(&d), "pro");
 }
 
-/// Anthropic refuses the token of the account in use, whose renewal is under way: it is waited for, and the request
-/// goes again on the same account.
+/// Anthropic refuses the token of the account in use, whose renewal is under way: it is waited for, then the read with
+/// the new one, and the request goes again on the same account.
 #[test]
 fn a_renewed_token_has_the_request_go_again() {
     let (mut d, _t) = both("renewed");
     let main = d.paths.main.clone();
-    answer_with(
-        &mut d,
-        |token| match token {
-            "A-RT-perso" => anyhow::bail!("usage: refused (HTTP 401)"),
-            _ => Ok(usage(&ROOM)),
-        },
-        "active",
-    );
-    let gate = Gate::default();
-    let g = gate.clone();
+    let (renewal, read) = (Gate::default(), Gate::default());
+    let (g, r) = (renewal.clone(), read.clone());
+    d.backoff.clear();
+    d.reader.source.fetch = Arc::new(move |token, _| match token {
+        "A-RT-perso" => anyhow::bail!("usage: refused (HTTP 401)"),
+        "A-RT-perso-2" => {
+            r.pass();
+            Ok(usage(&ROOM))
+        }
+        _ => Ok(usage(&ROOM)),
+    });
+    d.reader.source.plan = Arc::new(|_| Ok("active".into()));
     d.reader.source.renew = Arc::new(move |_, _| {
         g.pass();
         main.set_oauth(Some(&oauth("RT-perso-2")))
@@ -608,7 +610,9 @@ fn a_renewed_token_has_the_request_go_again() {
     assert!(is_held(&mut d, &answer));
     d.steps_age(9_000);
     assert!(is_held(&mut d, &answer), "it takes its time");
-    gate.open();
+    renewal.open();
+    assert!(is_held(&mut d, &answer), "it is read with the new one");
+    read.open();
     assert_eq!(again(&mut d, &answer), Some(true));
     assert_eq!(active(&d), "perso");
 }

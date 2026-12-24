@@ -45,8 +45,9 @@ pub(super) struct Held {
     with: Option<SignIn>,
     /// The account at its limit, if that was it.
     out: Option<String>,
-    /// Nothing says yet what refused it: the account is being read, since then.
+    /// Nothing says yet what refused it: the account is being read, since then, and is to be by `look_by`.
     looked: Option<(Instant, i64)>,
+    look_by: Instant,
     /// Not made again before.
     after: Instant,
     since: Instant,
@@ -86,6 +87,7 @@ impl Daemon {
             with: Some(with),
             out: None,
             looked: None,
+            look_by: now + LOOK,
             after: now,
             since: now,
             reply,
@@ -215,15 +217,16 @@ impl Daemon {
         }
         let moved = held.with.as_ref().is_none_or(|w| *w != now);
         if let Some((at, at_ms)) = held.looked.filter(|_| !moved) {
-            // Refused too, it has its token renewed.
+            // Refused too, it has its token renewed, then is read with the new one.
             if self.reader.renewing(&account) {
+                held.look_by = Instant::now() + LOOK;
                 return None;
             }
             let read = self.read_at.get(&account).is_some_and(|t| *t >= at);
             let read = read && !self.reader.reading(&account);
             // Anthropic wants no read for now.
             if !read && !self.read_held(&account) {
-                return (over > LOOK).then_some(false);
+                return (Instant::now() > held.look_by).then_some(false);
             }
             return self.says_the_account(held, at_ms);
         }
@@ -267,6 +270,7 @@ impl Daemon {
         for held in &mut self.steps {
             held.since = held.since.checked_sub(by).unwrap();
             held.after = held.after.checked_sub(by).unwrap();
+            held.look_by = held.look_by.checked_sub(by).unwrap();
         }
     }
 
