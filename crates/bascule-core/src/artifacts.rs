@@ -13,7 +13,7 @@ mod scan;
 mod tests;
 
 pub use run::{publish, Answer, Publisher, Stopped};
-pub use scan::{scan, transcripts, Apart, Edit, File, Page, Published};
+pub use scan::{scan, transcript, transcripts, Apart, Edit, File, Page, Published};
 
 use crate::paths::Paths;
 use anyhow::Result;

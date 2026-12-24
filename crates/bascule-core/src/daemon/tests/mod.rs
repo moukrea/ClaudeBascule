@@ -355,7 +355,12 @@ fn numbers(d: &mut Daemon, name: &str, windows: &[(&str, f64)]) {
 fn writes(d: &Daemon, conversation: &str, rows: &[Value]) {
     use std::io::Write;
     let folder = d.paths.main.dir.join("projects/-w");
-    std::fs::create_dir_all(&folder).unwrap();
+    // It started an agent, as most do: what that one's own transcript says is not the conversation's end.
+    let agents = folder.join(conversation).join("subagents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let agent = json!({"type": "assistant", "isSidechain": true, "timestamp": "2026-12-22T12:40:00.000Z",
+        "message": {"model": "claude-opus-5-5", "content": [{"type": "text", "text": "Done."}]}});
+    std::fs::write(agents.join("agent-a1.jsonl"), format!("{agent}\n")).unwrap();
     let file = folder.join(format!("{conversation}.jsonl"));
     let mut f = std::fs::OpenOptions::new();
     let mut f = f.create(true).append(true).open(file).unwrap();

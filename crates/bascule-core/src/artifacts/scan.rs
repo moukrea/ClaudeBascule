@@ -406,36 +406,43 @@ pub fn scan(transcript: &Path) -> Vec<Published> {
     found
 }
 
+/// The folders Claude Code keeps its conversations in, one per folder it was started from.
+fn projects(claude_dir: &Path) -> Vec<PathBuf> {
+    let all = std::fs::read_dir(claude_dir.join("projects"));
+    let all = all.into_iter().flatten().flatten();
+    all.map(|d| d.path()).collect()
+}
+
+/// The file of this conversation in one of them.
+fn file_of(projects: &[PathBuf], conversation: &str) -> Option<PathBuf> {
+    let plain = |ch: char| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_';
+    if conversation.is_empty() || !conversation.chars().all(plain) {
+        return None;
+    }
+    let mut files = projects
+        .iter()
+        .map(|p| p.join(format!("{conversation}.jsonl")));
+    files.find(|f| f.is_file())
+}
+
+/// The transcript of this conversation, without those of its agents: they say nothing of its end.
+pub fn transcript(claude_dir: &Path, conversation: &str) -> Option<PathBuf> {
+    file_of(&projects(claude_dir), conversation)
+}
+
 /// The transcripts of these conversations, and of the agents they started.
 pub fn transcripts(claude_dir: &Path, conversations: &[String]) -> Vec<PathBuf> {
-    let projects: Vec<PathBuf> = std::fs::read_dir(claude_dir.join("projects"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|d| d.path())
-        .collect();
-    let named = |c: &&String| {
-        !c.is_empty()
-            && c.chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-    };
+    let projects = projects(claude_dir);
     let mut out = vec![];
-    for c in conversations.iter().filter(named) {
-        for project in &projects {
-            let main = project.join(format!("{c}.jsonl"));
-            if !main.is_file() {
-                continue;
-            }
-            let agents = std::fs::read_dir(project.join(c).join("subagents"))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|f| f.path())
-                .filter(|p| p.extension().is_some_and(|e| e == "jsonl"));
-            out.extend(agents);
-            out.push(main);
-            break;
-        }
+    for main in conversations.iter().filter_map(|c| file_of(&projects, c)) {
+        let agents = std::fs::read_dir(main.with_extension("").join("subagents"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|f| f.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "jsonl"));
+        out.extend(agents);
+        out.push(main);
     }
     out
 }

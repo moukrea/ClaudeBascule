@@ -1,6 +1,6 @@
 //! What the end of a conversation's transcript says of a usage limit, or of a turn the API failed: the
 //! limit's own answer, what the person did since, whether Claude answered. Claude Code writes each row
-//! as it happens, whatever version of the mod its session runs. Rows as Claude Code 2.1.333 to 2.1.357
+//! as it happens, whatever version of the mod its session runs. Rows as Claude Code 2.1.333 to 2.1.358
 //! writes them; one of another shape says nothing.
 
 use crate::observe::now_ms;
@@ -57,9 +57,8 @@ pub struct End {
 
 /// The end of a conversation's transcript; None when it cannot be read.
 pub fn end_of(claude_dir: &Path, conversation: &str, ours: &[String]) -> Option<End> {
-    let id = [conversation.to_string()];
-    let files = crate::artifacts::transcripts(claude_dir, &id);
-    let mut f = std::fs::File::open(files.first()?).ok()?;
+    let file = crate::artifacts::transcript(claude_dir, conversation)?;
+    let mut f = std::fs::File::open(file).ok()?;
     let len = f.metadata().ok()?.len();
     f.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
     let mut text = vec![];
@@ -88,7 +87,7 @@ pub fn end(transcript: &str, ours: &[String]) -> End {
                 end.cancelled_ms = end.cancelled_ms.or(Some(at));
             }
             Some("user") if is_result(&row) => came_back = came_back.or(Some(at)),
-            Some("user") if is_local(&row) => {}
+            Some("user") if is_local(&row) || starts_nothing(&row) => {}
             Some("user") => {
                 end.prompt_ms = end.prompt_ms.or(Some(at));
                 if by_the_person(&row, ours) {
@@ -198,13 +197,19 @@ fn is_local(row: &Value) -> bool {
     row["rowSource"] == "local" || (row["origin"].is_null() && words(row).starts_with('<'))
 }
 
-/// A prompt the person gave, or their Escape: not what Claude Code, a mod or a background agent
-/// sends.
+/// What Claude Code writes down with no turn to follow: a message that waited in the queue as the turn
+/// ended (an agent's, on a limit), and its own summary of the conversation, in the middle of a turn.
+fn starts_nothing(row: &Value) -> bool {
+    row["queueTranscriptOnly"] == true || row["isCompactSummary"] == true
+}
+
+/// A prompt the person gave, or their Escape: not what Claude Code, a mod, a background agent or
+/// another session sends (`recorded`: those of the agents of a team have no origin).
 fn by_the_person(row: &Value, ours: &[String]) -> bool {
     let sent = || ours.iter().any(|m| words(row) == m.trim());
     match row["origin"]["kind"].as_str() {
         Some(kind) => kind == "human",
-        None => row["isMeta"] != true && !sent(),
+        None => row["isMeta"] != true && row["rowSource"] != "recorded" && !sent(),
     }
 }
 
@@ -275,6 +280,10 @@ mod tests {
             "week agent",
             "week thought",
             "week call",
+            "week menu waited",
+            "week waited_task",
+            "week ours summary",
+            "week teammate",
         ] {
             let e = of(names);
             let hand = e.touched_ms.or(e.cancelled_ms);
@@ -287,8 +296,12 @@ mod tests {
         assert_eq!(end(&(rows("week") + bare), &ours()).touched_ms, None);
         for (names, prompted) in [
             ("week shell menu", false),
+            ("week menu waited", false),
+            ("week waited_task", false),
+            ("week summary", false),
             ("week ours", true),
             ("week auto", true),
+            ("week teammate", true),
         ] {
             assert_eq!(of(names).prompt_ms.is_some(), prompted, "{names}");
         }
@@ -359,6 +372,20 @@ mod tests {
         // A limit is no failure; and one the person or Claude went past is not the end.
         assert_eq!(of("prompt week").error, None);
         assert_eq!(of("prompt no_network prompt answer").error, None);
+    }
+
+    #[test]
+    fn a_conversations_end_is_its_own_not_its_agents() {
+        let dir = std::env::temp_dir().join(format!("bascule-end-{}", std::process::id()));
+        let project = dir.join("projects/-w");
+        let agents = project.join("c1/subagents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("agent-a1.jsonl"), rows("agent")).unwrap();
+        // Its own is not written yet.
+        assert_eq!(end_of(&dir, "c1", &ours()), None);
+        std::fs::write(project.join("c1.jsonl"), rows("prompt week")).unwrap();
+        assert!(end_of(&dir, "c1", &ours()).unwrap().stop.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
