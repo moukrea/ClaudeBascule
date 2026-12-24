@@ -89,7 +89,10 @@ impl Daemon {
     /// The accounts of a sitting started now (`renew::sitting`).
     pub(super) fn to_come(&self, first: Option<&str>, only: bool, now: i64) -> Vec<String> {
         let active = self.active();
-        let there = |a: &&crate::config::Account| !self.on_its_way(&a.name);
+        let asked = |a: &crate::config::Account| first == Some(a.name.as_str());
+        let there = |a: &&crate::config::Account| {
+            !self.on_its_way(&a.name) && (asked(a) || !self.plan_is_over(&a.name))
+        };
         let all: Vec<Turn> = self
             .list
             .accounts
@@ -99,7 +102,7 @@ impl Daemon {
                 name: &a.name,
                 active: active.as_deref() == Some(a.name.as_str()),
                 ends_ms: self.ends_ms(&a.name),
-                ended: self.ended(&a.name).is_some(),
+                ended: self.ended(&a.name).is_some() || self.is_refused(&a.name),
                 aside: self.aside(&a.name),
                 ready: false,
                 failures: 0,

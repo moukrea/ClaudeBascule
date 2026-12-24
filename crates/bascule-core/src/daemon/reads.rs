@@ -377,7 +377,7 @@ fn no_answer(error: &str) -> bool {
 fn answered(error: Option<&str>) -> Option<bool> {
     let Some(e) = error else { return Some(true) };
     match usage::error_kind(e) {
-        "rate_limited" | "refused" | "unknown_answer" => Some(true),
+        "rate_limited" | "refused" | "no_plan" | "unknown_answer" => Some(true),
         "blocked" => Some(false),
         "network" if no_answer(e) => Some(false),
         "network" if e.starts_with("usage: HTTP") => Some(true),
@@ -606,11 +606,14 @@ impl Daemon {
         let late = r.usage.as_ref().is_some_and(|u| self.of_before(&name, u));
         let usage = r.usage.filter(|_| !late);
         let kind = r.error.as_deref().map(usage::error_kind);
+        // Whatever the words, on an account whose plan is over: neither a new token nor a sign-in helps.
+        let kind = match kind {
+            Some("refused") if self.plan_is_over(&name) => Some("no_plan"),
+            kind => kind,
+        };
         self.plan_retry(&name, kind, r.error.as_deref(), r.token, r.renewed);
-        match kind {
-            Some("no_plan") => self.plan_refused_to_a_read(&name, in_use),
-            None => self.plan_was_read(&name),
-            _ => {}
+        if kind == Some("no_plan") {
+            self.plan_refused_to_a_read(&name);
         }
         if let Some(u) = &usage {
             if in_use {

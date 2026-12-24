@@ -1,12 +1,13 @@
-//! An account whose plan Claude Code cannot use any more (`plans.rs`): who takes over, when it is taken
-//! again, and what is said of it.
+//! An account whose plan Claude Code cannot use any more (`plans.rs`): what says so, who takes over, when it is
+//! taken again, and what is said of it.
 
 use super::resume::{due, requests};
 use super::*;
 use crate::daemon::signin::Then;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::AtomicUsize;
 
-const HOUR: i64 = 3_600_000;
+const MINUTE: i64 = 60_000;
+const HOUR: i64 = 60 * MINUTE;
 
 /// The refusal, as Claude Code wrote it on 1 and 8 December 2026.
 fn refusal(at_ms: i64) -> Value {
@@ -16,31 +17,127 @@ fn refusal(at_ms: i64) -> Value {
     row
 }
 
-/// A turn of this session, begun just now, is refused.
-fn refused(d: &mut Daemon, id: &str) {
+/// A turn of this session, begun just now by `by`, is refused; the service has not looked further yet.
+fn just_refused(d: &mut Daemon, id: &str, by: &str) {
     let began = later();
     std::thread::sleep(Duration::from_millis(3));
-    let rows = [prompt("human", began), refusal(began + 2)];
+    let rows = [prompt(by, began), refusal(began + 2)];
     writes(d, &format!("c-{id}"), &rows);
     stands(d, id, json!({"turn_at_ms": began, "turn_end": "error"}));
     turn(d);
 }
 
-/// Claude answered this session `ago` (ms), with the account's numbers.
-fn answered(d: &mut Daemon, id: &str, ago: i64) {
-    let limits = json!([{"kind": "five_hour", "percent": 40.0, "resets_at_ms": null}]);
-    let at = now_ms() - ago;
-    let its = json!({"turn_at_ms": at, "turn_end": "answer", "limits": limits, "limits_at_ms": at});
+fn refused_by(d: &mut Daemon, id: &str, by: &str) {
+    just_refused(d, id, by);
+    settles(d);
+}
+
+fn refused(d: &mut Daemon, id: &str) {
+    refused_by(d, id, "human");
+}
+
+/// The profiles that are asked answer, and the loop goes on.
+fn settles(d: &mut Daemon) {
+    for _ in 0..8 {
+        d.accounts_tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Claude's message goes to this session, and its turn is refused too. False when it is sent none.
+fn tried_and_refused(d: &mut Daemon, id: &str) -> bool {
+    if d.resume.is_empty() {
+        return false;
+    }
+    d.cuts_wait_no_more();
+    due(d, id);
+    let Some(c) = std::iter::from_fn(|| next(d, id)).find(|c| c["type"] == "resume") else {
+        return false;
+    };
+    let request = json!({"id": c["id"], "outcome": "sent", "note": null});
+    let at = later();
+    let rows = [prompt("plugin", at), refusal(at + 2)];
+    writes(d, &format!("c-{id}"), &rows);
+    std::thread::sleep(Duration::from_millis(5));
+    let over = json!({"turn_at_ms": at, "turn_end": "error", "request": request});
+    stands(d, id, over);
+    turn(d);
+    settles(d);
+    true
+}
+
+/// The figures of a session, from an account's windows.
+fn figures(d: &Daemon, name: &str) -> Value {
+    let u = d.usage_of(name).unwrap();
+    let its = |w: &Window| {
+        let ends = w.resets_at.as_deref().and_then(crate::engine::parse_ms);
+        json!({"kind": w.name, "percent": w.percent, "resets_at_ms": ends})
+    };
+    u.windows.iter().map(its).collect()
+}
+
+/// Those of a session whose shell has the token of an account that is not in the list.
+fn own_figures() -> Value {
+    json!([{"kind": "five_hour", "percent": 40.0, "resets_at_ms": now_ms() + HOUR},
+        {"kind": "seven_day", "percent": 40.0, "resets_at_ms": now_ms() + 100 * HOUR}])
+}
+
+/// Claude answered this session a turn begun a moment ago, on the account in use.
+fn answered(d: &mut Daemon, id: &str) {
+    let its =
+        json!({"turn_at_ms": later(), "turn_end": "answer", "limits": figures(d, &active(d))});
     stands(d, id, its);
     turn(d);
 }
 
-/// Room on both accounts, perso in use.
+/// It is in the middle of a turn begun `ago`: its mod reports nothing meanwhile.
+fn works(d: &mut Daemon, id: &str, ago: i64) {
+    let limits = figures(d, &active(d));
+    let at = now_ms() - ago;
+    let its = json!({"turn_at_ms": at, "turn_end": null, "status": "busy", "limits": limits, "limits_at_ms": at});
+    stands(d, id, its);
+    turn(d);
+}
+
+/// Each account's windows end at a time of their own.
+fn with_resets(d: &mut Daemon) {
+    for (i, v) in d.accounts.values_mut().enumerate() {
+        let hours = [3 + i as i64, 60 + 7 * i as i64];
+        for (w, h) in v.usage.as_mut().unwrap().windows.iter_mut().zip(hours) {
+            let at = now_ms() + h * HOUR + HOUR / 2;
+            let at = chrono::DateTime::from_timestamp_millis(at).unwrap();
+            w.resets_at = Some(at.to_rfc3339());
+        }
+    }
+}
+
+const ROOM: [(&str, f64); 2] = [("five_hour", 40.0), ("seven_day", 20.0)];
+const FULL: [(&str, f64); 2] = [("five_hour", 40.0), ("seven_day", 100.0)];
+
+/// Room on both accounts, perso in use. Their profiles cannot be read.
 fn both(tag: &str) -> (Daemon, Tmp) {
     let (mut d, t) = daemon(&format!("plan-{tag}"), true);
     for name in ["perso", "pro"] {
-        numbers(&mut d, name, &[("five_hour", 40.0), ("seven_day", 20.0)]);
+        numbers(&mut d, name, &ROOM);
     }
+    with_resets(&mut d);
+    (d, t)
+}
+
+fn three(tag: &str) -> (Daemon, Tmp) {
+    let (mut d, t) = both(tag);
+    with_a_third(&mut d);
+    numbers(&mut d, "third", &ROOM);
+    with_resets(&mut d);
+    (d, t)
+}
+
+/// Nobody but perso, which is in use.
+fn alone(tag: &str) -> (Daemon, Tmp) {
+    let (mut d, t) = both(tag);
+    d.list.accounts.retain(|a| a.name == "perso");
+    d.list.save(&d.paths.accounts_file()).unwrap();
+    d.handle(Cmd::Restate);
     (d, t)
 }
 
@@ -48,253 +145,17 @@ fn active(d: &Daemon) -> String {
     d.active().unwrap()
 }
 
-/// A while went by since the last switch, and since the refusal.
+fn left_out(d: &Daemon) -> Vec<String> {
+    let all = d.list.accounts.iter().map(|a| a.name.clone());
+    all.filter(|n| d.no_plan(n)).collect()
+}
+
 fn passes(d: &mut Daemon, ms: i64) {
     if let Some(ls) = d.last_switch.as_mut() {
         ls.at_ms -= ms;
     }
     d.plan_ages(ms);
-    d.said.forget_all(|_| false);
-}
-
-/// Seen for real: every session of the computer refused, one after the other, until its person came back.
-#[test]
-fn the_sessions_a_plan_stopped_go_on_with_another_account() {
-    let (mut d, _t) = both("left");
-    for id in ["s1", "s2", "s3"] {
-        refused(&mut d, id);
-    }
-    d.accounts_tick();
-    assert_eq!(active(&d), "pro");
-    assert_eq!(events_of(&d, "plan.refused").len(), 1);
-    let switch = &events_of(&d, "switch")[0];
-    assert_eq!(switch["data"]["reason"], "signed_out: no_plan");
-    for id in ["s1", "s2", "s3"] {
-        d.cuts_wait_no_more();
-        due(&mut d, id);
-        let text = asked(&d, id)["text"].clone();
-        assert!(text.as_str().unwrap().contains("an API error cut you off"));
-    }
-    let told = told(&d);
-    assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].contains("perso@example.com's plan"), "{told:?}");
-    assert!(published(&d, "perso")["no_plan"].is_string());
-    assert_eq!(published(&d, "pro")["no_plan"], Value::Null);
-    // No new sign-in helps, and none is asked for.
-    assert!(!d.is_refused("perso"));
-}
-
-/// The one that takes over is full in its turn: the account without a plan is no way out for hours, then it is
-/// tried again, and left for longer.
-#[test]
-fn nobody_goes_back_there_for_hours() {
-    let (mut d, _t) = both("hours");
-    refused(&mut d, "s1");
-    d.accounts_tick();
-    assert_eq!(active(&d), "pro");
-    numbers(&mut d, "pro", &[("five_hour", 100.0), ("seven_day", 20.0)]);
-    d.review();
-    assert_eq!(active(&d), "pro");
-    passes(&mut d, 5 * HOUR);
-    d.review();
-    assert_eq!(active(&d), "pro");
-    passes(&mut d, 2 * HOUR);
-    d.review();
-    assert_eq!(active(&d), "perso");
-    // Still no plan: twice as long this time.
-    numbers(&mut d, "pro", &[("five_hour", 40.0), ("seven_day", 20.0)]);
-    refused(&mut d, "s1");
-    d.accounts_tick();
-    assert_eq!(active(&d), "pro");
-    numbers(&mut d, "pro", &[("five_hour", 100.0), ("seven_day", 20.0)]);
-    passes(&mut d, 11 * HOUR);
-    d.review();
-    assert_eq!(active(&d), "pro");
-    passes(&mut d, 2 * HOUR);
-    d.review();
-    assert_eq!(active(&d), "perso");
-}
-
-/// Chosen by the person, who may have just paid, it is used; refused again, it is left again.
-#[test]
-fn the_person_can_choose_it_all_the_same() {
-    let (mut d, _t) = both("chosen");
-    refused(&mut d, "s1");
-    d.accounts_tick();
-    d.do_switch("perso", "manual", true).unwrap();
-    for _ in 0..3 {
-        d.review();
-        assert_eq!(active(&d), "perso");
-    }
-    assert_eq!(published(&d, "perso")["no_plan"], Value::Null);
-    refused(&mut d, "s1");
-    d.accounts_tick();
-    assert_eq!(active(&d), "pro");
-}
-
-/// A request under way as Claude Code changed account is the former one's: the one it is on is not blamed.
-#[test]
-fn a_refusal_around_a_switch_blames_nobody() {
-    let (mut d, _t) = both("around");
-    let began = later();
-    d.do_switch("pro", "manual", true).unwrap();
-    std::thread::sleep(Duration::from_millis(3));
-    let rows = [prompt("human", began), refusal(now_ms())];
-    writes(&d, "c-s1", &rows);
-    let its = json!({"turn_at_ms": began, "turn_end": "error"});
-    stands(&d, "s1", its);
-    turn(&mut d);
-    d.accounts_tick();
-    assert_eq!(active(&d), "pro");
-    assert!(events_of(&d, "plan.refused").is_empty());
-    // It goes on by itself, where it is.
-    due(&mut d, "s1");
-    asked(&d, "s1");
-}
-
-/// Others are answered there meanwhile, or a switch was just made: the profile of the account in use says at
-/// once whether its plan is over, or whether that was an incident's refusal.
-#[test]
-fn in_doubt_its_profile_says() {
-    for (state, left) in [("past_due", true), ("active", false)] {
-        for around in [false, true] {
-            let (mut d, _t) = both(&format!("doubt-{state}-{around}"));
-            if around {
-                let began = later();
-                d.do_switch("pro", "manual", true).unwrap();
-                std::thread::sleep(Duration::from_millis(3));
-                writes(&d, "c-s1", &[prompt("human", began), refusal(now_ms())]);
-                let its = json!({"turn_at_ms": began, "turn_end": "error"});
-                stands(&d, "s1", its);
-                turn(&mut d);
-            } else {
-                answered(&mut d, "s2", 2_000);
-                refused(&mut d, "s1");
-            }
-            let before = active(&d);
-            assert!(!d.no_plan(&before));
-            profile_says(&mut d, state);
-            assert_eq!(d.no_plan(&before), left, "{state} {around}");
-            d.review();
-            assert_eq!(active(&d) != before, left, "{state} {around}");
-            let said = events_of(&d, "plan.refused").len();
-            assert_eq!(said, usize::from(left), "{state} {around}");
-            assert!(events_of(&d, "plan.works").is_empty());
-        }
-    }
-}
-
-/// The same with nobody to ask for its profile. When nobody is answered any more, its next try says that the
-/// plan is over.
-#[test]
-fn answers_on_the_account_speak_for_its_plan() {
-    let (mut d, _t) = both("answers");
-    answered(&mut d, "s2", 2_000);
-    refused(&mut d, "s1");
-    d.accounts_tick();
-    assert_eq!(active(&d), "perso");
-    assert!(events_of(&d, "plan.refused").is_empty());
-    assert_eq!(state(&mut d, "s1"), EntryState::Pending);
-    // Its message goes, and is refused too.
-    due(&mut d, "s1");
-    let id = asked(&d, "s1")["id"].clone();
-    answered(&mut d, "s2", 30_000);
-    let request = json!({"id": id, "outcome": "sent", "note": null});
-    let at = later();
-    writes(&d, "c-s1", &[prompt("plugin", at)]);
-    let runs = json!({"turn_at_ms": at, "turn_end": null, "status": "busy", "request": request});
-    stands(&d, "s1", runs);
-    turn(&mut d);
-    writes(&d, "c-s1", &[refusal(later())]);
-    let over = json!({"turn_at_ms": at, "turn_end": "error", "request": request});
-    stands(&d, "s1", over);
-    turn(&mut d);
-    d.accounts_tick();
-    assert_eq!(active(&d), "pro");
-}
-
-/// An update restarts the service: the account stays left out, and nothing is said again.
-#[test]
-fn a_restart_remembers_it() {
-    let (mut d, _t) = both("restart");
-    refused(&mut d, "s1");
-    d.accounts_tick();
-    told(&d);
-    let mut d = restarted(d);
-    numbers(&mut d, "perso", &[("five_hour", 0.0), ("seven_day", 0.0)]);
-    numbers(&mut d, "pro", &[("five_hour", 100.0), ("seven_day", 20.0)]);
-    d.review();
-    assert_eq!(active(&d), "pro");
-    assert!(
-        told(&d).iter().all(|t| !t.contains("payment")),
-        "{:?}",
-        told(&d)
-    );
-}
-
-/// Nobody else has room: said once, the sessions wait without a try, and all go on as soon as Claude answers
-/// there again (the person paid, and wrote in one of them).
-#[test]
-fn with_nobody_else_the_sessions_wait_for_its_first_answer() {
-    let (mut d, _t) = both("alone");
-    d.settings.auto_switch = false;
-    all_out(&mut d);
-    for id in ["s1", "s2"] {
-        refused(&mut d, id);
-    }
-    for _ in 0..3 {
-        d.accounts_tick();
-        turn(&mut d);
-    }
-    let said = told(&d);
-    assert_eq!(said.len(), 1, "{said:?}");
-    assert!(
-        said[0].contains("perso") && said[0].contains("plan"),
-        "{said:?}"
-    );
-    // What its profile says is no news then.
-    profile_says(&mut d, "past_due");
-    d.accounts_tick();
-    assert!(told(&d).is_empty());
-    assert_eq!(state(&mut d, "s1"), EntryState::Waiting);
-    assert_eq!(requests(&d, "s1") + requests(&d, "s2"), 0);
-    std::thread::sleep(Duration::from_millis(5));
-    answered(&mut d, "s3", 0);
-    d.accounts_tick();
-    assert_eq!(events_of(&d, "plan.works").len(), 1);
-    assert_eq!(published(&d, "perso")["no_plan"], Value::Null);
-    for id in ["s1", "s2"] {
-        turn(&mut d);
-        d.cuts_wait_no_more();
-        due(&mut d, id);
-        asked(&d, id);
-    }
-}
-
-/// `--resume` of a conversation that ends on a refusal of another day: nothing is known of today's plan.
-#[test]
-fn a_conversation_opened_again_blames_no_plan() {
-    let (mut d, _t) = both("opened");
-    let at = now_ms() - 20 * HOUR;
-    writes(&d, "c-s1", &[prompt("human", at - 100), refusal(at)]);
-    let opens =
-        json!({"kind": "hello", "turn_at_ms": null, "turn_end": null, "started_ms": now_ms()});
-    stands(&d, "s1", opens);
-    turn(&mut d);
-    d.accounts_tick();
-    assert_eq!(active(&d), "perso");
-    assert!(events_of(&d, "plan.refused").is_empty());
-}
-
-/// Claude Code works with a key, by its settings: the accounts have nothing to do with what refuses it.
-#[test]
-fn a_key_has_no_plan() {
-    let (mut d, _t) = both("key");
-    *d.auth.other.lock().unwrap() = Some("an API key".into());
-    refused(&mut d, "s1");
-    d.accounts_tick();
-    assert_eq!(active(&d), "perso");
-    assert!(events_of(&d, "plan.refused").is_empty());
+    settles(d);
 }
 
 /// What the profiles answer from now on, by token; how many times they were asked.
@@ -312,13 +173,10 @@ fn profiles(
     n
 }
 
-/// They are asked now, and their answers taken.
+/// They are asked now.
 fn asked_now(d: &mut Daemon) {
     d.plans_are_asked_now();
-    for _ in 0..10 {
-        d.plans_tick();
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    settles(d);
 }
 
 /// The profiles say this of a plan, and are asked now.
@@ -327,30 +185,414 @@ fn profile_says(d: &mut Daemon, state: &'static str) {
     asked_now(d);
 }
 
-/// Its profile says that a payment is late: nobody goes there, for days if need be, until it says otherwise.
-/// The session that waits for it then goes on by itself.
+/// The biller says that the plan of this account is not active, as its quotas are read.
+fn over(d: &mut Daemon, name: &str, state: &'static str) {
+    d.plan_refused_to_a_read(name);
+    profile_says(d, state);
+    assert!(d.no_plan(name));
+}
+
+// ---- what says so -------------------------------------------------------------------------------
+
+/// Seen for real: every session of the computer refused, one after the other, until its person came back.
+#[test]
+fn the_sessions_a_plan_stopped_go_on_with_another_account() {
+    let (mut d, _t) = both("left");
+    profiles(&mut d, |_| Ok("past_due".into()));
+    for id in ["s1", "s2", "s3"] {
+        just_refused(&mut d, id, "human");
+    }
+    settles(&mut d);
+    assert_eq!(active(&d), "pro");
+    assert_eq!(events_of(&d, "plan.refused").len(), 1);
+    let switch = &events_of(&d, "switch")[0];
+    assert_eq!(switch["data"]["reason"], "signed_out: no_plan");
+    for id in ["s1", "s2", "s3"] {
+        d.cuts_wait_no_more();
+        due(&mut d, id);
+        let text = asked(&d, id)["text"].clone();
+        assert!(text.as_str().unwrap().contains("an API error cut you off"));
+    }
+    let told = told(&d);
+    assert_eq!(
+        told.len(),
+        2,
+        "the switch, and what there is to do: {told:?}"
+    );
+    assert!(
+        told[1].contains("a payment of perso@example.com is late"),
+        "{told:?}"
+    );
+    assert!(told[0].contains("perso@example.com's plan"), "{told:?}");
+    assert_eq!(published(&d, "perso")["no_plan"], "late");
+    assert_eq!(published(&d, "pro")["no_plan"], Value::Null);
+    // No new sign-in helps, and none is asked for.
+    assert!(!d.is_refused("perso"));
+}
+
+/// Anthropic refuses one request of a paying account at times (anthropics/claude-code#90875), whose other sessions
+/// are answered all along. Moved to an account at its limit, they would all stop.
+#[test]
+fn one_refusal_moves_nobody() {
+    for says in ["active", "nothing"] {
+        let (mut d, _t) = both(&format!("one-{says}"));
+        all_out(&mut d);
+        if says == "active" {
+            profiles(&mut d, |_| Ok("active".into()));
+        }
+        works(&mut d, "w1", HOUR);
+        refused(&mut d, "s1");
+        assert_eq!(active(&d), "perso");
+        assert!(told(&d).is_empty() && left_out(&d).is_empty());
+        assert_eq!(published(&d, "perso")["no_plan"], Value::Null);
+        due(&mut d, "s1");
+        asked(&d, "s1");
+    }
+}
+
+/// Refused once more, with nobody served there meanwhile: it is left for a while, longer each time, though its
+/// profile has nothing against it, or cannot be read.
+#[test]
+fn refused_again_and_again_an_account_is_left_for_a_while() {
+    for says in ["active", "nothing"] {
+        let (mut d, _t) = both(&format!("again-{says}"));
+        if says == "active" {
+            profiles(&mut d, |_| Ok("active".into()));
+        }
+        refused(&mut d, "s1");
+        passes(&mut d, 30_000);
+        refused(&mut d, "s2");
+        assert_eq!(active(&d), "perso", "too soon to tell");
+        passes(&mut d, 20_000);
+        for pause in [15 * MINUTE, HOUR, 6 * HOUR] {
+            numbers(&mut d, "pro", &ROOM);
+            refused(&mut d, "s1");
+            assert_eq!(active(&d), "pro", "{says} {pause}");
+            assert_eq!(published(&d, "perso")["no_plan"], "refused");
+            // The one that took over is full in its turn: no way back before the end of the pause.
+            numbers(&mut d, "pro", &[("five_hour", 100.0), ("seven_day", 20.0)]);
+            passes(&mut d, pause - MINUTE);
+            assert_eq!(active(&d), "pro", "{says} {pause}");
+            passes(&mut d, 2 * MINUTE);
+            assert_eq!(active(&d), "perso", "{says} {pause}");
+        }
+    }
+}
+
+/// Somebody is served on the account: the one that is refused has a trouble of its own.
+#[test]
+fn who_is_served_there_speaks_for_the_account() {
+    let (mut d, _t) = both("served");
+    refused(&mut d, "s1");
+    for _ in 0..3 {
+        passes(&mut d, 5 * MINUTE);
+        works(&mut d, "s2", 20 * MINUTE);
+        refused(&mut d, "s1");
+        assert!(left_out(&d).is_empty());
+    }
+    passes(&mut d, 5 * MINUTE);
+    answered(&mut d, "s2");
+    refused(&mut d, "s1");
+    assert!(left_out(&d).is_empty());
+    // Nobody is any more.
+    let its = json!({"turn_at_ms": now_ms() - HOUR, "turn_end": "answer"});
+    stands(&d, "s2", its);
+    turn(&mut d);
+    passes(&mut d, MINUTE);
+    refused(&mut d, "s1");
+    assert_eq!(left_out(&d), ["perso"]);
+}
+
+/// One session is refused wherever it goes (an incident, or a token of its own in its shell): three healthy
+/// accounts are not left one after the other.
+#[test]
+fn refused_everywhere_a_session_leaves_one_account_at_most() {
+    let (mut d, _t) = three("everywhere");
+    profiles(&mut d, |_| Ok("active".into()));
+    refused(&mut d, "s1");
+    for _ in 0..40 {
+        passes(&mut d, MINUTE);
+        tried_and_refused(&mut d, "s1");
+        assert!(left_out(&d).len() < 2, "{:?}", left_out(&d));
+    }
+    assert_eq!(events_of(&d, "switch").len(), 1);
+    assert!(told(&d).len() <= 2);
+}
+
+/// The figures of a session whose shell has a token of its own are no account's of the list: what refuses it says
+/// nothing of them, nor what answers it.
+#[test]
+fn a_session_with_a_sign_in_of_its_own_says_nothing() {
+    let (mut d, _t) = three("own");
+    profiles(&mut d, |_| Ok("active".into()));
+    let its = json!({"turn_at_ms": now_ms() - HOUR, "turn_end": "answer", "limits": own_figures()});
+    stands(&d, "s1", its);
+    turn(&mut d);
+    for _ in 0..3 {
+        refused(&mut d, "s1");
+        passes(&mut d, MINUTE);
+        assert!(!tried_and_refused(&mut d, "s1"));
+    }
+    assert!(left_out(&d).is_empty() && told(&d).is_empty());
+    // Its answers do not end the wait of those the account in use refuses.
+    let (mut d, _t) = alone("own-answers");
+    profiles(&mut d, |_| Ok("past_due".into()));
+    refused(&mut d, "s1");
+    for _ in 0..3 {
+        passes(&mut d, MINUTE);
+        let its = json!({"turn_at_ms": later(), "turn_end": "answer", "limits": own_figures()});
+        stands(&d, "own", its);
+        turn(&mut d);
+        assert_eq!(state(&mut d, "s1"), EntryState::Waiting);
+    }
+    assert_eq!(told(&d).len(), 1);
+}
+
+/// A request under way as Claude Code changed account is the former one's, half a minute after on macOS. A refusal
+/// from before this service is of nobody knows whom: Claude Code may have been signed in with another account since.
+#[test]
+fn a_refusal_nobody_can_place_blames_nobody() {
+    let (mut d, _t) = both("around");
+    profiles(&mut d, |_| Ok("past_due".into()));
+    let began = later();
+    d.do_switch("pro", "manual", true).unwrap();
+    std::thread::sleep(Duration::from_millis(3));
+    let rows = [prompt("human", began), refusal(now_ms())];
+    writes(&d, "c-s1", &rows);
+    let its = json!({"turn_at_ms": began, "turn_end": "error"});
+    stands(&d, "s1", its);
+    turn(&mut d);
+    settles(&mut d);
+    assert!(d.plans.is_empty());
+    d.paths.main.keychain = Some(("service".into(), "account".into()));
+    let its = d.sessions["s1"].clone();
+    for after in [100, 30_500, 40_900] {
+        let switched = now_ms() - after - 5;
+        d.last_switch.as_mut().unwrap().at_ms = switched;
+        let s = crate::claude_mod::Session {
+            turn_at_ms: Some(switched + after.min(30_000)),
+            ..its.clone()
+        };
+        d.plan_refused(&s, switched + after);
+        assert!(d.plans.is_empty(), "{after} ms after");
+    }
+    d.paths.main.keychain = None;
+    let (mut d, _t) = both("before");
+    d.started_ms = now_ms() + HOUR;
+    refused(&mut d, "s1");
+    assert!(d.plans.is_empty());
+}
+
+/// `--resume` of a conversation that ends on a refusal of another day: nothing is known of today's plan.
+#[test]
+fn a_conversation_opened_again_blames_no_plan() {
+    let (mut d, _t) = both("opened");
+    profiles(&mut d, |_| Ok("past_due".into()));
+    let at = now_ms() - 20 * HOUR;
+    writes(&d, "c-s1", &[prompt("human", at - 100), refusal(at)]);
+    let opens =
+        json!({"kind": "hello", "turn_at_ms": null, "turn_end": null, "started_ms": now_ms()});
+    stands(&d, "s1", opens);
+    turn(&mut d);
+    settles(&mut d);
+    assert!(d.plans.is_empty());
+}
+
+/// Claude Code works with a key, or a token, by its settings: the accounts have nothing to do with what refuses it.
+#[test]
+fn a_key_has_no_plan() {
+    let (mut d, _t) = both("key");
+    profiles(&mut d, |_| Ok("past_due".into()));
+    *d.auth.other.lock().unwrap() = Some("oauth_token".into());
+    refused(&mut d, "s1");
+    assert!(d.plans.is_empty());
+}
+
+/// Only scripts work here (`claude -p`): each run is refused, and nothing waits for them.
+#[test]
+fn a_plan_refused_to_a_script_is_known() {
+    let (mut d, _t) = both("script");
+    profiles(&mut d, |_| Ok("past_due".into()));
+    let began = later();
+    std::thread::sleep(Duration::from_millis(3));
+    writes(&d, "c-p1", &[prompt("sdk", began), refusal(began + 2)]);
+    let run = json!({"turn_at_ms": began, "turn_end": "error", "interactive": false});
+    stands(&d, "p1", run);
+    turn(&mut d);
+    settles(&mut d);
+    assert_eq!(active(&d), "pro");
+    assert!(d.resume.is_empty());
+}
+
+/// A mod up to 0.18.1 does not say how a turn ended: its session comes to rest, and the transcript says.
+#[test]
+fn a_session_of_an_older_mod_tells_it_too() {
+    let (mut d, _t) = both("older");
+    profiles(&mut d, |_| Ok("past_due".into()));
+    hello(&d, "s1", true);
+    turn(&mut d);
+    let is = |d: &mut Daemon, status: &str| {
+        report(
+            d,
+            json!({"kind": "state", "session": "s1", "status": status, "at_ms": now_ms()}),
+        );
+        turn(d);
+    };
+    is(&mut d, "busy");
+    is(&mut d, "idle");
+    // Claude Code writes it a moment later.
+    let at = later();
+    writes(&d, "s1", &[prompt("human", at - 100), refusal(at)]);
+    d.started_ms = 0;
+    turn(&mut d);
+    settles(&mut d);
+    assert_eq!(active(&d), "pro");
+}
+
+/// An agent is refused: the ones after it wait for the answer, and work with the account that takes over.
+#[test]
+fn the_agents_after_a_refused_one_go_on_elsewhere() {
+    for (says, moves) in [("past_due", true), ("active", false)] {
+        let (mut d, _t) = both(&format!("agent-{says}"));
+        profiles(&mut d, move |_| {
+            std::thread::sleep(Duration::from_millis(100));
+            Ok(says.into())
+        });
+        works(&mut d, "s1", MINUTE);
+        let by = LastTurn {
+            plan: true,
+            ..LastTurn::limit(None, None, now_ms())
+        };
+        let answer = d.mod_limit("s1", by, true);
+        assert_eq!(answer["switched"], moves);
+        assert_eq!(active(&d) == "pro", moves);
+        assert!(d.resume.is_empty(), "nobody stopped the session");
+    }
+}
+
+/// Its quotas are refused too: its profile says before any session finds out, and no sign-in is asked for or
+/// renewed. Anthropic did answer, all the same.
+#[test]
+fn a_plan_refused_to_a_read_is_known_before_any_session() {
+    let (mut d, _t) = both("read");
+    let renewed = Arc::new(AtomicUsize::new(0));
+    let r = renewed.clone();
+    d.reader.source.renew = Arc::new(move |_, _| {
+        r.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    let read = |d: &mut Daemon, name: &str, says: &'static str| {
+        d.reader.source.fetch = Arc::new(move |_, _| anyhow::bail!(says));
+        d.backoff.clear();
+        d.read_at.clear();
+        d.read_account(name);
+    };
+    read(&mut d, "perso", "usage: request failed: no route");
+    assert!(d.offline());
+    read(&mut d, "perso", "usage: no plan (HTTP 403)");
+    assert!(!d.offline());
+    settles(&mut d);
+    assert!(left_out(&d).is_empty(), "its profile says nothing");
+    profiles(&mut d, |_| Ok("canceled".into()));
+    read(&mut d, "pro", "usage: no plan (HTTP 403)");
+    asked_now(&mut d);
+    assert!(d.no_plan("pro"));
+    // In other words of Anthropic's from then on.
+    for _ in 0..4 {
+        read(&mut d, "pro", "usage: refused (HTTP 403)");
+    }
+    assert!(!d.is_refused("pro") && renewed.load(Ordering::SeqCst) == 0);
+}
+
+// ---- who takes over, and when it is taken again -------------------------------------------------
+
+/// Chosen by the person, who may have just paid, it is used; refused again, it is left again.
+#[test]
+fn the_person_can_choose_it_all_the_same() {
+    let (mut d, _t) = both("chosen");
+    profiles(&mut d, |_| Ok("past_due".into()));
+    refused(&mut d, "s1");
+    assert_eq!(active(&d), "pro");
+    d.do_switch("perso", "manual", true).unwrap();
+    for _ in 0..3 {
+        d.review();
+        assert_eq!(active(&d), "perso");
+    }
+    assert_eq!(published(&d, "perso")["no_plan"], Value::Null);
+    refused(&mut d, "s1");
+    assert_eq!(active(&d), "pro");
+}
+
+/// An update restarts the service: the account stays left out, and nothing is said again.
+#[test]
+fn a_restart_remembers_it() {
+    let (mut d, _t) = both("restart");
+    profiles(&mut d, |_| Ok("past_due".into()));
+    refused(&mut d, "s1");
+    told(&d);
+    let mut d = restarted(d);
+    numbers(&mut d, "perso", &[("five_hour", 0.0), ("seven_day", 0.0)]);
+    numbers(&mut d, "pro", &[("five_hour", 100.0), ("seven_day", 20.0)]);
+    profile_says(&mut d, "past_due");
+    assert_eq!(active(&d), "pro");
+    let said = told(&d);
+    assert!(said.iter().all(|t| !t.contains("payment")), "{said:?}");
+}
+
+/// Nobody else has room: said once, the sessions wait without a try, and all go on as soon as Claude answers
+/// there again (the person paid, and wrote in one of them).
+#[test]
+fn with_nobody_else_the_sessions_wait_for_its_first_answer() {
+    for long in [false, true] {
+        let (mut d, _t) = alone(&format!("alone-{long}"));
+        profiles(&mut d, |_| Ok("past_due".into()));
+        for id in ["s1", "s2"] {
+            refused(&mut d, id);
+            turn(&mut d);
+        }
+        let said = told(&d);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(state(&mut d, "s1"), EntryState::Waiting);
+        assert_eq!(requests(&d, "s1") + requests(&d, "s2"), 0);
+        profiles(&mut d, |_| anyhow::bail!("profile: HTTP 503"));
+        passes(&mut d, 20 * MINUTE);
+        match long {
+            false => answered(&mut d, "s3"),
+            // Its turn is not over yet: a refused one would be, within seconds.
+            true => works(&mut d, "s3", 6 * MINUTE),
+        }
+        settles(&mut d);
+        assert_eq!(events_of(&d, "plan.works").len(), 1);
+        assert_eq!(published(&d, "perso")["no_plan"], Value::Null);
+        for id in ["s1", "s2"] {
+            turn(&mut d);
+            d.cuts_wait_no_more();
+            due(&mut d, id);
+            asked(&d, id);
+        }
+    }
+}
+
+/// Its profile says that a payment is late: nobody goes there until it says otherwise. The session that waits for it
+/// then goes on by itself.
 #[test]
 fn a_plan_that_is_paid_again_is_used_again() {
     let (mut d, _t) = both("paid");
     all_out(&mut d);
+    profiles(&mut d, |_| Ok("past_due".into()));
     refused(&mut d, "s1");
-    d.accounts_tick();
-    profile_says(&mut d, "past_due");
-    passes(&mut d, 40 * HOUR);
-    for _ in 0..3 {
-        d.review();
+    for _ in 0..4 {
+        passes(&mut d, 20 * HOUR);
+        asked_now(&mut d);
         turn(&mut d);
     }
     assert_eq!(state(&mut d, "s1"), EntryState::Waiting);
-    assert!(published(&d, "perso")["no_plan"].is_string());
-    // A restart does not forget what its profile said.
     let mut d = restarted(d);
-    assert!(published(&d, "perso")["no_plan"].is_string());
-    for name in ["perso", "pro"] {
-        numbers(&mut d, name, &[("five_hour", 40.0), ("seven_day", 20.0)]);
-    }
+    numbers(&mut d, "perso", &ROOM);
     all_out(&mut d);
+    with_resets(&mut d);
     stands(&d, "s1", json!({"kind": "hello", "turn_end": "error"}));
+    assert_eq!(published(&d, "perso")["no_plan"], "late");
     profile_says(&mut d, "active");
     assert_eq!(events_of(&d, "plan.works").len(), 1);
     for _ in 0..3 {
@@ -362,176 +604,254 @@ fn a_plan_that_is_paid_again_is_used_again() {
     asked(&d, "s1");
 }
 
-/// Its profile says that the plan is active: an incident's refusal, over in a quarter of an hour; refused
-/// again then, it is left for an hour.
+/// The profile has no word on the plan any more (it cannot be read, or the field is gone): the last one does not
+/// hold for ever.
 #[test]
-fn a_refusal_the_profile_knows_nothing_of_is_soon_forgotten() {
-    let (mut d, _t) = both("active");
-    let there = |d: &Daemon| !d.no_plan("perso");
-    refused(&mut d, "s1");
-    d.accounts_tick();
-    profile_says(&mut d, "active");
-    passes(&mut d, 14 * 60_000);
-    assert!(!there(&d));
-    passes(&mut d, 2 * 60_000);
-    assert!(there(&d));
-    d.plan_refused("perso", now_ms(), false);
-    profile_says(&mut d, "active");
-    passes(&mut d, 59 * 60_000);
-    assert!(!there(&d));
-    passes(&mut d, 2 * 60_000);
-    assert!(there(&d));
+fn the_billers_word_holds_for_a_day() {
+    let (mut d, _t) = both("word");
+    over(&mut d, "pro", "canceled");
+    profiles(&mut d, |_| anyhow::bail!("profile: nothing on the plan"));
+    passes(&mut d, 23 * HOUR);
+    assert!(d.no_plan("pro"));
+    passes(&mut d, 2 * HOUR);
+    assert!(!d.no_plan("pro"));
 }
 
-/// Its quotas are refused too: nobody goes there, no session has to find out, and no sign-in is asked for or
-/// renewed. A read that works ends it.
+/// Signed in again from its card: with another organization's plan, maybe. The biller's word stands until the profile
+/// has another one, with the new sign-in; without a word, it starts over.
 #[test]
-fn a_plan_refused_to_a_read_is_known_before_any_session() {
-    let (mut d, _t) = both("read");
-    let renewed = Arc::new(AtomicUsize::new(0));
-    let r = renewed.clone();
-    d.reader.source.renew = Arc::new(move |_, _| {
-        r.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    });
-    let over = Arc::new(AtomicBool::new(true));
-    let o = over.clone();
-    d.reader.source.fetch = Arc::new(move |token, _| match token {
-        "A-RT-pro" if o.load(Ordering::SeqCst) => anyhow::bail!("usage: no plan (HTTP 403)"),
-        _ => Ok(usage(&[("five_hour", 10.0), ("seven_day", 10.0)])),
-    });
-    let read = |d: &mut Daemon| {
-        d.backoff.clear();
-        d.read_at.clear();
-        d.read_account("pro");
-    };
-    for _ in 0..4 {
-        read(&mut d);
-    }
-    assert!(!d.candidate("pro", false).available);
-    assert!(!d.is_refused("pro") && renewed.load(Ordering::SeqCst) == 0);
-    assert_eq!(events_of(&d, "plan.refused").len(), 1);
-    over.store(false, Ordering::SeqCst);
-    read(&mut d);
-    assert!(d.candidate("pro", false).available);
-    assert_eq!(events_of(&d, "plan.works").len(), 1);
-}
-
-/// For the account in use, no session is moved on a read's word alone: its profile decides, and a doubt nobody
-/// settles is forgotten.
-#[test]
-fn a_read_moves_no_session_by_itself() {
-    let (mut d, _t) = both("read-in-use");
-    let read = |d: &mut Daemon| {
-        d.reader.source.fetch = Arc::new(|token, _| match token {
-            "A-RT-perso" => anyhow::bail!("usage: no plan (HTTP 403)"),
-            _ => Ok(usage(&[("five_hour", 10.0), ("seven_day", 10.0)])),
+fn a_new_sign_in_has_the_profile_asked() {
+    for resting in [true, false] {
+        let (mut d, _t) = match resting {
+            true => both("signed-in"),
+            false => alone("signed-in-alone"),
+        };
+        d.rules.started = Some(Instant::now());
+        profiles(&mut d, |token| match token {
+            "A-RT-perso" => Ok("canceled".into()),
+            _ => Ok("active".into()),
         });
-        d.backoff.clear();
-        d.read_at.clear();
-        d.read_account("perso");
-        d.accounts_tick();
-    };
-    read(&mut d);
-    assert_eq!(active(&d), "perso");
-    d.plan_ages(12 * 60_000);
-    d.plans_tick();
-    assert!(d.plans.is_empty());
-    read(&mut d);
-    profile_says(&mut d, "canceled");
-    d.accounts_tick();
-    assert_eq!(active(&d), "pro");
-}
-
-/// No reset is spent, nor offered, on an account nobody can use.
-#[test]
-fn no_reset_is_used_on_a_plan_that_is_refused() {
-    let (mut d, _t) = both("reset");
-    let full = [("five_hour", 40.0), ("seven_day", 100.0)];
-    let mut offered = usage(&full);
-    offered.fetched_at = now_ms() + HOUR;
-    offered.windows[1].resets_at =
-        Some((chrono::Utc::now() + chrono::Duration::days(3)).to_rfc3339());
-    offered.resets = Some(crate::usage::Resets {
-        grants: vec![crate::usage::Grant {
-            id: "g-1".into(),
-            resets_left: 1,
-            clears: vec!["seven_day".into()],
-            usable_now: true,
-            ends_at: Some((chrono::Utc::now() + chrono::Duration::days(2)).to_rfc3339()),
-            ..Default::default()
-        }],
-        ..Default::default()
-    });
-    d.accounts.get_mut("perso").unwrap().usage = Some(offered);
-    assert_eq!(d.offered().len(), 1);
-    d.plan_refused("perso", now_ms(), false);
-    assert!(d.offered().is_empty());
-    numbers(&mut d, "pro", &full);
-    d.settings.use_resets = "none_left".into();
-    for _ in 0..3 {
-        // Quiet hands would panic if one was asked for.
-        d.accounts_tick();
+        refused(&mut d, "s1");
+        assert!(d.no_plan("perso"));
+        signs_in(&d, "perso", "RT-perso-2");
+        d.take_in("perso", Then::Nothing, None);
+        assert_eq!(events_of(&d, "login.adopted").len(), 1);
+        assert!(d.no_plan("perso"), "nothing says that it works yet");
+        settles(&mut d);
+        assert!(!d.no_plan("perso"), "resting: {resting}");
     }
+    let (mut d, _t) = both("signed-in-unknown");
+    refused(&mut d, "s1");
+    passes(&mut d, MINUTE);
+    refused(&mut d, "s1");
+    assert!(d.no_plan("perso"));
+    signs_in(&d, "perso", "RT-perso-2");
+    d.take_in("perso", Then::Nothing, None);
+    assert!(!d.no_plan("perso"));
 }
 
-/// Its profile says what there is to do: told once, on the card for as long as it lasts. When it knows nothing
-/// of the refusal, nothing is asked of the person.
+/// A plan that is over needs no sign-in: nobody is asked for one, whenever it ends or ended.
+#[test]
+fn nobody_is_asked_to_sign_in_for_a_plan_that_is_over() {
+    let (mut d, _t) = both("no-sign-in");
+    let mut o = oauth("RT-pro");
+    o["refreshTokenExpiresAt"] = json!(now_ms() + 48 * HOUR);
+    let pro = d.paths.account_slot("pro");
+    pro.set_oauth(Some(&o)).unwrap();
+    d.handle(Cmd::Restate);
+    let look = |d: &mut Daemon| {
+        for _ in 0..5 {
+            d.renew_drive_at(now_ms());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    look(&mut d);
+    assert_eq!(d.to_sign_in(now_ms()), Some(vec!["pro".to_string()]));
+    over(&mut d, "pro", "canceled");
+    look(&mut d);
+    assert_eq!(d.to_sign_in(now_ms()), None);
+    pro.set_oauth(Some(&ended())).unwrap();
+    d.handle(Cmd::Restate);
+    numbers(&mut d, "perso", &FULL);
+    assert_eq!(d.help_words("en", true, false).0, "");
+}
+
+/// A session refused with no account left is woken by what ends in the background, and refused each time: these are
+/// no tries. It is not given up, and goes on when the pause is over.
+#[test]
+fn a_session_woken_while_it_waits_is_not_given_up() {
+    let (mut d, _t) = alone("woken");
+    refused(&mut d, "s1");
+    passes(&mut d, MINUTE);
+    refused(&mut d, "s1");
+    assert!(d.no_plan("perso"));
+    for _ in 0..9 {
+        refused_by(&mut d, "s1", "task-notification");
+    }
+    turn(&mut d);
+    assert_eq!(state(&mut d, "s1"), EntryState::Waiting);
+    assert_eq!(told(&d).len(), 1);
+    passes(&mut d, 16 * MINUTE);
+    turn(&mut d);
+    due(&mut d, "s1");
+    asked(&d, "s1");
+}
+
+/// The person signs out in Claude Code before they sign in with another account: a message could only fail.
+#[test]
+fn signed_out_by_the_person_nothing_goes() {
+    let (mut d, _t) = alone("logout");
+    profiles(&mut d, |_| Ok("past_due".into()));
+    refused(&mut d, "s1");
+    d.paths.main.set_oauth(None).unwrap();
+    d.paths.main.set_account(None).unwrap();
+    d.handle(Cmd::Restate);
+    for _ in 0..3 {
+        d.accounts_tick();
+        due(&mut d, "s1");
+        turn(&mut d);
+    }
+    assert_eq!(requests(&d, "s1"), 0);
+}
+
+/// The mod's word on a turn can come before Claude Code wrote what failed it: that is waited for.
+#[test]
+fn the_row_of_a_try_can_come_after_the_mods_word() {
+    let (mut d, _t) = three("late-row");
+    profiles(&mut d, |token| match token {
+        "A-RT-pro" => Ok("canceled".into()),
+        _ => Ok("active".into()),
+    });
+    numbers(&mut d, "perso", &FULL);
+    numbers(&mut d, "pro", &[("five_hour", 1.0), ("seven_day", 1.0)]);
+    let at = now_ms();
+    writes(&d, "c-s1", &[prompt("human", at - 100), super::refusal(at)]);
+    stands(&d, "s1", json!({"stop": week(at)}));
+    turn(&mut d);
+    assert_eq!(active(&d), "pro");
+    due(&mut d, "s1");
+    let request = json!({"id": asked(&d, "s1")["id"], "outcome": "sent", "note": null});
+    let at = later();
+    writes(&d, "c-s1", &[prompt("plugin", at)]);
+    let failed = later();
+    let its = json!({"turn_at_ms": at, "turn_end": "error", "request": request});
+    stands(&d, "s1", its);
+    turn(&mut d);
+    writes(&d, "c-s1", &[refusal(failed)]);
+    turn(&mut d);
+    settles(&mut d);
+    assert_eq!(active(&d), "third");
+}
+
+/// Before a limit, a switch waits for Claude Code. The account in use has no plan any more meanwhile: its sessions
+/// are stopped, and another account is looked for. Nor does it go where the plan is over.
+#[test]
+fn a_switch_that_waits_hears_of_the_plans() {
+    let (mut d, _t) = three("held");
+    numbers(&mut d, "perso", &[("five_hour", 97.0), ("seven_day", 20.0)]);
+    numbers(&mut d, "pro", &[("five_hour", 1.0), ("seven_day", 1.0)]);
+    profiles(&mut d, |_| Ok("past_due".into()));
+    let lock = renews(&d, "pro");
+    at_once(|| d.review());
+    assert_eq!(d.switching_to(), Some("pro"));
+    at_once(|| refused(&mut d, "s1"));
+    waited(&mut d, 11);
+    assert_eq!(active(&d), "third");
+    drop(lock);
+    let (mut d, _t) = three("held-to");
+    numbers(&mut d, "pro", &[("five_hour", 1.0), ("seven_day", 1.0)]);
+    profiles(&mut d, |_| Ok("past_due".into()));
+    let lock = renews(&d, "pro");
+    at_once(|| refused(&mut d, "s1"));
+    assert_eq!(d.switching_to(), Some("pro"));
+    at_once(|| over(&mut d, "pro", "canceled"));
+    std::fs::remove_dir(&lock).unwrap();
+    waited(&mut d, 1);
+    at_once(|| settles(&mut d));
+    assert_eq!(active(&d), "third");
+}
+
+/// The computer's clock was an hour ahead, and the network puts it right.
+#[test]
+fn a_clock_set_back_is_taken_off_its_times() {
+    let (mut d, _t) = alone("clock");
+    refused(&mut d, "s1");
+    passes(&mut d, MINUTE);
+    refused(&mut d, "s1");
+    assert!(d.no_plan("perso"));
+    d.clock = crate::daemon::turns::Clock::new(now_ms() + HOUR);
+    d.plan_ages(-HOUR);
+    d.look_at_clock();
+    passes(&mut d, 16 * MINUTE);
+    assert!(!d.no_plan("perso"));
+}
+
+/// The profile's answer comes as the person has just chosen that account: it is no word on a later doubt.
+#[test]
+fn an_old_answer_of_the_profile_is_not_used_later() {
+    let (mut d, _t) = both("old-answer");
+    over(&mut d, "pro", "past_due");
+    let slow = Arc::new(AtomicUsize::new(60));
+    let s = slow.clone();
+    profiles(&mut d, move |_| {
+        let ms = s.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(ms as u64));
+        Ok(if ms > 0 { "past_due" } else { "active" }.into())
+    });
+    d.plans_are_asked_now();
+    d.plans_tick();
+    d.do_switch("pro", "manual", true).unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    slow.store(0, Ordering::SeqCst);
+    refused(&mut d, "s1");
+    assert_eq!(active(&d), "pro");
+    assert!(left_out(&d).is_empty());
+}
+
+// ---- what is said, and spent --------------------------------------------------------------------
+
+/// Its profile says what there is to do: told once, on the card for as long as it lasts.
 #[test]
 fn what_its_profile_says_is_told_once() {
     for (state, card, title) in [
-        ("past_due", "late", "a payment of perso@example.com is late"),
-        ("canceled", "over", "perso@example.com's plan has ended"),
-        ("active", "refused", ""),
+        ("past_due", "late", "a payment of pro@example.com is late"),
+        ("canceled", "over", "pro@example.com's plan has ended"),
     ] {
         let (mut d, _t) = both(&format!("told-{state}"));
-        refused(&mut d, "s1");
-        d.accounts_tick();
-        assert_eq!(told(&d).len(), 1, "the switch");
-        profile_says(&mut d, state);
+        over(&mut d, "pro", state);
         let said = told(&d);
-        assert_eq!(said.len(), usize::from(!title.is_empty()), "{said:?}");
-        assert!(said.iter().all(|t| t.contains(title)), "{said:?}");
-        assert_eq!(published(&d, "perso")["no_plan"], card);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(title), "{said:?}");
+        assert_eq!(published(&d, "pro")["no_plan"], card);
         for _ in 0..3 {
             asked_now(&mut d);
-            d.accounts_tick();
         }
         assert!(told(&d).is_empty());
     }
-    // One that rests, whose quotas are refused: no session had to find out.
-    let (mut d, _t) = both("told-at-rest");
-    d.plan_refused_to_a_read("pro", false);
-    profile_says(&mut d, "unpaid");
-    d.accounts_tick();
-    assert_eq!(told(&d).len(), 1);
 }
 
 /// The pause is over: the account is shown, and gone to, from that very turn on.
 #[test]
 fn a_pause_that_ends_is_seen_at_once() {
-    let (mut d, _t) = both("pause");
-    d.settings.auto_switch = false;
+    let (mut d, _t) = alone("pause");
     refused(&mut d, "s1");
-    d.accounts_tick();
+    passes(&mut d, MINUTE);
+    refused(&mut d, "s1");
     d.publish();
     assert_eq!(d.shared.lock().unwrap()["nowhere"]["windows"], "");
-    d.plan_ages(7 * HOUR);
+    d.plan_ages(HOUR);
     d.accounts_tick();
     d.publish();
-    let shown = d.shared.lock().unwrap().clone();
-    assert_eq!(shown["nowhere"], Value::Null);
+    assert_eq!(d.shared.lock().unwrap()["nowhere"], Value::Null);
     assert_eq!(published(&d, "perso")["no_plan"], Value::Null);
 }
 
 /// A spare account refused once is not asked about for weeks.
 #[test]
-fn its_profile_is_asked_only_while_it_is_left_out() {
+fn its_profile_is_asked_only_while_that_serves() {
     let (mut d, _t) = both("asked");
-    refused(&mut d, "s1");
-    d.accounts_tick();
     let asked = profiles(&mut d, |_| Ok("active".into()));
-    asked_now(&mut d);
+    refused(&mut d, "s1");
     let before = asked.load(Ordering::SeqCst);
     assert!(before > 0);
     d.plan_ages(HOUR);
@@ -539,53 +859,25 @@ fn its_profile_is_asked_only_while_it_is_left_out() {
         asked_now(&mut d);
     }
     assert_eq!(asked.load(Ordering::SeqCst), before);
+    assert!(d.plans.is_empty());
 }
 
 #[test]
 fn a_profile_that_cannot_be_read_is_in_the_journal_once() {
     let (mut d, _t) = both("unread");
-    for name in ["perso", "pro"] {
-        d.plan_refused(name, now_ms(), false);
-    }
     profiles(&mut d, |token| match token {
         "A-RT-perso" => anyhow::bail!("profile: HTTP 403"),
         _ => Ok("past_due".into()),
     });
+    for name in ["perso", "pro"] {
+        d.plan_refused_to_a_read(name);
+    }
     for _ in 0..5 {
         asked_now(&mut d);
     }
     let all = events_of(&d, "plan.state");
     let errors = all.iter().filter(|e| e["data"]["error"].is_string());
     assert_eq!(errors.count(), 1, "{all:?}");
-}
-
-/// Signed in again from its card while it is left out: with another organization, maybe.
-#[test]
-fn a_new_sign_in_starts_over() {
-    let (mut d, _t) = both("signed-in");
-    d.rules.started = Some(Instant::now());
-    refused(&mut d, "s1");
-    d.accounts_tick();
-    signs_in(&d, "perso", "RT-perso-2");
-    d.take_in("perso", Then::Nothing, None);
-    d.accounts_tick();
-    assert_eq!(events_of(&d, "login.adopted").len(), 1);
-    assert!(!d.no_plan("perso"));
-}
-
-/// The sign-in of an account without a plan ends too: a new one would not help.
-#[test]
-fn nobody_is_asked_to_sign_in_for_a_plan_that_is_over() {
-    let (mut d, _t) = both("ended");
-    refused(&mut d, "s1");
-    d.accounts_tick();
-    profile_says(&mut d, "canceled");
-    let perso = d.paths.account_slot("perso");
-    perso.set_oauth(Some(&ended())).unwrap();
-    d.handle(Cmd::Restate);
-    all_out(&mut d);
-    let (help, _) = d.help_words("en", true, false);
-    assert_eq!(help, "");
 }
 
 /// The quotas of the account in use are refused for its plan though its sessions are answered: a limit may come
@@ -595,7 +887,7 @@ fn quotas_nobody_reads_are_told_whatever_refuses_them() {
     let (mut d, _t) = both("silent");
     d.reader.source.fetch = Arc::new(|token, _| match token {
         "A-RT-perso" => anyhow::bail!("usage: no plan (HTTP 403)"),
-        _ => Ok(usage(&[("five_hour", 10.0), ("seven_day", 10.0)])),
+        _ => Ok(usage(&ROOM)),
     });
     profiles(&mut d, |_| Ok("active".into()));
     for i in 0..3 {
@@ -606,13 +898,93 @@ fn quotas_nobody_reads_are_told_whatever_refuses_them() {
         if i == 0 {
             d.reader.unread.get_mut("perso").unwrap().since_ms -= 3 * HOUR;
         }
-        stands(&d, "s2", json!({"status": "busy", "turn_end": null}));
-        turn(&mut d);
+        works(&mut d, "s2", MINUTE);
         d.accounts_tick();
-        d.review();
         d.tell_unread();
     }
     assert_eq!(active(&d), "perso");
     let said = told(&d);
     assert_eq!(said.len(), 1, "{said:?}");
+}
+
+/// Anthropic offers this account a reset.
+fn offered(d: &mut Daemon, name: &str) {
+    let at = |days: i64| (chrono::Utc::now() + chrono::Duration::days(days)).to_rfc3339();
+    let mut u = usage(&FULL);
+    u.fetched_at = now_ms() + HOUR;
+    u.windows[1].resets_at = Some(at(3));
+    u.resets = Some(crate::usage::Resets {
+        eligible: true,
+        grants: vec![crate::usage::Grant {
+            id: "g-1".into(),
+            resets_total: 1,
+            resets_left: 1,
+            clears: vec!["seven_day".into()],
+            usable_now: true,
+            ends_at: Some(at(2)),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    d.accounts.get_mut(name).unwrap().usage = Some(u);
+}
+
+/// No reset is offered, used by itself, or spent by hand on an account nobody can use; nor does one that was asked
+/// for go, once that is known.
+#[test]
+fn no_reset_is_spent_on_a_plan_that_is_refused() {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let world = |tag: &str, plan: &str| {
+        let (mut d, t) = both(&format!("reset-{tag}-{plan}"));
+        let s = sent.clone();
+        d.hands.claim = Arc::new(move |_, _, _| {
+            s.fetch_add(1, Ordering::SeqCst);
+            crate::resets::Said::Used
+        });
+        d.backoff.clear();
+        d.settings.use_resets = "none_left".into();
+        offered(&mut d, "pro");
+        numbers(&mut d, "perso", &FULL);
+        with_resets(&mut d);
+        (d, t)
+    };
+    for (plan, uses) in [("canceled", 0), ("active", 1)] {
+        let (mut d, _t) = world("alone", plan);
+        assert_eq!(d.offered().len(), 1);
+        d.plan_refused_to_a_read("pro");
+        // Before a session needs it.
+        profiles(&mut d, move |_| Ok(plan.into()));
+        d.settings.use_resets = "never".into();
+        asked_now(&mut d);
+        assert_eq!(d.offered().len(), uses);
+        d.settings.use_resets = "none_left".into();
+        works(&mut d, "s2", 1_000);
+        d.rules.look_again = true;
+        settles(&mut d);
+        assert_eq!(events_of(&d, "reset.asked").len(), uses, "{plan}");
+    }
+    let (mut d, _t) = world("by-hand", "canceled");
+    d.settings.use_resets = "never".into();
+    over(&mut d, "pro", "canceled");
+    let e = d.use_reset("pro", None, "person").unwrap_err().to_string();
+    assert_eq!(e, "reset: no_plan");
+    let (mut d, _t) = world("under-way", "canceled");
+    d.settings.use_resets = "never".into();
+    sent.store(0, Ordering::SeqCst);
+    let u = d.accounts.get_mut("pro").unwrap().usage.as_mut().unwrap();
+    u.fetched_at = now_ms() - MINUTE;
+    let refill = crate::engine::Refill {
+        account: "pro".into(),
+        grant: "g-1".into(),
+        why: "limit",
+    };
+    assert!(d.use_by_itself(&refill));
+    d.claims_tick();
+    over(&mut d, "pro", "canceled");
+    offered(&mut d, "pro");
+    for _ in 0..5 {
+        d.claims_tick();
+    }
+    assert_eq!(sent.load(Ordering::SeqCst), 0);
+    assert_eq!(events_of(&d, "reset.failed")[0]["data"]["why"], "no_plan");
 }

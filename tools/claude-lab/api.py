@@ -149,6 +149,7 @@ class Api:
         # account each session worked with 30 s ago for its own, as Claude Code does with macOS's keychain.
         self.trouble, self.slow, self.agents, self.keeps = None, 0, 0, 0
         self.agents_model = None
+        self.tokens = 10  # what each answer says that the conversation takes
         self.kept = {}
         # How the next requests to use an offered reset end, one after the other: `lost` (it is used, the answer
         # never comes), `held` (the same, and the connection stays open), `down` (500, it is not used).
@@ -306,7 +307,7 @@ class Api:
         text = call["answer"] = f"Answer {len(self.calls)}, on account {account.name}."
         message = {"id": f"msg_{time.time_ns()}", "type": "message", "role": "assistant", "model": body.get("model"),
                    "content": [], "stop_reason": None, "stop_sequence": None,
-                   "usage": {"input_tokens": 10, "output_tokens": 1}}
+                   "usage": {"input_tokens": self.tokens, "output_tokens": 1}}
         if not body.get("stream"):
             done = {**message, "content": [{"type": "text", "text": text}], "stop_reason": "end_turn"}
             return self.send(h, call, 200, done, account.headers())

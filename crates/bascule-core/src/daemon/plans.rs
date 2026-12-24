@@ -2,9 +2,12 @@
 //! the organization is gone. Anthropic refuses every request then (403, « OAuth authentication is currently
 //! not allowed for this organization »; `oauth_org_not_allowed` for Claude Code), and no new sign-in helps.
 //! Such an account is left like one that is signed out: another one takes over, the sessions it stopped go
-//! on there, and nobody goes back to it by itself while its profile says that the plan is not active, or for
-//! hours when that says nothing. Claude's first answer on it ends that, as a new sign-in does, or the person
-//! who chooses it.
+//! on there, and nobody goes back to it by itself as long as it lasts.
+//!
+//! A refusal alone does not say whose it is: a session can have a sign-in of its own, and Anthropic its
+//! incidents. The account's profile does, with its biller's word on the plan. Against that word, or without
+//! one, an account is left only when it refuses again and serves nobody meanwhile, for a while, and not the
+//! next one after it: what is refused everywhere is the session itself.
 //!
 //! Seen for real on 1 and 8 December 2026: a switch to an account with a late payment, and every session of
 //! the computer refused until its person came back.
@@ -16,26 +19,28 @@ use crate::resume::Cut;
 use crate::store::{access_token, fp, TokenInfo};
 use crate::sync::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
-/// For how long nobody goes there by itself, each time it is refused again after that.
-const LEFT_MS: [i64; 3] = [6 * HOUR_MS, 12 * HOUR_MS, 24 * HOUR_MS];
-/// The same when its profile says all along that the plan is active: an incident's refusal, or a payment that
-/// has just come through.
-const PASSES_MS: [i64; 4] = [15 * MINUTE_MS, HOUR_MS, 6 * HOUR_MS, 24 * HOUR_MS];
-/// How often its profile is asked.
+/// How often the profile of an account left out, or in doubt, is asked; how long its word holds once it
+/// gives none any more.
 const LOOK_MS: i64 = 5 * MINUTE_MS;
-/// A doubt nobody could settle is forgotten after this.
+const WORD_MS: i64 = 24 * HOUR_MS;
+/// Without that word, sessions are moved when they are refused once more this long after the first time.
+const AGAIN_MS: i64 = 45_000;
+/// Nobody goes back there by itself for so long, each time a little more; and no other account is left that
+/// way within the hour.
+const LEFT_MS: [i64; 4] = [15 * MINUTE_MS, HOUR_MS, 6 * HOUR_MS, 24 * HOUR_MS];
+const ALONE_MS: i64 = HOUR_MS;
+/// A doubt is forgotten when nothing is refused for this long; how often an account was left, after a week.
 const DOUBT_MS: i64 = 11 * MINUTE_MS;
+const TIMES_MS: i64 = 7 * 24 * HOUR_MS;
 /// A request under way as Claude Code changed account is refused this long after, at most.
 const LATE_MS: i64 = 10_000;
-/// Numbers that came this lately speak for the account's plan. (The mod sees them a moment after the answer they
-/// came with, in the next turn at times.)
-const JUST_MS: i64 = 15_000;
 
 /// Why such an account was left (`Why::SignedOut`).
 pub(super) const NO_PLAN: &str = "no_plan";
@@ -46,28 +51,54 @@ pub(super) type Plans = BTreeMap<String, Refusal>;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Refusal {
-    /// When it was refused last.
+    /// When it was refused first, since anybody was served there, and last.
+    first_ms: i64,
     last_ms: i64,
-    /// Nobody goes there by itself before; 0 once that is over.
-    until_ms: i64,
-    /// None: it is in doubt, and nobody leaves it for that.
-    times: usize,
-    /// The reads of its quotas are refused too: they say when it works again.
-    by_read: bool,
-    /// What its profile says of the plan, when that is not that it is active.
+    /// Its biller's word on the plan, when that is not that it is active, and when its profile last gave it.
     state: Option<String>,
+    state_ms: i64,
+    /// Left without that word: when, until when (0 once that is over), and how many times.
+    left_ms: i64,
+    until_ms: i64,
+    times: usize,
 }
 
-/// An account, and its profile's word on the plan, or why it has none.
-type Answer = (String, Result<String, String>);
+impl Refusal {
+    /// The biller's word against the plan, for as long as it holds.
+    fn word(&self, now: i64) -> Option<&str> {
+        let holds = now - self.state_ms < WORD_MS;
+        self.state.as_deref().filter(|_| holds)
+    }
+
+    fn out(&self, now: i64) -> bool {
+        self.word(now).is_some() || now < self.until_ms
+    }
+}
+
+/// What a profile said when it was asked at that time: its biller's word, or why it has none.
+struct Answer {
+    account: String,
+    asked_ms: i64,
+    said: Result<String, String>,
+}
 
 /// When each profile was last asked, and the answers that wait for the loop.
 #[derive(Default)]
 pub(super) struct Looks {
     asked: HashMap<String, i64>,
     said: Arc<Mutex<Vec<Answer>>>,
+    /// Those that have still to answer.
+    out: Vec<String>,
     /// Why an account's had no answer last time: in the journal once.
     errors: HashMap<String, String>,
+    /// What is told at the next turn, once it is known who takes over: whose plan, and whether a payment is late.
+    news: Vec<(String, bool)>,
+}
+
+impl Looks {
+    fn waits(&self, name: &str) -> bool {
+        self.out.iter().any(|n| n == name)
+    }
 }
 
 /// Whether the biller waits for a payment, or the plan is over.
@@ -75,48 +106,100 @@ fn is_late(state: &str) -> bool {
     matches!(state, "past_due" | "unpaid" | "incomplete")
 }
 
-fn nth(all: &[i64], n: usize) -> i64 {
-    all[n.min(all.len() - 1)]
-}
-
 impl Daemon {
-    /// Whether nobody goes to this account by itself, and its sessions wait for another one: its plan was
-    /// refused, and nothing says yet that it works again.
+    /// Whether nobody goes to this account by itself, and its sessions wait for another one.
     pub(super) fn no_plan(&self, name: &str) -> bool {
-        let known = self.plans.get(name);
-        known.is_some_and(|r| r.state.is_some() || now_ms() < r.until_ms)
+        self.plans.get(name).is_some_and(|r| r.out(now_ms()))
     }
 
-    /// A session's request was refused at `at_ms`, in a turn begun at `turn_ms`, for the plan of its account:
-    /// the one in use, unless a switch was too near to tell, or others have just been answered there (an
-    /// incident's refusal, or a session with a sign-in of its own). Its profile says, then, or the next try.
-    pub(super) fn plan_refused_in(&mut self, turn_ms: Option<i64>, at_ms: i64) {
-        let Some(active) = self.active() else { return };
+    /// Whether its biller says that the plan is not active: no sign-in changes that.
+    pub(super) fn plan_is_over(&self, name: &str) -> bool {
+        let word = |r: &Refusal| r.word(now_ms()).is_some();
+        self.plans.get(name).is_some_and(word)
+    }
+
+    /// Why nobody can use this account's plan, for the window: a payment is late, it is over, or it is
+    /// refused though its profile has nothing against it.
+    pub(super) fn why_no_plan(&self, name: &str) -> Option<&'static str> {
+        let now = now_ms();
+        let r = self.plans.get(name).filter(|r| r.out(now))?;
+        Some(match r.word(now) {
+            Some(state) if is_late(state) => "late",
+            Some(_) => "over",
+            None => "refused",
+        })
+    }
+
+    /// A request of this session, or of an agent of its, was refused at `at_ms` for the plan of its account: the
+    /// one in use, whose profile is asked at once.
+    pub(super) fn plan_refused(&mut self, by: &Session, at_ms: i64) {
+        // A key, or a token of the settings or of its own shell, is no account's.
+        let Some(active) = self.active().filter(|_| !self.on_a_key()) else {
+            return;
+        };
+        // Too near a switch, or from before this service, nobody knows whose it is: the next try says.
         let settled = self.settled_ms();
-        let after = turn_ms.is_some_and(|t| t > settled) || at_ms > settled + LATE_MS;
-        // An older mod does not say when they came.
-        let just =
-            |s: &Session| !s.older_mod() && s.limits_at_ms > Some(settled.max(at_ms - JUST_MS));
-        if after && !self.sessions.values().any(just) {
-            self.plan_refused(&active, at_ms, false);
-        } else {
-            self.plan_in_doubt(&active, at_ms);
+        let known = by.turn_at_ms > Some(settled) || at_ms > settled + LATE_MS;
+        if !known || at_ms < self.started_ms || self.on_its_own(by) {
+            return;
         }
-    }
-
-    /// The reads of its quotas are refused for its plan. No session is moved on their word alone.
-    pub(super) fn plan_refused_to_a_read(&mut self, name: &str, in_use: bool) {
-        if in_use && !self.no_plan(name) {
-            self.plan_in_doubt(name, now_ms());
-        } else {
-            self.plan_refused(name, now_ms(), true);
+        let now = now_ms();
+        let first = self.plans.get(&active).map_or(0, |r| r.first_ms);
+        // One in the middle of a turn is being served: its mod says more once that ends.
+        let runs =
+            |s: &&Session| s.status == "busy" && s.turn_at_ms.is_some() && s.turn_end.is_none();
+        let mut others = self.sessions.values().filter(|s| s.session != by.session);
+        let served = others.any(|s| runs(&s) && !self.on_its_own(s)) || self.answered_since(first);
+        let alone = !self.plans.iter().any(|(name, r)| {
+            *name != active && r.word(now).is_none() && now - r.left_ms < ALONE_MS
+        });
+        let r = self.plans.entry(active.clone()).or_default();
+        if first == 0 || served {
+            r.first_ms = at_ms;
         }
-    }
-
-    fn plan_in_doubt(&mut self, name: &str, at_ms: i64) {
-        let r = self.plans.entry(name.to_string()).or_default();
         r.last_ms = r.last_ms.max(at_ms);
+        if at_ms - r.first_ms >= AGAIN_MS && alone && !r.out(now) {
+            r.left_ms = now;
+            r.until_ms = now + LEFT_MS[r.times.min(LEFT_MS.len() - 1)];
+            r.times += 1;
+            self.plan_is_left(&active, None);
+        }
+        self.plan_looks.asked.remove(&active);
+    }
+
+    /// An agent of this session was refused so. The ones after it wait for this answer: they work where Claude
+    /// Code goes. A profile answers in a second.
+    pub(super) fn agent_without_a_plan(&mut self, by: &Session, at_ms: i64) -> Value {
+        let before = self.active();
+        self.plan_refused(by, at_ms);
+        let name = before.clone().unwrap_or_default();
+        let until = Instant::now() + Duration::from_secs(3);
+        let waits = |d: &Daemon| d.plans.contains_key(&name) && !d.no_plan(&name);
+        self.plans_tick();
+        while waits(self) && self.plan_looks.waits(&name) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+            self.plans_tick();
+        }
+        if self.no_plan(&name) {
+            self.review();
+        }
+        json!({"switched": self.active() != before, "reason": NO_PLAN, "active": self.active()})
+    }
+
+    /// The reads of its quotas are refused for its plan: its profile is asked at once.
+    pub(super) fn plan_refused_to_a_read(&mut self, name: &str) {
+        let now = now_ms();
+        let r = self.plans.entry(name.to_string()).or_default();
+        if r.first_ms == 0 {
+            r.first_ms = now;
+        }
+        r.last_ms = now;
         self.plan_looks.asked.remove(name);
+    }
+
+    fn plan_is_left(&mut self, name: &str, state: Option<&str>) {
+        self.event("plan.refused", json!({"account": name, "state": state}));
+        self.rules.look_again = true;
     }
 
     /// Since when every request is the account's in use.
@@ -125,99 +208,92 @@ impl Daemon {
         switched + self.paths.main.keeps_ms()
     }
 
-    /// Whether Claude answered a session in a turn begun since. One on a subscription has numbers in its reports.
+    /// Whether Claude answered a session on a subscription in a turn begun since. (The numbers of its reports
+    /// say nothing of that: the mod sees them a while after the answer they came with.)
     fn answered_since(&self, ms: i64) -> bool {
         let answered = |s: &Session| {
-            let there = !s.limits.is_empty() && s.turn_at_ms > Some(ms);
-            there && s.turn_end.as_deref() == Some("answer")
+            let began = !s.limits.is_empty() && s.turn_at_ms > Some(ms);
+            began && s.turn_end.as_deref() == Some("answer") && !self.on_its_own(s)
         };
         self.sessions.values().any(answered)
     }
 
-    pub(super) fn plan_refused(&mut self, name: &str, at_ms: i64, by_read: bool) {
-        let known = self.no_plan(name);
-        let r = self.plans.entry(name.to_string()).or_default();
-        r.last_ms = r.last_ms.max(at_ms);
-        r.by_read |= by_read;
-        // Every session at work is refused, one after the other: once is enough.
-        if known {
-            return;
-        }
-        r.until_ms = now_ms() + nth(&LEFT_MS, r.times);
-        r.times += 1;
-        self.event("plan.refused", json!({"account": name, "by_read": by_read}));
-        self.plan_looks.asked.remove(name);
-        self.rules.look_again = true;
+    /// The same of a turn that runs: a refusal ends one within seconds, no network within minutes.
+    fn served_since(&self, ms: i64) -> bool {
+        let long = now_ms() - 5 * MINUTE_MS;
+        let runs = |s: &Session| {
+            let began =
+                !s.limits.is_empty() && s.turn_at_ms > Some(ms) && s.turn_at_ms < Some(long);
+            began && s.status == "busy" && s.turn_end.is_none() && !self.on_its_own(s)
+        };
+        self.answered_since(ms) || self.sessions.values().any(runs)
     }
 
-    /// Its plan works.
+    /// Nothing is known of its plan any more: the person chose it, and may have just paid.
+    pub(super) fn forget_plan(&mut self, name: &str) {
+        if self.plans.remove(name).is_some_and(|r| r.out(now_ms())) {
+            self.rules.look_again = true;
+            self.works_again(|c| c == Cut::SignIn);
+        }
+    }
+
+    /// It was signed in again. What its biller said stands until the profile says otherwise; it is asked with
+    /// the new sign-in.
+    pub(super) fn plan_signed_in(&mut self, name: &str) {
+        match self.plan_is_over(name) {
+            true => drop(self.plan_looks.asked.remove(name)),
+            false => self.forget_plan(name),
+        }
+    }
+
+    /// Its plan works again.
     fn plan_works(&mut self, name: &str) {
-        if self.forget_plan(name) {
+        if self.no_plan(name) {
             self.event("plan.works", json!({"account": name}));
         }
-    }
-
-    /// Nothing is known of its plan any more: it can be another one. Whether it was refused.
-    pub(super) fn forget_plan(&mut self, name: &str) -> bool {
-        let refused = self.plans.remove(name).is_some_and(|r| r.times > 0);
-        if refused {
-            self.rules.look_again = true;
-            self.works_again(|c| c == Cut::Plan);
-        }
-        refused
-    }
-
-    /// Why nobody can use this account's plan, for the window: a payment is late, it is over, or it is
-    /// refused though its profile knows nothing of it.
-    pub(super) fn why_no_plan(&self, name: &str) -> Option<&'static str> {
-        let r = self.plans.get(name).filter(|_| self.no_plan(name))?;
-        Some(match r.state.as_deref() {
-            Some(state) if is_late(state) => "late",
-            Some(_) => "over",
-            None => "refused",
-        })
-    }
-
-    /// A read of its quotas ended well.
-    pub(super) fn plan_was_read(&mut self, name: &str) {
-        if self.plans.get(name).is_some_and(|r| r.by_read) {
-            self.plan_works(name);
-        }
+        self.forget_plan(name);
     }
 
     pub(super) fn plans_tick(&mut self) {
+        for (name, late) in std::mem::take(&mut self.plan_looks.news) {
+            if self.plan_is_over(&name) {
+                self.tell_plan(&name, late);
+            }
+        }
+        let said = std::mem::take(&mut *self.plan_looks.said.lock().unwrap());
+        let over = |n: &String| said.iter().any(|a| a.account == *n);
+        self.plan_looks.out.retain(|n| !over(n));
         if self.plans.is_empty() {
             return;
         }
         // Claude answers on the account in use, refused before: nobody else could take over.
         let active = self.active().unwrap_or_default();
         let last = self.plans.get(&active).map(|r| r.last_ms);
-        if last.is_some_and(|t| self.answered_since(t.max(self.settled_ms()))) {
+        if last.is_some_and(|t| self.served_since(t.max(self.settled_ms()))) {
             self.plan_works(&active);
         }
-        let said = std::mem::take(&mut *self.plan_looks.said.lock().unwrap());
-        for (name, answer) in said {
-            match answer {
-                Ok(state) => {
-                    self.plan_looks.errors.remove(&name);
-                    self.plan_stands(&name, &state);
-                }
-                Err(e) if self.plan_looks.errors.get(&name) == Some(&e) => {}
-                Err(e) => {
-                    self.event("plan.state", json!({"account": name, "error": e}));
-                    self.plan_looks.errors.insert(name, e);
-                }
-            }
+        for a in said {
+            self.plan_stands(a);
         }
         let now = now_ms();
-        self.plans
-            .retain(|_, r| r.times > 0 || now - r.last_ms < DOUBT_MS);
-        // Left out no more: shown, and gone to, from this turn on.
-        let over = |r: &&mut Refusal| r.state.is_none() && (1..=now).contains(&r.until_ms);
-        for r in self.plans.values_mut().filter(over) {
-            r.until_ms = 0;
-            self.rules.look_again = true;
+        for r in self.plans.values_mut() {
+            // Left out no more: shown, and gone to, from this turn on.
+            let over = (1..=now).contains(&r.until_ms);
+            let old = r.state.is_some() && r.word(now).is_none();
+            if over {
+                r.until_ms = 0;
+            }
+            if old {
+                r.state = None;
+            }
+            self.rules.look_again |= over || old;
         }
+        let kept = |r: &Refusal| match r.times {
+            0 => DOUBT_MS,
+            _ => TIMES_MS,
+        };
+        self.plans
+            .retain(|_, r| r.out(now) || now - r.last_ms < kept(r));
         self.look_at_plans();
     }
 
@@ -225,9 +301,9 @@ impl Daemon {
     /// says that it was paid. With the token its quotas are read with, which those reads keep fresh.
     fn look_at_plans(&mut self) {
         let now = now_ms();
-        let asks = |(n, r): &(&String, &Refusal)| r.times == 0 || self.no_plan(n);
-        let names = self.plans.iter().filter(asks).map(|(n, _)| n.clone());
-        let names: Vec<String> = names.collect();
+        let asks = |r: &Refusal| r.out(now) || now - r.last_ms < DOUBT_MS;
+        let names = self.plans.iter().filter(|(_, r)| asks(r));
+        let names: Vec<String> = names.map(|(n, _)| n.clone()).collect();
         self.plan_looks.asked.retain(|n, _| names.contains(n));
         for name in names {
             let asked = self.plan_looks.asked.get(&name);
@@ -241,6 +317,7 @@ impl Daemon {
                 continue;
             };
             self.plan_looks.asked.insert(name.clone(), now);
+            self.plan_looks.out.push(name.clone());
             let slot = match self.active() {
                 Some(a) if a == name => self.paths.main.clone(),
                 _ => self.paths.account_slot(&name),
@@ -250,45 +327,74 @@ impl Daemon {
             let _ = crate::alive::spawn("a plan", move || {
                 let oauth = slot.oauth().ok().flatten().unwrap_or_default();
                 // A switch may have put another account's there since.
-                if let Some(token) = access_token(&oauth).filter(|t| fp(t) == known.access) {
-                    let answer = plan(token).map_err(|e| format!("{e:#}"));
-                    said.lock().unwrap().push((name, answer));
-                }
+                let its = access_token(&oauth).filter(|t| fp(t) == known.access);
+                let said_now = match its {
+                    Some(token) => plan(token).map_err(|e| format!("{e:#}")),
+                    None => Err(String::new()),
+                };
+                said.lock().unwrap().push(Answer {
+                    account: name,
+                    asked_ms: now,
+                    said: said_now,
+                });
             });
         }
     }
 
-    /// The profile's word on a plan that was refused, or is in doubt.
-    fn plan_stands(&mut self, name: &str, state: &str) {
-        let works = matches!(state, "active" | "trialing");
-        let doubt = |r: &Refusal| r.times == 0;
-        if self.plans.get(name).is_some_and(doubt) {
-            let last = self.plans.remove(name).map_or(0, |r| r.last_ms);
-            if works {
-                return;
-            }
-            self.plan_refused(name, last, false);
-        }
-        let Some(r) = self.plans.get_mut(name) else {
+    /// What the profile of an account left out, or in doubt, says of its plan. An answer from before that
+    /// doubt is no news of it.
+    fn plan_stands(&mut self, a: Answer) {
+        let (name, now) = (a.account, now_ms());
+        let Some(r) = self.plans.get_mut(&name) else {
             return;
         };
-        if !works {
-            let state: String = state.chars().take(40).collect();
-            if r.state.as_ref() != Some(&state) {
-                let first = r.state.replace(state.clone()).is_none();
-                self.event("plan.state", json!({"account": name, "state": state}));
-                self.rules.look_again = true;
-                if first {
-                    self.tell_plan(name, is_late(&state));
-                }
-            }
-        } else if r.state.is_some() {
-            // It was not, and is again: paid.
-            self.plan_works(name);
-        } else {
-            let soon = r.last_ms + nth(&PASSES_MS, r.times.saturating_sub(1));
-            r.until_ms = r.until_ms.min(soon);
+        if a.asked_ms < r.first_ms {
+            return;
         }
+        let state = match a.said {
+            Ok(state) => state,
+            Err(e) => {
+                if !e.is_empty() && self.plan_looks.errors.get(&name) != Some(&e) {
+                    self.event("plan.state", json!({"account": name, "error": e}));
+                    self.plan_looks.errors.insert(name, e);
+                }
+                return;
+            }
+        };
+        self.plan_looks.errors.remove(&name);
+        if matches!(&state[..], "active" | "trialing") {
+            // It was not, and is again: paid. Else there is nothing against the plan: the next tries say.
+            if r.state.is_some() {
+                self.plan_works(&name);
+            }
+            return;
+        }
+        let state: String = state.chars().take(40).collect();
+        let (left, before) = (r.out(now), r.state.replace(state.clone()));
+        r.state_ms = now;
+        if !left {
+            self.plan_is_left(&name, Some(&state));
+        } else if before.as_ref() != Some(&state) {
+            self.event("plan.state", json!({"account": name, "state": state}));
+        }
+        if before.is_none() {
+            self.plan_looks.news.push((name, is_late(&state)));
+        }
+    }
+
+    /// The computer's clock was set back by so much (`look_at_clock`).
+    pub(super) fn plans_set_back(&mut self, now: i64, back: i64) {
+        for r in self.plans.values_mut() {
+            let noted = [&mut r.first_ms, &mut r.last_ms, &mut r.state_ms];
+            if noted.iter().any(|t| **t > now) {
+                noted.into_iter().for_each(|t| *t -= back);
+            }
+            if r.left_ms > now {
+                r.left_ms -= back;
+                r.until_ms -= back;
+            }
+        }
+        self.plan_looks.asked.clear();
     }
 }
 
@@ -297,8 +403,17 @@ impl Daemon {
     /// Time passes for what was refused.
     pub fn plan_ages(&mut self, ms: i64) {
         for r in self.plans.values_mut() {
-            r.last_ms -= ms;
-            r.until_ms -= ms;
+            for t in [
+                &mut r.first_ms,
+                &mut r.last_ms,
+                &mut r.state_ms,
+                &mut r.left_ms,
+            ] {
+                *t -= ms;
+            }
+            if r.until_ms > 0 {
+                r.until_ms = (r.until_ms - ms).max(1);
+            }
         }
         self.plans_are_asked_now();
     }

@@ -36,6 +36,8 @@ pub struct Failure {
     pub name: String,
     /// What cut the turn, when the same request can work later.
     pub cut: Option<Cut>,
+    /// The account's plan was refused (`daemon/plans.rs`): cut like a sign-in that ended.
+    pub plan: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -163,16 +165,32 @@ fn id_of(row: &Value) -> String {
 
 fn failure(row: &Value, at_ms: i64) -> Failure {
     let name = row["error"].as_str().unwrap_or("api error");
+    let (status, kind) = (&row["apiErrorStatus"], &row["apiErrorType"]);
+    // The conversation is full, and could not be made shorter: what refused that is only in Claude Code's words.
+    let full = row["apiErrorParams"]["compaction_error"].as_str();
+    let words = |w: &str| w.starts_with("Claude Code can't use your Claude subscription");
+    let plan = name == NO_PLAN || full.is_some_and(words);
     Failure {
         id: id_of(row),
         at_ms,
-        name: name.to_string(),
-        cut: what_cut(
-            name,
-            row["apiErrorStatus"].as_u64(),
-            row["apiErrorType"].as_str(),
-        ),
+        name: if plan { NO_PLAN } else { name }.to_string(),
+        cut: match full {
+            _ if plan => Some(Cut::SignIn),
+            Some(words) => cut_in_words(words),
+            None => what_cut(name, status.as_u64(), kind.as_str()),
+        },
+        plan,
     }
+}
+
+/// Claude Code's name for the refusal of an account's plan.
+pub const NO_PLAN: &str = "oauth_org_not_allowed";
+
+/// `what_cut`, from the words: « API Error: 529 Overloaded… ».
+fn cut_in_words(words: &str) -> Option<Cut> {
+    let status = words.strip_prefix("API Error: ")?.split(' ').next()?;
+    let failed = status.parse::<u16>().is_ok_and(|s| s >= 500);
+    failed.then_some(Cut::Outage)
 }
 
 /// `status`: the answer's, when there was one; `kind`: the error's own, in Anthropic's words (one that comes in
@@ -186,7 +204,6 @@ fn what_cut(name: &str, status: Option<u64>, kind: Option<&str>) -> Option<Cut> 
             Some(Cut::Network)
         }
         ("authentication_failed", ..) => Some(Cut::SignIn),
-        ("oauth_org_not_allowed", ..) => Some(Cut::Plan),
         ("server_error" | "overloaded", Some(_), _) => Some(Cut::Outage),
         ("server_error" | "overloaded", None, None) => Some(Cut::Network),
         ("server_error" | "overloaded", None, _) => Some(Cut::Outage),
@@ -398,7 +415,9 @@ mod tests {
             ("forbidden_here", Some(Cut::Network)),
             ("login_over", Some(Cut::SignIn)),
             ("login_refused", Some(Cut::SignIn)),
-            ("no_plan", Some(Cut::Plan)),
+            ("no_plan", Some(Cut::SignIn)),
+            ("full_no_plan", Some(Cut::SignIn)),
+            ("full_overloaded", Some(Cut::Outage)),
             ("too_long", None),
             ("bad_request", None),
             ("no_credit", None),

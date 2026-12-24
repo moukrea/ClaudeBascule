@@ -187,8 +187,6 @@ impl Daemon {
             }) => {
                 self.signins.remove(account);
                 self.refused.remove(account);
-                // With another organization's plan, maybe.
-                self.forget_plan(account);
                 if let Some(email) = address {
                     self.has_new_address(account, &email);
                 }
@@ -200,6 +198,7 @@ impl Daemon {
                 // that began before says of it is of the former one.
                 self.switched_at = Some(Instant::now());
                 self.handle(Cmd::Restate);
+                self.plan_signed_in(account);
                 let ends_ms = self.ends_ms(account);
                 let done = renew::Done {
                     at_ms: now,

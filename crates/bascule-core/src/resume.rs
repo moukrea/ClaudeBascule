@@ -47,16 +47,14 @@ pub enum Cut {
     Network,
     /// Anthropic's servers failed.
     Outage,
-    /// The sign-in ended, or was refused.
+    /// The sign-in ended, or was refused, or the account's plan (`daemon/plans.rs`).
     SignIn,
-    /// The account's plan ended, is not paid, or gives no Claude Code (`daemon/plans.rs`).
-    Plan,
 }
 
 impl Cut {
     /// It ends by itself.
     pub fn is_outage(self) -> bool {
-        !matches!(self, Cut::SignIn | Cut::Plan)
+        self != Cut::SignIn
     }
 }
 
@@ -78,6 +76,7 @@ pub struct Entry {
     pub message: Option<String>,
     pub account: Option<String>,
     /// What last failed it, when that is no limit, and since when such failures follow one another.
+    #[serde(deserialize_with = "known")]
     pub cut: Option<Cut>,
     pub cut_ms: Option<i64>,
     /// Claude Code does not continue it by itself (its usage-limit menu ran).
@@ -119,6 +118,17 @@ pub struct Entry {
     /// When its transcript was last read.
     #[serde(skip)]
     pub looked_ms: i64,
+    /// Since when its last turn is known to have failed, with no row yet that says why.
+    #[serde(skip)]
+    pub untold_ms: Option<i64>,
+}
+
+/// What a later version noted, which this one has no word for, is nothing: the conversation stays on the list.
+fn known<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    let said = Option::<Value>::deserialize(d)?;
+    Ok(said.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 /// A row of the transcript and the mod's word for the same stop are this close.
@@ -208,6 +218,8 @@ pub struct Look {
     pub cut: Option<Cut>,
     pub hopeless: bool,
     pub failed_ms: i64,
+    /// It is the refusal of the account's plan.
+    pub plan: bool,
     /// The person cancelled Claude Code's own continue.
     pub cancelled: bool,
     /// Nothing says what became of it: an older mod, and a transcript that cannot be read.

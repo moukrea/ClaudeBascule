@@ -92,6 +92,9 @@ impl Daemon {
             };
             return self.on_limit(&unknown, agent);
         };
+        if agent && by.plan {
+            return self.agent_without_a_plan(&s, by.ended_at_ms.unwrap_or_else(now_ms));
+        }
         if agent {
             // A subagent met it: the main loop works on, or stops by itself. Claude Code opens its
             // menu for it too.

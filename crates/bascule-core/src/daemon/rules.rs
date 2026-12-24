@@ -28,7 +28,7 @@ const FIRST: Duration = Duration::from_secs(10);
 /// How many turns (seconds) somebody unknown is in use before it is said.
 const UNLISTED: u32 = 60;
 /// A session's figures are the account's when they name the same reset, give or take this.
-const SAME_RESET_MS: i64 = 10 * 60_000;
+pub(super) const SAME_RESET_MS: i64 = 10 * 60_000;
 
 /// What the rules keep between two looks.
 #[derive(Default)]
@@ -356,6 +356,14 @@ impl Daemon {
         self.is_refused(name) || self.no_plan(name) || self.accounts.get(name).is_some_and(out)
     }
 
+    /// Why Claude Code can do nothing with it.
+    fn why_signed_out(&self, name: &str) -> Why {
+        let ended = self.accounts.get(name).and_then(|v| v.state.ended.clone());
+        let ended = ended.or(self.is_refused(name).then(|| "refused".into()));
+        let ended = ended.or(self.no_plan(name).then(|| NO_PLAN.into()));
+        Why::SignedOut(ended.unwrap_or_else(|| "no_sign_in".into()))
+    }
+
     /// Whether an account cannot be taken now: a switch to it failed, Anthropic refuses its sign-in or its
     /// plan, or this computer's company does not accept its organization.
     fn left_out(&self, name: &str) -> bool {
@@ -443,8 +451,13 @@ impl Daemon {
             self.rules.stuck = None;
             return Moved::Stays;
         };
+        // Begun before a limit, and sessions have been stopped since, by that limit or as Claude Code can do
+        // nothing more with the account: it is waited for as one of theirs.
+        let why = why.or_else(|| {
+            self.signed_out(&active)
+                .then(|| self.why_signed_out(&active))
+        });
         if let Some(h) = self.held_switch.as_mut() {
-            // Begun before the limit that has just stopped sessions: it is waited for as one of theirs.
             if let (Why::Over(_), Some(why)) = (&h.why, why) {
                 h.why = why;
             }
@@ -467,12 +480,7 @@ impl Daemon {
             let need = self.need(named);
             let own = self.candidate(&active, true);
             let others = self.others(Some(&active));
-            let state = self.accounts.get(&active).map(|v| &v.state);
-            let refused = self.is_refused(&active);
             let signed_out = self.signed_out(&active);
-            let ended = state.and_then(|s| s.ended.clone());
-            let ended = ended.or(refused.then(|| "refused".into()));
-            let ended = ended.or(self.no_plan(&active).then(|| NO_PLAN.into()));
             let gap = self.settings.min_switch_gap_seconds as i64 * 1000;
             // Sessions wait: an account that was full when the person chose it is theirs no more.
             let waits = self.resume.values().any(|e| e.waits());
@@ -566,9 +574,7 @@ impl Daemon {
             }
             let why = match (&why, &pick.cause) {
                 (Some(w), Cause::Wall(_)) => w.clone(),
-                (_, Cause::SignedOut) => {
-                    Why::SignedOut(ended.unwrap_or_else(|| "no_sign_in".into()))
-                }
+                (_, Cause::SignedOut) => self.why_signed_out(&active),
                 (_, Cause::Wall(w)) => {
                     // The account waited for, and its time came.
                     let awaited = |(n, at): &(String, i64)| *n == pick.to && now_ms() >= *at;
@@ -949,7 +955,11 @@ impl Daemon {
         let new = !matches!(before, Some(Where::Resting | Where::Active));
         // Signed in again: with another organization's plan, maybe.
         if new && self.rules.started.is_some() {
-            self.forget_plan(name);
+            self.plan_signed_in(name);
+        }
+        // What was asked for is there: refused in its turn, it is asked for again.
+        if let Some(asked) = self.kept.asked.as_mut().filter(|_| new) {
+            asked.accounts.retain(|n| n != name);
         }
         if new && *now == Where::Resting && self.rules.started.is_some() {
             self.rules.arrived.push(name.to_string());

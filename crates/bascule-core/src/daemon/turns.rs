@@ -242,6 +242,7 @@ impl Daemon {
         {
             *t -= back;
         }
+        self.plans_set_back(now, back);
         // What the browser owes is tried now rather than so much later.
         self.web.lock().unwrap().nudge(now);
     }

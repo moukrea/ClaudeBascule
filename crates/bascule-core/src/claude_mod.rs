@@ -507,6 +507,9 @@ pub struct LastTurn {
     /// The session started in a conversation stopped before.
     #[serde(skip)]
     pub before: bool,
+    /// It is no limit: the account's plan was refused to an agent (`daemon/plans.rs`).
+    #[serde(skip)]
+    pub plan: bool,
 }
 
 impl LastTurn {
@@ -887,6 +890,7 @@ pub fn limit_of(r: &Value, now: i64) -> LastTurn {
     LastTurn {
         message: text(r, "message", 200),
         model: text(r, "model", 80),
+        plan: r["plan"] == true,
         ..by
     }
 }
