@@ -76,6 +76,11 @@
   home, a runtime folder, D-Bus session and accessibility bus of its own. `at-spi-bus-launcher` binds
   `$XDG_RUNTIME_DIR/at-spi/bus` in any session: started with the desktop's runtime folder, it takes the place of
   the desktop's own bus and breaks every app's accessibility until the user logs in again.
+- **No start of ours ends their browser** (`opener::hand_over`): starting the program of a browser that runs hands
+  it a page, and ends it with all its windows when it does not answer for 20 seconds. Open something in it
+  through `opener` only, after asking the Connector when a move does it. Never start one for a move; close one on
+  their click on « Restart Chrome » only.
+- **`tools/winmac-e2e.py` works in the computer's own folders**: on a GitHub runner only, and it refuses elsewhere.
 - **Artifacts are published by Claude Code, never by Claude Bascule** (`artifacts.rs`): a `claude -p`
   given no prompt, whose only add-on is `mod/pages`, calls Claude Code's own Artifact tool. No model is
   asked, so it costs the account no usage: keep it that way (the lab's `pages` scenario checks it).
