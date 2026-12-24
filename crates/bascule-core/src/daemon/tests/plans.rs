@@ -430,7 +430,7 @@ fn a_session_with_a_sign_in_of_its_own_says_nothing() {
 #[test]
 fn a_session_told_of_windows_that_are_gone_is_still_ours() {
     let new_windows = |u: &mut Usage| {
-        for (w, hours) in u.windows.iter_mut().zip([1, 167]) {
+        for (w, hours) in u.windows.iter_mut().zip([2, 167]) {
             let at = chrono::DateTime::from_timestamp_millis(now_ms() + hours * HOUR);
             w.resets_at = Some(at.unwrap().to_rfc3339());
         }
