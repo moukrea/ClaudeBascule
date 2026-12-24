@@ -192,7 +192,7 @@ jobs:
     # made-up accounts and a stand-in for Anthropic's servers (tools/claude-lab). Newer versions: claude-code.yml.
     name: Claude Code
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30  # eighty scenarios: a slow runner takes a quarter of an hour
     steps:
       - uses: actions/checkout@v4
         with:
