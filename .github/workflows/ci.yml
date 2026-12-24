@@ -236,6 +236,52 @@ jobs:
           play --moves move move-minimized move-profile two-connectors || bad=1
           exit $bad
 
+  winmac:
+    # The service, its Connector and Chromium where people have them, whole, on Windows and macOS: a move while the
+    # person is in another program, in full screen or not, the sign-in they click in the window, a locked screen.
+    name: Browser on Windows and macOS (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-winmac-${{ hashFiles('Cargo.lock') }}
+      - name: Build
+        shell: bash
+        run: |
+          cargo build -p bascule
+          if [ "$RUNNER_OS" = Windows ]; then cargo build -p bascule-app; fi
+      - name: Beside the person's other programs
+        shell: bash
+        run: |
+          pip install -q psutil websocket-client pillow
+          if [ "$RUNNER_OS" = Windows ]; then pip install -q uiautomation; fi
+          python tools/winmac-e2e.py target/debug seen
+      - name: Keep what the screen showed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: seen-${{ matrix.os }}
+          path: seen
+          retention-days: 3
+
   cic:
     # The unattended Claude in Chrome move, end to end: a real Chrome (throwaway profile) shows
     # fixture pages that stand in for Claude in Chrome's options and claude.ai's consent, and the
