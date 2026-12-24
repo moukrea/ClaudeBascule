@@ -1055,6 +1055,11 @@ pub fn notify(n: &Notice) -> Result<bool> {
 fn notify_with(linux: &str, n: &Notice) -> Result<bool> {
     let run = |c: &mut Command| -> Result<String> {
         let out = c.stdin(Stdio::null()).output()?;
+        // Taken off the screen (`question::close`): it was shown.
+        #[cfg(unix)]
+        if std::os::unix::process::ExitStatusExt::signal(&out.status) == Some(libc::SIGINT) {
+            return Ok(String::new());
+        }
         if !out.status.success() {
             let said = String::from_utf8_lossy(&out.stderr);
             let said: String = said.trim().chars().take(300).collect();
@@ -1835,6 +1840,41 @@ mod tests {
         let (none, _) = stub("none", "echo 'no notification service' >&2; exit 1");
         let why = notify_with(&none, &n).unwrap_err().to_string();
         assert!(why.contains("no notification service"), "{why}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Taken off the screen, a question does not come back without its button (`question::close`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_notification_that_is_interrupted_was_shown() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("bascule-notify-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let shown = |how: &str| {
+            let (program, log) = (d.join("notify-send"), d.join("log"));
+            let _ = std::fs::remove_file(&log);
+            let text = format!("#!/bin/sh\necho shown >> '{}'\n{how}\n", log.display());
+            std::fs::write(&program, text).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let n = Notice {
+                title: "Title".into(),
+                body: "Body".into(),
+                action: Some("Open".into()),
+                for_you: true,
+            };
+            let r = notify_with(program.to_str().unwrap(), &n);
+            (
+                r.ok(),
+                std::fs::read_to_string(&log).unwrap().lines().count(),
+            )
+        };
+        assert_eq!(shown("kill -INT $$; sleep 5"), (Some(false), 1));
+        // One that has no buttons shows it without.
+        assert_eq!(
+            shown("case \"$*\" in *--action*) exit 1;; esac"),
+            (Some(false), 2)
+        );
+        assert_eq!(shown("echo open"), (Some(true), 1));
         let _ = std::fs::remove_dir_all(&d);
     }
 

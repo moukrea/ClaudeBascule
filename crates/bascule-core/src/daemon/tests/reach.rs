@@ -271,6 +271,19 @@ fn a_late_click_closes_no_chrome_that_is_not_the_one_asked_about() {
     for run in ["4000000:1", "nobody"] {
         assert_eq!(click_on(&mut b, Some(run.into())).unwrap(), done);
     }
+    // Or goes on, and the Connector is in another browser now.
+    let mut other = std::process::Command::new(if cfg!(windows) { "ping" } else { "sleep" });
+    let other = other.args(if cfg!(windows) {
+        &["-n", "60", "127.0.0.1"][..]
+    } else {
+        &["60"]
+    });
+    let mut other = crate::platform::detach(other).spawn().unwrap();
+    let run = crate::opener::run_of(other.id());
+    assert!(run.as_deref().is_some_and(crate::opener::still));
+    assert_eq!(click_on(&mut b, run).unwrap(), done);
+    other.kill().unwrap();
+    other.wait().unwrap();
     assert!(b.restarted.lock().unwrap().is_empty());
     assert_eq!(click_on(&mut b, Some(me)).unwrap(), done);
     assert_eq!(b.restarted.lock().unwrap().len(), 1);

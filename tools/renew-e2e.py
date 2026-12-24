@@ -68,7 +68,8 @@ FAKE = {
     "gdbus": '#!/bin/sh\ncat "$LAB/idle"\n',
     "busctl": "#!/bin/sh\nexit 1\n",
     # With a button, it stays until it is clicked ($LAB/click).
-    "notify-send": '#!/bin/sh\necho "notify-send $*" >> "$LAB/calls"\ncase "$*" in *--wait*) while [ -d "$LAB" ]; do [ -e "$LAB/click" ] && echo open && exit; sleep 0.2; done;; esac\n',
+    # Interrupted, the real one closes its notification and ends well.
+    "notify-send": '#!/bin/sh\ntrap "exit 0" INT\necho "notify-send $*" >> "$LAB/calls"\ncase "$*" in *--wait*) while [ -d "$LAB" ]; do [ -e "$LAB/click" ] && echo open && exit; sleep 0.2; done;; esac\n',
     "gsettings": "#!/bin/sh\nexit 0\n",
     "update-desktop-database": "#!/bin/sh\nexit 0\n",
     "systemctl": '#!/bin/sh\n[ "$2" = show-environment ] && env | grep -E "^(DISPLAY|WAYLAND_DISPLAY|XDG_CURRENT_DESKTOP|XDG_SESSION_TYPE)="\n',
