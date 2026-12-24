@@ -413,16 +413,19 @@ fn projects(claude_dir: &Path) -> Vec<PathBuf> {
     all.map(|d| d.path()).collect()
 }
 
-/// The file of this conversation in one of them.
+/// The file of this conversation in one of them: the last one written to, when it went on from another folder
+/// and left one behind.
 fn file_of(projects: &[PathBuf], conversation: &str) -> Option<PathBuf> {
     let plain = |ch: char| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_';
     if conversation.is_empty() || !conversation.chars().all(plain) {
         return None;
     }
-    let mut files = projects
-        .iter()
-        .map(|p| p.join(format!("{conversation}.jsonl")));
-    files.find(|f| f.is_file())
+    let files = projects.iter().filter_map(|p| {
+        let file = p.join(format!("{conversation}.jsonl"));
+        let m = std::fs::metadata(&file).ok().filter(|m| m.is_file())?;
+        Some((m.modified().ok(), file))
+    });
+    files.max_by_key(|(at, _)| *at).map(|(_, file)| file)
 }
 
 /// The transcript of this conversation, without those of its agents: they say nothing of its end.
