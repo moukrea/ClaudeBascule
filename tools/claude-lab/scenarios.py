@@ -562,6 +562,27 @@ def agents_on_another_model(w):
         raise Failed("Claude Bascule's message went to a session no limit stopped")
 
 
+@scenario("A workflow's agents meet the limit while their session waits: a switch, the next ones work there, nothing is sent to the session")
+def workflow(w):
+    write(f"{HOME}/.claude/settings.json", {"permissions": {"allow": ["Workflow"], "defaultMode": "default"}})
+    s = w.ready()
+    script = """export const meta = { name: 'parts', description: 'Eight parts, one after the other' }
+for (let n = 0; n < 8; n++) await agent(`Workflow part ${n}.`)
+"""
+    w.api.acts["Start the workflow."], w.api.slow = ("Workflow", {"script": script}), 2
+    s.type("Start the workflow.")
+    w.wait("its second agent is at work", lambda: w.api.prompts("Workflow part 1."), 60)
+    w.one.limit("seven_day", 3 * DAY)
+    w.wait("an agent is refused", lambda: w.api.prompts("Workflow part", "one", ok=False), 30)
+    w.wait("the last one works on the second account", lambda: w.api.prompts("Workflow part 7.", "two", ok=True), 60)
+    w.wait("the session is told of its end", lambda: any("<task-notification>" in c.get("told", "") and c["account"] == "two" for c in list(w.api.calls)), 30)
+    s.rests()
+    s.ask("And the next step.", "two")
+    nobody_else_is_out(w, "one")
+    if w.api.prompts(RESUME):
+        raise Failed("Claude Bascule's message went to a session no limit stopped")
+
+
 @scenario("The session keeps its sign-in for 30 seconds after a switch, as on macOS: only the first account is out")
 def old_sign_in(w):
     s = w.ready()
