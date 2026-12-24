@@ -514,3 +514,51 @@ fn a_flatpak_browser_gets_no_session_meant_for_another_one() {
     assert_eq!(served("org.chromium.Chromium/u"), ["a", "c", "d"]);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// At an update the Connector loads itself again. The program Chrome had started for the one before ends a moment before
+/// the new one says hello, or a moment after: the browser has not left.
+#[test]
+fn a_connector_that_loads_itself_again_is_settled_at_once() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    for after in [false, true] {
+        let l = lab(&format!("reload-{after}"));
+        let gone = Arc::new(AtomicBool::new(false));
+        let (ctx, ends) = (l.ctx.clone(), gone.clone());
+        l.hello("x");
+        l.sees("x", "a", "K-a", json!({}));
+        let old = std::thread::spawn(move || {
+            let p = json!({"client": "x", "timeout_ms": 20_000});
+            web_next(&ctx, &p, &|| ends.load(SeqCst))
+        });
+        let pause = || std::thread::sleep(Duration::from_millis(300));
+        pause();
+        if after {
+            l.hello("x");
+            gone.store(true, SeqCst);
+            pause();
+        } else {
+            gone.store(true, SeqCst);
+            pause();
+            l.hello("x");
+        }
+        l.sees("x", "a", "K-a", json!({}));
+        old.join().unwrap();
+        assert!(l.ctx.web.lock().unwrap().settled(now_ms(), None), "{after}");
+    }
+}
+
+/// Claude in Chrome was signed out for it often enough, and waits for them: that is what they were to do.
+#[test]
+fn their_own_sign_in_has_claude_in_chrome_try_again() {
+    let l = lab("tries-again");
+    l.hello("x");
+    l.sees("x", "a", "k2", json!({}));
+    l.sees("x", "b", "k1", json!({}));
+    let lost = Some(("a".to_string(), crate::cic::TRIES));
+    l.ctx.web.lock().unwrap().cic.lost = lost.clone();
+    // claude.ai is put on it by itself, then by them.
+    l.sees("x", "a", "k2", json!({"signed_in": false}));
+    assert_eq!(l.ctx.web.lock().unwrap().cic.lost, lost);
+    l.sees("x", "a", "k3", json!({"signed_in": true}));
+    assert_eq!(l.ctx.web.lock().unwrap().cic.lost, None);
+}

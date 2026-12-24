@@ -60,7 +60,7 @@ pub enum Wait {
     Offline,
     /// The next try, after one that failed.
     Later,
-    /// The person's word: a try has already signed it out for nothing.
+    /// The person's word: it was signed out for nothing often enough.
     Tried,
 }
 
@@ -336,10 +336,15 @@ pub struct Kept {
     pub web_for: Option<String>,
     /// The accounts they were asked to sign in to claude.ai, and have not yet.
     pub sign_in_told: BTreeSet<String>,
-    /// It was signed out to go to this account, and is not there yet. When that fails, it is not signed out again
+    /// The account it was signed out from, until it is signed in again.
+    pub was: Option<String>,
+    /// How often it was signed out to go to this account, and is not there. At `TRIES`, it is not signed out again
     /// for it before they ask, sign in to claude.ai with it, or Claude Code goes to another one.
-    pub tried: Option<String>,
+    pub lost: Option<(String, u32)>,
 }
+
+/// A trouble that passes does not last for three tries.
+pub const TRIES: u32 = 3;
 
 /// Made with a switch, or by hand after it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,10 +418,13 @@ impl Kept {
         if who != Who::Unnamed {
             self.guessed = false;
         }
+        if who != Who::Out {
+            self.was = None;
+        }
         match who {
             Who::Target => {
                 self.account = Some(name.to_string());
-                self.tried.take_if(|t| t == name);
+                self.lost.take_if(|(to, _)| to == name);
             }
             Who::Out => self.account = None,
             // Not where it was thought to be.
@@ -429,7 +437,31 @@ impl Kept {
     /// They signed `name` in to claude.ai: it was asked for, or may be tried again.
     pub fn signed_in(&mut self, name: &str) {
         self.sign_in_told.remove(name);
-        self.tried.take_if(|t| t == name);
+        self.lost.take_if(|(to, _)| to == name);
+    }
+
+    /// Its Log out is about to be pressed. A service that stops right after it does not show it where it no longer is.
+    pub fn signs_out(&mut self) {
+        self.was = self.account.take().or(self.was.take());
+        (self.out, self.other) = (false, true);
+    }
+
+    /// It was signed out to go to `name`: what was saved in it is gone, however this ends.
+    pub fn loses(&mut self, name: &str) {
+        let before = self.lost.take().filter(|(to, _)| to == name);
+        self.lost = Some((name.to_string(), before.map_or(0, |(_, n)| n) + 1));
+    }
+
+    /// claude.ai refused `name`: only they can help, and nothing is tried before.
+    pub fn refused(&mut self, name: &str) {
+        if let Some((_, n)) = self.lost.as_mut().filter(|(to, _)| to == name) {
+            *n = TRIES;
+        }
+    }
+
+    /// Whether it was signed out for `name` often enough: the next try is theirs to ask for.
+    pub fn gave_up(&self, name: &str) -> bool {
+        (self.lost.as_ref()).is_some_and(|(to, n)| to == name && *n >= TRIES)
     }
 
     /// Claude in Chrome was put on another account than Claude Code's (`active`) by hand: it stays there until
@@ -450,7 +482,7 @@ impl Kept {
         }
         // Nobody had noted it: it is this one.
         if self.client.is_some() {
-            (self.account, self.place) = (None, None);
+            (self.account, self.place, self.was, self.lost) = (None, None, None, None);
             self.elsewhere.clear();
             (self.out, self.other, self.follows_site) = (false, false, false);
             self.guessed = false;
@@ -533,7 +565,7 @@ pub struct Situation<'a> {
     pub has_session: bool,
     /// claude.ai would have to stay on that account, and is on one of the user's outside the list.
     pub theirs: bool,
-    /// It was signed out for that account already, for nothing (`Kept::tried`).
+    /// It was signed out for that account often enough, for nothing (`Kept::gave_up`).
     pub tried: bool,
     pub pending: Option<&'a Pending>,
 }
@@ -740,6 +772,21 @@ mod tests {
 
     fn start() -> Decision {
         Decision::Start
+    }
+
+    /// They go on in another browser, whose Claude in Chrome was never signed out.
+    #[test]
+    fn what_it_lost_stays_with_its_browser() {
+        let mut k = Kept {
+            client: Some("x".into()),
+            was: Some("a".into()),
+            lost: Some(("b".into(), TRIES)),
+            ..Kept::default()
+        };
+        k.in_browser(Some("x"));
+        assert!(k.gave_up("b") && !k.gave_up("a"));
+        k.in_browser(Some("z"));
+        assert_eq!((k.was, k.lost), (None, None));
     }
 
     #[test]

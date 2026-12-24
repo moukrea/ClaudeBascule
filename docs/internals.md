@@ -379,11 +379,12 @@ What a renewal does (`renew::start`), never during a Claude in Chrome move or a 
 
 **One browser at a time** (`WebHub::heard`). A claude.ai session is refused in another browser than the one
 that signed in, so each Connector has a random id of its own in its browser, sent with what it says; the
-native messaging host adds it to its polls. The first one that comes is in charge; the others get no command
-and change nothing, until it leaves, or until the user signs in to claude.ai over there while nothing is
-under way. A saved session notes its browser and only serves there. What a browser that closed in the middle
-is owed (its way back) waits until it comes again, and holds nothing in the one in charge
-(`WebHub::owed`). Settings → Browser says so when there are several.
+native messaging host adds it to its polls. The first one that comes is in charge (right after a start, the one that
+was has fifteen seconds to come first: an update does not hand the work over to another profile); the others get no
+command and change nothing, until it leaves, or until the user signs in to claude.ai over there while nothing is under
+way. A saved session notes its browser and only serves there. What a browser that closed in the middle is owed (its
+way back) waits until it comes again, and holds nothing in the one in charge (`WebHub::owed`). Settings → Browser says
+so when there are several.
 
 What `claude auth login` does, observed with Claude Code 2.1.352 (December 2026, run in a sandbox with
 no network, a throwaway `HOME` and `CLAUDE_CONFIG_DIR`, and a recording `xdg-open`):
@@ -424,8 +425,8 @@ runs in its unit; the button would be dead from then on. A desktop that is not t
 every minute, for an hour. Where no browser can do it, the click opens the window, which has the other way.
 
 GNOME keeps such a question on the screen until somebody answers. It leaves it by itself ten seconds after it
-stopped standing (`daemon/questions.rs`): its accounts are signed in again, or the one it asked for has its claude.ai
-session; its offered reset was used, was lost, or would help nobody any more since an account has room; the Chrome it
+stopped standing (`daemon/questions.rs`): its accounts are signed in again, or they signed the one it asked for in to
+claude.ai; its offered reset was used, was lost, or would help nobody any more since an account has room; the Chrome it
 would restart has closed, or can be reached. A newer one on the same subject takes its place at once. The
 file it was put with (`question-<ms>.json`) stays in the state folder meanwhile and says what it is about, so that
 the service an update starts looks after those of the one before; one of an older version, whose file did not stay,
@@ -1144,10 +1145,10 @@ else (`control::browser_may`).
   `account_session_invalid`; `/api/bootstrap` then has no account): the browser is in fact signed
   out. The capture says so (`session: "invalid"`), the service shows claude.ai as signed out and
   forgets the vault's copy of that same session, since switching to it would sign the browser out.
-- claude.ai goes to another account (`switch`) once the session in place is saved: the session cookies are
-  replaced and claude.ai has to name the account. Only then are its pages loaded again, once, except those the
-  browser put to sleep and those where something is typed. Else the browser goes back to the session it had, and
-  no page was touched.
+- claude.ai goes to another account (`switch`) once the session in place is saved: the session cookies are replaced
+  and claude.ai has to name the account. Only then are its pages loaded again, once, except those the browser put to
+  sleep, those where something is typed and those that do not say (frozen, busy). Else the browser goes back to the
+  session it had, and no page was touched.
 - A claude.ai session belongs to the browser that signed in: copied into another browser it is
   refused (seen on 2026-11-24). Sessions never move between browsers or computers.
 - The Claude in Chrome extension signs in on its own (OAuth with PKCE through `claude.ai/oauth/authorize`,
@@ -1177,7 +1178,8 @@ changes: the next service goes on from there.
 | `asked`, `web_asked` | The accounts the user asked them to be on, until they are. |
 | `web_for` | The account claude.ai has already followed Claude Code to. |
 | `sign_in_told` | The accounts the user was asked to sign in to claude.ai, and has not. |
-| `tried` | The account it was signed out for and is not on: it is not signed out for it again by itself (below). |
+| `was` | The account it was signed out from, until it is signed in again: a move that fails goes back there. |
+| `lost` | The account it was signed out for and is not on, and how often: after three times, or once claude.ai refused it, it is not signed out for it again by itself (below). |
 | `told` | They were told what a move costs, with the first one they had not asked for. |
 
 - **claude.ai** follows each switch once, however long the browser was closed, and is put back on Claude Code's
@@ -1204,12 +1206,13 @@ changes: the next service goes on from there.
 | `theirs` | claude.ai, on an account outside the list, where it stays. | when it changes |
 | `offline` | claude.ai: it did not answer. | every 2 min |
 | `later` | The next try: the last one failed. | 1, 5, 15, 60 min, then every 6 h |
-| `tried` | The user's word: a move to that account signed Claude in Chrome out, failed, and signed it in again where it was. By itself, each try would cost it the same. | when they ask, sign in to claude.ai with the account, or Claude Code goes to another one |
+| `tried` | The user's word: moves to that account signed Claude in Chrome out, failed, and signed it in again where it was, three times. Said once, as that begins (`cic_stayed_title`). A refusal of claude.ai's is not tried again before they sign in (`sign_in`). | when they ask, sign in to claude.ai with the account, or Claude Code goes to another one |
 
 A new switch, the browser that comes back and Chrome reachable again are tried at once. What the user asked for
 (« Switch Claude in Chrome », « Use on claude.ai ») does not wait for them to stop using claude.ai. A failed move
 gets its cause from its error (`cic::cause`); one entry per try goes to the activity list, and a move made by itself
-never opens the window nor notifies, but once, to say what signing Claude in Chrome out removed.
+never opens the window nor notifies, but to say, once, what signing Claude in Chrome out removed, and that it is no
+longer tried (`tried`).
 
 **When Claude Code needs it.** Moving Claude in Chrome may cost what the person saved in it (below), so it is moved for
 a session that needs it: one called its tools (`mcp__claude-in-chrome__*`) in the last 24 hours, or calls one now. The
@@ -1237,11 +1240,11 @@ everything is known to be there:
    (`web.page`) and closes it, being the only one that can: that profile is not tried again (`elsewhere`), and the
    next one that has Claude in Chrome is, those that have a window first. None left: Claude in Chrome is not where the
    Connector is (`not_installed`). A page nobody asked for closes after 12 seconds. No browser is ever started for it
-   (`place.rs`), nor asked anything when it is stuck: the Connector answers right before (`move_look`), and the lock
-   of its folder of profiles says that it runs. A lock can outlive its browser when the computer stops at once:
-   `SingletonLock` counts when the process it names is that browser's, and on Windows `lockfile` when nobody else may
-   write in it (`tests/cic_e2e.rs` checks it with a real Chrome on each system). A Flatpak browser's lock has a number
-   of its sandbox: its programs are looked for.
+   (`place.rs`), nor asked anything when it is stuck: the Connector answers right before (`move_look`, with whether
+   they are on claude.ai and whether it answers), and the lock of its folder of profiles says that it runs. A lock can
+   outlive its browser when the computer stops at once: `SingletonLock` counts when the process it names is that
+   browser's, and on Windows `lockfile` when nobody else may write in it (`tests/cic_e2e.rs` checks it with a real
+   Chrome on each system). A Flatpak browser's lock has a number of its sandbox: its programs are looked for.
 2. The page says whom Claude in Chrome is signed in with. On the account already: nothing is pressed. A page that
    is not known, or names nobody where it should, ends the move there, which is tried later and later: since 1.0.110
    the account's menu names it. That menu holds **Log out**, and the window may have the keyboard: the menu is open
@@ -1256,17 +1259,18 @@ everything is known to be there:
    1.0.109, then an item of the account menu that ends its sidebar) and **Log in** (or **Continue**, when it asks
    about that very account) is pressed. Right before **Log out**, whom it is on is read again (it may arrive later,
    its page showing nobody meanwhile), and whether it may be (`Job::may_sign_out`): the user asked, or a session needs
-   it, no other switch came, it was not signed out for that account for nothing before, and Anthropic has not already
-   found the account's claude.ai sign-in too old for a consent (`SignIn::old_ms`: they are asked to sign in first).
-   What it lost is said as soon as it is out.
+   it, no other switch came, it was not signed out for that account in vain three times already, and Anthropic has not
+   already found the account's claude.ai sign-in too old for a consent (`SignIn::old_ms`: they are asked to sign in
+   first). What it lost is said as soon as it is out.
 5. The Connector presses claude.ai's consent page (`move_consent`): only the page opened since then, at
    `https://claude.ai/oauth/authorize` with Claude in Chrome's own `client_id`, and only when it names the
    account's whole address. After eight seconds the service's steps press it, on the same conditions. claude.ai's
    sign-in page in its place ends the move, with what it says: signed out, or `reauth` (Anthropic wants a more
    recent sign-in).
-6. Its page names the account. Else, when it was signed out for nothing, claude.ai is put back on the account
-   Claude in Chrome was on and it is signed in again there. The consent or sign-in page of the first try is in front
-   of Claude in Chrome's own: the Connector closes it first (`renew_put`).
+6. Its page names the account. Else, when it was signed out for nothing, claude.ai is put back on the account Claude
+   in Chrome was on and it is signed in again there (at the next try that fails, when that one could not). It is tried
+   again a minute, then five minutes later: what it had saved is gone already, and most troubles pass. The consent or
+   sign-in page of the first try is in front of Claude in Chrome's own: the Connector closes it first (`renew_put`).
 7. The pages opened close, and claude.ai goes back to what it was, as after a renewal (`renew_end`), unless it follows
    Claude Code too. On macOS the browser is left in front when a window of its closes, even over a program in full
    screen: the one that was in front when the page opened is there again (`a11y::front`, `AXFrontmost`), unless they

@@ -387,9 +387,34 @@ def scenario_move_refused(l):
     l.tidy()
 
 
+def scenario_move_menu(l):
+    """Claude in Chrome's account menu, which has Log out, and may have the keyboard: it is open for a moment only."""
+    l.computer("a", "b", on="a", cic={})
+    l.idle(30)
+    l.go()
+    l.switch("b")
+    end, spans, since, page = time.time() + 60, [], None, None
+    while time.time() < end and l.web.cic["account"] != "b@example.com":
+        try:
+            page = page or l.attach(OURS)[1]
+            there = l.cdp("Runtime.evaluate", session=page, expression="!!document.querySelector('[role=menu]')", returnByValue=True)["result"].get("value")
+        except (AssertionError, RuntimeError):
+            page = there = None
+        if there and since is None:
+            since = time.time()
+        elif since is not None and not there:
+            spans.append(round(time.time() - since, 1))
+            since = None
+        time.sleep(0.05)
+    check(spans and max(spans) < 2, f"in seconds: {spans}")
+    l.cic_on("b")
+    journal(l)
+
+
 def scenario_move_offline(l):
     """claude.ai does not answer: nothing is touched nor asked, and it follows once it does."""
     l.computer("a", "b", on="a", cic={})
+    l.kept(account="a", used_ms=now())
     l.idle(30)
     l.go()
     l.web.offline = True
@@ -398,7 +423,7 @@ def scenario_move_offline(l):
     time.sleep(10)
     journal(l)
     check(l.session() == "S-a" and l.web.cic["account"] == "a@example.com" and l.web.cic["outs"] == 0, "claude.ai and Claude in Chrome are as they were")
-    check(not l.told(), "without a word")
+    check(not l.told() and not started(l), "without a word, nor a window that opens to find it out")
     l.web.offline = False
     l.cic_on("b", 420)
     l.back("S-a")
@@ -685,7 +710,7 @@ def scenario_consent_refused(l):
 
 
 def scenario_consent_changed(l):
-    """claude.ai's consent for b is a page nobody knows: Claude in Chrome is signed in again on a, once, until they ask."""
+    """claude.ai's consent for b is a page nobody knows, for a moment: Claude in Chrome is signed in again on a, and is on b at the next try, by itself."""
     l.computer("a", "b", on="a", cic={})
     l.web.cic_changed = {"b"}
     l.kept(account="a", used_ms=now())
@@ -693,16 +718,14 @@ def scenario_consent_changed(l):
     l.go()
     l.switch("b")
     l.wait("it failed", lambda: l.events("cic.failed"), 300, l.where)
-    l.holds("Claude in Chrome", "tried")
     l.back("S-a")
     l.tidy()
-    check(not windows(l, 75), "nothing is tried when a failed move would be")
     s = l.web.cic
     check(s["signed"] and s["account"] == "a@example.com" and s["outs"] == 1, f"it is signed in again where it was {json.dumps(s)}")
     l.web.cic_changed = set()
-    l.ask("web.cic_begin", to="b")
-    l.cic_on("b")
+    l.cic_on("b", 300)
     journal(l)
+    check(l.web.cic["outs"] == 2 and len(l.events("cic.failed")) == 1, "at the first try after that")
     l.back("S-a")
 
 
@@ -821,19 +844,37 @@ def last(l, page):
 
 
 def scenario_web_frozen(l):
-    """Chrome froze one of their pages of claude.ai: it follows all the same, and the others are loaded with the account."""
+    """Chrome froze one of their pages of claude.ai, where they are writing: it follows all the same, that page stays as it is, and the others are loaded with the account."""
     l.computer("a", "b", on="a", cic={}, cic_follow=False, web_follow=True)
     l.idle(30)
     l.go()
-    for p in PAGES[:1]:
-        s = l.attach(p)[1]
-        l.cdp("Page.enable", session=s)
-        l.cdp("Page.setWebLifecycleState", session=s, state="frozen")
+    l.run_in(PAGES[0], "(() => { const e = document.createElement('div'); e.id = 'draft'; e.contentEditable = 'true'; e.innerText = 'half a sentence'; document.body.append(e); })()")
+    s = l.attach(PAGES[0])[1]
+    l.cdp("Page.enable", session=s)
+    l.cdp("Page.setWebLifecycleState", session=s, state="frozen")
     l.switch("b")
     l.wait("it is said", lambda: l.events("web.switched", "web.switch_failed"), 40, l.where)
     l.wait("the other page is loaded with it", lambda: last(l, PAGES[1]) == "b", 20, lambda: str(l.web.seen[-6:]))
     journal(l)
     check(not l.events("web.switch_failed"), "nothing failed")
+    time.sleep(3)
+    l.cdp("Page.setWebLifecycleState", session=s, state="active")
+    text = l.run_in(PAGES[0], "(document.getElementById('draft') || {}).innerText || ''")
+    check(text == "half a sentence", f"what they were writing is there ({text!r})")
+
+
+def scenario_web_back_at_once(l):
+    """claude.ai follows; they see at once that they chose the wrong account, and go back while claude.ai is on its way there."""
+    l.computer("a", "b", on="a", cic={}, cic_follow=False, web_follow=True)
+    l.idle(30)
+    l.web.slow = 0.6
+    l.go()
+    l.switch("b")
+    l.wait("claude.ai is on b", lambda: l.session() == "S-b", 40, l.session)
+    l.switch("a")
+    time.sleep(8)
+    l.back("S-a")
+    journal(l)
 
 
 def scenario_web_unsaid(l):

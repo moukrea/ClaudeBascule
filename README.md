@@ -189,7 +189,8 @@ Signing Claude in Chrome out also removes the shortcuts and scheduled tasks save
 Claude Bascule does not do it for nothing: a Claude in Chrome that follows claude.ai's account by itself, as its
 recent versions can, is not signed out (claude.ai switches with it), and one no session uses stays where it is until
 one does, or until you press **Move it now** in **Settings → Browser**. When a move fails all the same, it is signed
-in again on the account it was on, and the next try is yours to ask for. Nothing to set up at a switch:
+in again on the account it was on, and tried again a minute, then five minutes later. After three failures the next try
+is yours to ask for, and a notification says so. Nothing to set up at a switch:
 
 - **Windows**: nothing to set up.
 - **Linux**: nothing to set up either, on a desktop that has Python 3 with its GLib bindings (`python3-gi`,

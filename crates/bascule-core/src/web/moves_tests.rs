@@ -28,12 +28,17 @@ struct Room {
     /// How claude.ai answers.
     refuses: Vec<String>,
     offline: bool,
+    /// It stops answering once Claude in Chrome's page is open.
+    cut: bool,
     in_use: bool,
     /// Its consent page is not accepted for this account, and stays in front of the options page until the Connector
     /// closes it, which takes a moment.
     consent_fails: Option<(String, Value)>,
     behind: bool,
     closing: bool,
+    /// By then, the service has given the move up (the computer slept), or Claude in Chrome is on the account after all.
+    given_up: bool,
+    late: bool,
     /// Another switch comes as it is about to be signed out.
     overtaken: bool,
     /// The consent the Connector was asked to press. The person signs in themselves.
@@ -130,7 +135,10 @@ fn connector(room: &mut Room, c: &Value) -> Option<Value> {
     let to = c["to"].as_str().unwrap_or("").to_string();
     match c["type"].as_str().unwrap() {
         "move_look" if room.stuck => None,
-        "move_look" => Some(json!({"ok": true, "in_use": room.in_use})),
+        "move_look" => {
+            let asks = !(c["calm"] == true && room.in_use);
+            Some(json!({"ok": true, "in_use": room.in_use, "offline": asks && room.offline}))
+        }
         // It sees the pages of its own profile.
         "move_page" => {
             let here = format!("-{}.", room.place);
@@ -140,7 +148,7 @@ fn connector(room: &mut Room, c: &Value) -> Option<Value> {
             if c["calm"] == true && room.in_use {
                 return Some(json!({"ok": false, "in_use": true}));
             }
-            if room.offline {
+            if room.offline || room.cut {
                 return Some(json!({"ok": false, "offline": true}));
             }
             if room.refuses.contains(&to) {
@@ -165,6 +173,7 @@ fn connector(room: &mut Room, c: &Value) -> Option<Value> {
 
 struct Page {
     web: Arc<Mutex<WebHub>>,
+    paths: Paths,
     room: Arc<Mutex<Room>>,
     id: i64,
     n: usize,
@@ -173,8 +182,13 @@ struct Page {
 impl Page {
     /// Its page in the `n`th place.
     fn new(a: &Ask, room: &Arc<Mutex<Room>>, n: usize) -> Page {
-        let (web, room, id) = (a.web.clone(), room.clone(), a.id);
-        Page { web, room, id, n }
+        Page {
+            web: a.web.clone(),
+            paths: a.paths.clone(),
+            room: room.clone(),
+            id: a.id,
+            n,
+        }
     }
 }
 
@@ -260,6 +274,13 @@ impl Options for Page {
         self.web.lock().unwrap().answered(id, answer.clone());
         if answer["ok"] != true {
             room.behind = true;
+            if std::mem::take(&mut room.late) {
+                room.cic = room.claude.clone();
+            }
+            if room.given_up {
+                let end = End::Failed(Cause::Slow, "timeout".into());
+                self.web.lock().unwrap().end_cic(&self.paths, end);
+            }
             bail!("claude.ai's sign-in page did not open");
         }
         room.cic = room.claude.clone();
@@ -422,15 +443,22 @@ fn on_the_account_already_nothing_is_touched() {
 #[test]
 fn what_is_missing_is_seen_before_anything_is_touched() {
     type Change = fn(&mut Room);
-    let cases: [(&str, Change, Wait); 3] = [
-        ("hidden", |r| r.hidden = true, Wait::Hidden),
-        ("used", |r| r.in_use = true, Wait::InUse),
-        ("offline", |r| r.offline = true, Wait::Offline),
+    let cases: [(&str, Change, bool, Wait); 4] = [
+        ("hidden", |r| r.hidden = true, true, Wait::Hidden),
+        ("used", |r| r.in_use = true, false, Wait::InUse),
+        ("offline", |r| r.offline = true, false, Wait::Offline),
+        ("cut", |r| r.cut = true, true, Wait::Offline),
     ];
-    for (tag, change, why) in cases {
+    for (tag, change, opens, why) in cases {
         let t = test(tag);
         change(&mut t.room.lock().unwrap());
         t.moves(t.plan("b"));
+        // Nor does a window open to find it out, every two minutes for as long as the train has no network.
+        assert_eq!(
+            t.room.lock().unwrap().did.len(),
+            usize::from(opens),
+            "{tag}"
+        );
         t.untouched();
         let p = t.owes();
         assert_eq!((p.wait, p.failures), (Some(why), 0), "{tag}");
@@ -439,9 +467,9 @@ fn what_is_missing_is_seen_before_anything_is_touched() {
         t.moves(t.plan("b"));
         assert_eq!(t.noted(), ["cic.hold"]);
         assert!(t.web.lock().unwrap().cic_flow.is_none());
-        // Nor is anything opened, or to be put back, to find out that claude.ai is in use.
+        // Then nothing is to be put back.
         let back = t.web.lock().unwrap().renew_back.clone().unwrap();
-        assert_eq!(back.untouched, why == Wait::InUse);
+        assert_eq!(back.untouched, !opens);
     }
     // No session of the account is saved in this browser.
     let t = test("session");
@@ -673,35 +701,45 @@ fn where_it_follows_claude_ai_claude_ai_stays() {
 
 #[test]
 fn signed_out_for_nothing_it_is_signed_in_again_where_it_was() {
-    for (tag, answer, why) in [
-        ("back", json!({"ok": false, "error": "x"}), Cause::Other),
+    // A trouble that passes is tried again: what was saved in it is gone. claude.ai's own refusal does not pass.
+    for (tag, answer, why, tries) in [
+        ("back", json!({"ok": false, "error": "x"}), Cause::Other, 3),
         (
             "again",
             json!({"ok": false, "again": true, "reauth": true}),
             Cause::Reauth,
+            1,
         ),
-        ("other", json!({"ok": false, "other": true}), Cause::SignIn),
+        (
+            "other",
+            json!({"ok": false, "other": true}),
+            Cause::SignIn,
+            1,
+        ),
     ] {
         let t = test(tag);
         t.room.lock().unwrap().consent_fails = Some(("b".into(), answer));
-        t.moves(t.plan("b"));
-        assert_eq!(
-            t.did(),
-            [
-                "page",
-                "claude.ai on b",
-                "signed out",
-                "claude.ai on a",
-                "signed in on a"
-            ]
-        );
-        let k = t.cic();
-        assert_eq!((k.account.as_deref(), k.out), (Some("a"), false), "{tag}");
-        assert_eq!(t.owes().cause, Some(why), "{tag}");
-        // What it lost is said all the same.
-        assert_eq!(t.noted(), ["cic.signed_out", "cic.failed"]);
-        // Once is enough for that account: claude.ai may take it there, nothing else.
-        assert_eq!(k.tried.as_deref(), Some("b"));
+        for n in 1..=tries {
+            t.moves(t.plan("b"));
+            assert_eq!(
+                t.did(),
+                [
+                    "page",
+                    "claude.ai on b",
+                    "signed out",
+                    "claude.ai on a",
+                    "signed in on a"
+                ]
+            );
+            let k = t.cic();
+            assert_eq!((k.account.as_deref(), k.out), (Some("a"), false), "{tag}");
+            assert_eq!(t.owes().cause, Some(why), "{tag}");
+            // What it lost is said all the same.
+            let noted = t.noted();
+            assert_eq!(noted[2 * n - 2..], ["cic.signed_out", "cic.failed"]);
+            assert_eq!(k.gave_up("b"), n == tries, "{tag}, try {n}");
+        }
+        // That is enough for that account: claude.ai may take it there, nothing else.
         t.moves(t.plan("b"));
         assert_eq!(t.did(), ["page", "claude.ai on b"]);
         assert_eq!(t.owes().wait, Some(Wait::Tried), "{tag}");
@@ -710,8 +748,70 @@ fn signed_out_for_nothing_it_is_signed_in_again_where_it_was() {
         t.set(|r| r.consent_fails = None);
         t.moves(t.plan("b"));
         let k = t.cic();
-        assert_eq!((k.account.as_deref(), k.tried), (Some("b"), None), "{tag}");
+        assert_eq!((k.account.as_deref(), k.lost), (Some("b"), None), "{tag}");
     }
+}
+
+/// The way back failed too: each later try that fails takes it again.
+#[test]
+fn it_is_known_where_it_was_until_it_is_signed_in_again() {
+    let t = test("was");
+    let no = json!({"ok": false, "error": "x"});
+    t.set(|r| {
+        r.consent_fails = Some(("b".into(), no));
+        r.refuses.push("a".into());
+    });
+    t.moves(t.plan("b"));
+    let k = t.cic();
+    assert_eq!(
+        (k.account, k.out, k.was.as_deref()),
+        (None, true, Some("a"))
+    );
+    assert_eq!(Kept::load(&t.paths).was.as_deref(), Some("a"));
+    t.did();
+    // Its pages close with the move.
+    t.set(|r| {
+        (r.behind, r.closing) = (false, false);
+        r.refuses.clear();
+    });
+    t.moves(t.plan("b"));
+    assert_eq!(
+        t.did()[1..],
+        ["claude.ai on b", "claude.ai on a", "signed in on a"]
+    );
+    let k = t.cic();
+    assert_eq!(
+        (k.account.as_deref(), k.out, k.was),
+        (Some("a"), false, None)
+    );
+}
+
+/// Its sign-in went through after all, as the move was given up for it: that one is left alone.
+#[test]
+fn signed_in_meanwhile_it_is_not_signed_out_on_the_way_back() {
+    let t = test("late");
+    t.set(|r| {
+        r.consent_fails = Some(("b".into(), json!({"ok": false, "error": "x"})));
+        r.late = true;
+    });
+    t.moves(t.plan("b"));
+    let did = t.did();
+    assert_eq!(did[1..], ["claude.ai on b", "signed out", "claude.ai on a"]);
+    assert_eq!(t.room.lock().unwrap().cic.as_deref(), Some("b"));
+}
+
+/// The computer slept in the middle: claude.ai has gone back since, to an account outside the list, say, whose session
+/// is saved nowhere.
+#[test]
+fn a_move_given_up_touches_claude_ai_no_more() {
+    let t = test("given-up");
+    t.set(|r| {
+        r.consent_fails = Some(("b".into(), json!({"ok": false, "error": "x"})));
+        r.given_up = true;
+    });
+    t.moves(t.plan("b"));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(t.did(), ["page", "claude.ai on b", "signed out"]);
 }
 
 #[test]

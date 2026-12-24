@@ -12,6 +12,9 @@ struct Lab {
     _t: Tmp,
     /// The accounts moves were started for.
     moves: Arc<Mutex<Vec<String>>>,
+    /// Whether each move minded somebody at the computer, and where the last one has claude.ai go back.
+    calm: Vec<bool>,
+    back: Option<crate::renew::Back>,
 }
 
 fn save(d: &Daemon, name: &str) {
@@ -36,6 +39,8 @@ fn lab(tag: &str, web: bool, cic: bool) -> Lab {
         d,
         _t: t,
         moves: Default::default(),
+        calm: vec![],
+        back: None,
     };
     l.hands();
     l.d.followed_so_far();
@@ -92,17 +97,27 @@ impl Lab {
                     break;
                 }
                 assert!(Instant::now() < end, "the move never ends");
-                // Nobody uses claude.ai.
-                if let Some(i) = hub.queue.iter().position(|c| c["type"] == "move_look") {
-                    let id = hub.queue.remove(i).unwrap()["id"].as_i64().unwrap();
-                    hub.answered(id, json!({"ok": true, "in_use": false}));
+                // Nobody uses claude.ai, which takes the account.
+                let mut asked = vec![];
+                hub.queue.retain(|c| {
+                    let its = c["type"].as_str().is_some_and(|t| t.starts_with("move_"));
+                    let its = its || c["type"] == "renew_put";
+                    asked.extend(its.then(|| c.clone()));
+                    !its
+                });
+                for c in asked {
+                    self.calm
+                        .extend(c["calm"].as_bool().filter(|_| c["type"] == "move_look"));
+                    let yes =
+                        json!({"ok": true, "checked": true, "in_use": false, "offline": false});
+                    hub.answered(c["id"].as_i64().unwrap(), yes);
                 }
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         self.d.take_web_notes();
         // claude.ai goes back to what it was, as far as this move is concerned.
-        self.d.web.lock().unwrap().renew_back = None;
+        self.back = self.d.web.lock().unwrap().renew_back.take();
     }
 
     fn moved(&self) -> Vec<String> {
@@ -453,7 +468,7 @@ fn a_renewal_that_puts_claude_ai_on_the_account_is_not_claude_ai_following() {
     }
     {
         let mut hub = l.d.web.lock().unwrap();
-        (hub.renew_flow, hub.renew_back) = (None, None);
+        (hub.renew_flow, hub.renew_back, hub.restore_first) = (None, None, false);
         hub.nudge(now_ms());
     }
     l.opens(Some("perso"));
@@ -831,16 +846,16 @@ fn it_is_shown_where_claude_ai_took_it() {
     assert_eq!(l.moved(), ["pro"]);
 }
 
-/// A move signed it out, failed, and put it back where it was: by itself, that would cost it the same again.
+/// Moves signed it out, failed, and put it back where it was, three times: that is enough.
 #[test]
-fn it_is_not_signed_out_twice_for_nothing() {
+fn it_is_not_signed_out_for_nothing_for_ever() {
     let mut l = lab("tried", false, true);
     let paths = l.d.paths.clone();
     let tried = |l: &Lab, account: Option<&str>| {
         let mut hub = l.d.web.lock().unwrap();
         hub.keep_cic(&paths, |k| {
             (k.account, k.out) = (account.map(str::to_string), account.is_none());
-            k.tried = Some("pro".into());
+            k.lost = Some(("pro".into(), crate::cic::TRIES));
         });
         hub.cic_pending = None;
     };
@@ -848,7 +863,29 @@ fn it_is_not_signed_out_twice_for_nothing() {
     l.switch("pro", None);
     l.turn();
     assert_eq!(l.moved(), ["pro"]);
-    tried(&l, Some("perso"));
+    // Less often, it goes on, and nobody is told anything.
+    let fails = |l: &mut Lab, times: u32| {
+        tried(l, Some("perso"));
+        let data = json!({"account": "pro", "cause": "other", "error": "x"});
+        let mut hub = l.d.web.lock().unwrap();
+        hub.cic.lost = Some(("pro".into(), times));
+        hub.notes.push_back(("cic.failed".into(), data));
+        drop(hub);
+        l.d.take_web_notes();
+        l.told()
+    };
+    assert_eq!(fails(&mut l, 2), NONE);
+    l.turn();
+    assert_eq!(l.moved(), ["pro"]);
+    // Said as that begins, with what to press.
+    let said = fails(&mut l, 3);
+    assert!(
+        said.len() == 1
+            && said[0].contains("Claude in Chrome stayed on perso@example.com")
+            && said[0].contains("Going to pro@example.com failed")
+            && said[0].contains("“Move it now”"),
+        "{said:?}"
+    );
     l.turn();
     assert_eq!((l.moved(), l.holds().1), (NONE, Some(Wait::Tried)));
     // Nor by the next service.
@@ -869,6 +906,142 @@ fn it_is_not_signed_out_twice_for_nothing() {
     tried(&l, None);
     l.turn();
     assert_eq!(l.moved(), ["pro"]);
+}
+
+/// claude.ai refused the account though its session is saved here: the move waits for them, whatever is saved.
+#[test]
+fn a_question_stays_for_as_long_as_the_move_waits_for_it() {
+    for (tag, why) in [
+        (
+            "out",
+            "claude.ai is signed out in this browser: pro@example.com's saved session has expired",
+        ),
+        (
+            "other",
+            "claude.ai is not signed in with pro@example.com in this browser",
+        ),
+        ("reauth", "claude.ai asks to sign in to claude.ai again"),
+    ] {
+        let mut l = lab(&format!("asked-{tag}"), false, true);
+        l.d.hands.moves.open = Arc::new(move |_| anyhow::bail!("{why}"));
+        l.opens(Some("perso"));
+        l.switch("pro", None);
+        l.turn();
+        assert_eq!(l.told().len(), 1, "{tag}");
+        l.turn();
+        assert_eq!(l.holds().1, Some(Wait::SignIn), "{tag}");
+        assert_eq!(on_screen(&mut l.d), 1, "{tag}");
+        l.signs_in("pro");
+        assert_eq!(on_screen(&mut l.d), 0, "{tag}");
+    }
+}
+
+/// They chose the wrong account, and go back while claude.ai is on its way there.
+#[test]
+fn claude_ai_goes_back_with_claude_code_however_soon() {
+    for follows in [false, true] {
+        let mut l = lab(&format!("at-once-{follows}"), !follows, follows);
+        l.d.web.lock().unwrap().cic.follows_site = follows;
+        l.opens(Some("perso"));
+        l.switch("pro", None);
+        let end = Instant::now() + Duration::from_secs(20);
+        // The Connector has put claude.ai on it, and has not answered yet.
+        let id = loop {
+            let mut hub = l.d.web.lock().unwrap();
+            if let Some(i) = hub.queue.iter().position(|c| c["type"] == "switch") {
+                hub.account = Some("pro".into());
+                break hub.queue.remove(i).unwrap()["id"].as_i64().unwrap();
+            }
+            drop(hub);
+            assert!(Instant::now() < end, "claude.ai is sent nowhere");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        l.switch("perso", None);
+        l.d.web.lock().unwrap().answered(id, json!({"ok": true}));
+        while l.d.web.lock().unwrap().web_goes {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        l.d.cic_reconcile();
+        assert_eq!(l.goes(), ["perso"], "Claude in Chrome follows: {follows}");
+    }
+}
+
+/// claude.ai has followed, they put it elsewhere by hand, and a session uses Claude in Chrome later: the move only
+/// borrows claude.ai.
+#[test]
+fn a_move_leaves_claude_ai_where_they_put_it_since() {
+    for (tag, by_hand, back) in [("since", true, "perso"), ("there", false, "pro")] {
+        let mut l = lab(tag, true, true);
+        let paths = l.d.paths.clone();
+        l.d.web
+            .lock()
+            .unwrap()
+            .keep_cic(&paths, |k| k.used_ms = None);
+        l.d.hands.moves.open = Arc::new(|_| Ok(vec![Box::new(Its) as _]));
+        l.opens(Some("perso"));
+        l.switch("pro", None);
+        assert_eq!(l.goes(), ["pro"]);
+        l.turn();
+        assert_eq!(l.holds().1, Some(Wait::Unused));
+        if by_hand {
+            l.signs_in("perso");
+            l.turn();
+        }
+        l.d.web.lock().unwrap().cic_used(&paths, now_ms());
+        l.turn();
+        let on = l.d.web.lock().unwrap().cic.account.clone();
+        assert_eq!(on.as_deref(), Some("pro"), "{tag}");
+        let to = l.back.take().unwrap().account;
+        assert_eq!(to.as_deref(), Some(back), "{tag}");
+    }
+}
+
+/// Claude in Chrome's page, on another account than Claude Code's: it signs in where claude.ai is.
+struct Its;
+
+impl crate::web::moves::Options for Its {
+    fn page(&self) -> String {
+        "its page".into()
+    }
+    fn ask(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn show(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn look(&mut self, _: &str) -> anyhow::Result<crate::a11y::Who> {
+        Ok(crate::a11y::Who::Other)
+    }
+    fn resign(
+        &mut self,
+        _: &str,
+        may: &dyn Fn() -> bool,
+        stage: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<crate::a11y::How> {
+        assert!(may());
+        stage(crate::a11y::SIGNING_OUT);
+        stage(crate::a11y::SIGNED_OUT);
+        Ok(crate::a11y::How::SignedIn)
+    }
+}
+
+/// A session's call that waits does not wait for them to leave claude.ai for ever.
+#[test]
+fn a_call_that_has_waited_long_enough_is_given_its_turn() {
+    let mut l = lab("manners", false, true);
+    l.opens(Some("perso"));
+    l.switch("pro", None);
+    for waits_s in [1, 21] {
+        let mut hub = l.d.web.lock().unwrap();
+        hub.cic_pending = None;
+        for s in 0..=waits_s {
+            hub.call_waits(now_ms() - 1000 * (waits_s - s));
+        }
+        drop(hub);
+        l.turn();
+    }
+    assert_eq!(l.calm, [true, false]);
 }
 
 #[test]

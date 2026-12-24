@@ -1012,7 +1012,12 @@ pub fn go(web: &Arc<Mutex<WebHub>>, paths: &Paths, to: &crate::config::Account, 
         let run = std::panic::AssertUnwindSafe(|| connector_goes(&web, &paths, &to, calm));
         let r = std::panic::catch_unwind(run)
             .unwrap_or_else(|_| Err(anyhow::anyhow!("an internal error")));
-        web.lock().unwrap().web_moved(&to.name, r);
+        let mut hub = web.lock().unwrap();
+        if matches!(r, Ok(None)) {
+            // It is there: Claude Code may have gone back meanwhile, and claude.ai follows again then.
+            hub.keep_cic(&paths, |k| k.web_for = Some(to.name.clone()));
+        }
+        hub.web_moved(&to.name, r);
     });
     if begun.is_err() {
         web.lock().unwrap().web_goes = false;

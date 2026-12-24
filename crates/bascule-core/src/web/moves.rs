@@ -39,6 +39,8 @@ use std::time::Duration;
 /// The Connector's word for the commands of a move (`web.hello`'s `can`).
 pub const MOVE: &str = "move";
 
+/// What a look at claude.ai may take: two of its addresses, each given up after fifteen seconds.
+const LOOK_S: u64 = if cfg!(test) { 3 } else { 45 };
 /// How long Claude in Chrome may take to follow claude.ai by itself, and the Connector to press the consent.
 const PACE: Pace = Pace {
     follow: 6.0,
@@ -265,15 +267,15 @@ impl Job {
         Ok(())
     }
 
-    /// Claude in Chrome's Log out is pressed for somebody who asked, or for a session that needs it, once for an
-    /// account, and while this is still the move to make. Else, what it waits for.
+    /// Claude in Chrome's Log out is pressed for somebody who asked, or for a session that needs it, not for ever in
+    /// vain, and while this is still the move to make. Else, what it waits for.
     fn may_sign_out(&self) -> Result<()> {
         self.still()?;
         let kept = self.web.lock().unwrap().cic.clone();
         if !self.plan.by_user && !kept.used(crate::observe::now_ms()) {
             return waits(Wait::Unused);
         }
-        if kept.tried.as_ref() == Some(&self.plan.to.name) {
+        if kept.gave_up(&self.plan.to.name) {
             return waits(Wait::Tried);
         }
         // Anthropic has already found its sign-in too old for a consent: they sign in again first.
@@ -303,12 +305,15 @@ impl Job {
         if self.plan.calm && person.idle_ms.is_some_and(|i| i < pause) {
             return waits(Wait::InUse);
         }
-        // Seen before anything opens. A browser that does not answer is stuck, and left alone.
-        let look = self.command(json!({"type": "move_look"}), 15)?;
         // claude.ai in front of an empty chair is in nobody's use.
         let calm = self.plan.calm && person.here();
+        // Seen before anything opens. A browser that does not answer is stuck, and left alone.
+        let look = self.command(json!({"type": "move_look", "calm": calm}), LOOK_S)?;
         if calm && look["in_use"] == true {
             return waits(Wait::InUse);
+        }
+        if look["offline"] == true {
+            return waits(Wait::Offline);
         }
         let mut page = self.opened()?;
         match page.show() {
@@ -369,7 +374,6 @@ impl Job {
         let to = &self.plan.to;
         // A page that is not understood is not pressed: it may have changed for good.
         let who = page.look(&to.email)?;
-        let before = self.web.lock().unwrap().cic.account.clone();
         self.note(|k| k.looked(who, &to.name));
         if who == Who::Target {
             // claude.ai was not touched: it follows by itself when it has to.
@@ -406,8 +410,11 @@ impl Job {
                 waits(Wait::Unused)
             }
             Err(e) => {
-                let out = self.web.lock().unwrap().cic.out;
-                if let Some(was) = before.filter(|w| out && who != Who::Out && *w != to.name) {
+                if cause(&format!("{e:#}")).is_sign_in() {
+                    self.note(|k| k.refused(&to.name));
+                }
+                let kept = self.web.lock().unwrap().cic.clone();
+                if let Some(was) = kept.was.filter(|w| kept.out && *w != to.name) {
                     self.sign_in_again(page, &was);
                 }
                 Err(e)
@@ -449,16 +456,15 @@ impl Job {
         let consent = self.consent(to, 150);
         let mut pressed = false;
         let r = page.resign(&to.email, may, &mut |stage| {
-            // Before the press: a service that stops right after it does not show it where it no longer is.
             if stage == SIGNING_OUT {
                 pressed = true;
-                self.note(|k| (k.account, k.out, k.other) = (None, false, true));
+                self.note(|k| k.signs_out());
             }
             if stage == SIGNED_OUT {
                 self.note(|k| k.looked(Who::Out, &to.name));
                 // What was saved in it is gone, however this ends. By itself, it would have kept it.
                 if std::mem::take(&mut pressed) {
-                    self.note(|k| k.tried = Some(to.name.clone()));
+                    self.note(|k| k.loses(&to.name));
                     let note = json!({"account": to.name, "by_user": self.plan.by_user});
                     let mut hub = self.web.lock().unwrap();
                     hub.notes.push_back(("cic.signed_out".into(), note));
@@ -483,6 +489,10 @@ impl Job {
     /// Signed out for nothing: Claude in Chrome goes back to the account it was on. The Connector has closed what its
     /// sign-in left in front of its page. Signed in meanwhile, it is left there.
     fn sign_in_again(&self, page: &mut dyn Options, name: &str) {
+        // Ended meanwhile (the computer slept): claude.ai is back where it was.
+        if !self.web.lock().unwrap().moves(self.id) {
+            return;
+        }
         let list = crate::config::AccountList::load(&self.paths.accounts_file());
         let Some(was) = list.ok().and_then(|l| l.by_name(name).cloned()) else {
             return;

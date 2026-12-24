@@ -249,13 +249,13 @@ function hasDraft() {
 }
 
 // claude.ai is on another account for good: its pages are loaded with it. One where something is typed stays
-// as it is, and one the browser put to sleep loads when it is shown.
+// as it is, one that does not say too, and one the browser put to sleep loads when it is shown.
 async function reloadClaudeTabs() {
   for (const t of await claudeTabs()) {
     if (t.discarded || !OWN_PAGE.test(t.url || "")) continue;
-    // One the browser froze, or that shows a dialog, does not answer: the others are not to wait for it.
+    // One the browser froze, or that shows a dialog, does not say: the others are not to wait for it.
     const look = chrome.scripting.executeScript({ target: { tabId: t.id }, func: hasDraft }).then((x) => x[0].result, () => false);
-    const typed = await Promise.race([look, sleep(1500).then(() => false)]);
+    const typed = await Promise.race([look, sleep(1500).then(() => true)]);
     if (!typed) chrome.tabs.reload(t.id).catch(() => {});
   }
 }
@@ -278,9 +278,16 @@ async function inUse() {
   return inFront || Date.now() - claudeAt < 120000;
 }
 
+// Before anything opens for a move: whether they are on claude.ai, and whether it answers.
+async function moveLook(cmd) {
+  const in_use = await inUse();
+  const asks = !(cmd.calm && in_use) && !!keyOf(await sessionCookies());
+  return { ok: true, in_use, offline: asks && (await claudeAccount()).session === "offline" };
+}
+
 async function handle(cmd) {
   if (cmd.type === "switch") answer(cmd, await switchTo(cmd));
-  else if (cmd.type === "move_look") answer(cmd, { ok: true, in_use: await inUse() });
+  else if (cmd.type === "move_look") answer(cmd, await moveLook(cmd));
   else if (cmd.type === "move_page") answer(cmd, await movePage(cmd));
   else if (cmd.type === "move_consent") answer(cmd, await moveConsent(cmd));
   else if (cmd.type === "renew_put") answer(cmd, await renewPut(cmd));

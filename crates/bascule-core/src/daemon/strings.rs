@@ -703,6 +703,22 @@ pub(crate) fn tr(lang: &str, key: &str) -> String {
             "Una sessione la usa, ed è stato necessario disconnetterla per passarla a {a}: le scorciatoie e le attività pianificate che conservava sono cancellate. Per evitarlo, disattiva « Cambia Claude in Chrome con Claude Code » nelle impostazioni.",
             "Uma sessão usa-o, e foi preciso terminar a sessão dele para passar para {a}: os atalhos e as tarefas agendadas que guardava foram apagados. Para o evitar, desligue « Trocar o Claude in Chrome com o Claude Code » nas definições.",
         ],
+        "cic_stayed_title" => [
+            "Claude in Chrome stayed on {a}",
+            "Claude in Chrome est restée sur {a}",
+            "Claude in Chrome ist bei {a} geblieben",
+            "Claude in Chrome se quedó en {a}",
+            "Claude in Chrome è rimasta su {a}",
+            "O Claude in Chrome ficou em {a}",
+        ],
+        "cic_stayed_body" => [
+            "Going to {a} failed three times: it is no longer tried by itself. To try again, press “Move it now” in Claude Bascule, Settings → Browser.",
+            "Le passage sur {a} a échoué trois fois : il n'est plus tenté tout seul. Pour réessayer, cliquez sur « La basculer maintenant » dans Claude Bascule, Réglages → Navigateur.",
+            "Der Wechsel zu {a} ist dreimal fehlgeschlagen: Er wird nicht mehr von selbst versucht. Um es erneut zu versuchen, klicken Sie auf „Jetzt wechseln“, in Claude Bascule unter Einstellungen → Browser.",
+            "El cambio a {a} falló tres veces: ya no se intenta solo. Para volver a intentarlo, pulsa «Cambiarla ahora» en Claude Bascule, Ajustes → Navegador.",
+            "Il passaggio a {a} non è riuscito tre volte: non viene più tentato da solo. Per riprovare, premi “Spostala ora” in Claude Bascule, Impostazioni → Browser.",
+            "A troca para {a} falhou três vezes: já não é tentada sozinha. Para tentar de novo, prima «Trocar agora» no Claude Bascule, Definições → Navegador.",
+        ],
         "web_sign_in_body" => [
             "Sign {a} in to claude.ai once in {b} (its saved session is missing or no longer accepted). Claude Bascule does the rest by itself.",
             "Connectez {a} une fois à claude.ai dans {b} (sa session enregistrée manque ou n'est plus acceptée). Claude Bascule fait le reste tout seul.",

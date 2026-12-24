@@ -964,7 +964,7 @@ async def failed_move_stays(p):
 @check("a move of Claude in Chrome that nobody needs, or that signed it out for nothing, says what it costs and starts on a click only")
 async def unused_move(p):
     await p.evaluate("openSettings('browser')")
-    for hold, why in (("tried", "It is not tried again by itself"), ("unused", "no session has used it for a day")):
+    for hold, why in (("tried", "It is no longer tried by itself"), ("unused", "no session has used it for a day")):
         await p.evaluate("Object.assign(STATE.web, { cic_pending: { to: 'lab', next_ms: Date.now() }, cic_hold: '%s' }); refresh()" % hold)
         await p.wait_for_timeout(2 * POLL + 300)
         text = await p.evaluate("document.body.innerText")

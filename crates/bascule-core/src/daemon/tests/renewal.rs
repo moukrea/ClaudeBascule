@@ -1777,6 +1777,8 @@ fn every_notice_has_its_words_in_the_six_languages() {
             "ask_body",
             "ask_where",
             "web_ask_where",
+            "cic_stayed_title",
+            "cic_stayed_body",
             "ask_action",
             "sitting_failed_title",
             "sitting_failed_body",

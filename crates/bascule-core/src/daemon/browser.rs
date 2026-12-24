@@ -36,7 +36,7 @@ impl Daemon {
                 follow: Some(f),
                 by_hand: false,
             });
-            (k.asked, k.web_asked, k.tried) = (None, None, None);
+            (k.asked, k.web_asked, k.lost) = (None, None, None);
         });
         let (web, cic) = hub.cic.follow(settings, Some(to), now);
         // A switch supersedes what was owed for the last one.
@@ -263,7 +263,7 @@ impl Daemon {
             return;
         };
         // Left signed out, it has nothing more to lose.
-        s.tried = !kept.out && kept.tried.as_ref() == Some(&to);
+        s.tried = !kept.out && kept.gave_up(&to);
         // One they were asked about waits for them, whatever is saved for it.
         s.has_session = !kept.sign_in_told.contains(&to)
             && crate::web::has_for(&self.paths, &to, hub.client.as_deref());
@@ -318,7 +318,11 @@ impl Daemon {
                     guided: false,
                     by_user,
                     pressing: pressing.is_some(),
-                    stay: web && Some(to.as_str()) == active && seat != cic::Seat::Other,
+                    // Not where they put claude.ai since it followed.
+                    stay: web
+                        && Some(to.as_str()) == active
+                        && seat != cic::Seat::Other
+                        && (kept.web_for.as_deref() != active || seat == cic::Seat::On(to.clone())),
                     theirs: seat == cic::Seat::Other,
                     // A session that waits is given its turn after a moment, whatever they are at.
                     calm: !by_user && pressing.is_none_or(|ms| ms <= MANNERS_MS),
@@ -349,7 +353,7 @@ impl Daemon {
             hub.keep_cic(&self.paths, |k| {
                 k.asked = Some(to.to_string());
                 k.sign_in_told.remove(to);
-                k.tried = None;
+                k.lost = None;
             });
             hub.cic_pending = Some(Pending::new(to, now));
             let never = crate::a11y::is_missing(&hub.a11y_state) || hub.a11y_state == "unsupported";
@@ -449,7 +453,19 @@ impl Daemon {
         }
         if data["cause"] == "reauth" || data["cause"] == "sign_in" {
             self.ask_web_sign_in(&to);
+            return;
         }
+        // It is not tried again by itself from now on: said as that begins.
+        let kept = self.web.lock().unwrap().cic.clone();
+        let Some(on) = kept.account.as_ref().filter(|_| kept.gave_up(&to)) else {
+            return;
+        };
+        let lang = self.lang();
+        self.notify_you(
+            &self.about_browser(&tr(&lang, "cic_stayed_title"), on),
+            &self.about_browser(&tr(&lang, "cic_stayed_body"), &to),
+            true,
+        );
     }
 
     /// Whether a session used Claude in Chrome lately, as the transcripts say: the mod tells of the calls from

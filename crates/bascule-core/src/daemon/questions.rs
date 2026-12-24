@@ -86,10 +86,10 @@ impl Daemon {
     fn stands(&self, asks: Option<&Asks>) -> bool {
         match asks {
             Some(Asks::SignIn) => self.sign_in_stands(),
+            // What waits for it does until then, whatever is saved for that account (`cic_drive`).
             Some(Asks::OneSignIn { account }) => {
-                let client = self.web.lock().unwrap().cic.client.clone();
                 self.list.by_name(account).is_some()
-                    && !self.has_web_session(account, client.as_deref())
+                    && self.web.lock().unwrap().cic.sign_in_told.contains(account)
             }
             Some(Asks::Reset { account, grant }) => self.reset_stands(Some((account, grant))),
             // That very run of the browser is there, and cannot be reached.
