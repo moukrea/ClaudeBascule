@@ -338,6 +338,11 @@ fn patched(text: &str, family: &str) -> String {
     })
 }
 
+/// Whether something of ours is in the entry `text`, of this version or an older one.
+fn touched(text: &str) -> bool {
+    commands(unmarked(text), without_access) != text
+}
+
 /// An entry without the first line of ours.
 fn unmarked(text: &str) -> &str {
     match text.split_once('\n') {
@@ -438,6 +443,8 @@ pub fn prepare(p: &Places, wanted: impl Fn(&str) -> bool) -> Done {
         }
         let ours = mine.as_deref().is_none_or(|t| is_ours(t, &path, &sources));
         let text = match (&mine, sources.first()) {
+            // Theirs, with nothing of ours in it, and nobody needs it.
+            (Some(t), _) if !ours && !wanted(family) && !touched(t) => continue,
             (Some(t), _) if !ours => patched(t, family),
             (_, Some(from)) => match std::fs::read_to_string(from) {
                 Ok(t) => copy(&t, from),
@@ -459,6 +466,9 @@ pub fn prepare(p: &Places, wanted: impl Fn(&str) -> bool) -> Done {
         let Some(text) = text.filter(|_| !is_link(&path)) else {
             continue;
         };
+        if !wanted(family) && !touched(&text) {
+            continue;
+        }
         let new = patched(&text, family);
         if new != text {
             write(&path, &new, format!("autostart/{id}"));
@@ -924,6 +934,29 @@ mod tests {
         std::fs::remove_file(d.p.autostart.join(id)).unwrap();
         d.put(&d.p.own.join(id), "[Desktop Entry]\nExec=firefox %u\n");
         assert!(d.prepare().nothing());
+    }
+
+    /// Claude in Chrome does not follow, or that browser is not the one: what they wrote is not touched, and what
+    /// an older version had put there still goes.
+    #[test]
+    fn an_entry_of_theirs_is_left_alone_when_nobody_needs_it() {
+        let d = Desk::new("unwanted");
+        let (id, auto) = ("google-chrome.desktop", "brave-browser.desktop");
+        d.install(id, "google-chrome-stable", "");
+        d.put(
+            &d.p.own.join(id),
+            "[Desktop Entry]\nExec=google-chrome-stable --incognito %U\n",
+        );
+        d.put(
+            &d.p.autostart.join(auto),
+            "[Desktop Entry]\nExec=brave --no-startup-window\n",
+        );
+        assert!(prepare(&d.p, |_| false).nothing());
+        let before = "[Desktop Entry]\nExec=google-chrome-stable --force-renderer-accessibility --incognito %U\n";
+        d.put(&d.p.own.join(id), before);
+        take_over(&d.p);
+        prepare(&d.p, |_| false);
+        assert!(!d.own(id).unwrap().contains("accessibility"));
     }
 
     #[test]
