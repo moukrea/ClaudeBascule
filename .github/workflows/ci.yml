@@ -83,7 +83,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ -z "$BASE" ] || ! git diff --quiet "$BASE...HEAD" -- dist tools/update-lab.py .github/workflows app/src crates/bascule/src \
-            crates/bascule-core/src/{update,update.rs,daemon/updates.rs,daemon/mod.rs,control.rs,platform.rs,paths.rs,net.rs,proxy.rs}; then
+            crates/bascule-core/src/{update,update.rs,daemon/updates.rs,daemon/mod.rs,control.rs,platform.rs,paths.rs,net.rs,proxy.rs,revive.rs,leave.rs}; then
             echo "updates=yes" >> "$GITHUB_OUTPUT"
           fi
 

@@ -1,7 +1,7 @@
 //! What Claude Bascule put in the person's other programs, taken out before its own are removed (`bascule
 //! uninstall`, the README's « Uninstall »): their browsers' launchers and links, the desktop's accessibility
-//! when it had turned it on, the mod in Claude Code, and the questions on their screen. The accounts and the
-//! settings stay in their folder.
+//! when it had turned it on, Windows' PATH, the mod in Claude Code, the window and the questions on their
+//! screen. The accounts and the settings stay in their folder.
 
 use crate::flatpak::HOST;
 use crate::paths::Paths;
@@ -72,12 +72,69 @@ fn questions(paths: &Paths) -> Vec<String> {
     (n > 0).then(|| n.to_string()).into_iter().collect()
 }
 
+/// The window, of programs about to go and about a service that is no more. (On Windows it ended with the
+/// service: a program that runs cannot be removed.)
+#[cfg(unix)]
+fn window(paths: &Paths) -> Vec<String> {
+    let pid = std::fs::read_to_string(paths.state.join("app.pid")).unwrap_or_default();
+    let pid = pid.trim().parse::<libc::pid_t>().unwrap_or(0);
+    // Its lock says that it runs: the number alone may be another program's by now.
+    if pid <= 1 || !crate::window::running(paths) {
+        return vec![];
+    }
+    // SAFETY: a number and a signal.
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let closed = (0..25).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        !crate::window::running(paths)
+    });
+    closed.then(|| "closed".into()).into_iter().collect()
+}
+
+/// The programs' folder, taken off the user's PATH, where the installer put it. The rest stays as it is
+/// written, with the names of other variables in it.
+#[cfg(windows)]
+fn off_the_path() -> Vec<String> {
+    // Setting a variable tells the programs that run that the environment changed.
+    const SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+$all = @([string]$k.GetValue('Path', '', 'DoNotExpandEnvironmentNames') -split ';')
+$rest = @($all | Where-Object { $_.TrimEnd('\') -ne $env:CB_DIR })
+if ($rest.Count -lt $all.Count) {
+    $k.SetValue('Path', ($rest -join ';'), $k.GetValueKind('Path'))
+    [Environment]::SetEnvironmentVariable('CB_DIR', $null, 'User')
+    'gone'
+}"#;
+    if !crate::update::installed_copy() {
+        return vec![];
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    let mut c = std::process::Command::new("powershell");
+    c.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env("CB_DIR", exe.parent().unwrap_or(&exe))
+        // PowerShell 7's, when this was started from it: this one cannot load them.
+        .env_remove("PSModulePath");
+    let limit = std::time::Duration::from_secs(60);
+    let done = crate::platform::output_within(crate::platform::quiet(&mut c), limit);
+    // A folder that is no more does no harm there: not a reason to keep the programs.
+    match done {
+        Ok(o) if !o.status.success() => vec!["left as it is".into()],
+        Ok(o) if o.stdout.starts_with(b"gone") => vec!["their folder".into()],
+        Ok(_) => vec![],
+        Err(_) => vec!["left as it is".into()],
+    }
+}
+
 /// Take everything out. The service is stopped (`revive::end`): it would put it back.
 pub fn run(paths: &Paths) -> Vec<Part> {
     let mut out = vec![];
     if crate::platform::not_in_a_test().is_err() {
         return out;
     }
+    #[cfg(unix)]
+    out.push(part("window", window(paths)));
     out.push(part("questions on the screen", questions(paths)));
     #[cfg(target_os = "linux")]
     {
@@ -125,6 +182,7 @@ pub fn run(paths: &Paths) -> Vec<Part> {
         ];
         let gone = all.iter().map(|b| key(b)).filter(gone).collect();
         out.push(part("browser links", gone));
+        out.push(part("PATH", off_the_path()));
     }
     // Without Claude Code there is nothing to take it out of.
     if !crate::platform::has_claude() {
@@ -161,6 +219,34 @@ mod tests {
             "another program's stays"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_window_is_closed_and_nothing_else() {
+        let state = std::env::temp_dir().join(format!("bascule-leave-w-{}", std::process::id()));
+        let paths = Paths {
+            state: state.clone(),
+            ..Paths::from_env()
+        };
+        std::fs::create_dir_all(&state).unwrap();
+        let mut other = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        std::fs::write(state.join("app.pid"), other.id().to_string()).unwrap();
+        // No window holds the lock: the number is another program's by now.
+        assert!(window(&paths).is_empty());
+        assert!(other.try_wait().unwrap().is_none());
+        // It does: that program ends, and its lock with it.
+        let held = crate::window::claim(&paths, std::time::Duration::ZERO).unwrap();
+        let ends = std::thread::spawn(move || {
+            let how = other.wait().unwrap();
+            drop(held);
+            how
+        });
+        assert_eq!(window(&paths), ["closed"]);
+        assert!(!ends.join().unwrap().success());
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[cfg(target_os = "linux")]

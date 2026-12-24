@@ -21,9 +21,11 @@ and the computer stopped at any moment), `by-name` (the service was started by h
 was open is opened again), `proxy` (GitHub is reached through one), on Linux `busy` (systemd does not
 answer for a while), `refresh` (Claude Code renews a token meanwhile), `plain` (no systemd) and
 `elsewhere` (systems the programs do not run on), `button` ("Update" in the published version's window),
-`by-hand` (going back holds).
+`by-hand` (going back holds), `leaves` (the README's « Uninstall », then an install that finds the
+accounts again; on Windows, for a user whose folder has an accent).
 """
 import argparse
+import contextlib
 import datetime
 import hashlib
 import http.server
@@ -74,6 +76,28 @@ def run(args, ok=True, **kw):
     if ok and r.returncode != 0:
         raise Failed(f"{args[0]} ended with {r.returncode}: {r.stdout[-600:]} {r.stderr[-1200:]}")
     return r
+
+
+def registry(key, value=""):
+    """A value of the user's part of the registry (its default one), or nothing. `reg query` would print an
+    accent in the console's code page."""
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+            return winreg.QueryValueEx(k, value)[0]
+    except OSError:
+        return ""
+
+
+def write_path(text):
+    """The user's PATH, as it is written: with the names of variables in it."""
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE) as k:
+        winreg.SetValueEx(k, "Path", 0, winreg.REG_EXPAND_SZ, text)
+
+
+RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
+HOST_ID = "io.github.moukrea.claudebascule"
 
 
 # ---- GitHub, on this computer ---------------------------------------------------------------------
@@ -358,6 +382,18 @@ class Releases:
         return self.pack(version, to)
 
 
+# A Claude Code with no mod in it, asked to take one out.
+NO_MOD = """@echo off
+if "%1 %2"=="plugin uninstall" (echo {"success": false, "failureCode": "not_installed"}) else if "%1"=="plugin" (echo {"success": false, "failureCode": "not_configured"}) else echo 2.1.352 (Claude Code)
+""" if WIN else """#!/bin/sh
+case "$1 $2" in
+  "plugin uninstall") echo '{"success": false, "failureCode": "not_installed"}' ;;
+  plugin*) echo '{"success": false, "failureCode": "not_configured"}' ;;
+  *) echo '2.1.352 (Claude Code)' ;;
+esac
+"""
+
+
 # ---- the computer -------------------------------------------------------------------------------------
 
 class Machine:
@@ -481,8 +517,7 @@ class Machine:
     def managed(self):
         """The system has the service: it starts with the next session."""
         if WIN:
-            r = run(["reg", "query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "ClaudeBascule"], ok=False)
-            return "--service" in r.stdout and (self.dir / "bascule-app.exe").is_file()
+            return registry(RUN, "ClaudeBascule") == f'"{self.dir / "bascule-app.exe"}" --service' and (self.dir / "bascule-app.exe").is_file()
         if MAC:
             return "state = running" in run(["launchctl", "print", self.unit], ok=False).stdout
         return run(["systemctl", "--user", "is-active", "claude-bascule"], ok=False).stdout.strip() == "active" \
@@ -515,8 +550,7 @@ class Machine:
         except (OSError, ValueError, KeyError) as e:
             bad.append(f"the browser does not find it: {e}")
         if WIN:
-            key = r"HKCU\Software\Google\Chrome\NativeMessagingHosts\io.github.moukrea.claudebascule"
-            if str(self.host) not in run(["reg", "query", key, "/ve"], ok=False).stdout:
+            if registry(rf"Software\Google\Chrome\NativeMessagingHosts\{HOST_ID}") != str(self.host):
                 bad.append("the browser is not told of it")
         elif str(self.tools) not in (self.plist if MAC else HOME / ".config/systemd/user/claude-bascule.service").read_text():
             bad.append("the service no longer finds Claude Code")
@@ -597,9 +631,8 @@ class Machine:
         """The computer goes off at once, and comes back: what starts the service then does."""
         if WIN:
             run(["powershell", "-NoProfile", "-Command", "Get-Process bascule-app -ErrorAction SilentlyContinue | Stop-Process -Force"], ok=False)
-            r = run(["reg", "query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "ClaudeBascule"], ok=False)
-            line = r.stdout.split("REG_SZ", 1)[1].strip() if "REG_SZ" in r.stdout else None
-            if line is None:
+            line = registry(RUN, "ClaudeBascule")
+            if not line:
                 raise Failed("nothing starts the service with the session")
             try:
                 subprocess.Popen(line, creationflags=0x8 | 0x200, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -673,6 +706,25 @@ class Machine:
             if p:
                 p.unlink(missing_ok=True)
         self.sign_in()
+
+    def left(self):
+        """What the computer still has of it, but the accounts and the settings."""
+        if WIN:
+            hosts = [rf"Software\{b}\NativeMessagingHosts\{HOST_ID}" for b in
+                     (r"Google\Chrome", "Chromium", r"BraveSoftware\Brave-Browser", r"Microsoft\Edge", "Vivaldi")]
+            there = [k for k in hosts if registry(k)] + [registry(RUN, "ClaudeBascule")]
+            there += [f"the PATH's {p}" for p in registry("Environment", "Path").split(";") if p == str(self.dir)]
+            files = [self.dir, self.menu]
+        elif MAC:
+            there = ["launchd's agent"] if run(["launchctl", "print", self.unit], ok=False).returncode == 0 else []
+            files = [self.app, HOME / "Applications/.claude-bascule", self.plist, HOME / ".local/bin/bascule", self.host]
+        else:
+            there = [x for x in ["systemd's unit"] if run(["systemctl", "--user", "is-enabled", "claude-bascule"], ok=False).stdout.strip() == "enabled"]
+            files = [self.program, self.dir / "bascule-app", self.ext.parent, HOME / ".config/systemd/user/claude-bascule.service",
+                     HOME / ".config/autostart/claude-bascule-service.desktop", self.menu, self.host]
+        window = self.window()
+        return [x for x in there if x] + [str(f) for f in files if os.path.lexists(f)] + [f"the service, {p}" for p in self.services()] \
+            + ([f"the window, {window}"] if window else [])
 
     def show(self):
         """What a person would look at when it went wrong."""
@@ -885,11 +937,10 @@ class Lab:
         finally:
             by_hand.kill()
 
-    def window(self):
-        """The window that is open during an automatic update is opened again, and is told why."""
-        m, screen = self.m, None
-        self.start_from(self.new, self.new_dir)
-        env = dict(os.environ)
+    @contextlib.contextmanager
+    def open_window(self):
+        """The window, open on a screen as in a desktop session: its process, none where it cannot open."""
+        m, screen, env = self.m, None, dict(os.environ)
         if KIND == "linux":
             env["DISPLAY"] = ":97"
             if shutil.which("Xvfb"):
@@ -901,10 +952,25 @@ class Lab:
             subprocess.Popen([m.dir / ("bascule-app" + EXE)], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
                 m.wait("the window is open", 30, m.window)
+                time.sleep(3)
             except Failed:
-                return say("no window opens on this computer: not tried")
-            time.sleep(3)
-            before = m.window()
+                say("no window opens on this computer: not tried")
+            yield m.window()
+        finally:
+            if m.window():
+                os.kill(m.window(), signal.SIGTERM)
+            if KIND == "linux":
+                run(["systemctl", "--user", "unset-environment", "DISPLAY"])
+            if screen:
+                screen.kill()
+
+    def window(self):
+        """The window that is open during an automatic update is opened again, and is told why."""
+        m = self.m
+        self.start_from(self.new, self.new_dir)
+        with self.open_window() as before:
+            if not before:
+                return
             self.offer(self.next, self.next_dir)
             self.updates_itself(self.next, f"{self.new} updates itself with its window open")
             m.wait("the window is open again", 30, lambda: m.window() not in (None, before))
@@ -913,13 +979,6 @@ class Lab:
             if "--after-update" not in how:
                 raise Failed(f"the window is not told why it opens: {how}")
             say("ok: the window is open again")
-        finally:
-            if m.window():
-                os.kill(m.window(), signal.SIGTERM)
-            if KIND == "linux":
-                run(["systemctl", "--user", "unset-environment", "DISPLAY"])
-            if screen:
-                screen.kill()
 
     def proxy(self):
         """A company's proxy, in the shell the README's command is typed in: the service uses it as well."""
@@ -1194,6 +1253,75 @@ esac
         if self.new not in m.text("update-bad.txt").split():
             raise Failed("the version left is not listed")
 
+    def others(self):
+        """What the browser and a session of Claude Code run of ours: the Connector's host, the mod's link."""
+        m = self.m
+        host = subprocess.Popen([str(m.program), "chrome-extension://comipnngbifajjpfbagbmlfgckllcobj/"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        link = subprocess.Popen([str(m.program), "mod", "link"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        link.stdin.write((json.dumps({"session": "s1", "pid": os.getpid()}) + "\n").encode())
+        link.stdin.flush()
+        return host, link
+
+    def leaves(self):
+        """The README's « Uninstall », as typed, with the window open and what a browser and a session run: nothing
+        of it is left, nothing comes back, and an install finds the account and the settings again."""
+        usual, local = self.m, os.environ.get("LOCALAPPDATA")
+        usual.uninstall()
+        self.site.releases = []
+        self.site.publish(self.new, self.new_dir)
+        path = None
+        if WIN:
+            # Somebody whose folder has an accent, and whose PATH names a variable.
+            os.environ["LOCALAPPDATA"] = str(self.r.tmp / "Ren\u00e9")
+            os.mkdir(os.environ["LOCALAPPDATA"])
+            self.m = Machine(self.r.tmp)
+            path = r"%USERPROFILE%\lab-bin;" + registry("Environment", "Path")
+            write_path(path)
+        m, theirs = self.m, []
+        try:
+            m.sign_in()
+            if m.install() != 0:
+                raise Failed("the README's command did not install it")
+            m.settled()
+            m.check(self.new, "to begin with")
+            command = str(HOME / ".local/bin")
+            if not WIN and command not in os.environ["PATH"].split(":") and f"Add {command} to your PATH" not in m.said:
+                raise Failed(f"nobody is told where the command is: {m.said}")
+            # A Claude Code that takes the mod out as the real one does: it has none.
+            (m.tools / ("claude.cmd" if WIN else "claude")).write_text(NO_MOD)
+            signed = (HOME / ".claude/.credentials.json").read_bytes()
+            with self.open_window():
+                theirs = self.others()
+                time.sleep(3)
+                name = {"windows": "Windows", "macos": "macOS", "linux": "Linux"}[KIND]
+                readme = (ROOT / "README.md").read_text(encoding="utf-8")
+                line = re.search(rf"^- \*\*{name}\*\*: [^`]*`(.* uninstall.*)`$", readme, re.M)[1]
+                say(line)
+                r = run(["powershell", "-NoProfile", "-Command", line] if WIN else ["sh", "-c", line], ok=False,
+                        env={**os.environ, "PATH": f"{m.tools}{os.pathsep}{os.environ['PATH']}"})
+                print("    " + "\n    ".join((r.stdout + r.stderr).strip().splitlines()), flush=True)
+                if r.returncode != 0 or m.left():
+                    raise Failed(f"code {r.returncode}, still there: {m.left()}")
+                if WIN and registry("Environment", "Path") != path:
+                    raise Failed(f"the user's PATH was {path}, and is {registry('Environment', 'Path')}")
+                # Whatever finds the service gone looks for it again.
+                time.sleep(60)
+                if m.left():
+                    raise Failed(f"there again a minute later: {m.left()}")
+            if (HOME / ".claude/.credentials.json").read_bytes() != signed:
+                raise Failed("Claude Code's sign-in is not the same")
+            say("ok: nothing is left of it, and nothing comes back")
+            if m.install() != 0:
+                raise Failed("it does not install again")
+            m.settled()
+            m.check(self.new, "installed again")
+        finally:
+            for p in theirs:
+                p.kill()
+            m.uninstall()
+            if WIN:
+                os.environ["LOCALAPPDATA"], self.m = local, usual
+
     # Windows, as people have it --------------------------------------------------------------------------
 
     def hold_the_programs(self):
@@ -1208,12 +1336,8 @@ esac
         subprocess.Popen([str(m.dir / "bascule-app.exe"), "--service"], env={**os.environ, "PSModulePath": seven, "CLAUDE_BASCULE_NO_LAUNCH": "1",
                          "CLAUDE_BASCULE_VERSION": self.old}, creationflags=0x8 | 0x200)
         m.wait("the service answers", 60, lambda: m.answers() == self.new)
-        # The browser's host, and a session's link: they hold bascule.exe for as long as they run.
-        host = subprocess.Popen([str(m.program), "chrome-extension://comipnngbifajjpfbagbmlfgckllcobj/"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
-        link = subprocess.Popen([str(m.program), "mod", "link"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
-        link.stdin.write((json.dumps({"session": "s1", "pid": os.getpid()}) + "\n").encode())
-        link.stdin.flush()
-        return host, link
+        # They hold bascule.exe for as long as they run.
+        return self.others()
 
     def let_go(self, programs):
         for p in programs:
@@ -1226,7 +1350,7 @@ esac
 SCENARIOS = {"scratch": Lab.scratch, "bad-first": Lab.bad_first, "published": Lab.published, "later": Lab.later, "bad": Lab.bad_release,
              "next": Lab.next_release, "many": Lab.many, "cut": Lab.cut, "by-name": Lab.by_name, "window": Lab.window, "proxy": Lab.proxy,
              **({} if WIN or MAC else {"busy": Lab.busy, "refresh": Lab.refresh, "plain": Lab.plain, "elsewhere": Lab.elsewhere}),
-             "button": Lab.button, "by-hand": Lab.by_hand}
+             "button": Lab.button, "by-hand": Lab.by_hand, "leaves": Lab.leaves}
 
 
 def main():

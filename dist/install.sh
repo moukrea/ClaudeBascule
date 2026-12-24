@@ -184,6 +184,8 @@ find_systemd() {
 managers() { printf '%s\n' "$manager" | sed -n "s|^$1=\\(/.*\\)\$|\\1|p" | head -n 1; }
 
 find_system() {
+  # The command's folder: the programs themselves, or on a Mac a link into the app.
+  bin="$HOME/.local/bin"
   case "$(uname -s)" in
     Linux)
       [ "$(uname -m)" = x86_64 ] || fail 1 "Linux $(uname -m) is not supported yet (x86_64 only)."
@@ -196,7 +198,6 @@ find_system() {
         conf=${XDG_CONFIG_HOME:-}; data=${XDG_DATA_HOME:-}; state=${XDG_STATE_HOME:-}
       fi
       conf=${conf:-$HOME/.config}; data=${data:-$HOME/.local/share}; state=${state:-$HOME/.local/state}/bascule
-      bin="$HOME/.local/bin"
       program="$bin/bascule"; window="$bin/bascule-app"
       own="$data/claude-bascule"
       ext="$own/chrome-extension" ;;
@@ -522,8 +523,8 @@ prepare() {
 put() {
   if [ "$kind" = launchd ]; then
     swap_app "$1/app" || return 1
-    mkdir -p "$HOME/.local/bin"
-    ln -sfn "$program" "$HOME/.local/bin/bascule" || true
+    mkdir -p "$bin"
+    ln -sfn "$program" "$bin/bascule" || true
     put_extension "$app/Contents/Resources/chrome-extension" || warn "the browser extension could not be updated"
   else
     for at in bascule bascule-app; do

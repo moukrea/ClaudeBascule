@@ -396,10 +396,14 @@
             New-Item -Path $key -Force | Out-Null
             Set-ItemProperty -Path $key -Name '(default)' -Value $hostJson
         }
-        # The command line tool on the user's PATH.
-        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        # The command line tool on the user's PATH, whose rest stays as it is written: with the names of
+        # other variables in it, which [Environment] would give their values.
+        $vars = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        $userPath = [string]$vars.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
         if (-not (($userPath -split ';') -contains $dir)) {
-            [Environment]::SetEnvironmentVariable('Path', ((@($userPath, $dir) | Where-Object { $_ }) -join ';'), 'User')
+            $vars.SetValue('Path', ((@($userPath, $dir) | Where-Object { $_ }) -join ';'), 'ExpandString')
+            # Setting a variable, even to nothing, tells the programs that run that the environment changed.
+            [Environment]::SetEnvironmentVariable('CB_DIR', $null, 'User')
         }
         # Start menu shortcut.
         $s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs')) 'Claude Bascule.lnk'))
