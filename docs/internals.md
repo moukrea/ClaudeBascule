@@ -881,14 +881,19 @@ the account in use's when its own numbers show that window full.
 
 **The transcript** (`transcript.rs`). Claude Code writes each row in
 `<claude dir>/projects/*/<conversation>.jsonl` as it happens, whatever mod the session runs. The end of
-it says what became of a stop (rows of 2.1.352; the marks are in 2.1.333 to 2.1.355 too):
+it says what became of a stop (rows of 2.1.352; the marks are in 2.1.333 to 2.1.358 too). Its agents have
+theirs in `<conversation>/subagents`, which say nothing of it:
 
 - the limit: an `assistant` row with `error: "rate_limit"` and, for a usage limit,
   `apiErrorParams.rate_limit_info` (window, reset). Its `uuid` is the same in every copy of the
   conversation;
 - a prompt: a `user` row, with `origin.kind`: `human`, `plugin` (Claude Bascule's), or
   `auto-continuation` (Claude Code's own). Commands and shell lines are `rowSource: "local"`; Escape
-  leaves « [Request interrupted by user] »;
+  leaves « [Request interrupted by user] »; a message from an agent of a team has no origin, and
+  `rowSource: "recorded"`;
+- what a task or an agent says while a limit holds the session: a `user` row with `queueTranscriptOnly`.
+  Claude Code only writes it down: no turn starts, then or later, until somebody gives a prompt. Its own
+  summary of a long conversation (`isCompactSummary`) is no prompt either;
 - « Automatic continue cancelled · /rate-limit-options to wait again »: a `system` row, when the person
   presses Escape on the countdown. Claude Code says the same, with other words after it, as it exits,
   starts again, or moves the conversation to the background;

@@ -9,6 +9,7 @@ folder is /mnt there.
 import contextlib
 import ctypes
 import fcntl
+import glob
 import json
 import os
 import re
@@ -167,6 +168,20 @@ class Session:
         self.world.say("lab", f"{self.name} is killed")
         os.kill(int(pid), signal.SIGKILL)
 
+    def rows(self):
+        """Its conversation's transcript, as Claude Code writes it."""
+        files = glob.glob(f"{HOME}/.claude/projects/*/{self.id}.jsonl")
+        return [json.loads(l) for l in open(files[0]) if l.endswith("\n")] if files else []
+
+    def had_an_agent(self):
+        """It started an agent earlier, as most sessions do: that one's transcript stays beside the conversation's."""
+        self.world.wait(f"{self.name}'s transcript is there", self.rows, 15)
+        folder = glob.glob(f"{HOME}/.claude/projects/*/{self.id}.jsonl")[0].removesuffix(".jsonl")
+        os.makedirs(f"{folder}/subagents", exist_ok=True)
+        row = {"type": "assistant", "isSidechain": True, "timestamp": "2026-12-22T12:40:00.000Z",
+               "message": {"role": "assistant", "model": "claude-opus-5-5", "content": [{"type": "text", "text": "Done."}]}}
+        write(f"{folder}/subagents/agent-a1.jsonl", json.dumps(row) + "\n")
+
     def rests(self):
         """Its turn is over and nothing waits for the person."""
         self.world.wait(f"{self.name} is idle, with no dialog open",
@@ -235,6 +250,7 @@ class World:
         self.install_mod()
         session = self.open()
         session.ask("Start the task.", "one")
+        session.had_an_agent()
         return session
 
     def token_ends(self, folder, **dates):

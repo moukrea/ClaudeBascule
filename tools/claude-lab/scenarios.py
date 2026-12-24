@@ -586,6 +586,34 @@ for (let n = 0; n < 8; n++) await agent(`Workflow part ${n}.`)
         raise Failed("Claude Bascule's message went to a session no limit stopped")
 
 
+@scenario("An agent of a team, a command and an agent end while a limit holds their session: it goes on by itself, whatever they say meanwhile", long=True)
+def said_meanwhile(w):
+    write(f"{HOME}/.claude/settings.json", {"permissions": {"allow": ["Agent", "Bash"], "defaultMode": "default"},
+                                            "env": {"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"}, "teammateMode": "in-process"})
+    s = w.ready()
+    w.two.limit("five_hour", 4 * HOUR)
+    w.three.limit("seven_day", 4 * DAY)
+    w.restart_service()  # it reads every account's quotas again: only the first is left
+    pause = lambda n: ("Bash", {"command": f"sleep {n}", "description": "wait"})
+    agent = lambda n, **more: ("Agent", {"description": f"part {n}", "prompt": f"Agent work number {n}.", **more})
+    w.api.acts |= {
+        "the command": ("Bash", {**pause(12)[1], "run_in_background": True}), "Agent work number 7.": pause(16), "Agent work number 8.": pause(20),
+        "the reviewer": agent(7, name="reviewer"), "the agent": agent(8, run_in_background=True),
+    }
+    s.type("Start the command, the reviewer and the agent.")
+    w.wait("the agents are at work", lambda: all(w.api.prompts(f"Agent work number {n}.", "one", ok=True) for n in (7, 8)), 30)
+    w.one.limit("seven_day", 3 * DAY)
+    s.refused("Do the next step.", "one")
+    said = lambda: [r for r in s.rows() if r["type"] == "user" and any(x in str(r["message"]["content"]) for x in ("<teammate-message", "<task-notification"))]
+    time.sleep(30)
+    for r in said():
+        w.say("lab", f"written down: {str(r['message']['content'])[:90]!r}, {'no turn' if r.get('queueTranscriptOnly') else 'a turn'}, {r.get('origin')}, {r.get('rowSource')}")
+    if not any(r.get("queueTranscriptOnly") for r in said()):
+        raise Failed("nothing was written down without a turn: this no longer tries what it is for")
+    two_is_back(w)
+    s.goes_on("two", 50)
+
+
 @scenario("The session keeps its sign-in for 30 seconds after a switch, as on macOS: only the first account is out")
 def old_sign_in(w):
     s = w.ready()
