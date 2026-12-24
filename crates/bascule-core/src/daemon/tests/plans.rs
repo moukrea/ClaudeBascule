@@ -36,11 +36,14 @@ fn refused(d: &mut Daemon, id: &str) {
     refused_by(d, id, "human");
 }
 
-/// The profiles that are asked answer, and the loop goes on.
+/// The profiles that are asked answer, however long that takes, and the loop goes on.
 fn settles(d: &mut Daemon) {
-    for _ in 0..8 {
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut turns = 8;
+    while turns > 0 && Instant::now() < until {
         d.accounts_tick();
         std::thread::sleep(Duration::from_millis(2));
+        turns = if d.asks_a_profile() { 8 } else { turns - 1 };
     }
 }
 

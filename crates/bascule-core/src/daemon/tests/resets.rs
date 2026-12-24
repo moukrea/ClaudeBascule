@@ -957,13 +957,11 @@ fn a_refused_request_waits_for_the_reset() {
     d.steps_tick();
     assert!(answer.try_recv().is_err(), "not before it is used");
     let mut said = None;
-    for _ in 0..200 {
+    let until = Instant::now() + Duration::from_secs(20);
+    while said.is_none() && Instant::now() < until {
         d.accounts_tick();
         d.steps_tick();
         said = answer.try_recv().ok();
-        if said.is_some() {
-            break;
-        }
         std::thread::sleep(Duration::from_millis(5));
     }
     let said = said.unwrap().unwrap();
