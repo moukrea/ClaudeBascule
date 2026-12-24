@@ -328,15 +328,16 @@ fn language_of(variables: impl Iterator<Item = String>, chosen: &[String]) -> St
 }
 
 /// What a stopped session is told, as if its user had typed it: true after a switch and after a
-/// return, and that its last turn was cut. It speaks to Claude: the familiar form.
+/// return, and that its last turn was cut. Its agents were, too: it knows which ones failed, and nothing else
+/// has them go on. It speaks to Claude: the familiar form.
 pub fn default_resume_message(lang: &str) -> String {
     match lang {
-        "fr" => "Reprends là où tu t'étais arrêté : une limite d'utilisation t'a interrompu. Vérifie d'abord ce qui est resté à moitié fait.",
-        "de" => "Mach dort weiter, wo du aufgehört hast: Ein Nutzungslimit hat dich unterbrochen. Prüfe zuerst, was halb fertig geblieben ist.",
-        "es" => "Continúa donde lo dejaste: un límite de uso te interrumpió. Comprueba primero qué quedó a medias.",
-        "it" => "Riprendi da dove ti eri fermato: un limite di utilizzo ti ha interrotto. Controlla prima che cosa è rimasto a metà.",
-        "pt" => "Continua onde paraste: um limite de utilização interrompeu-te. Verifica primeiro o que ficou a meio.",
-        _ => "Continue where you stopped: a usage limit cut you off. First check what was left half done.",
+        "fr" => "Reprends là où tu t'étais arrêté : une limite d'utilisation t'a interrompu. Vérifie d'abord ce qui est resté à moitié fait, et relance les agents et les workflows qu'elle a arrêtés.",
+        "de" => "Mach dort weiter, wo du aufgehört hast: Ein Nutzungslimit hat dich unterbrochen. Prüfe zuerst, was halb fertig geblieben ist, und starte die Agenten und Workflows neu, die es gestoppt hat.",
+        "es" => "Continúa donde lo dejaste: un límite de uso te interrumpió. Comprueba primero qué quedó a medias y reinicia los agentes y los workflows que detuvo.",
+        "it" => "Riprendi da dove ti eri fermato: un limite di utilizzo ti ha interrotto. Controlla prima che cosa è rimasto a metà e riavvia gli agenti e i workflow che ha fermato.",
+        "pt" => "Continua onde paraste: um limite de utilização interrompeu-te. Verifica primeiro o que ficou a meio e reinicia os agentes e os workflows que ele parou.",
+        _ => "Continue where you stopped: a usage limit cut you off. First check what was left half done, and restart the agents and workflows it stopped.",
     }
     .into()
 }
@@ -344,12 +345,12 @@ pub fn default_resume_message(lang: &str) -> String {
 /// The same after an error of the API: no answer at all, a server's error, a refused sign-in.
 pub fn default_cut_message(lang: &str) -> String {
     match lang {
-        "fr" => "Reprends là où tu t'étais arrêté : une erreur de l'API t'a interrompu. Vérifie d'abord ce qui est resté à moitié fait.",
-        "de" => "Mach dort weiter, wo du aufgehört hast: Ein API-Fehler hat dich unterbrochen. Prüfe zuerst, was halb fertig geblieben ist.",
-        "es" => "Continúa donde lo dejaste: un error de la API te interrumpió. Comprueba primero qué quedó a medias.",
-        "it" => "Riprendi da dove ti eri fermato: un errore dell'API ti ha interrotto. Controlla prima che cosa è rimasto a metà.",
-        "pt" => "Continua onde paraste: um erro da API interrompeu-te. Verifica primeiro o que ficou a meio.",
-        _ => "Continue where you stopped: an API error cut you off. First check what was left half done.",
+        "fr" => "Reprends là où tu t'étais arrêté : une erreur de l'API t'a interrompu. Vérifie d'abord ce qui est resté à moitié fait, et relance les agents et les workflows qu'elle a arrêtés.",
+        "de" => "Mach dort weiter, wo du aufgehört hast: Ein API-Fehler hat dich unterbrochen. Prüfe zuerst, was halb fertig geblieben ist, und starte die Agenten und Workflows neu, die er gestoppt hat.",
+        "es" => "Continúa donde lo dejaste: un error de la API te interrumpió. Comprueba primero qué quedó a medias y reinicia los agentes y los workflows que detuvo.",
+        "it" => "Riprendi da dove ti eri fermato: un errore dell'API ti ha interrotto. Controlla prima che cosa è rimasto a metà e riavvia gli agenti e i workflow che ha fermato.",
+        "pt" => "Continua onde paraste: um erro da API interrompeu-te. Verifica primeiro o que ficou a meio e reinicia os agentes e os workflows que ele parou.",
+        _ => "Continue where you stopped: an API error cut you off. First check what was left half done, and restart the agents and workflows it stopped.",
     }
     .into()
 }
@@ -575,7 +576,7 @@ mod tests {
         assert_eq!(s.resume_text(), "Go on, quotas are back.");
         assert_eq!(
             default_resume_message("fr"),
-            "Reprends là où tu t'étais arrêté : une limite d'utilisation t'a interrompu. Vérifie d'abord ce qui est resté à moitié fait."
+            "Reprends là où tu t'étais arrêté : une limite d'utilisation t'a interrompu. Vérifie d'abord ce qui est resté à moitié fait, et relance les agents et les workflows qu'elle a arrêtés."
         );
     }
 
