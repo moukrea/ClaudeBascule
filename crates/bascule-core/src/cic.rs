@@ -492,8 +492,8 @@ impl Kept {
 }
 
 /// When a session, or an agent of one, called one of Claude in Chrome's tools, as the transcripts Claude Code
-/// writes in `projects` say: those written to in the last day and since `since_ms`. The end of each is read: older
-/// calls in a long one do not count.
+/// writes in `projects` say: those written to here in the last day and since `since_ms`. The end of each is read:
+/// older calls in a long one do not count.
 pub fn last_use(projects: &std::path::Path, since_ms: i64, now_ms: i64) -> Option<i64> {
     use std::io::{Read, Seek, SeekFrom};
     const END: u64 = 8 << 20;
@@ -503,10 +503,11 @@ pub fn last_use(projects: &std::path::Path, since_ms: i64, now_ms: i64) -> Optio
     let lately = |dir: std::path::PathBuf| {
         let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
         files.filter_map(move |f| {
-            let p = f.path();
-            let at = f.metadata().and_then(|m| m.modified()).ok()?;
+            let (p, file) = (f.path(), f.metadata().ok()?);
+            let at = file.modified().ok()?;
             let at = at.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
-            (p.extension()? == "jsonl" && at >= since).then_some((at, p))
+            let lately = at >= since && crate::transcript::written_here(&file);
+            (p.extension()? == "jsonl" && lately).then_some((at, p))
         })
     };
     let mut all: Vec<_> = (std::fs::read_dir(projects).ok()?.flatten())
@@ -878,6 +879,13 @@ mod tests {
         assert!((now - last - 2 * HOUR).abs() < 1000);
         // Nothing was written since the last look.
         assert_eq!(last_use(&root, now + HOUR, now), None);
+        // A synchronized folder brought it: it is used on another computer.
+        let there = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let brought = std::fs::File::options()
+            .append(true)
+            .open(root.join("-work/c.jsonl"));
+        brought.unwrap().set_modified(there).unwrap();
+        assert_eq!(last_use(&root, day, now), None);
         // An agent's own transcript, next to its session's.
         std::fs::remove_file(root.join("-work/c.jsonl")).unwrap();
         assert_eq!(last_use(&root, day, now), None);

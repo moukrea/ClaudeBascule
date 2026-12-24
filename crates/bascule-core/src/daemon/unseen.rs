@@ -6,6 +6,7 @@ use super::accounts::model_in;
 use super::strings::tr;
 use super::Daemon;
 use crate::observe::now_ms;
+use crate::transcript::written_here;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -33,7 +34,7 @@ pub(super) struct Unseen {
     logged: bool,
 }
 
-/// The conversations written to since `since`, with their transcripts.
+/// The conversations written to here since `since`, with their transcripts.
 fn at_work(claude: &std::path::Path, since: SystemTime) -> Vec<(String, PathBuf)> {
     let Ok(projects) = std::fs::read_dir(claude.join("projects")) else {
         return vec![];
@@ -50,8 +51,9 @@ fn at_work(claude: &std::path::Path, since: SystemTime) -> Vec<(String, PathBuf)
                 return None;
             }
             let transcript = path.extension().is_some_and(|e| e == "jsonl");
-            let written = f.metadata().and_then(|m| m.modified()).ok()?;
-            (transcript && written >= since).then_some((id, path))
+            let file = f.metadata().ok()?;
+            let lately = file.modified().ok()? >= since && written_here(&file);
+            (transcript && lately).then_some((id, path))
         })
         .collect()
 }
