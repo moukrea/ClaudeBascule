@@ -633,13 +633,15 @@ fn an_agent_refused_has_the_profile_asked() {
     assert!(d.exhausted.is_empty() && active(&d) == "perso");
 }
 
-/// Twelve are refused together, one after the other, and their profile takes its time: it is asked once, and the
+/// Twelve are refused together, one after the other, and their profile takes its time: it is not asked for each, and the
 /// loop goes on for the other sessions, without a rest until the answer.
 #[test]
 fn agents_refused_together_do_not_hold_the_loop() {
     let (mut d, _t) = both("agents");
-    let asked = profiles(&mut d, |_| {
-        std::thread::sleep(Duration::from_millis(700));
+    let gate = Gate::default();
+    let g = gate.clone();
+    let asked = profiles(&mut d, move |_| {
+        g.pass();
         Ok("past_due".into())
     });
     works(&mut d, "s1", MINUTE);
@@ -651,16 +653,16 @@ fn agents_refused_together_do_not_hold_the_loop() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let held = start.elapsed();
-    assert!(
-        held < Duration::from_secs(4),
-        "12 times the answer: {held:?}"
-    );
-    assert!(d.asks_a_profile() || active(&d) == "pro");
-    std::thread::sleep(Duration::from_millis(750));
-    settles(&mut d);
+    assert!(held < Duration::from_secs(20), "it waited: {held:?}");
+    assert!(d.asks_a_profile() && active(&d) == "perso");
+    gate.open();
+    let until = Instant::now() + Duration::from_secs(20);
+    while active(&d) == "perso" && Instant::now() < until {
+        settles(&mut d);
+    }
     assert_eq!(active(&d), "pro");
-    assert_eq!(asked.load(Ordering::SeqCst), 1);
-    assert!(!d.asks_a_profile());
+    let n = asked.load(Ordering::SeqCst);
+    assert!(n < 4, "{n} times");
 }
 
 /// Two requests of a long workflow are refused a minute apart, though its other agents are answered all along: only

@@ -58,21 +58,32 @@ fn unknown(model: &str) -> LastTurn {
     }
 }
 
-/// What the mod has been answered after some turns of the loop, if anything.
+/// One turn of the loop, as far as this goes: what the mod is answered, if anything.
+fn one_turn(d: &mut Daemon, answer: &Answer) -> Option<Value> {
+    d.accounts_tick();
+    d.steps_tick();
+    std::thread::sleep(Duration::from_millis(3));
+    answer.try_recv().ok().map(Result::unwrap)
+}
+
+/// The mod's answer, once it comes.
 fn told_so_far(d: &mut Daemon, answer: &Answer) -> Option<Value> {
-    for _ in 0..12 {
-        d.accounts_tick();
-        d.steps_tick();
-        if let Ok(a) = answer.try_recv() {
-            return Some(a.unwrap());
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until {
+        if let Some(a) = one_turn(d, answer) {
+            return Some(a);
         }
-        std::thread::sleep(Duration::from_millis(3));
     }
     None
 }
 
 fn again(d: &mut Daemon, answer: &Answer) -> Option<bool> {
     told_so_far(d, answer).map(|a| a["again"] == true)
+}
+
+/// The request is still held after some turns.
+fn is_held(d: &mut Daemon, answer: &Answer) -> bool {
+    (0..12).all(|_| one_turn(d, answer).is_none())
 }
 
 fn active(d: &Daemon) -> String {
@@ -217,7 +228,7 @@ fn a_request_waits_for_the_switch() {
         let (mut d, _t) = daemon(&format!("steps-held-{ends}"), true);
         let lock = renews(&d, "pro");
         let answer = at_once(|| asks(&mut d, "s1", five_hours()));
-        assert_eq!(at_once(|| again(&mut d, &answer)), None);
+        assert!(at_once(|| is_held(&mut d, &answer)));
         if ends {
             std::fs::remove_dir(&lock).unwrap();
             waited(&mut d, 1);
@@ -298,18 +309,19 @@ fn the_account_says_what_refused_it() {
 fn the_account_is_read_once_for_all() {
     let (mut d, _t) = both("once");
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let n = reads.clone();
+    let (n, gate) = (reads.clone(), Gate::default());
+    let g = gate.clone();
     d.backoff.clear();
     d.reader.source.fetch = Arc::new(move |token, _| {
         n.fetch_add(usize::from(token == "A-RT-perso"), Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(150));
+        g.pass();
         Ok(usage(&ROOM))
     });
     let all: Vec<Answer> = (0..6)
         .map(|i| asks(&mut d, &format!("s{i}"), unknown("claude-opus-5-5")))
         .collect();
-    assert_eq!(again(&mut d, &all[0]), None);
-    std::thread::sleep(Duration::from_millis(160));
+    assert!(is_held(&mut d, &all[0]));
+    gate.open();
     for a in &all {
         assert_eq!(again(&mut d, a), Some(false));
     }
@@ -318,11 +330,8 @@ fn the_account_is_read_once_for_all() {
     for (secs, n) in [(9, 1), (2, 2), (15, 2), (10, 3)] {
         d.steps_age(secs * 1000);
         let answer = asks(&mut d, "s1", unknown("claude-opus-5-5"));
-        let said = again(&mut d, &answer).or_else(|| {
-            std::thread::sleep(Duration::from_millis(160));
-            again(&mut d, &answer)
-        });
-        assert_eq!((said, reads.load(Ordering::SeqCst)), (Some(false), n));
+        assert_eq!(again(&mut d, &answer), Some(false));
+        assert_eq!(reads.load(Ordering::SeqCst), n);
     }
     d.steps_age(300_000);
     let answer = asks(&mut d, "s1", unknown("claude-opus-5-5"));
@@ -345,7 +354,7 @@ fn an_agent_told_to_slow_down_goes_again_later() {
     answer_with(&mut d, |_| Ok(usage(&ROOM)), "active");
     for (tries, secs) in [(0, 5), (1, 15)] {
         let answer = asks_about(&mut d, "s1", agent(tries));
-        assert_eq!(again(&mut d, &answer), None);
+        assert!(is_held(&mut d, &answer));
         d.steps_age(secs * 1000);
         assert_eq!(again(&mut d, &answer), Some(true));
     }
@@ -586,18 +595,20 @@ fn a_renewed_token_has_the_request_go_again() {
         },
         "active",
     );
+    let gate = Gate::default();
+    let g = gate.clone();
     d.reader.source.renew = Arc::new(move |_, _| {
-        std::thread::sleep(Duration::from_millis(250));
+        g.pass();
         main.set_oauth(Some(&oauth("RT-perso-2")))
     });
     // A refusal can pass: its token is renewed at the second one.
     d.read_at.clear();
     d.read_account("perso");
     let answer = asks(&mut d, "s1", unknown("claude-opus-5-5"));
-    assert_eq!(again(&mut d, &answer), None);
+    assert!(is_held(&mut d, &answer));
     d.steps_age(9_000);
-    assert_eq!(again(&mut d, &answer), None, "it takes its time");
-    std::thread::sleep(Duration::from_millis(260));
+    assert!(is_held(&mut d, &answer), "it takes its time");
+    gate.open();
     assert_eq!(again(&mut d, &answer), Some(true));
     assert_eq!(active(&d), "perso");
 }
@@ -607,12 +618,17 @@ fn a_renewed_token_has_the_request_go_again() {
 fn an_update_waits_for_a_held_request() {
     let (mut d, _t) = both("update");
     assert_eq!(d.update_blocker(), None);
-    d.reader.source.fetch = Arc::new(|_, _| {
-        std::thread::sleep(Duration::from_millis(400));
+    let gate = Gate::default();
+    let g = gate.clone();
+    d.reader.source.fetch = Arc::new(move |_, _| {
+        g.pass();
         Ok(usage(&ROOM))
     });
     d.backoff.clear();
     let answer = asks(&mut d, "s1", unknown("claude-opus-5-5"));
-    assert_eq!(again(&mut d, &answer), None);
+    assert!(is_held(&mut d, &answer));
     assert_eq!(d.update_blocker(), Some("switch"));
+    gate.open();
+    assert_eq!(again(&mut d, &answer), Some(false));
+    assert_eq!(d.update_blocker(), None);
 }
