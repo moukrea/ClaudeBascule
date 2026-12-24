@@ -207,6 +207,24 @@ fn nobody_answers() -> crate::daemon::reads::Source {
     }
 }
 
+/// Holds a thread of the service until the test opens it (half a minute at most): on a slow computer, no pause is long
+/// enough to say that something comes after something else.
+#[derive(Clone, Default)]
+struct Gate(Arc<std::sync::atomic::AtomicBool>);
+
+impl Gate {
+    fn pass(&self) {
+        let until = Instant::now() + Duration::from_secs(30);
+        while !self.0.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn open(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// The service's reads are over, and taken.
 fn read_all(d: &mut Daemon) {
     for _ in 0..5_000 {
