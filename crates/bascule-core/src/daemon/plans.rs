@@ -317,9 +317,7 @@ impl Daemon {
         self.plan_looks.asked.retain(|n, _| names.contains(n));
         for name in names {
             let asked = self.plan_looks.asked.get(&name);
-            let lately = |at: &i64, ms: i64| (0..ms).contains(&(now - at));
-            let mut out = self.plan_looks.out.iter().filter(|(n, _)| *n == name);
-            if asked.is_some_and(|t| lately(t, LOOK_MS)) || out.any(|(_, t)| lately(t, ANSWER_MS)) {
+            if asked.is_some_and(|t| (0..LOOK_MS).contains(&(now - t))) {
                 continue;
             }
             let known = self.accounts.get(&name);

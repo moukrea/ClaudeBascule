@@ -429,39 +429,42 @@ fn a_session_with_a_sign_in_of_its_own_says_nothing() {
 /// is no less one of ours, whatever stops it.
 #[test]
 fn a_session_told_of_windows_that_are_gone_is_still_ours() {
+    let new_windows = |u: &mut Usage| {
+        for (w, hours) in u.windows.iter_mut().zip([1, 167]) {
+            let at = chrono::DateTime::from_timestamp_millis(now_ms() + hours * HOUR);
+            w.resets_at = Some(at.unwrap().to_rfc3339());
+        }
+        u.fetched_at = now_ms() + 1;
+    };
     for (tag, plan) in [
         ("sign-in", false),
         ("plan", true),
         ("sign-in-gone", false),
         ("plan-gone", true),
         ("plan-day", true),
+        ("sign-in-unknown", false),
     ] {
         let (mut d, _t) = three(&format!("gone-{tag}"));
         profiles(&mut d, move |_| {
             Ok(if plan { "past_due" } else { "active" }.into())
         });
-        let mut its = figures(&d, "third");
-        if tag.ends_with("day") {
+        let mut its = match tag {
+            "sign-in-unknown" => own_figures(),
+            _ => figures(&d, "third"),
+        };
+        if tag == "plan-day" {
             // Its last answer was yesterday's: only the week still runs.
             its[0]["resets_at_ms"] = json!(now_ms() - 20 * HOUR);
         }
-        stands(
-            &d,
-            "s1",
-            json!({"turn_at_ms": later(), "turn_end": "answer", "limits": its}),
-        );
+        let its = json!({"turn_at_ms": later(), "turn_end": "answer", "limits": its});
+        stands(&d, "s1", its);
         turn(&mut d);
         if tag.ends_with("gone") {
             d.list.accounts.retain(|a| a.name != "third");
             d.list.save(&d.paths.accounts_file()).unwrap();
             d.handle(Cmd::Restate);
         } else {
-            let u = d.accounts.get_mut("third").unwrap().usage.as_mut().unwrap();
-            for (w, hours) in u.windows.iter_mut().zip([1, 167]) {
-                let at = chrono::DateTime::from_timestamp_millis(now_ms() + hours * HOUR);
-                w.resets_at = Some(at.unwrap().to_rfc3339());
-            }
-            u.fetched_at = now_ms() + 1;
+            new_windows(d.accounts.get_mut("third").unwrap().usage.as_mut().unwrap());
         }
         match plan {
             true => refused(&mut d, "s1"),
@@ -469,6 +472,31 @@ fn a_session_told_of_windows_that_are_gone_is_still_ours() {
         }
         assert!(d.resume.contains_key("c-s1"), "{tag}");
         assert_eq!(active(&d) != "perso", plan, "{tag}");
+    }
+}
+
+/// The accounts' numbers do not say whose a session's figures are: an account that was idle when it was read, or that
+/// has none. It is taken for one of ours.
+#[test]
+fn a_session_nobody_can_place_is_ours() {
+    for tag in ["idle", "unread"] {
+        let (mut d, _t) = both(&format!("doubt-{tag}"));
+        profiles(&mut d, |_| Ok("past_due".into()));
+        let usage = &mut d.accounts.get_mut("perso").unwrap().usage;
+        match tag {
+            "unread" => *usage = None,
+            _ => {
+                let u = usage.as_mut().unwrap();
+                u.windows.iter_mut().for_each(|w| w.resets_at = None);
+                u.fetched_at = now_ms() - MINUTE;
+            }
+        }
+        let its = json!({"turn_at_ms": later(), "turn_end": "answer", "limits": own_figures()});
+        stands(&d, "s1", its);
+        turn(&mut d);
+        refused(&mut d, "s1");
+        assert!(d.resume.contains_key("c-s1"), "{tag}");
+        assert_eq!(active(&d), "pro", "{tag}");
     }
 }
 
@@ -507,13 +535,13 @@ fn a_refusal_nobody_can_place_blames_nobody() {
     assert!(d.plans.is_empty());
 }
 
-/// `--resume` of a conversation that ends on a refusal of another day: nothing is known of today's plan.
+/// `--resume` of a conversation that ends on a refusal: that one is not of now, and may have been answered since.
 #[test]
 fn a_conversation_opened_again_blames_no_plan() {
     let (mut d, _t) = both("opened");
     profiles(&mut d, |_| Ok("past_due".into()));
     d.started_ms = 0;
-    let at = now_ms() - 20 * HOUR;
+    let at = now_ms() - 5 * MINUTE;
     writes(&d, "c-s1", &[prompt("human", at - 100), refusal(at)]);
     let opens =
         json!({"kind": "hello", "turn_at_ms": null, "turn_end": null, "started_ms": now_ms()});
@@ -1077,24 +1105,34 @@ fn a_clock_set_back_is_taken_off_its_times() {
     assert!(!d.no_plan("perso"));
 }
 
-/// The profile's answer comes as the person has just chosen that account: it is no word on a later doubt.
+/// The profile was asked before the person chose that account, and answers after it was refused again: it is no word
+/// on that new doubt.
 #[test]
 fn an_old_answer_of_the_profile_is_not_used_later() {
     let (mut d, _t) = both("old-answer");
     over(&mut d, "pro", "past_due");
-    let slow = Arc::new(AtomicUsize::new(60));
-    let s = slow.clone();
+    let gate = Arc::new(AtomicUsize::new(0));
+    let (g, calls) = (gate.clone(), Arc::new(AtomicUsize::new(0)));
+    let n = calls.clone();
     profiles(&mut d, move |_| {
-        let ms = s.load(Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(ms as u64));
-        Ok(if ms > 0 { "past_due" } else { "active" }.into())
+        if n.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok("active".into());
+        }
+        while g.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok("past_due".into())
     });
     d.plans_are_asked_now();
     d.plans_tick();
+    while calls.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     d.do_switch("pro", "manual", true).unwrap();
-    std::thread::sleep(Duration::from_millis(120));
-    slow.store(0, Ordering::SeqCst);
     refused(&mut d, "s1");
+    gate.store(1, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(30));
+    settles(&mut d);
     assert_eq!(active(&d), "pro");
     assert!(left_out(&d).is_empty());
 }

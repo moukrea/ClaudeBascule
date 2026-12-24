@@ -261,6 +261,7 @@ class Api:
             account = self.kept[session][0]
             call["account"] = account.name
         if account.plan != "active":
+            time.sleep(self.slow / 2)
             say(f"403, the plan of {account.name} is {account.plan}")
             refusal = error("permission_error", "OAuth authentication is currently not allowed for this organization.")
             refusal["error"]["details"] = {"error_visibility": "user_facing", "error_code": "oauth_not_allowed_for_organization"}

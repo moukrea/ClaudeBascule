@@ -840,15 +840,15 @@ def limit_to_an_ended_plan(w):
 def workflow_without_a_plan(w):
     write(f"{HOME}/.claude/settings.json", {"permissions": {"allow": ["Workflow"], "defaultMode": "default"}})
     s = w.ready()
-    script = """export const meta = { name: 'parts', description: 'Eight parts, one after the other' }
-for (let n = 0; n < 8; n++) await agent(`Workflow part ${n}.`)
+    script = """export const meta = { name: 'parts', description: 'Twelve parts, one after the other' }
+for (let n = 0; n < 12; n++) await agent(`Workflow part ${n}.`)
 """
     w.api.acts["Start the workflow."], w.api.slow = ("Workflow", {"script": script}), 2
     s.type("Start the workflow.")
     w.wait("its second agent is at work", lambda: w.api.prompts("Workflow part 1."), 60)
     w.one.plan = "past_due"
     w.wait("an agent is refused", lambda: w.api.prompts("Workflow part", "one", ok=False), 30)
-    w.wait("the last one works on the second account", lambda: w.api.prompts("Workflow part 7.", "two", ok=True), 60)
+    w.wait("the last one works on the second account", lambda: w.api.prompts("Workflow part 11.", "two", ok=True), 60)
     s.rests()
     s.ask("And the next step.", "two")
     if w.api.prompts(RESUME):
