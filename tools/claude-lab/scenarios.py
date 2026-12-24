@@ -382,19 +382,22 @@ def rewound(w):
 
 def takes_back(s, ends):
     """The person takes the conversation back to before its last prompt, which ended on these words."""
-    s.key("Escape")
-    time.sleep(0.3)
-    s.key("Escape")
-    time.sleep(2)
-    s.key("Up")
-    time.sleep(0.5)
-    s.key("Enter")
-    time.sleep(2)
-    if s.info()["status"] != "idle":
-        s.key("Enter")  # what to restore: the conversation
-    s.rests()
-    if s.shows(ends):
-        raise Failed("the conversation was not taken back")
+    for _ in range(3):
+        s.key("Escape")
+        time.sleep(0.3)
+        s.key("Escape")
+        time.sleep(2)
+        s.key("Up")
+        time.sleep(0.5)
+        s.key("Enter")
+        time.sleep(2)
+        if s.info()["status"] != "idle":
+            s.key("Enter")  # what to restore: the conversation
+        s.rests()
+        if not s.shows(ends):
+            return
+        # A busy computer took « Up » after « Enter »: the list closed on where the conversation is. They do it again.
+    raise Failed("the conversation was not taken back")
 
 
 @scenario("Escape on « set to continue automatically »: shown as ready, and sent nothing when the account is back")
