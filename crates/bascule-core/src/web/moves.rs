@@ -330,6 +330,9 @@ impl Job {
             paths: self.paths.clone(),
             id: self.id,
         })?;
+        // Not where they press its buttons themselves: that page is where they are.
+        let front = (!self.plan.guided).then(crate::a11y::front).flatten();
+        let front = front.map(|pid| (pid, crate::observe::now_ms()));
         let mut left = all.len();
         for mut o in all {
             self.still()?;
@@ -338,6 +341,7 @@ impl Job {
                 let mut hub = self.web.lock().unwrap();
                 hub.touches();
                 hub.cic_hold = None;
+                hub.front = hub.front.or(front);
             }
             o.ask()?;
             let look = json!({"type": "move_page", "page": o.page()});

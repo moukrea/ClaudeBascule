@@ -7,10 +7,13 @@
 
 use super::flow::{Control, Desktop, Kind, Page};
 use super::Browser;
-use core_foundation::array::{CFArray, CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex};
+use core_foundation::array::{
+    CFArray, CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFArrayRef,
+};
 use core_foundation::base::{CFGetTypeID, CFRelease, CFRetain, CFType, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
+use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringGetTypeID, CFStringRef};
 use core_foundation::url::{CFURLGetString, CFURLGetTypeID, CFURLRef};
 use std::ffi::c_void;
@@ -43,6 +46,9 @@ extern "C" {
     ) -> AXError;
     fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
     fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, seconds: f32) -> AXError;
+    fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+    fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
+    fn CGWindowListCopyWindowInfo(which: u32, relative_to: u32) -> CFArrayRef;
 }
 
 /// Whether Claude Bascule may use the accessibility (the user allowed it).
@@ -201,6 +207,72 @@ pub(crate) struct Ax {
 
 /// The browser is busy (just started) and did not take the request.
 const AX_CANNOT_COMPLETE: AXError = -25204;
+
+/// A program, by its number.
+fn application(pid: i32) -> El {
+    unsafe {
+        let app = El(AXUIElementCreateApplication(pid));
+        AXUIElementSetMessagingTimeout(app.0, 3.0);
+        app
+    }
+}
+
+/// The program in front of the others, by its number: the one that has the keyboard. The system does not always say
+/// which (`AXFocusedApplication` has no value once a window has closed): else the one whose window is in front, when it
+/// says so itself, since one without a window can be there.
+pub(crate) fn front() -> Option<i32> {
+    let system = El(unsafe { AXUIElementCreateSystemWide() });
+    let app = copy(&system, "AXFocusedApplication");
+    let mut pid = 0;
+    let of = |app: CFType| unsafe { AXUIElementGetPid(app.as_CFTypeRef(), &mut pid) } == AX_OK;
+    if app.is_some_and(of) {
+        return Some(pid);
+    }
+    // Those on the screen, from the front to the back, without the desktop's own.
+    const SHOWN: u32 = 1 | 1 << 4;
+    let all: CFArray<CFDictionary<CFString, CFType>> = unsafe {
+        let all = CGWindowListCopyWindowInfo(SHOWN, 0);
+        (!all.is_null()).then(|| CFArray::wrap_under_create_rule(all))?
+    };
+    let number = |w: &CFDictionary<CFString, CFType>, key: &'static str| {
+        let v = w.find(CFString::from_static_string(key))?;
+        v.downcast::<CFNumber>()?.to_i32()
+    };
+    let first = all
+        .iter()
+        .find(|w| number(w, "kCGWindowLayer") == Some(0))?;
+    let pid = number(&first, "kCGWindowOwnerPID")?;
+    let says = copy(&application(pid), "AXFrontmost")?.downcast::<CFBoolean>()?;
+    bool::from(says).then_some(pid)
+}
+
+/// Put `was` in front again, when a browser is there instead: closing its window, a move leaves it there, and the
+/// person out of the program they were in, and of its full screen.
+pub(crate) fn back_to(was: i32) {
+    let browser = |pid: i32| {
+        let its = |folder: &std::path::Path| {
+            let name = |n: &&str| folder.ends_with(format!("{n}.app/Contents/MacOS"));
+            PROGRAMS.iter().any(name)
+        };
+        program(pid).is_some_and(|p| p.parent().is_some_and(its))
+    };
+    if !front().is_some_and(|now| now != was && browser(now)) {
+        return;
+    }
+    let (app, front) = (application(was), cfstr("AXFrontmost"));
+    let yes = CFBoolean::true_value();
+    unsafe {
+        AXUIElementSetAttributeValue(app.0, front.as_concrete_TypeRef(), yes.as_CFTypeRef());
+    }
+}
+
+/// The program a process runs.
+pub(crate) fn program(pid: i32) -> Option<std::path::PathBuf> {
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr() as *mut c_void, buf.len() as u32) };
+    let path = String::from_utf8_lossy(&buf[..len.max(0) as usize]).into_owned();
+    (len > 0).then(|| path.into())
+}
 
 /// Running processes of the browser a move works in.
 fn processes(browser: &Browser) -> Vec<i32> {

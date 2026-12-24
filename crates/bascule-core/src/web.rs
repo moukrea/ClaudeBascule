@@ -402,6 +402,9 @@ pub struct WebHub {
     pub cic_here: Option<bool>,
     /// The pages of the move under way that another Connector saw, in its own profile (`strays`).
     pub strayed: Vec<String>,
+    /// The program that was in front when a page of a move opened (`a11y::front`), and when: it is there again once
+    /// that page is closed.
+    pub front: Option<(i32, i64)>,
     /// The same for claude.ai (`cic::site`), and whether it goes there now.
     pub web_pending: Option<crate::cic::Pending>,
     pub web_hold: Option<crate::cic::Wait>,
@@ -686,7 +689,11 @@ impl WebHub {
                 return;
             }
             // A switch may have sent it elsewhere meanwhile: it is asked again.
-            if self.restoring.take().is_some_and(|r| r.back == self.renew_back) {
+            if self
+                .restoring
+                .take()
+                .is_some_and(|r| r.back == self.renew_back)
+            {
                 let now = crate::observe::now_ms();
                 self.restored = self.renew_back.take().map(|b| (now, b));
             }

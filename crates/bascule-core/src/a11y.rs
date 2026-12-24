@@ -921,6 +921,23 @@ type Reader = win::Uia;
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 type Reader = flow::Nothing;
 
+/// The program the person has in front, for `back_to`. Where the system gives the keyboard back by itself when a
+/// window closes, None (Linux, Windows).
+pub(crate) fn front() -> Option<i32> {
+    #[cfg(target_os = "macos")]
+    return mac::trusted().then(mac::front).flatten();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// The page a move opened is closed: that program is in front again (macOS).
+pub(crate) fn back_to(was: i32) {
+    #[cfg(target_os = "macos")]
+    mac::back_to(was);
+    #[cfg(not(target_os = "macos"))]
+    let _ = was;
+}
+
 /// The browser's pages through the system's accessibility, for one move or one consent.
 pub struct Hand {
     reader: Reader,

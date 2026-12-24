@@ -472,6 +472,12 @@ impl Daemon {
         }
         if hub.renew_back.is_none() {
             hub.restore_first = false;
+            // The pages of a move are closed. Long after, they have gone on to something else.
+            let over = !Self::browser_driven(&hub);
+            let front = hub.front.take_if(|_| over);
+            if let Some((was, _)) = front.filter(|(_, at)| (now - at).abs() < 300_000) {
+                let _ = alive::spawn("the program in front", move || crate::a11y::back_to(was));
+            }
             return;
         }
         // Without the Connector there is nobody to ask, nor with that of another browser: it is done
