@@ -187,6 +187,8 @@ impl Daemon {
             }) => {
                 self.signins.remove(account);
                 self.refused.remove(account);
+                // With another organization's plan, maybe.
+                self.forget_plan(account);
                 if let Some(email) = address {
                     self.has_new_address(account, &email);
                 }

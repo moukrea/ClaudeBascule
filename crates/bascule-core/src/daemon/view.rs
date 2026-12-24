@@ -66,8 +66,8 @@ impl Daemon {
                     "refused": self.is_refused(&a.name),
                     // This computer's company does not accept its organization (`claude_auth.rs`).
                     "barred": self.auth.barred.contains(&a.name),
-                    // Since when Anthropic refuses its plan, which leaves it out (`plans.rs`).
-                    "no_plan": self.plans.get(&a.name).filter(|_| self.no_plan(&a.name)).map(|r| r.since_ms),
+                    // Anthropic refuses its plan, which leaves it out: what its profile says of it (`plans.rs`).
+                    "no_plan": self.why_no_plan(&a.name),
                     "exhausted": self.exhausted.get(&a.name),
                     // A reset Anthropic offers it, being used (`claim_view`).
                     "reset": self.claim_view(&a.name),

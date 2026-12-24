@@ -3,6 +3,7 @@
 
 use super::resume::{due, requests};
 use super::*;
+use crate::daemon::signin::Then;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 const HOUR: i64 = 3_600_000;
@@ -74,11 +75,10 @@ fn the_sessions_a_plan_stopped_go_on_with_another_account() {
         let text = asked(&d, id)["text"].clone();
         assert!(text.as_str().unwrap().contains("an API error cut you off"));
     }
-    // One notice, which stays: only they can pay.
     let told = told(&d);
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].contains("a payment is late"), "{told:?}");
-    assert!(published(&d, "perso")["no_plan"].is_i64());
+    assert!(told[0].contains("perso@example.com's plan"), "{told:?}");
+    assert!(published(&d, "perso")["no_plan"].is_string());
     assert_eq!(published(&d, "pro")["no_plan"], Value::Null);
     // No new sign-in helps, and none is asked for.
     assert!(!d.is_refused("perso"));
@@ -252,6 +252,10 @@ fn with_nobody_else_the_sessions_wait_for_its_first_answer() {
         said[0].contains("perso") && said[0].contains("plan"),
         "{said:?}"
     );
+    // What its profile says is no news then.
+    profile_says(&mut d, "past_due");
+    d.accounts_tick();
+    assert!(told(&d).is_empty());
     assert_eq!(state(&mut d, "s1"), EntryState::Waiting);
     assert_eq!(requests(&d, "s1") + requests(&d, "s2"), 0);
     std::thread::sleep(Duration::from_millis(5));
@@ -293,17 +297,34 @@ fn a_key_has_no_plan() {
     assert!(events_of(&d, "plan.refused").is_empty());
 }
 
-/// The profiles say this of a plan, and are asked now.
-fn profile_says(d: &mut Daemon, state: &'static str) {
+/// What the profiles answer from now on, by token; how many times they were asked.
+fn profiles(
+    d: &mut Daemon,
+    says: impl Fn(&str) -> anyhow::Result<String> + Send + Sync + 'static,
+) -> Arc<AtomicUsize> {
+    let n = Arc::new(AtomicUsize::new(0));
+    let asked = n.clone();
     d.reader.source.plan = Arc::new(move |token| {
         assert!(token.starts_with("A-RT-"), "the token itself: {token}");
-        Ok(state.into())
+        asked.fetch_add(1, Ordering::SeqCst);
+        says(token)
     });
+    n
+}
+
+/// They are asked now, and their answers taken.
+fn asked_now(d: &mut Daemon) {
     d.plans_are_asked_now();
-    for _ in 0..50 {
+    for _ in 0..10 {
         d.plans_tick();
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// The profiles say this of a plan, and are asked now.
+fn profile_says(d: &mut Daemon, state: &'static str) {
+    profiles(d, move |_| Ok(state.into()));
+    asked_now(d);
 }
 
 /// Its profile says that a payment is late: nobody goes there, for days if need be, until it says otherwise.
@@ -321,10 +342,10 @@ fn a_plan_that_is_paid_again_is_used_again() {
         turn(&mut d);
     }
     assert_eq!(state(&mut d, "s1"), EntryState::Waiting);
-    assert!(published(&d, "perso")["no_plan"].is_i64());
+    assert!(published(&d, "perso")["no_plan"].is_string());
     // A restart does not forget what its profile said.
     let mut d = restarted(d);
-    assert!(published(&d, "perso")["no_plan"].is_i64());
+    assert!(published(&d, "perso")["no_plan"].is_string());
     for name in ["perso", "pro"] {
         numbers(&mut d, name, &[("five_hour", 40.0), ("seven_day", 20.0)]);
     }
@@ -452,4 +473,146 @@ fn no_reset_is_used_on_a_plan_that_is_refused() {
         // Quiet hands would panic if one was asked for.
         d.accounts_tick();
     }
+}
+
+/// Its profile says what there is to do: told once, on the card for as long as it lasts. When it knows nothing
+/// of the refusal, nothing is asked of the person.
+#[test]
+fn what_its_profile_says_is_told_once() {
+    for (state, card, title) in [
+        ("past_due", "late", "a payment of perso@example.com is late"),
+        ("canceled", "over", "perso@example.com's plan has ended"),
+        ("active", "refused", ""),
+    ] {
+        let (mut d, _t) = both(&format!("told-{state}"));
+        refused(&mut d, "s1");
+        d.accounts_tick();
+        assert_eq!(told(&d).len(), 1, "the switch");
+        profile_says(&mut d, state);
+        let said = told(&d);
+        assert_eq!(said.len(), usize::from(!title.is_empty()), "{said:?}");
+        assert!(said.iter().all(|t| t.contains(title)), "{said:?}");
+        assert_eq!(published(&d, "perso")["no_plan"], card);
+        for _ in 0..3 {
+            asked_now(&mut d);
+            d.accounts_tick();
+        }
+        assert!(told(&d).is_empty());
+    }
+    // One that rests, whose quotas are refused: no session had to find out.
+    let (mut d, _t) = both("told-at-rest");
+    d.plan_refused_to_a_read("pro", false);
+    profile_says(&mut d, "unpaid");
+    d.accounts_tick();
+    assert_eq!(told(&d).len(), 1);
+}
+
+/// The pause is over: the account is shown, and gone to, from that very turn on.
+#[test]
+fn a_pause_that_ends_is_seen_at_once() {
+    let (mut d, _t) = both("pause");
+    d.settings.auto_switch = false;
+    refused(&mut d, "s1");
+    d.accounts_tick();
+    d.publish();
+    assert_eq!(d.shared.lock().unwrap()["nowhere"]["windows"], "");
+    d.plan_ages(7 * HOUR);
+    d.accounts_tick();
+    d.publish();
+    let shown = d.shared.lock().unwrap().clone();
+    assert_eq!(shown["nowhere"], Value::Null);
+    assert_eq!(published(&d, "perso")["no_plan"], Value::Null);
+}
+
+/// A spare account refused once is not asked about for weeks.
+#[test]
+fn its_profile_is_asked_only_while_it_is_left_out() {
+    let (mut d, _t) = both("asked");
+    refused(&mut d, "s1");
+    d.accounts_tick();
+    let asked = profiles(&mut d, |_| Ok("active".into()));
+    asked_now(&mut d);
+    let before = asked.load(Ordering::SeqCst);
+    assert!(before > 0);
+    d.plan_ages(HOUR);
+    for _ in 0..3 {
+        asked_now(&mut d);
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), before);
+}
+
+#[test]
+fn a_profile_that_cannot_be_read_is_in_the_journal_once() {
+    let (mut d, _t) = both("unread");
+    for name in ["perso", "pro"] {
+        d.plan_refused(name, now_ms(), false);
+    }
+    profiles(&mut d, |token| match token {
+        "A-RT-perso" => anyhow::bail!("profile: HTTP 403"),
+        _ => Ok("past_due".into()),
+    });
+    for _ in 0..5 {
+        asked_now(&mut d);
+    }
+    let all = events_of(&d, "plan.state");
+    let errors = all.iter().filter(|e| e["data"]["error"].is_string());
+    assert_eq!(errors.count(), 1, "{all:?}");
+}
+
+/// Signed in again from its card while it is left out: with another organization, maybe.
+#[test]
+fn a_new_sign_in_starts_over() {
+    let (mut d, _t) = both("signed-in");
+    d.rules.started = Some(Instant::now());
+    refused(&mut d, "s1");
+    d.accounts_tick();
+    signs_in(&d, "perso", "RT-perso-2");
+    d.take_in("perso", Then::Nothing, None);
+    d.accounts_tick();
+    assert_eq!(events_of(&d, "login.adopted").len(), 1);
+    assert!(!d.no_plan("perso"));
+}
+
+/// The sign-in of an account without a plan ends too: a new one would not help.
+#[test]
+fn nobody_is_asked_to_sign_in_for_a_plan_that_is_over() {
+    let (mut d, _t) = both("ended");
+    refused(&mut d, "s1");
+    d.accounts_tick();
+    profile_says(&mut d, "canceled");
+    let perso = d.paths.account_slot("perso");
+    perso.set_oauth(Some(&ended())).unwrap();
+    d.handle(Cmd::Restate);
+    all_out(&mut d);
+    let (help, _) = d.help_words("en", true, false);
+    assert_eq!(help, "");
+}
+
+/// The quotas of the account in use are refused for its plan though its sessions are answered: a limit may come
+/// before the service sees it, which is told as for any other failure.
+#[test]
+fn quotas_nobody_reads_are_told_whatever_refuses_them() {
+    let (mut d, _t) = both("silent");
+    d.reader.source.fetch = Arc::new(|token, _| match token {
+        "A-RT-perso" => anyhow::bail!("usage: no plan (HTTP 403)"),
+        _ => Ok(usage(&[("five_hour", 10.0), ("seven_day", 10.0)])),
+    });
+    profiles(&mut d, |_| Ok("active".into()));
+    for i in 0..3 {
+        d.backoff.clear();
+        d.read_at.clear();
+        d.read_account("perso");
+        asked_now(&mut d);
+        if i == 0 {
+            d.reader.unread.get_mut("perso").unwrap().since_ms -= 3 * HOUR;
+        }
+        stands(&d, "s2", json!({"status": "busy", "turn_end": null}));
+        turn(&mut d);
+        d.accounts_tick();
+        d.review();
+        d.tell_unread();
+    }
+    assert_eq!(active(&d), "perso");
+    let said = told(&d);
+    assert_eq!(said.len(), 1, "{said:?}");
 }

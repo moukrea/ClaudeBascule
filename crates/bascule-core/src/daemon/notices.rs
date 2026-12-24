@@ -269,11 +269,22 @@ impl Daemon {
                 self.sessions_words(&lang, true)
             },
         ]);
-        // Only they can pay.
-        match why {
-            Why::SignedOut(why) if why == NO_PLAN => self.notify_you(&title, &body, true),
-            _ => self.notify(&title, &body, false),
+        self.notify(&title, &body, false);
+    }
+
+    /// Its profile says why the plan of an account is refused: `late`, a payment is awaited, or it is over.
+    /// Only they can do something about it. Not once more after « nobody left », which says it.
+    pub(super) fn tell_plan(&self, name: &str, late: bool) {
+        if self.said.has("nowhere no_plan") && self.active().as_deref() == Some(name) {
+            return;
         }
+        let (title, body) = match late {
+            true => ("plan_late_title", "plan_late_body"),
+            false => ("plan_over_title", "plan_over_body"),
+        };
+        let lang = self.lang();
+        let title = tr(&lang, title).replace("{a}", &self.label(name));
+        self.notify_you(&title, &tr(&lang, body), true);
     }
 
     /// The model nobody has room for, when the sessions of the others go on.
@@ -326,7 +337,8 @@ impl Daemon {
         let rotation = engine::rotation(&self.settings, &all);
         let out = |n: &&String| {
             let v = self.accounts.get(*n);
-            v.is_some_and(|v| v.state.place == Where::SignedOut) && !self.renews_alone(n)
+            let out = v.is_some_and(|v| v.state.place == Where::SignedOut);
+            out && !self.renews_alone(n) && !self.no_plan(n)
         };
         let names: Vec<String> = rotation.iter().filter(out).map(|n| self.label(n)).collect();
         let sign_in = if names.is_empty() {
@@ -620,8 +632,8 @@ impl Daemon {
                     let title = tr(&lang, "claude_missing_title");
                     self.notify_you(&title, &tr(&lang, "claude_missing_body"), true);
                 }
-            } else if self.is_refused(name) || u.kind == NO_PLAN {
-                // Its sign-in is asked for as one that ended (`renewal.rs`); its plan is said elsewhere.
+            } else if self.is_refused(name) || self.no_plan(name) {
+                // Its sign-in is asked for as one that ended (`renewal.rs`); its plan is told (`tell_plan`).
             } else if is_active && since(u, HOUR_MS) && self.at_work() {
                 if self.said.first(&key, "active", 0) {
                     let title = tr(&lang, "unread_title").replace("{a}", &self.label(name));
@@ -635,6 +647,7 @@ impl Daemon {
             .accounts
             .iter()
             .filter(|(n, v)| v.state.place == Where::Resting && active.as_ref() != Some(*n))
+            .filter(|(n, _)| !self.no_plan(n))
             .count();
         if old == 0 || old < resting {
             self.said.forget("unread_all");

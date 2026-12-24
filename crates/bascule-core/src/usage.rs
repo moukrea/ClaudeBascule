@@ -443,7 +443,9 @@ pub fn plan_state(access_token: &str) -> Result<String> {
     let its = profile(access_token)?;
     let state = its.pointer("/organization/subscription_status");
     let state = state.and_then(Value::as_str);
-    state.map(str::to_string).context("profile: no plan")
+    state
+        .map(str::to_string)
+        .context("profile: nothing on the plan")
 }
 
 /// Seconds to wait after a 429 from the usage API, read from the error message.

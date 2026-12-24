@@ -12,6 +12,7 @@ accounts[].exhausted.windows
 accounts[].has_alias
 accounts[].label
 accounts[].name
+accounts[].no_plan
 accounts[].place
 accounts[].refused
 accounts[].renew.error

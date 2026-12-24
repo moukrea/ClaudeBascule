@@ -756,7 +756,7 @@ function renderAccounts(root) {
       : a.place !== "signed_out" ? null // not known yet: the service has just started
       : signInButton(a, "btn ink", a.ended ? "sign_in_again" : "sign_in");
     const err = a.barred ? el("div", { class: "err", text: tr("err_barred") })
-      : a.no_plan ? el("div", { class: "err", text: tr("err_no_plan"), "data-tip": "claude.ai/settings/billing" })
+      : a.no_plan && a.place !== "signed_out" ? el("div", { class: "err", text: tr(NO_PLAN[a.no_plan] || "err_plan_refused") })
       : a.usage_error && a.place !== "signed_out" ? el("div", { class: "err", text: usageError(a.usage_error, a), "data-tip": a.usage_error })
       : a.usage && isOld(a) ? el("div", { class: "err old", text: tr("numbers_read", { t: fmtSeen(a.usage.fetched_at) }) }) : null;
     // Its next sign-in (a.renew): under way, being checked, tried again later, or a minute of the user's
@@ -793,6 +793,8 @@ function isOld(a) {
   const period = a.place === "active" ? st.active_poll_seconds * 1000 : st.reread_resting_minutes * 60000;
   return Date.now() - a.usage.fetched_at > 2 * period + 60000;
 }
+// Why Claude Code cannot use an account's plan (`no_plan`): what its profile says of it.
+const NO_PLAN = { refused: "err_plan_refused", late: "err_plan_late", over: "err_plan_over" };
 // A quota read failure in plain words (USAGE_ERRORS, i18n.js), with when the numbers shown were read
 // (only the usage API's numbers are shown); the raw error stays in the tooltip. A refusal of
 // Anthropic's can pass (an incident): only one that lasts (`refused`) asks for a new sign-in.
@@ -1276,7 +1278,7 @@ const fullest = (a, g) => Math.round(Math.max(0, ...refilled(a, g).map((w) => w.
 const endOf = (g) => (g.ends_at ? new Date(g.ends_at).getTime() : Infinity);
 const limitsMet = (a) => [...new Set([...windowsOf(a).filter((w) => w.percent >= 100).map((w) => w.name), ...((a.exhausted && a.exhausted.windows) || [])])];
 const misses = (a, g) => limitsMet(a).length > 0 && !limitsMet(a).some((w) => refills(g, w));
-const canUse = (a, g) => !!g.id && g.resets_left > 0 && !g.paused && endOf(g) > Date.now() && !["signed_out", "unknown"].includes(a.place)
+const canUse = (a, g) => !!g.id && g.resets_left > 0 && !g.paused && endOf(g) > Date.now() && !["signed_out", "unknown"].includes(a.place) && !a.no_plan
   && !misses(a, g) && (g.usable_now || (g.use_requires_limit && limitsMet(a).length > 0));
 const clearName = (c) => ({ five_hour: tr("clear_five_hour"), seven_day: tr("clear_seven_day"), [MODELS_WEEK]: tr("clear_model_week") })[c] || winName(c);
 // Those with a name people know: an offer also lists limits of other programs, by their technical names.

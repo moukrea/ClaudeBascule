@@ -564,6 +564,7 @@ What a read that fails means:
 | --- | --- |
 | 429 | nothing for that long, an hour at most (Anthropic answers an expired token with 429s and `Retry-After: 3600` on every later try). The pause is the token's: another one is read at once |
 | 401 or 403 in Anthropic's own words (`authentication_error`, `permission_error`) | its sign-in is refused. At the next refusal, Claude Code renews the token, once (`vault::renew_refused`), if Anthropic took another account's meanwhile: else the fault may be an incident, and a renewal could only lose a good sign-in. It comes back good, or the sign-in is known to be over. Still refused, the account is left and stays out until a new sign-in, and the person is told |
+| 403 « OAuth authentication is currently not allowed for this organization » | its plan is refused (« Switching rules »): neither a new token nor a sign-in helps. A resting account is left out at once; no session of the one in use is moved before its profile, or a session, says the same |
 | 401 or 403 with any other page | the network's (a filter, a proxy, a VPN exit): tried again, and the sign-in is not in doubt |
 | no connection, a 5xx | tried again after 30 s, then later and later, up to 5 minutes |
 | Claude Code did not renew the token | at the next regular read |
@@ -718,15 +719,16 @@ a limit, a sign-in, a setting) and once a minute, and applies the answer.
   seat any more. Every request is refused then (403), no new sign-in helps, and the account is left like one
   that is signed out. Seen for real on 1 December 2026, a minute after a switch to an account that had all its
   quotas, and again on the 8th: every session refused until its person came back. The account's profile
-  (`/api/oauth/profile`) has its biller's word, `organization.subscription_status`: it is asked at once, then
-  every five minutes. Nobody goes there by itself while that word is another one than `active`; for a quarter
-  of an hour when it is `active` all along (an incident's refusal, a payment that has just come through), and
-  for six hours when it cannot be read, longer each time it is refused again. A refusal that comes with
-  numbers of the same account less than 15 s old, or too near a switch to know whose it is, moves nobody
-  before the profile has spoken, or before the session's next try is refused too. It is over when the profile
-  says `active` after another word, when Claude answers there in a turn begun since, with a new sign-in, or
-  when the person chooses that account. The card, one notification and the Log say it (`plan.refused`,
-  `plan.works`).
+  (`/api/oauth/profile`) has its biller's word, `organization.subscription_status`; it is asked at once, then
+  every five minutes for as long as the account is left out. Nobody goes there by itself while that word is
+  another one than `active` or `trialing`; for a quarter of an hour when it was one of these all along (an
+  incident's refusal, a payment that has just come through), and for six hours when the profile cannot be read,
+  longer each time the account is refused again. A refusal that comes with numbers of the same account less than
+  15 s old, or too near a switch to know whose it is, moves nobody before the profile has spoken; when it does
+  not, the session's next tries say. It is over when the profile says `active` after another word, when Claude
+  answers there in a turn begun since, with a new sign-in, or when the person chooses that account. The card and
+  the Log say it (`plan.refused`, `plan.works`), and one notification what there is to do, once the profile says
+  that a payment is late (`past_due`, `unpaid`, `incomplete`) or that the plan is over (any other word).
 
 **Who is in use.** An account signed in from Claude Code itself (`/login`) joins the list
 (`accounts.adopted`; in a rotation the person made, it stays out of it and they are told), and one of

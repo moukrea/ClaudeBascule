@@ -46,10 +46,9 @@ pub(super) type Plans = BTreeMap<String, Refusal>;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Refusal {
-    /// When it was refused first, and last.
-    pub since_ms: i64,
+    /// When it was refused last.
     last_ms: i64,
-    /// Nobody goes there by itself before.
+    /// Nobody goes there by itself before; 0 once that is over.
     until_ms: i64,
     /// None: it is in doubt, and nobody leaves it for that.
     times: usize,
@@ -67,8 +66,13 @@ type Answer = (String, Result<String, String>);
 pub(super) struct Looks {
     asked: HashMap<String, i64>,
     said: Arc<Mutex<Vec<Answer>>>,
-    /// Why the last one had no answer: in the journal once.
-    error: String,
+    /// Why an account's had no answer last time: in the journal once.
+    errors: HashMap<String, String>,
+}
+
+/// Whether the biller waits for a payment, or the plan is over.
+fn is_late(state: &str) -> bool {
+    matches!(state, "past_due" | "unpaid" | "incomplete")
 }
 
 fn nth(all: &[i64], n: usize) -> i64 {
@@ -133,9 +137,6 @@ impl Daemon {
     pub(super) fn plan_refused(&mut self, name: &str, at_ms: i64, by_read: bool) {
         let known = self.no_plan(name);
         let r = self.plans.entry(name.to_string()).or_default();
-        if r.times == 0 {
-            r.since_ms = at_ms;
-        }
         r.last_ms = r.last_ms.max(at_ms);
         r.by_read |= by_read;
         // Every session at work is refused, one after the other: once is enough.
@@ -149,13 +150,32 @@ impl Daemon {
         self.rules.look_again = true;
     }
 
-    /// Its plan works, or nothing is known of it any more.
-    pub(super) fn plan_works(&mut self, name: &str) {
-        if self.plans.remove(name).is_some_and(|r| r.times > 0) {
+    /// Its plan works.
+    fn plan_works(&mut self, name: &str) {
+        if self.forget_plan(name) {
             self.event("plan.works", json!({"account": name}));
+        }
+    }
+
+    /// Nothing is known of its plan any more: it can be another one. Whether it was refused.
+    pub(super) fn forget_plan(&mut self, name: &str) -> bool {
+        let refused = self.plans.remove(name).is_some_and(|r| r.times > 0);
+        if refused {
             self.rules.look_again = true;
             self.works_again(|c| c == Cut::Plan);
         }
+        refused
+    }
+
+    /// Why nobody can use this account's plan, for the window: a payment is late, it is over, or it is
+    /// refused though its profile knows nothing of it.
+    pub(super) fn why_no_plan(&self, name: &str) -> Option<&'static str> {
+        let r = self.plans.get(name).filter(|_| self.no_plan(name))?;
+        Some(match r.state.as_deref() {
+            Some(state) if is_late(state) => "late",
+            Some(_) => "over",
+            None => "refused",
+        })
     }
 
     /// A read of its quotas ended well.
@@ -177,26 +197,37 @@ impl Daemon {
         }
         let said = std::mem::take(&mut *self.plan_looks.said.lock().unwrap());
         for (name, answer) in said {
-            let error = answer.as_ref().err().cloned().unwrap_or_default();
-            if !error.is_empty() && error != self.plan_looks.error {
-                self.event("plan.state", json!({"account": name, "error": error}));
-            }
-            self.plan_looks.error = error;
-            if let Ok(state) = answer {
-                self.plan_stands(&name, &state);
+            match answer {
+                Ok(state) => {
+                    self.plan_looks.errors.remove(&name);
+                    self.plan_stands(&name, &state);
+                }
+                Err(e) if self.plan_looks.errors.get(&name) == Some(&e) => {}
+                Err(e) => {
+                    self.event("plan.state", json!({"account": name, "error": e}));
+                    self.plan_looks.errors.insert(name, e);
+                }
             }
         }
         let now = now_ms();
         self.plans
             .retain(|_, r| r.times > 0 || now - r.last_ms < DOUBT_MS);
+        // Left out no more: shown, and gone to, from this turn on.
+        let over = |r: &&mut Refusal| r.state.is_none() && (1..=now).contains(&r.until_ms);
+        for r in self.plans.values_mut().filter(over) {
+            r.until_ms = 0;
+            self.rules.look_again = true;
+        }
         self.look_at_plans();
     }
 
-    /// Ask the profiles of the accounts left that way where their plan stands: nothing else says that it was
-    /// paid. With the token its quotas are read with, which those reads keep fresh.
+    /// Ask the profiles of the accounts left out that way, or in doubt, where their plan stands: nothing else
+    /// says that it was paid. With the token its quotas are read with, which those reads keep fresh.
     fn look_at_plans(&mut self) {
         let now = now_ms();
-        let names: Vec<String> = self.plans.keys().cloned().collect();
+        let asks = |(n, r): &(&String, &Refusal)| r.times == 0 || self.no_plan(n);
+        let names = self.plans.iter().filter(asks).map(|(n, _)| n.clone());
+        let names: Vec<String> = names.collect();
         self.plan_looks.asked.retain(|n, _| names.contains(n));
         for name in names {
             let asked = self.plan_looks.asked.get(&name);
@@ -244,9 +275,12 @@ impl Daemon {
         if !works {
             let state: String = state.chars().take(40).collect();
             if r.state.as_ref() != Some(&state) {
-                r.state = Some(state.clone());
+                let first = r.state.replace(state.clone()).is_none();
                 self.event("plan.state", json!({"account": name, "state": state}));
                 self.rules.look_again = true;
+                if first {
+                    self.tell_plan(name, is_late(&state));
+                }
             }
         } else if r.state.is_some() {
             // It was not, and is again: paid.

@@ -949,7 +949,7 @@ impl Daemon {
         let new = !matches!(before, Some(Where::Resting | Where::Active));
         // Signed in again: with another organization's plan, maybe.
         if new && self.rules.started.is_some() {
-            self.plan_works(name);
+            self.forget_plan(name);
         }
         if new && *now == Where::Resting && self.rules.started.is_some() {
             self.rules.arrived.push(name.to_string());

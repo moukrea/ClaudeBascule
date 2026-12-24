@@ -124,7 +124,8 @@ fn error_kind(e: &str) -> &'static str {
     } else if has(&["429"]) {
         "rate_limited"
     } else if has(&["no plan (HTTP"]) {
-        "no_plan"
+        // Refused for good, its card says so (`no_plan`).
+        "server"
     } else if has(&["refused (HTTP", "HTTP 401", "no token"]) {
         "auth"
     } else if has(&["blocked", "HTTP 403"]) {
@@ -185,8 +186,14 @@ pub fn view(state: &Value) -> Value {
                 .map(error_kind)
                 // A refusal of Anthropic's can pass: only one that lasts asks for a sign-in.
                 .map(|k| if k == "auth" && a["refused"] == false { "server" } else { k });
-            // Its quotas are read all the same.
-            let error = if a["no_plan"].is_i64() { Some("no_plan") } else { error };
+            // Its quotas may be read all the same.
+            let plan = match a["no_plan"].as_str().filter(|_| a["place"] != "signed_out") {
+                Some("late") => Some("plan_late"),
+                Some("over") => Some("plan_over"),
+                Some(_) => Some("plan_refused"),
+                None => None,
+            };
+            let error = plan.or(error);
             json!({
                 "name": name,
                 // Its place in the account list, which sets its colour in the app.
@@ -344,7 +351,7 @@ mod tests {
         for (error, word) in [
             ("usage: refused (HTTP 401)", "auth"),
             ("no token", "auth"),
-            ("usage: no plan (HTTP 403)", "no_plan"),
+            ("usage: no plan (HTTP 403)", "server"),
             ("usage: blocked (HTTP 403)", "blocked"),
             ("usage: HTTP 429, retry after 0s", "rate_limited"),
             ("refresh: Claude Code did not refresh the token", "refresh"),
@@ -354,6 +361,15 @@ mod tests {
             ("network: Anthropic does not answer", "network"),
         ] {
             assert_eq!(error_kind(error), word, "{error}");
+        }
+        for (no_plan, word) in [
+            ("late", "plan_late"),
+            ("over", "plan_over"),
+            ("refused", "plan_refused"),
+        ] {
+            let mut s = state();
+            s["accounts"][0]["no_plan"] = json!(no_plan);
+            assert_eq!(view(&s)["accounts"][2]["error"], word);
         }
         for (refused, word) in [(false, "server"), (true, "auth")] {
             let mut s = state();
