@@ -927,3 +927,47 @@ fn a_switch_begun_before_the_limit_does_not_hold_the_sessions_it_stops() {
     waited(&mut d, 11);
     assert_eq!(d.active().as_deref(), Some("third"));
 }
+
+/// The reset offered to the account in use is used at its limit: the request that was refused waits for that, and goes
+/// again on the same account.
+#[test]
+fn a_refused_request_waits_for_the_reset() {
+    let (mut d, _t, server) = world(
+        "held",
+        "at_limit",
+        [with_weekly(week(100.0), 1), week(20.0), week(30.0)],
+    );
+    stands(&d, "s1", json!({"status": "busy", "turn_end": null}));
+    turn(&mut d);
+    let (reply, answer) = std::sync::mpsc::channel();
+    let ends = now_ms() + 3 * DAY;
+    let step = crate::claude_mod::Step {
+        agent: false,
+        sent_ms: now_ms(),
+        tries: 0,
+        by: LastTurn::limit(Some("seven_day".into()), Some(ends), now_ms()),
+        stale: false,
+        retried: false,
+    };
+    d.handle(Cmd::ModStep {
+        session: "s1".into(),
+        step,
+        reply,
+    });
+    d.steps_tick();
+    assert!(answer.try_recv().is_err(), "not before it is used");
+    let mut said = None;
+    for _ in 0..200 {
+        d.accounts_tick();
+        d.steps_tick();
+        said = answer.try_recv().ok();
+        if said.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let said = said.unwrap().unwrap();
+    assert_eq!(said, json!({"again": true, "message": null}), "no switch");
+    assert_eq!(d.active().as_deref(), Some("perso"));
+    assert_eq!(server.lock().unwrap().left("perso"), 0);
+}

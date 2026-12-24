@@ -895,6 +895,33 @@ pub fn limit_of(r: &Value, now: i64) -> LastTurn {
     }
 }
 
+/// A request refused in the middle of a turn (a `step` report): the mod asks whether it can be made again.
+pub struct Step {
+    /// An agent's, not the main loop's.
+    pub agent: bool,
+    /// When it went, and how many times it was made again already.
+    pub sent_ms: i64,
+    pub tries: usize,
+    /// The model it names, and the full window by the session's figures, if any.
+    pub by: LastTurn,
+    /// These figures were so before it went: they can be of an account Claude Code has left.
+    pub stale: bool,
+    /// Claude Code tried it again by itself before it gave up.
+    pub retried: bool,
+}
+
+pub fn step_of(r: &Value, now: i64) -> Step {
+    let by = limit_of(r, now);
+    Step {
+        agent: r["agent"] == true,
+        sent_ms: r["sent_ms"].as_i64().unwrap_or(now),
+        tries: r["tries"].as_u64().unwrap_or(0) as usize,
+        by,
+        stale: r["stale"] == true,
+        retried: r["retried"] == true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

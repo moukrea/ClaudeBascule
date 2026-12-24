@@ -6,6 +6,9 @@
 // - Says that a usage limit stopped the session. The service handles it as any limit report: it
 //   switches accounts, or marks the account exhausted. The stop is kept here until a turn starts,
 //   and every report carries it: a service that restarted, or missed a report, learns it again.
+// - Holds a request Anthropic refuses in the middle of a turn while the service takes Claude Code to an
+//   account that answers, then makes it again: the turn goes on, and no agent is lost. What follows is
+//   for when that cannot be.
 // - Says how each turn ended: the service has a session the API cut go on too.
 // - Resumes the session when the service asks: the resume message is submitted as the user's own,
 //   once per stop, only while the session is idle, never over a dialog, a turn or a prompt being
@@ -41,6 +44,16 @@ const FOLDER = '/'
 const REPORT_MS = 15000
 /** The service answers within 45 s that Claude in Chrome may be used. */
 const BROWSER_MS = 50000
+/** It answers within 120 s whether a refused request can be made again; a request is, this many times. */
+const STEP_MS = 130000
+const AGAIN_TIMES = 8
+/**
+ * A refusal ends its request within milliseconds. What lasts longer is something else (it thinks, or tries
+ * again later), which the person sees at once.
+ */
+const ENDS_MS = 500
+/** A request held for longer than this is told of in the session. */
+const WAITS_MS = 8000
 /** What the service did not hear is said again after this, then less and less often. */
 const AGAIN_MS = 10000
 const AGAIN_MAX_MS = 300000
@@ -195,6 +208,48 @@ export function register(on) {
   on('turn.start', ($, e, next) => {
     if (e.agentId === undefined) turnStarted($, e)
     return next(e)
+  })
+
+  // A request Anthropic refuses (a limit, a sign-in or a plan that ended) is held while the service takes
+  // Claude Code to another account, then made again: the turn goes on, and an agent is not lost. Of what
+  // Claude Code says of a request before its answer begins, the last thing is held for a moment: it is the
+  // refusal when the request ends there.
+  on('turn.step', async function* ($, e, next) {
+    for (let tries = 0; ; tries++) {
+      const sent = await now($)
+      const full = await fullWindow($, sent)
+      const stream = next(e)
+      let held = null
+      let said = 0
+      let result
+      for (;;) {
+        const coming = stream.next()
+        if (held && (await lasts($, coming))) {
+          yield held
+          held = null
+        }
+        const c = await coming
+        if (c.done) {
+          result = c.value
+          break
+        }
+        if (held) yield held
+        held = null
+        if (c.value.kind !== 'engine') {
+          yield c.value
+          return yield* stream
+        }
+        held = c.value
+        said += 1
+      }
+      const refused = result && result.stopReason === null
+      // A refusal is one thing said, two for a sign-in that is over; more are tries of Claude Code's own.
+      const asked = { sent, full, tries, retried: said > 2 }
+      if (refused && tries < AGAIN_TIMES && (await maybe(() => goesAgain($, e, next, asked), false))) continue
+      // Interrupted meanwhile: the person asks for nothing more, and has no use for the refusal.
+      if (held && !(refused && isCut(next))) yield held
+      return result
+    }
   })
 
   // Where settings hooks run, Claude Code says why the turn stopped. The check starts at once, so
@@ -567,6 +622,51 @@ async function agentLimit($, e) {
   // Claude Code opens its usage-limit menu for a limit only.
   if (!plan) aside = { answered }
   await answered
+}
+
+/** Whether nothing comes from a request for a moment. */
+function lasts($, coming) {
+  const comes = coming.then(() => false, () => false)
+  return Promise.race([comes, $.clock.sleep(ENDS_MS).then(() => true, () => false)])
+}
+
+/** The person interrupted what this hook is at (Escape). */
+function isCut(next) {
+  return Boolean(next.signal && next.signal.aborted)
+}
+
+/**
+ * Whether a request that was refused can be made again now. The service answers once it has done what it can,
+ * apart from the reports, which go on meanwhile; without it, the refusal goes its way at once. `full`: the
+ * window that was full as the request went, at `sent`.
+ */
+async function goesAgain($, e, next, { sent, full, tries, retried }) {
+  if (!me || isCut(next)) return false
+  const at = await now($)
+  const its = windowOf(await fullWindow($, at))
+  const before = windowOf(full)
+  // These figures are the last answer's that had some: an account's that Claude Code left, say.
+  const stale = its.claim !== null && its.claim === before.claim && its.resets_at_ms === before.resets_at_ms
+  // Claude Code can open its usage-limit menu for it once the turn is over.
+  if (its.claim) aside = { answered: Promise.resolve(null) }
+  const body = { kind: 'step', agent: e.agentId !== undefined, model: e.model, ...its, stale, retried, sent_ms: sent, at_ms: at, tries }
+  const ask = async () => {
+    const r = await $.process.run(command('report'), { stdin: said(body), cwd: FOLDER, env: environment(), timeoutMs: STEP_MS })
+    return r && r.exitCode === 0 ? JSON.parse(r.stdout) : null
+  }
+  // The person interrupts it meanwhile (Escape).
+  const cut = new Promise((done) => {
+    if (isCut(next)) done(null)
+    else if (next.signal) next.signal.addEventListener('abort', () => done(null), { once: true })
+  })
+  const waits = $.clock.after(WAITS_MS, () => {
+    if (e.agentId === undefined && standing && standing.holds) $.ui.toast(standing.holds, { timeoutMs: 10000 })
+  })
+  const answer = await Promise.race([maybe(ask, null), cut])
+  waits.cancel()
+  if (!answer || answer.again !== true) return false
+  if (typeof answer.message === 'string' && answer.message) $.ui.toast(answer.message)
+  return true
 }
 
 /**

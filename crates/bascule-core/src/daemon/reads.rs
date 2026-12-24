@@ -162,7 +162,7 @@ pub(super) struct Reader {
 
 impl Reader {
     /// Claude Code may be renewing this account's token now: its sign-in must not move meanwhile.
-    fn renewing(&self, name: &str) -> bool {
+    pub(super) fn renewing(&self, name: &str) -> bool {
         let r = self.running.get(name);
         r.is_some_and(|r| r.renewing.load(Ordering::SeqCst))
     }

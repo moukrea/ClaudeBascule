@@ -87,6 +87,8 @@ pub(super) struct Looks {
     out: Vec<Ask>,
     /// Why an account's had no answer last time: in the journal once.
     errors: HashMap<String, String>,
+    /// Asked about once, with no refusal of a plan yet: something else was refused, nobody knows why.
+    once: Vec<String>,
     /// What is told at the next turn, once it is known who takes over: whose plan, and whether a payment is late.
     news: Vec<(String, bool)>,
     /// Since when a word is known to be a day old.
@@ -175,6 +177,15 @@ impl Daemon {
         json!({"switched": false, "reason": NO_PLAN, "active": self.active()})
     }
 
+    /// Something was refused on this account, nobody knows why: whether that is its plan is asked too.
+    pub(super) fn may_be_its_plan(&mut self, name: &str) {
+        let asked = self.plan_looks.asked.get(name);
+        if !asked.is_some_and(|t| (0..TOGETHER_MS).contains(&(now_ms() - t))) {
+            self.plan_looks.asked.remove(name);
+            self.plan_looks.once.push(name.to_string());
+        }
+    }
+
     /// Whether a profile has still to answer: sessions may be refused until it does.
     pub(super) fn asks_a_profile(&self) -> bool {
         let now = now_ms();
@@ -199,7 +210,7 @@ impl Daemon {
     }
 
     /// Since when every request is the account's in use.
-    fn settled_ms(&self) -> i64 {
+    pub(super) fn settled_ms(&self) -> i64 {
         let switched = self.last_switch.as_ref().map_or(0, |ls| ls.at_ms);
         switched + self.paths.main.keeps_ms()
     }
@@ -268,7 +279,7 @@ impl Daemon {
         let out = &mut self.plan_looks.out;
         said.retain(|(ask, _)| out.contains(ask));
         out.retain(|ask| !said.iter().any(|(a, _)| a == ask));
-        if self.plans.is_empty() {
+        if self.plans.is_empty() && said.is_empty() && self.plan_looks.once.is_empty() {
             return;
         }
         // Claude answers on the account in use, refused before: nobody else could take over.
@@ -313,8 +324,15 @@ impl Daemon {
         let now = now_ms();
         let asks = |r: &Refusal| r.out(now) || now - r.last_ms < DOUBT_MS;
         let names = self.plans.iter().filter(|(_, r)| asks(r));
-        let names: Vec<String> = names.map(|(n, _)| n.clone()).collect();
-        self.plan_looks.asked.retain(|n, _| names.contains(n));
+        let mut names: Vec<String> = names.map(|(n, _)| n.clone()).collect();
+        let once = std::mem::take(&mut self.plan_looks.once);
+        names.extend(once);
+        names.sort();
+        names.dedup();
+        let recent = |t: &i64| now - *t < TOGETHER_MS;
+        self.plan_looks
+            .asked
+            .retain(|n, t| names.contains(n) || recent(t));
         for name in names {
             let asked = self.plan_looks.asked.get(&name);
             if asked.is_some_and(|t| (0..LOOK_MS).contains(&(now - t))) {
@@ -352,6 +370,19 @@ impl Daemon {
     /// What the profile of an account left out, or in doubt, says of its plan.
     fn plan_stands(&mut self, name: String, said: Said) {
         let now = now_ms();
+        let works = matches!(said.as_deref(), Ok("active" | "trialing"));
+        if !self.plans.contains_key(&name) {
+            // Asked about for want of a better reason: only a word against it says something.
+            if works || said.is_err() {
+                return;
+            }
+            let new = Refusal {
+                first_ms: now,
+                last_ms: now,
+                ..Default::default()
+            };
+            self.plans.insert(name.clone(), new);
+        }
         let Some(r) = self.plans.get_mut(&name) else {
             return;
         };
@@ -366,7 +397,7 @@ impl Daemon {
             }
         };
         self.plan_looks.errors.remove(&name);
-        if matches!(&state[..], "active" | "trialing") {
+        if works {
             // It was not, and is again: paid. Else there is nothing against the plan: the next tries say.
             if r.state.is_some() {
                 self.plan_works(&name);
@@ -434,5 +465,13 @@ impl Daemon {
     /// The sessions that were cut go one after the other: each one's turn comes.
     pub fn cuts_wait_no_more(&mut self) {
         self.cuts.next_ms = 0;
+    }
+}
+
+#[cfg(test)]
+impl Refusal {
+    /// Its account was left so many times, and is not any more.
+    pub fn left_before(&mut self, times: usize) {
+        (self.times, self.until_ms) = (times, 0);
     }
 }

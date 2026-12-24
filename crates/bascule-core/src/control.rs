@@ -33,6 +33,9 @@ use std::time::{Duration, Instant};
 /// How long a session's mod waits for the service's loop to handle its limit: it is then answered
 /// with what stands (`standing`).
 const LIMIT_ANSWER: Duration = Duration::from_millis(700);
+/// How long the mod holds a refused request for the service to say whether it can be made again: the loop
+/// answers within two minutes (`daemon/steps.rs`).
+const STEP_ANSWER: Duration = Duration::from_secs(120);
 
 pub fn socket_path(paths: &Paths) -> PathBuf {
     paths.state.join("bascule.sock")
@@ -512,7 +515,8 @@ fn standing(ctx: &Ctx, session: Option<&str>) -> Option<Value> {
     let lang = s.lang();
     let hint = strings::tr(&lang, "limit_menu_hint");
     let away = format!("{} {hint}", strings::tr(&lang, "service_away"));
-    Some(json!({"message": text, "menu": menu, "away": away}))
+    let holds = strings::tr(&lang, "request_held");
+    Some(json!({"message": text, "menu": menu, "away": away, "holds": holds}))
 }
 
 /// A usage limit stopped a session (`mod.report`, kind `limit`). The hub knows it by now; the
@@ -556,6 +560,23 @@ fn take_limit(ctx: &Ctx, p: &Value, standing: Option<Value>) -> Result<Value> {
         answer["standing"] = s;
     }
     Ok(answer)
+}
+
+/// A request of a session was refused in the middle of a turn (`mod.report`, kind `step`): whether it can be
+/// made again, once Claude Code is on an account that answers.
+fn take_step(ctx: &Ctx, p: &Value) -> Result<Value> {
+    let session = p["session"].as_str().context("no session")?.to_string();
+    let step = claude_mod::step_of(p, now_ms());
+    let ask = ask(
+        ctx,
+        |reply| Cmd::ModStep {
+            session,
+            step,
+            reply,
+        },
+        STEP_ANSWER,
+    );
+    Ok(ask.unwrap_or_else(|_| json!({"again": false})))
 }
 
 /// Have the service's loop do something, and wait for its answer. Carried out whatever happens, even
@@ -1088,7 +1109,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
         "artifacts.publish" => request(ctx, |reply| Cmd::Pages { reply }, COME),
         // The Claude Code mod, from a session: where it stands, `limit` (a usage limit stopped its
         // turn), `resume` (its answer to a resume request). Answered at once, whatever the
-        // service's loop is at.
+        // service's loop is at; but for `browser` and `step`, which wait for what they ask.
         "mod.report" => {
             let (known, watch) = {
                 let mut hub = ctx.mods.lock().unwrap();
@@ -1097,6 +1118,7 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             let standing = standing(ctx, p.get("session").and_then(Value::as_str));
             match p.get("kind").and_then(Value::as_str) {
                 Some("limit") => return take_limit(ctx, p, standing),
+                Some("step") => return take_step(ctx, p),
                 // The session is about to call one of Claude in Chrome's tools.
                 Some("browser") => browser_ready(ctx),
                 _ => {}

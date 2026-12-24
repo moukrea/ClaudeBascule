@@ -523,6 +523,7 @@ impl Daemon {
             .as_ref()
             .is_some_and(|s| now - s.at_ms < settle)
             || self.held_switch.is_some()
+            || !self.steps.is_empty()
             || !self.rechecks.is_empty()
             || self.pages.running()
         {

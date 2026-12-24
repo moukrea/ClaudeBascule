@@ -152,7 +152,10 @@ pub fn page(paths: &Paths, limit: usize, before: Option<i64>, group: Option<&str
             continue;
         };
         let kind = v["kind"].as_str().unwrap_or_default();
-        if LEFT_OUT.contains(&kind) || group.is_some_and(|g| g != group_of(kind)) {
+        // Of the refused requests, the Log says those of a main loop that went again.
+        let quiet =
+            kind == "resume.in_turn" && (v["data"]["again"] != true || v["data"]["agent"] == true);
+        if quiet || LEFT_OUT.contains(&kind) || group.is_some_and(|g| g != group_of(kind)) {
             continue;
         }
         if let Some(same) = out.last_mut().filter(|o| repeats(o, &v)) {
@@ -181,6 +184,7 @@ fn repeats(newer: &Value, older: &Value) -> bool {
         }
         if let Some(o) = d.as_object_mut() {
             o.remove("retry_after_s");
+            o.remove("ms");
         }
         d
     };
@@ -317,6 +321,28 @@ mod tests {
             (vec!["switchx1".into()], &json!(false))
         );
         assert_eq!(kinds(&page(&t.0, 40, None, Some("resume"))), [""; 0]);
+    }
+
+    /// Hundreds of agents refused in their turns are not what the Log is read for.
+    #[test]
+    fn only_what_went_again_in_a_main_loop_shows() {
+        let its = |again: bool, agent: bool, ms: u64| json!({"session": "s", "again": again, "agent": agent, "ms": ms});
+        let mut text = lines(0, 1, "switch", json!({"from": "a", "to": "b"}));
+        text += &lines(100, 1, "resume.in_turn", its(true, false, 90));
+        text += &lines(200, 1, "resume.in_turn", its(true, false, 2_000));
+        for i in 0..300 {
+            text += &lines(
+                300 + i,
+                1,
+                "resume.in_turn",
+                its(i % 2 == 0, true, i as u64),
+            );
+        }
+        text += &lines(900, 1, "resume.in_turn", its(false, false, 60));
+        let t = folder("in-turn", &text, "");
+        let v = page(&t.0, 40, None, None);
+        let shown = vec!["resume.in_turnx2".to_string(), "switchx1".to_string()];
+        assert_eq!((kinds(&v), &v["more"]), (shown, &json!(false)));
     }
 
     /// Forty times the same thing at the end of a page: forty, not forty then thirty-nine.

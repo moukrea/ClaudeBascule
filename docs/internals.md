@@ -549,7 +549,8 @@ the next. The other accounts are read every fifteen minutes (`reread_resting_min
 while nobody has room. A service that starts has the last numbers in `snapshot.json`. Whatever it is at,
 the service does not read an account twice within twenty seconds, but for a switch, a new sign-in, the
 person's « Re-read quotas » and a limit, once in ten seconds (a test counts the requests of an hour of
-each strange state that once asked without end).
+each strange state that once asked without end), and for a request refused in a turn nobody knows why (« The
+Claude Code mod »): once in ten seconds too, less and less often as long as that tells nothing.
 
 A session's own rate limits (`$.session.usage()`) are what its last answer said: behind the account
 whenever another session works, and the previous account's after a switch until the new one answers.
@@ -857,7 +858,8 @@ of the account's usage windows, and since when: "Quotas" above). `kind` says why
 (at `session.start`, and when the service asks: it restarted), `state`, `title`, `turn` (a turn the
 service waits for started or ended, or one ended in an error), `limit`, `resume`, `usage` (while a turn runs, looked at every
 20 s: a point more of a window past `watch` percent, which the answers to its reports give), `browser`
-(it is about to use Claude in Chrome; sent apart from the others, which do not wait for its answer). A
+(it is about to use Claude in Chrome) and `step` (a request was refused). These two go apart from the others,
+which do not wait for their answers. A
 report the service does not hear is followed by a `hello` until it does. A report up to 0.18.1 says what
 its kind names only, and no turn.
 
@@ -877,11 +879,44 @@ its kind names only, and no turn.
   session's. The account is handled, and the session is left alone, since its main loop works on: what it
   is told promises nothing of its going on. The account's plan refused to an agent is told the same way
   (`plan`). Claude Code starts the next agent some 60 ms later, whatever the hook waits for: those started
-  before it changed account are refused too.
+  before it changed account are refused too. (That is what is left when a request could not be made again,
+  below.)
 - A process that comes to show a stopped conversation (`claude --resume`, `/resume`, the agents view,
   which moves it to a new process under a new id, a reload of the mod) knows it from
   `$.session.messages()`: the last answer is « You've hit your … limit ». Its stop says
   `how: "start"`, and the service reads the rest in the transcript.
+
+**A refused request is made again in its turn** (`daemon/steps.rs`). Claude Code raises `turn.step` around
+each request of a turn, the main loop's or an agent's, and a hook there can make it more than once. One that
+Anthropic refuses streams a single chunk, what Claude Code says of the refusal, and has a result with no
+`stopReason` (2.1.358; a request it tries again by itself streams a chunk for each try). The mod holds the last
+chunk of a request for half a second, or until the next one, and asks the service about a request that ends there
+(`mod.report`, kind `step`: `agent`, `model`, when it went and was refused in `sent_ms` and `at_ms`, `tries`;
+`claim` and `resets_at_ms` as for a limit, `stale` when that window was full before the request went already,
+`retried` when Claude Code tried it again by itself).
+Told `again`, it sends the request once more, with the sign-in Claude Code has by then: nothing of the refusal is
+shown or written, no menu opens, no message is sent, and an agent is not lost, which Claude Code gives up when its
+request is refused (a workflow gets null for it).
+
+- The service answers once Claude Code can use an account that has room: after a switch, one that Claude Code
+  holds up included, and on macOS once it no longer goes on with the sign-in it had. Two minutes at most: an
+  agent that shows nothing for ten is given up (2.1.358). Those that went before a switch only wait for that.
+- **What refused it.** A window that this refusal filled in the session's figures: it is handled as any limit.
+  Else nothing says: a model's week, a sign-in or a plan that ended, an outage, a request that is wrong. (After a
+  switch, the figures are the former account's until the new one answers: what they say then is of no account.)
+  The account in use is read, and its profile asked when the refusal came at once, together for those refused
+  together. What these say decides: its model's week counts as a limit. Nothing against the account, or no
+  answer: the refusal goes its way.
+- An agent refused at once by an account that has room and answers goes again there after 5 seconds, then 15:
+  nothing else brings it back, and Anthropic asks to slow down at times (« not your usage limit »).
+- The refusal also goes its way when nobody has room, when the automatic switch or `switch_on_limit` is off, for a
+  session's own when `auto_send` is (the person wants to be asked before it goes on), for a session with a key
+  or a token of its own, without the service, and after eight tries. All the rest of this
+  chapter is then what follows. `BASCULE_NO_AGAIN` in the service's environment has every refusal go its way:
+  most of the lab's scenarios are about that.
+- Escape ends the wait at once. An update waits for the requests that are held. A session whose request waits for
+  more than eight seconds says so in a toast (`request_held`).
+- Claude Code raises no `turn.step` for a compaction or `/btw`: these are refused as before.
 
 The answer to a limit comes at once, whatever the service's loop is at (`control::take_limit`: a quota read
 can hold it for minutes): what the loop did when it is quick, else what stands. It carries a message the mod
@@ -1146,8 +1181,9 @@ a session at work on account `one`, with `two` (the least used) and `three` at r
 where the sign-ins are, `w.wait(what, happened, seconds)` anything else. Check what the person or the servers see,
 not the journal or the mod's messages, which change with the service. Then run it several times (`--times 5`): one
 that fails now and then is worth nothing. One that takes more than a minute is marked `long`: it starts first, so
-that the end does not wait for it alone. A fault with no fix yet is written all the same and marked `known`, with
-its name; the fix removes the mark.
+that the end does not wait for it alone. One where a refused request is made again in its turn, as for real, is
+marked `again`; the others have the refusal stop the session. A fault with no fix yet is written all the same and
+marked `known`, with its name; the fix removes the mark.
 
 **What it does not see:**
 

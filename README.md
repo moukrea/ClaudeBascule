@@ -29,8 +29,10 @@ account **before** you hit a usage limit, and gets the work a limit interrupted 
 - **Offered resets, used when they serve**: in one click, or by themselves when no account has quota
   left, if you say so.
 - **Switch by hand** whenever you like, in one click.
-- **Interrupted sessions go on by themselves** with a message of your choice, or in one click if
-  you prefer to be asked, through Claude Bascule's mod for Claude Code.
+- **A limit does not stop you**: the request it refuses goes again on the next account, in the same
+  turn. The agents of a workflow go on too.
+- **Interrupted sessions go on by themselves** once an account has room, with a message of your choice,
+  or in one click if you prefer to be asked. Both through Claude Bascule's mod for Claude Code.
 - **Everything adjustable**: thresholds, delays, the order of accounts, notifications, theme,
   language (English, French, German, Spanish, Italian, Portuguese).
 - **Updates itself**: a new version installs on its own, within a few hours, once nothing is under
@@ -134,11 +136,13 @@ use every 5 minutes, more often as it fills up) and switches before a limit stop
 It installs its mod for Claude Code by itself (Claude Code 2.1.333 or later), and tells you so
 once. In each Claude Code session of a terminal, the mod:
 
-- tells Claude Bascule the moment a usage limit stops the session, so it switches at once instead
-  of at the next quota read;
+- holds a request that a usage limit refuses, while Claude Bascule takes Claude Code to an account that
+  has room, and sends it again: the turn goes on as if nothing had happened, and none of your agents is
+  lost. It does the same when the account's sign-in or its plan ends. (With **Settings → Resume → Resume
+  without asking** off, a session waits for your word, and only its agents go on.)
 - lets per-model limits (a model's weekly limit) count only for models your sessions are using;
-- gets the session going again with your message: as soon as an account has room, be it at once or
-  days later, across restarts and updates. **Settings → Resume** has it ask you first instead. The
+- when no account has room, gets the session going again with your message as soon as one does, be it
+  minutes or days later, across restarts and updates. **Settings → Resume** has it ask you first instead. The
   message never goes over a running turn, a question Claude Code is asking you, or a prompt you are
   typing; it is tried again until Claude answers, and Claude Bascule tells you if it gives up. A
   session you went on with, interrupted or dismissed is left alone. One you open again more than a

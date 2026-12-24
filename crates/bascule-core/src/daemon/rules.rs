@@ -56,6 +56,8 @@ pub(super) struct Rules {
     idle: String,
     /// The account in use is over a threshold, and nobody else has room at all.
     pub alone: bool,
+    /// That nobody can take over is not said now: a report that comes next has more to say.
+    pub hushed: bool,
     /// How full a window of the account in use is by its sessions' own figures, past the last read.
     figures: f64,
     /// The account in use at the last turn, and for how many turns nobody has been.
@@ -727,7 +729,7 @@ impl Daemon {
             return;
         }
         self.waiting_return = s.back.clone();
-        if told {
+        if told && !self.rules.hushed {
             self.tell_nowhere(active, &s);
         }
     }
