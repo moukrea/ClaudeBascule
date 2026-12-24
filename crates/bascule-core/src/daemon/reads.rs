@@ -45,6 +45,7 @@ const HICCUP_MS: i64 = 5 * 60_000;
 type Token = dyn Fn(&Slot, bool, i64) -> anyhow::Result<Option<String>> + Send + Sync;
 type Renew = dyn Fn(&Slot, bool) -> anyhow::Result<()> + Send + Sync;
 type Fetch = dyn Fn(&str, bool) -> anyhow::Result<Usage> + Send + Sync;
+type Plan = dyn Fn(&str) -> anyhow::Result<String> + Send + Sync;
 
 /// Where the numbers come from: Claude Code keeps the token fresh, Anthropic's usage API answers.
 /// The tests put their own.
@@ -54,6 +55,8 @@ pub(super) struct Source {
     /// Have Claude Code renew a token Anthropic refuses, whatever its own date says.
     pub renew: Arc<Renew>,
     pub fetch: Arc<Fetch>,
+    /// Where a token's plan stands (`plans.rs`).
+    pub plan: Arc<Plan>,
 }
 
 impl Default for Source {
@@ -72,6 +75,7 @@ impl Default for Source {
                 vault::renew_refused(slot, is_main)
             }),
             fetch: Arc::new(usage::fetch),
+            plan: Arc::new(usage::plan_state),
         }
     }
 }
@@ -373,7 +377,7 @@ fn no_answer(error: &str) -> bool {
 fn answered(error: Option<&str>) -> Option<bool> {
     let Some(e) = error else { return Some(true) };
     match usage::error_kind(e) {
-        "rate_limited" | "refused" | "unknown_answer" => Some(true),
+        "rate_limited" | "refused" | "no_plan" | "unknown_answer" => Some(true),
         "blocked" => Some(false),
         "network" if no_answer(e) => Some(false),
         "network" if e.starts_with("usage: HTTP") => Some(true),
@@ -602,7 +606,15 @@ impl Daemon {
         let late = r.usage.as_ref().is_some_and(|u| self.of_before(&name, u));
         let usage = r.usage.filter(|_| !late);
         let kind = r.error.as_deref().map(usage::error_kind);
+        // Whatever the words, on an account whose plan is over: neither a new token nor a sign-in helps.
+        let kind = match kind {
+            Some("refused") if self.plan_is_over(&name) => Some("no_plan"),
+            kind => kind,
+        };
         self.plan_retry(&name, kind, r.error.as_deref(), r.token, r.renewed);
+        if kind == Some("no_plan") {
+            self.plan_refused_to_a_read(&name);
+        }
         if let Some(u) = &usage {
             if in_use {
                 self.learn_speed(kept.as_ref(), u);
@@ -701,6 +713,8 @@ impl Daemon {
             // Claude Code did not refresh the token: at the next regular read (each try runs Claude
             // Code), never with the expired token, which Anthropic answers with 429s.
             Some("refresh" | "signed_out") => {}
+            // At the regular pace: another token would be refused too.
+            Some("no_plan") => {}
             Some(_) => return self.retry_soon(name, error.unwrap_or_default()),
         }
         self.failures.remove(name);

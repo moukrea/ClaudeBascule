@@ -198,6 +198,7 @@ impl Daemon {
                 // that began before says of it is of the former one.
                 self.switched_at = Some(Instant::now());
                 self.handle(Cmd::Restate);
+                self.plan_signed_in(account);
                 let ends_ms = self.ends_ms(account);
                 let done = renew::Done {
                     at_ms: now,

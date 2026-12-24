@@ -332,6 +332,21 @@ fn renew_notes(state: &serde_json::Value) -> std::collections::HashMap<String, S
         .collect()
 }
 
+/// The accounts Claude Code cannot use for their plan, and why, in brackets: what a status line ends on.
+fn plan_notes(state: &serde_json::Value) -> std::collections::HashMap<String, String> {
+    let note = |a: &serde_json::Value| {
+        let why = match a["no_plan"].as_str()? {
+            "late" => "a payment is late: https://claude.ai/settings/billing",
+            "over" => "it has ended: https://claude.ai/settings/billing",
+            _ => "Anthropic refuses it for now",
+        };
+        let name = a["name"].as_str()?.to_string();
+        Some((name, format!("  (Claude Code cannot use its plan: {why})")))
+    };
+    let all = state["accounts"].as_array().into_iter().flatten();
+    all.filter_map(note).collect()
+}
+
 /// What a status line says of an account's sign-in when no number or date can: it cannot be read just
 /// now, it ended (and what is `next`), or Claude Code keeps it where only Claude Code reads it.
 fn sign_in_note(s: &vault::AccountState, next: Option<&str>) -> Option<String> {
@@ -551,6 +566,8 @@ fn run() -> Result<()> {
             let state = (!json).then(|| control::call(&paths, "state", json!({})));
             let state = state.and_then(Result::ok).unwrap_or_default();
             let next = renew_notes(&state);
+            let plans = plan_notes(&state);
+            let plan = |name: &str| plans.get(name).map(String::as_str).unwrap_or_default();
             // Why nothing can be saved on this computer, and what a switch waits for.
             for what in ["obstacle", "switching"] {
                 if let Some(text) = state[what]["text"].as_str() {
@@ -572,8 +589,8 @@ fn run() -> Result<()> {
                     let next = next.get(&v.state.name).map(String::as_str);
                     let detail = match (&v.usage, &v.usage_error, sign_in_note(&v.state, next)) {
                         (_, _, Some(note)) => note,
-                        (Some(u), _, _) => windows(u),
-                        (None, Some(e), _) => e.clone(),
+                        (Some(u), _, _) => windows(u) + plan(&v.state.name),
+                        (None, Some(e), _) => e.clone() + plan(&v.state.name),
                         _ => String::new(),
                     };
                     println!(
@@ -599,7 +616,7 @@ fn run() -> Result<()> {
                             println!("{:<8} {:<10} {:<24} {note}", s.name, place, s.email)
                         }
                         None => println!(
-                            "{:<8} {:<10} {:<24} token until {}  refresh until {}{}",
+                            "{:<8} {:<10} {:<24} token until {}  refresh until {}{}{}",
                             s.name,
                             place,
                             s.email,
@@ -607,7 +624,8 @@ fn run() -> Result<()> {
                             when(t.and_then(|t| t.refresh_expires_at)),
                             next.get(&s.name)
                                 .map(|n| format!("  ({n})"))
-                                .unwrap_or_default()
+                                .unwrap_or_default(),
+                            plan(&s.name)
                         ),
                     }
                 }

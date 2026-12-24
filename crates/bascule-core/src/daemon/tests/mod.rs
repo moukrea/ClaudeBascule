@@ -9,6 +9,7 @@ mod imports;
 mod limits;
 mod mods;
 mod pages;
+mod plans;
 mod reach;
 mod reads;
 mod renewal;
@@ -201,6 +202,7 @@ fn nobody_answers() -> crate::daemon::reads::Source {
         }),
         renew: Arc::new(|_, _| Ok(())),
         fetch: Arc::new(|_, _| anyhow::bail!("usage: request failed: no network in the tests")),
+        plan: Arc::new(|_| anyhow::bail!("profile: request failed: no network in the tests")),
     }
 }
 

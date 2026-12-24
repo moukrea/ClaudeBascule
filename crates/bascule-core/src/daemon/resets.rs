@@ -106,6 +106,7 @@ impl Daemon {
             self.list.by_name(name).is_some(),
             "unknown account '{name}'"
         );
+        ensure!(!self.no_plan(name), "reset: no_plan");
         let u = self.usage_of(name).cloned();
         let u = u.context("reset: the account's quotas are not known yet")?;
         let named = |g: &&Grant| Some(g.id.as_str()) == grant;
@@ -211,6 +212,10 @@ impl Daemon {
         match c.next(u.as_ref(), now) {
             Step::Wait => {}
             Step::Read => self.read_for_claim(&c, now),
+            // It would be lost: nobody can use what it refills.
+            Step::Send if self.no_plan(&c.account) => {
+                self.claim_ends(Step::Over("no_plan".into()));
+            }
             Step::Send => self.send_claim(&u.unwrap_or_default(), now),
             step => self.claim_ends(step),
         }

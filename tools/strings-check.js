@@ -198,6 +198,8 @@ const INTERNAL = [
   /^claude (7|plugin list): |^claude 7$|^usage: HTTP/,
   /^no answer$/, // a reason the service gives in words (`in_words`)
   /^signed out$/, // a quota read's: the card says it with its button
+  // A switch the service began by itself, which waits, and stops: nobody asked for it.
+  /^7: Claude Code cannot use its plan$/,
   // A renewal's own error, passed on: « 7 » has the words.
   /^7: not kept|^7 \(7\)$/,
   // The browser that does not open for a sign-in: the window then has the other way (sit_by_hand).

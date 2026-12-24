@@ -788,6 +788,125 @@ def sign_in_ends_alone(w):
     s.goes_on("one", 90)
 
 
+def out_for_its_plan(w, account):
+    """The window says that this account is left out for its plan."""
+    return next(a for a in w.state()["accounts"] if a["name"] == account.name)["no_plan"]
+
+
+@scenario("A payment is late on the account in use (403): the session goes on with another one, nobody goes back there, and all works again once it is paid",
+          long=True)
+def payment_late(w):
+    s = w.ready()
+    w.one.plan = "past_due"
+    s.type("Do the next step.")
+    w.wait("Claude Code says that it cannot use the plan", lambda: s.shows("use your Claude subscription"), 30)
+    s.goes_on("two")
+    one_message(s)
+    each_in_its_place(w, w.two)
+    if not out_for_its_plan(w, w.one):
+        raise Failed("the window does not say why the first account is left out")
+    # The others are full in their turn: the account with room is the one nobody can use.
+    w.three.limit("seven_day", 4 * DAY)
+    w.restart_service()
+    w.two.limit("seven_day", 3 * DAY)
+    before = len(w.api.prompts("", "one"))
+    s.refused("And the one after.", "two")
+    s.rests()
+    time.sleep(25)
+    if len(w.api.prompts("", "one")) != before:
+        raise Failed("the session went back to the account whose payment is late")
+    w.one.plan = "active"
+    w.restart_service()  # it asks its profile at once, not in five minutes
+    w.wait("it goes on there once it is paid", lambda: w.api.prompts(RESUME, "one", ok=True), 60)
+    s.rests()
+    if out_for_its_plan(w, w.one):
+        raise Failed("the account is still left out")
+
+
+@scenario("A limit sends the session to an account whose plan has ended: it goes on on the third one")
+def limit_to_an_ended_plan(w):
+    s = w.ready()
+    w.two.plan = "canceled"
+    w.one.limit("five_hour", 2 * HOUR)
+    s.refused("Do the next step.", "one")
+    w.wait("it goes on on the third account", lambda: w.api.prompts(RESUME, "three", ok=True), 90)
+    s.rests()
+    each_in_its_place(w, w.three)
+    if not out_for_its_plan(w, w.two):
+        raise Failed("the window does not say why the second account is left out")
+
+
+@scenario("A payment is late as a workflow runs: its next agents work on another account, and nothing is sent to its session")
+def workflow_without_a_plan(w):
+    write(f"{HOME}/.claude/settings.json", {"permissions": {"allow": ["Workflow"], "defaultMode": "default"}})
+    s = w.ready()
+    script = """export const meta = { name: 'parts', description: 'Twelve parts, one after the other' }
+for (let n = 0; n < 12; n++) await agent(`Workflow part ${n}.`)
+"""
+    w.api.acts["Start the workflow."], w.api.slow = ("Workflow", {"script": script}), 2
+    s.type("Start the workflow.")
+    w.wait("its second agent is at work", lambda: w.api.prompts("Workflow part 1."), 60)
+    w.one.plan = "past_due"
+    w.wait("an agent is refused", lambda: w.api.prompts("Workflow part", "one", ok=False), 30)
+    w.wait("the last one works on the second account", lambda: w.api.prompts("Workflow part 11.", "two", ok=True), 60)
+    s.rests()
+    s.ask("And the next step.", "two")
+    if w.api.prompts(RESUME):
+        raise Failed("Claude Bascule's message went to a session nothing stopped")
+
+
+@scenario("One request is refused though the account's plan is active: nobody is moved to accounts at their limit, and the session goes on where it is", long=True)
+def refused_once(w):
+    write(f"{HOME}/.claude/settings.json", {"permissions": {"allow": ["Bash"], "defaultMode": "default"}})
+    s, other = w.ready(), w.open()
+    w.two.limit("five_hour", 4 * HOUR)
+    w.three.limit("seven_day", 4 * DAY)
+    w.restart_service()  # it reads every account's quotas again: only the first has room
+    w.api.acts = {"Work for long.": ("Bash", {"command": "sleep 30"})}
+    other.type("Work for long.")
+    w.wait("the other session works", lambda: w.api.prompts("Work for long.", "one", ok=True), 30)
+    time.sleep(15)  # its numbers are no news any more
+    fine = w.one.profile()
+    w.one.profile, w.one.plan = lambda: fine, "refused once"
+    s.type("Do the next step.")
+    w.wait("it is refused", lambda: w.api.prompts("Do the next step.", "one", ok=False), 30)
+    w.one.plan = "active"
+    s.goes_on("one")
+    other.rests()
+    if any(kind in ("switch", "plan.refused") for _, kind, _ in w.journal()):
+        raise Failed("the account was left for one refusal")
+
+
+@scenario("A session has a token of its own in its shell, whose plan ends: it is left alone, and no account is", long=True)
+def a_token_of_its_own(w):
+    s = w.ready()
+    four = Account("four", "7", 20)
+    four.resets = {"five_hour": time.time() + HOUR, "seven_day": time.time() + 6 * DAY}  # its own, as each account's
+    w.api.accounts = [*w.accounts, four]
+    w.tmux("set-environment", "-g", "CLAUDE_CODE_OAUTH_TOKEN", four.access())
+    own = w.open()
+    own.ask("Start mine.", "four")
+    own.ask("Go on with mine.", "four")
+    four.plan = "canceled"
+    own.type("Once more with mine.")
+    w.wait("it is refused", lambda: own.shows("use your Claude subscription"), 30)
+    s.ask("Do the next step.", "one")
+    time.sleep(70)  # a second try would come after a quarter of a minute, a third after a minute
+    if w.api.prompts(RESUME) or any(kind in ("switch", "plan.refused") for _, kind, _ in w.journal()):
+        raise Failed("a sign-in that is no account's was taken for one")
+
+
+@scenario("The conversation is full as the plan is refused: what makes it shorter fails, and it goes on with another account")
+def full_without_a_plan(w):
+    s = w.ready()
+    s.ask("A second step.", "one")
+    w.api.tokens = 995_000
+    s.ask("A third step.", "one")
+    w.api.tokens, w.one.plan = 10, "canceled"
+    s.type("Do the next step.")
+    s.goes_on("two", 60)
+
+
 @scenario("In an outage, a turn the person stopped and a session that had finished are left alone")
 def not_cut(w):
     s, other = w.ready(), w.open()

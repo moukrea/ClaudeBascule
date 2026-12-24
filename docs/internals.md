@@ -564,6 +564,7 @@ What a read that fails means:
 | --- | --- |
 | 429 | nothing for that long, an hour at most (Anthropic answers an expired token with 429s and `Retry-After: 3600` on every later try). The pause is the token's: another one is read at once |
 | 401 or 403 in Anthropic's own words (`authentication_error`, `permission_error`) | its sign-in is refused. At the next refusal, Claude Code renews the token, once (`vault::renew_refused`), if Anthropic took another account's meanwhile: else the fault may be an incident, and a renewal could only lose a good sign-in. It comes back good, or the sign-in is known to be over. Still refused, the account is left and stays out until a new sign-in, and the person is told |
+| 403 « OAuth authentication is currently not allowed for this organization » | its plan is refused (« Switching rules »): neither a new token nor a sign-in helps. Its profile is asked, and says |
 | 401 or 403 with any other page | the network's (a filter, a proxy, a VPN exit): tried again, and the sign-in is not in doubt |
 | no connection, a 5xx | tried again after 30 s, then later and later, up to 5 minutes |
 | Claude Code did not renew the token | at the next regular read |
@@ -714,6 +715,29 @@ a limit, a sign-in, a setting) and once a minute, and applies the answer.
   of now.
 - **Claude Code signed out** (its sign-in ended): it goes to any account that has room, else to the
   first one back, where its sessions wait for the reset instead of asking for a sign-in.
+- **A plan Claude Code cannot use** (`daemon/plans.rs`): it ended, a payment is late, or the account has no
+  seat any more. Every request is refused then (403), no new sign-in helps, and the account is left like one
+  that is signed out. Seen for real on 1 December 2026, a minute after a switch to an account that had all its
+  quotas, and again on the 8th: every session refused until its person came back.
+  - **What says so.** A refusal does not say whose it is: a session can have a token of its own in its shell
+    (`Daemon::on_its_own`: the usage windows it is told of end when no account's do), and a paying account is
+    refused once at times (anthropics/claude-code#90875). The account's profile does (`/api/oauth/profile`,
+    `organization.subscription_status`: its biller's word). It is asked at once, which takes a second, then
+    every five minutes. On another word than `active` or `trialing`, the account is left.
+  - **Without that word** (`active`, or a profile that cannot be read), an account is left only when it refuses
+    a session again 45 s later or more, and serves nobody meanwhile (a turn answered, or one that runs): for a
+    quarter of an hour, then an hour, six, a day. Never two accounts within the hour: what is refused everywhere
+    is the session itself, or an incident, and three healthy accounts would be left one after the other. A script
+    (`claude -p`) can have a token of its own that nothing tells, and the neighbours of an agent may be answered:
+    what refuses these has the profile asked, no more.
+  - **It is over** when the profile says `active` after another word, when Claude answers there in a turn begun
+    since, or when the person chooses that account. A new sign-in has the profile asked again. The last word
+    holds for a day once the profile has none; the computer was off for longer, it is asked before anybody goes
+    there (an hour at most).
+  - **Meanwhile** nobody is asked to sign that account in, no reset is spent on it, and the sessions that wait
+    are tried again only once it is over. The card and the Log say it (`plan.refused`, `plan.works`), and one
+    notification what there is to do: a payment is late (`past_due`, `unpaid`, `incomplete`), or the plan is
+    over (any other word).
 
 **Who is in use.** An account signed in from Claude Code itself (`/login`) joins the list
 (`accounts.adopted`; in a rotation the person made, it stays out of it and they are told), and one of
@@ -851,7 +875,9 @@ its kind names only, and no turn.
 - `StopFailure` comes for a subagent too (`agent_id`): the report says `agent`, with Claude Code's words
   and the agent's model (`message`, `model`; not up to 0.18.1), which can be another one than its
   session's. The account is handled, and the session is left alone, since its main loop works on: what it
-  is told promises nothing of its going on.
+  is told promises nothing of its going on. The account's plan refused to an agent is told the same way
+  (`plan`). Claude Code starts the next agent some 60 ms later, whatever the hook waits for: those started
+  before it changed account are refused too.
 - A process that comes to show a stopped conversation (`claude --resume`, `/resume`, the agents view,
   which moves it to a new process under a new id, a reload of the mod) knows it from
   `$.session.messages()`: the last answer is « You've hit your … limit ». Its stop says
@@ -964,6 +990,8 @@ error, with no `stop`; the row says which one (`transcript::Failure`):
 | `unknown` | neither (`unexpected_response`: a portal, a proxy) | the network |
 | `authentication_failed` | a status without Anthropic's `authentication_error` or `permission_error` (a filter's page, a country) | the network |
 | `authentication_failed` | the others: 401, 403, none (`apiErrorParams.login_expired`) | the sign-in |
+| `oauth_org_not_allowed` | 403 `permission_error` (`apiErrorCode: "oauth_not_allowed_for_organization"`) | the account's plan (`Failure::plan`), taken as a sign-in that ended |
+| `invalid_request` with `apiErrorParams.compaction_error` (« Prompt is too long · automatic compaction failed: … ») | none | what refused the compaction, by its words: the plan, or an outage (« API Error: 529… ») |
 | `unknown` | 4xx, or alone `invalid_request_error` (the output filter, in the middle of an answer) | the request itself |
 | `invalid_request`, `model_not_found`, `billing_error`, `max_output_tokens`… | | the request itself |
 
@@ -998,6 +1026,10 @@ on there, by the rules a limit has: the original rather than its copy, and shown
   nothing says that it ended is tried like any failure. Only for a session that works with the account in use:
   its reports have usage windows, or that account is signed out here too. One on a key of its own, or of
   Claude Code's settings, is left alone; an outage is one for it all the same, and no account holds it back.
+- **The plan**: the same, with another account (« Switching rules »). With none, the session waits for the plan
+  to be paid, and goes on by itself then. What wakes it meanwhile (a command in the background that ends) starts
+  turns that are refused: they are no tries. A `claude -p` run and a session with a mod up to 0.18.1 say it of
+  their account too, though they are not taken on.
 - A session that works for a moment and is cut again before the turn its message started ends goes on counting,
   however long that turn ran: the same step that fails each time would otherwise cost a night of quota. A turn
   that ends well, or that the person stops, starts over.
@@ -1863,10 +1895,10 @@ version people have. A release that fails there is not published. On Apple silic
 ## What a restart remembers
 
 Every update restarts the service. `state.json` (state folder) keeps what must not be said or found
-out again each time: the windows a limit was met on and until when, what was told of the accounts
-(`daemon/notices.rs`), the accounts the user was asked to sign in to claude.ai, and, on macOS, the
-version the Accessibility permission was asked for. It holds no token. `resets.json` has the offered reset
-being used, and those nobody knows the end of (« Using an offered reset »).
+out again each time: the windows a limit was met on and until when, the plans that were refused, what was
+told of the accounts (`daemon/notices.rs`), the accounts the user was asked to sign in to claude.ai, and, on
+macOS, the version the Accessibility permission was asked for. It holds no token. `resets.json` has the
+offered reset being used, and those nobody knows the end of (« Using an offered reset »).
 
 ## Proxies
 

@@ -28,6 +28,8 @@ const STOPPED: &str = "nobody has sent input since";
 /// for a mod up to 0.18.1, which does not say that it went on.
 const LOOK_MS: i64 = 2_000;
 const OLDER_LOOK_MS: i64 = 30_000;
+/// How long the row of a turn that failed is waited for: it says what failed it.
+const ROW_MS: i64 = 2_000;
 /// How long a try waits for somebody to answer at all (`Daemon::offline`), before that is looked at again.
 const OFFLINE_MS: i64 = 300_000;
 
@@ -614,8 +616,18 @@ impl Daemon {
         l.touched |= since_it(end.touched_ms) && !e.by_hand;
         l.cancelled = since_it(end.cancelled_ms);
         l.went_on |= older && end.prompt_ms.is_some_and(|t| t > since);
-        if let Some(f) = end.error.filter(|f| f.at_ms > since) {
+        let row = end.error.filter(|f| f.at_ms > since);
+        if l.error.is_some() && row.is_none() {
+            // Claude Code writes it a moment after its mod's word.
+            if now - *e.untold_ms.get_or_insert(now) < ROW_MS {
+                l.error = None;
+            }
+        } else {
+            e.untold_ms = None;
+        }
+        if let Some(f) = row {
             (l.error, l.cut, l.hopeless) = (Some(f.name), f.cut, f.cut.is_none());
+            (l.plan, l.failed_ms) = (f.plan, f.at_ms);
         }
         l
     }
@@ -708,7 +720,16 @@ impl Daemon {
                     e.note = Some(self.next_try("api error", e.ready_at_ms));
                     self.read_any_soon();
                 }
-                Step::Failed(why) => self.try_failed(&mut e, why, l.cut),
+                Step::Failed(why) => {
+                    if let Some(s) = s.as_ref().filter(|_| l.plan) {
+                        self.plan_refused(s, false, l.failed_ms);
+                    }
+                    // What wakes it while no account is left (a command in the background that ends) is no try.
+                    if l.out {
+                        e.tries = e.tries.saturating_sub(1);
+                    }
+                    self.try_failed(&mut e, why, l.cut)
+                }
                 Step::GivesUp(why) => {
                     self.give_up(&mut e, why);
                     e.refused = false;
@@ -834,6 +855,7 @@ impl Daemon {
             "api error" | "server_error" | "overloaded" | "unknown" | "authentication_failed" => {
                 "api_error"
             }
+            crate::transcript::NO_PLAN => "plan_refused",
             other => return other.to_string(),
         };
         tr(&self.lang(), key)

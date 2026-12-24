@@ -97,6 +97,9 @@ An account whose sign-in ended counts as signed out and is never switched to. Wh
 Code uses, Claude Code is signed out: with automatic switching on, Claude Bascule moves it to another
 account. Without the Connector, the same buttons sign the account in by hand.
 
+An account whose plan ended, or whose payment is late, is left the same way: Claude Code cannot use it, so your
+sessions go on with another one, and Claude Bascule takes it back by itself once it is paid.
+
 Claude Code holds a session whose account changed since it started, until you say whether it
 goes on with the new one, which then receives its history. Claude Bascule answers yes for your
 listed accounts, so a switch never stops a session: **Settings → Switching** turns this off.

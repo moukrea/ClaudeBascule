@@ -81,7 +81,7 @@ ACCOUNTS = [
          exhausted={"windows": ["five_hour"], "until_ms": NOW + 2 * DAY + 5 * HOUR}, usage_error="HTTP 429 Too Many Requests"),
     dict(name="research", email="maximilian.vandenberghe-oconnor@research-department.example.org", place="signed_out", tier="default_claude_max_5x",
          windows=None, ended="replaced", renew={"running": False, "asks": True}),
-    dict(name="ops", email="firstname.lastname.consultant@subsidiary.company.example.com", place="resting", tier="default_claude_pro", subscription="pro", renew_by=NOW + 2 * DAY + 5 * HOUR,
+    dict(name="ops", email="firstname.lastname.consultant@subsidiary.company.example.com", place="resting", tier="default_claude_pro", subscription="pro", renew_by=NOW + 2 * DAY + 5 * HOUR, no_plan="late",
          renew={"running": False, "asks": True},
          windows=[win("five_hour", 45, 0.2), win("seven_day", 62, 4), win("seven_day_opus", 80, 4), win("seven_day_sonnet", 12, 4)], resets=None),
     dict(name="design", email="design.team@example.org", place="resting", tier="default_claude_max_5x",
@@ -110,7 +110,7 @@ def account(t, hide_from_web=False):
     return {"name": t["name"], "email": t["email"], "label": label, "has_alias": "alias" in t, "place": t["place"], "in_rotation": True,
             "exhausted": t.get("exhausted"), "subscription": t.get("subscription", "max" if t.get("tier") else None), "tier": t.get("tier"),
             "token": token, "ended": t.get("ended"), "renew_by": t.get("renew_by"), "renew": t.get("renew"),
-            "usage": usage, "usage_error": t.get("usage_error"), "reset": t.get("reset")}
+            "usage": usage, "usage_error": t.get("usage_error"), "no_plan": t.get("no_plan"), "reset": t.get("reset")}
 
 
 SESSION_TITLES = [("Refactor the billing module and its invoice exports to the new ledger schema", "~/code/shop", "busy"),

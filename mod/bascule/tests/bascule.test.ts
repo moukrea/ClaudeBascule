@@ -560,6 +560,19 @@ test('a limit a subagent met is told apart, and does not hide the main loop\'s o
   expect(last(s).stop.claim).toBe('seven_day')
 })
 
+test("the account's plan refused to a subagent is told, and is no limit", async ($, on) => {
+  const s = stubs(on, { limits: WEEK, answer: TAKEN })
+  await start($, s.clock)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.classic.StopFailure({ error: 'oauth_org_not_allowed', agent_id: 'a1', agent_type: 'general-purpose' })
+  await s.clock.settle()
+  // No window has to do with it, full or not.
+  expect(last(s)).toMatchObject({ kind: 'limit', agent: true, plan: true, claim: null, stop: null })
+  await $.classic.StopFailure({ error: 'overloaded', agent_id: 'a2', agent_type: 'general-purpose' })
+  await s.clock.settle()
+  expect(s.reports.filter((r) => r.kind === 'limit').length).toBe(1)
+})
+
 // The agents view (left arrow at an empty prompt) and `--resume` start a stopped conversation in
 // another process: what Claude Code 2.1.352 answers there, the limit's row, then one of its own.
 const STOPPED = [

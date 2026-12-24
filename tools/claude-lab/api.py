@@ -34,6 +34,7 @@ class Account:
         self.used = {"five_hour": used, "seven_day": used}
         self.models = {}  # when the week of a model resets, by a word of its name: it is over until then
         self.trouble = None  # what its prompts end with, as `Api.trouble` for every account's
+        self.plan = "active"  # its biller's word; any other: every request is refused
         self.resets = {"five_hour": time.time() + 3 * HOUR, "seven_day": time.time() + 4 * DAY}
         self.offers = []  # the resets Anthropic offers it (`offer`)
         self.claims = {}  # the requests that used one: by their id, which one
@@ -125,7 +126,7 @@ class Account:
                             "has_claude_max": True, "has_claude_pro": False, "created_at": "2026-01-01T00:00:00Z"},
                 "organization": {"uuid": self.org, "name": self.name, "organization_type": "claude_max",
                                  "rate_limit_tier": "default_claude_max_20x", "has_extra_usage_enabled": False,
-                                 "billing_type": "stripe_subscription", "subscription_status": "active"}}
+                                 "billing_type": "stripe_subscription", "subscription_status": self.plan}}
 
 
 def iso(t):
@@ -148,6 +149,7 @@ class Api:
         # account each session worked with 30 s ago for its own, as Claude Code does with macOS's keychain.
         self.trouble, self.slow, self.agents, self.keeps = None, 0, 0, 0
         self.agents_model = None
+        self.tokens = 10  # what each answer says that the conversation takes
         self.kept = {}
         # How the next requests to use an offered reset end, one after the other: `lost` (it is used, the answer
         # never comes), `held` (the same, and the connection stays open), `down` (500, it is not used).
@@ -258,6 +260,12 @@ class Api:
                 self.kept[session] = account, time.time()
             account = self.kept[session][0]
             call["account"] = account.name
+        if account.plan != "active":
+            time.sleep(self.slow / 2)
+            say(f"403, the plan of {account.name} is {account.plan}")
+            refusal = error("permission_error", "OAuth authentication is currently not allowed for this organization.")
+            refusal["error"]["details"] = {"error_visibility": "user_facing", "error_code": "oauth_not_allowed_for_organization"}
+            return self.send(h, call, 403, refusal)
         trouble = self.trouble or account.trouble
         if trouble:
             say(trouble)
@@ -300,7 +308,7 @@ class Api:
         text = call["answer"] = f"Answer {len(self.calls)}, on account {account.name}."
         message = {"id": f"msg_{time.time_ns()}", "type": "message", "role": "assistant", "model": body.get("model"),
                    "content": [], "stop_reason": None, "stop_sequence": None,
-                   "usage": {"input_tokens": 10, "output_tokens": 1}}
+                   "usage": {"input_tokens": self.tokens, "output_tokens": 1}}
         if not body.get("stream"):
             done = {**message, "content": [{"type": "text", "text": text}], "stop_reason": "end_turn"}
             return self.send(h, call, 200, done, account.headers())

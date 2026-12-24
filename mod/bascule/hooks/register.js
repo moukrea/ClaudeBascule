@@ -58,6 +58,8 @@ const MENU_WAIT_MS = 8000
 const TELL_AGAIN_MS = 1000
 /** /rate-limit-options run this soon after a turn of the main loop is Claude Code's own. */
 const OWN_MENU_MS = 2000
+/** Claude Code's name for the refusal of an account's plan: it ended, or a payment is late. */
+const NO_PLAN = 'oauth_org_not_allowed'
 /** A command typed by hand runs at the moment Enter empties the prompt box: they are told this close. */
 const HAND_MS = 100
 /** A submit still pending after this is held behind a dialog: the service is told. */
@@ -200,7 +202,7 @@ export function register(on) {
   on('classic.StopFailure', async ($, e, next) => {
     let check = null
     if (e.agent_id !== undefined) {
-      if (e.error === 'rate_limit') check = agentLimit($, e)
+      if (e.error === 'rate_limit' || e.error === NO_PLAN) check = agentLimit($, e)
     } else {
       turn.error = e.error
       turn.message = wordsOf(e.last_assistant_message)
@@ -551,16 +553,19 @@ async function tellAgain($, t, tell) {
 }
 
 /**
- * A subagent met the limit: the account is handled, and the main loop is left alone. It works on,
- * or stops by itself. The agent can use another model than the session: its refusal names it.
+ * A subagent met the limit, or the account's plan was refused to it: the account is handled, and the main
+ * loop is left alone. It works on, or stops by itself. The agent can use another model than the session: its
+ * refusal names it.
  */
 async function agentLimit($, e) {
   const at = await now($)
-  const full = await fullWindow($, at)
+  const plan = e.error === NO_PLAN
+  const full = plan ? null : await fullWindow($, at)
   const model = typeof e.model === 'string' ? e.model : null
   const its = { ...windowOf(full), message: wordsOf(e.last_assistant_message), model }
-  const answered = report($, { kind: 'limit', how: 'agent', agent: true, ...its, at_ms: at })
-  aside = { answered }
+  const answered = report($, { kind: 'limit', how: 'agent', agent: true, plan, ...its, at_ms: at })
+  // Claude Code opens its usage-limit menu for a limit only.
+  if (!plan) aside = { answered }
   await answered
 }
 

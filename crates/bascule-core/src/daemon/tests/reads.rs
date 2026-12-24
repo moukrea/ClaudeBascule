@@ -282,6 +282,8 @@ fn a_refused_sign_in_is_asked_for_once() {
     };
     let (mut d, _t) = daemon("reads-said", false);
     assert_eq!(refuses(&mut d), 1);
+    let asked = d.kept.asked.clone().unwrap();
+    assert_eq!(asked.accounts, ["pro"]);
     d.ticked_ms = now_ms() - 7 * HOUR;
     d.mod_tick();
     d.tell_unread();

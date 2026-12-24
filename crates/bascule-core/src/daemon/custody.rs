@@ -123,6 +123,12 @@ impl Daemon {
             return;
         }
         let (to, why, manual) = (h.to.clone(), h.why.clone(), h.manual);
+        // Learnt since: its sessions would be refused there.
+        if !manual && self.no_plan(&to) {
+            self.end_held_switch(Err(format!("{to}: Claude Code cannot use its plan")));
+            self.rules.look_again = true;
+            return;
+        }
         let waited = h.since.elapsed();
         let looked = h.looked.unwrap_or(h.since);
         self.follow_override = h.follow;

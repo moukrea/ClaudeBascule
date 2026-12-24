@@ -192,6 +192,10 @@ impl Daemon {
         };
         let all = self.list.accounts.iter().filter_map(|a| {
             let s = self.standing(&a.name, now)?;
+            // A plan that is over needs no sign-in: its card has the button all the same.
+            if self.plan_is_over(&a.name) {
+                return Some((a.name.clone(), Stood::default()));
+            }
             let stage = renew::stage(&s);
             let own = renew::by_itself(&s).filter(|_| !self.in_a_terminal(&a.name));
             let ago = self.web_sign_in(&a.name).and_then(|w| w.at_ms);

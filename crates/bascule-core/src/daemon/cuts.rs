@@ -2,8 +2,10 @@
 //! has them go on once it works again. The rest is as after a limit (`resume.rs`).
 
 use super::resume::WRITTEN_MS;
+use super::rules::SAME_RESET_MS;
 use super::{Daemon, Entry, EntryState};
 use crate::claude_mod::Session;
+use crate::engine;
 use crate::observe::now_ms;
 use crate::resume::{self, Cut};
 use crate::transcript::Failure;
@@ -19,6 +21,8 @@ const BACK_MS: i64 = 5_000;
 /// The sessions an outage cut fall due together: each is asked this long after the one before, or thirty of
 /// them at once would be refused.
 const NEXT_MS: i64 = 2_000;
+/// Claude Code writes the end of a turn within this of a session's coming to rest.
+const SOON_MS: i64 = 3_000;
 
 /// A conversation that went on after a cut. Cut again in the turn its message started, it goes on counting:
 /// the same step that fails each time would cost a night of quota.
@@ -42,6 +46,10 @@ pub(super) struct Cuts {
     pub(super) next_ms: i64,
     /// The account in use and the end of its sign-in, as last seen.
     sign_in: Option<(String, Option<i64>)>,
+    /// The sessions of older mods seen at work, and since when they rest.
+    old: HashMap<String, Option<i64>>,
+    /// The sessions whose usage figures were an account's of the list, and which ones (`limits_at_ms`).
+    ours: HashMap<String, Option<i64>>,
 }
 
 impl Daemon {
@@ -50,6 +58,7 @@ impl Daemon {
     /// One that opens a conversation cut before (`--resume`, `/resume`, a move to the background) too.
     /// Looked for once the list is up to date: the turn of a conversation it has is one of its tries.
     pub(super) fn new_cuts(&mut self) {
+        self.whose_figures();
         let now = now_ms();
         let sessions = &self.sessions;
         self.cuts.again.retain(|c, a| {
@@ -60,8 +69,10 @@ impl Daemon {
             sessions.values().any(runs)
         });
         let ends = |s: &&Session| {
-            let cut = s.turn_end.as_deref() == Some("error") || s.opened();
-            cut && s.interactive && !s.older_mod() && !s.hit_limit()
+            let failed = s.turn_end.as_deref() == Some("error");
+            // Nobody waits for a `claude -p` run: only what it says of the account counts.
+            let cut = failed || (s.opened() && s.interactive);
+            cut && !s.older_mod() && !s.hit_limit()
         };
         let all: Vec<Session> = sessions.values().filter(ends).cloned().collect();
         let open = |id: &String| all.iter().any(|s| s.session == *id);
@@ -79,6 +90,34 @@ impl Daemon {
             let waits = !settled && now - since < WRITTEN_MS;
             let since = waits.then_some(since);
             self.cuts.looked.insert(s.session.clone(), (shows, since));
+        }
+        self.old_plans(now);
+    }
+
+    /// A mod up to 0.18.1 does not say how a turn ended: as its session comes to rest, the end of its
+    /// transcript tells whether the account's plan was refused, which concerns the others too.
+    fn old_plans(&mut self, now: i64) {
+        let old = |s: &&Session| s.older_mod() && s.interactive;
+        let all: Vec<Session> = self.sessions.values().filter(old).cloned().collect();
+        let there = |id: &String| all.iter().any(|s| s.session == *id);
+        self.cuts.old.retain(|id, _| there(id));
+        for s in all {
+            if s.status == "busy" {
+                self.cuts.old.insert(s.session.clone(), None);
+                continue;
+            }
+            let Some(rests) = self.cuts.old.get_mut(&s.session) else {
+                continue;
+            };
+            let since = *rests.get_or_insert(now);
+            let end = self.end_of(s.conversation()).and_then(|e| e.error);
+            let refused = end.filter(|f| f.plan && now - f.at_ms < WRITTEN_MS);
+            if let Some(f) = &refused {
+                self.plan_refused(&s, false, f.at_ms);
+            }
+            if refused.is_some() || now - since >= SOON_MS {
+                self.cuts.old.remove(&s.session);
+            }
         }
     }
 
@@ -111,8 +150,14 @@ impl Daemon {
     /// Put a session the API cut on the list, unless no try can help, or the person dismissed it.
     fn take_cut(&mut self, s: &Session, f: Failure) {
         let now = now_ms();
-        let Some(cut) = f.cut else { return };
         let (c, opened) = (s.conversation().to_string(), s.opened());
+        // Said by a session at work: a conversation opened again ends on the refusal of another day.
+        if f.plan && !opened {
+            self.plan_refused(s, false, f.at_ms);
+        }
+        let Some(cut) = f.cut.filter(|_| s.interactive) else {
+            return;
+        };
         // Dismissed while a try was under way: Claude Code goes on trying for minutes, and the row comes
         // after. That row is what the conversation ends on from now on.
         let began = s.turn_at_ms.filter(|_| !opened).unwrap_or(f.at_ms);
@@ -128,7 +173,7 @@ impl Daemon {
         }
         if cut == Cut::SignIn {
             self.look_into(cut);
-            if !self.uses_ours(s, opened) {
+            if !self.uses_ours(s, opened, f.plan) {
                 return;
             }
         }
@@ -165,10 +210,59 @@ impl Daemon {
 
     /// Whether a session whose sign-in was refused works with the account in use, and not with a key of its
     /// own (its shell's, which the service does not see): its answers came with usage windows, or that
-    /// account is signed out here too. One that just `opened` had no answer yet.
-    fn uses_ours(&self, s: &Session, opened: bool) -> bool {
+    /// account is signed out here too. One that just `opened` had no answer yet. A `plan` is no key's, but it
+    /// can be a token's of its own.
+    fn uses_ours(&self, s: &Session, opened: bool, plan: bool) -> bool {
         let out = || self.active().is_none_or(|a| self.signed_out(&a));
-        !self.on_a_key() && (opened || !s.limits.is_empty() || out())
+        let ours = || plan || !s.limits.is_empty() || out();
+        !self.on_a_key() && (opened || (ours() && !(plan && self.on_its_own(s))))
+    }
+
+    /// Whether a session has a sign-in of its own (a token in its shell): the usage windows it was told of end
+    /// when no account's of the list do. In doubt it is one of ours: an account that is signed out has no
+    /// numbers here to compare them with, and figures of another day may be of one taken off the list since.
+    pub(super) fn on_its_own(&self, s: &Session) -> bool {
+        let now = now_ms();
+        let mut its = s.limits.iter().filter(|l| l.kind == "five_hour");
+        let lately = its.any(|l| l.resets_at_ms > Some(now));
+        let known = self.cuts.ours.get(&s.session) == Some(&s.limits_at_ms);
+        lately && !known && self.told_of_ours(s) == Some(false)
+    }
+
+    /// Noted as they come: an account's windows can begin again since (a new plan, a reset that was used).
+    fn whose_figures(&mut self) {
+        let mut ours = std::mem::take(&mut self.cuts.ours);
+        ours.retain(|id, at| self.sessions.get(id).is_some_and(|s| s.limits_at_ms == *at));
+        let new = |s: &&Session| !s.limits.is_empty() && !ours.contains_key(&s.session);
+        let new = self.sessions.values().filter(new);
+        let new = new.filter(|s| self.told_of_ours(s) == Some(true));
+        let new: Vec<_> = new.map(|s| (s.session.clone(), s.limits_at_ms)).collect();
+        ours.extend(new);
+        self.cuts.ours = ours;
+    }
+
+    /// Whether the usage windows a session was told of are an account's of the list: they end together. None
+    /// when its numbers do not say: a window can have begun after they were read.
+    fn told_of_ours(&self, s: &Session) -> Option<bool> {
+        let now = now_ms();
+        let told = s.limits_at_ms.unwrap_or(now);
+        let mut sure = true;
+        for l in s.limits.iter().filter(|l| l.resets_at_ms > Some(now)) {
+            for u in self.accounts.values().map(|v| v.usage.as_ref()) {
+                let Some(u) = u else {
+                    sure = false;
+                    continue;
+                };
+                let its = u.window(&l.kind).and_then(|w| w.resets_at.as_deref());
+                let ends = its.and_then(engine::parse_ms);
+                let same = |(a, b): (i64, i64)| (a - b).abs() < SAME_RESET_MS;
+                if ends.zip(l.resets_at_ms).is_some_and(same) {
+                    return Some(true);
+                }
+                sure &= u.fetched_at > told || ends > Some(told);
+            }
+        }
+        sure.then_some(false)
     }
 
     /// Claude Code works with an API key or another provider, by its settings: no account of the list, nor a
@@ -265,6 +359,7 @@ impl Daemon {
         let before = self.cuts.sign_in.replace(seen.clone());
         if ends.is_some() && before.is_some_and(|b| b.0 == seen.0 && b.1 != seen.1) {
             self.works_again(|c| c == Cut::SignIn);
+            self.plan_signed_in(&seen.0);
         }
     }
 }

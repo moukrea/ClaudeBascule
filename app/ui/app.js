@@ -128,6 +128,7 @@ function why(reason, manual) {
   if (r.startsWith("limit")) return !w || w === "unknown" ? tr("lt_limit") : tr("why_limit", { w });
   if (r.startsWith("wall:")) return tr("why_wall", { w });
   if (r.startsWith("return")) return tr("why_return");
+  if (r === "signed_out: no_plan") return tr("why_no_plan");
   if (r.startsWith("signed_out")) return tr("why_signed_out");
   if (r === "first sign-in") return tr("why_first");
   return r;
@@ -755,6 +756,7 @@ function renderAccounts(root) {
       : a.place !== "signed_out" ? null // not known yet: the service has just started
       : signInButton(a, "btn ink", a.ended ? "sign_in_again" : "sign_in");
     const err = a.barred ? el("div", { class: "err", text: tr("err_barred") })
+      : a.no_plan && a.place !== "signed_out" ? el("div", { class: "err", text: tr(NO_PLAN[a.no_plan] || "err_plan_refused") })
       : a.usage_error && a.place !== "signed_out" ? el("div", { class: "err", text: usageError(a.usage_error, a), "data-tip": a.usage_error })
       : a.usage && isOld(a) ? el("div", { class: "err old", text: tr("numbers_read", { t: fmtSeen(a.usage.fetched_at) }) }) : null;
     // Its next sign-in (a.renew): under way, being checked, tried again later, or a minute of the user's
@@ -791,6 +793,8 @@ function isOld(a) {
   const period = a.place === "active" ? st.active_poll_seconds * 1000 : st.reread_resting_minutes * 60000;
   return Date.now() - a.usage.fetched_at > 2 * period + 60000;
 }
+// Why Claude Code cannot use an account's plan (`no_plan`): what its profile says of it.
+const NO_PLAN = { refused: "err_plan_refused", late: "err_plan_late", over: "err_plan_over" };
 // A quota read failure in plain words (USAGE_ERRORS, i18n.js), with when the numbers shown were read
 // (only the usage API's numbers are shown); the raw error stays in the tooltip. A refusal of
 // Anthropic's can pass (an incident): only one that lasts (`refused`) asks for a new sign-in.
@@ -1274,7 +1278,7 @@ const fullest = (a, g) => Math.round(Math.max(0, ...refilled(a, g).map((w) => w.
 const endOf = (g) => (g.ends_at ? new Date(g.ends_at).getTime() : Infinity);
 const limitsMet = (a) => [...new Set([...windowsOf(a).filter((w) => w.percent >= 100).map((w) => w.name), ...((a.exhausted && a.exhausted.windows) || [])])];
 const misses = (a, g) => limitsMet(a).length > 0 && !limitsMet(a).some((w) => refills(g, w));
-const canUse = (a, g) => !!g.id && g.resets_left > 0 && !g.paused && endOf(g) > Date.now() && !["signed_out", "unknown"].includes(a.place)
+const canUse = (a, g) => !!g.id && g.resets_left > 0 && !g.paused && endOf(g) > Date.now() && !["signed_out", "unknown"].includes(a.place) && !a.no_plan
   && !misses(a, g) && (g.usable_now || (g.use_requires_limit && limitsMet(a).length > 0));
 const clearName = (c) => ({ five_hour: tr("clear_five_hour"), seven_day: tr("clear_seven_day"), [MODELS_WEEK]: tr("clear_model_week") })[c] || winName(c);
 // Those with a name people know: an offer also lists limits of other programs, by their technical names.
@@ -1504,7 +1508,7 @@ function renderSessions(root) {
 
 // ---------- journal ----------
 let filter = "all";
-const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.cut": "warn", "resume.retry": "warn", "claude_mod.broken": "lim", "resume.needs_you": "lim", all_exhausted: "lim", "all_exhausted.over": "ok", "reset.used": "ok", "reset.failed": "warn", "reset.unclear": "warn",
+const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.cut": "warn", "resume.retry": "warn", "claude_mod.broken": "lim", "resume.needs_you": "lim", all_exhausted: "lim", "all_exhausted.over": "ok", "plan.refused": "lim", "plan.works": "ok", "reset.used": "ok", "reset.failed": "warn", "reset.unclear": "warn",
   "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "usage.unreadable": "warn", "usage.readable": "ok", "claude.signed_out": "warn", "claude.unlisted": "warn", "claude.replaced": "warn", "cic.switched": "sw", "cic.signed_out": "warn", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn", "web.ask": "warn",
   "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim", "update.error": "lim", "update.waits": "warn", "update.repaired": "ok", "update.went_back": "lim", "update.check_failed": "warn", "claude.missing": "lim", "renew.done": "ok", "renew.failed": "lim", "renew.again": "warn", "renew.ask": "warn", "sitting.end": "ok", "login.failed": "lim",
   "notify.failed": "warn", "file.unreadable": "warn", "accounts.rebuilt": "warn", "service.revived": "warn", keychain: "warn", credential_manager: "warn", obstacle: "warn", "step.failing": "lim", error: "lim" };
@@ -1543,7 +1547,9 @@ function evText(e) {
     case "settings.auto_send": return tr("ev_auto_send");
     case "claude_mod.broken": return tr("mod_tip_broken", { e: d.error || "" });
     case "resume.needs_you": return tr("ev_resume_needs_you", { s }) + (d.dialog ? ` · ${d.dialog}` : "");
-    case "all_exhausted": return d.why === "signed_out" ? `${lab(d.account)} · ${tr("why_signed_out")}` : tr("ev_all_exhausted") + (d.partly ? ` · ${prettyWindows(d.why)}` : "");
+    case "plan.refused": return tr("ev_plan_refused", { a: lab(d.account) });
+    case "plan.works": return tr("ev_plan_works", { a: lab(d.account) });
+    case "all_exhausted": return d.why === "signed_out" || d.why === "no_plan" ? `${lab(d.account)} · ${tr(d.why === "no_plan" ? "why_no_plan" : "why_signed_out")}` : tr("ev_all_exhausted") + (d.partly ? ` · ${prettyWindows(d.why)}` : "");
     case "all_exhausted.over": return tr("ev_room_again", { a: lab(d.account) });
     case "reset.used": return tr("ev_reset_used", { a: lab(d.account) }) + resetWhy(d);
     case "reset.failed": return tr("ev_reset_failed", { a: lab(d.account) }) + resetWhy(d) + " · " + sayError("reset: " + d.why, d.account);
@@ -1952,6 +1958,7 @@ function nowhere() {
   const n = S.nowhere, back = (n && n.back) || [];
   if (!n) return ["", ""];
   // With nobody to switch to, the banner that asks for the sign-ins says it all.
+  if (!n.windows && (acct(S.active) || {}).no_plan) return ["bad", tr("b_no_plan", { a: lab(S.active) })];
   if (!n.windows) return S.sign_in && !S.accounts.some((a) => a.place === "resting") ? ["", ""] : ["bad", tr("b_signed_out")];
   if (n.choose) return [n.partly ? "" : "bad", tr("b_choose", { a: lab(S.active) })];
   if (!back.length) return ["", ""];

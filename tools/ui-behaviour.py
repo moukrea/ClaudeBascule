@@ -1329,11 +1329,29 @@ async def out_of_reach(p):
 @check("each failure of a quota read has its own words on the card", st=state(5))
 async def quota_errors(p):
     await p.evaluate("""['refresh: Claude Code did not refresh the token', 'usage: HTTP 429, retry after 600s', 'usage: refused (HTTP 401)', 'usage: request failed', 'run claude mcp list: No such file or directory']
-      .forEach((e, i) => { STATE.accounts[i].usage_error = e; STATE.accounts[i].place = i ? 'resting' : 'active'; })""")
+      .forEach((e, i) => { STATE.accounts[i].usage_error = e; STATE.accounts[i].no_plan = null; STATE.accounts[i].place = i ? 'resting' : 'active'; })""")
     await p.wait_for_timeout(POLL)
     said = await p.evaluate("[...document.querySelectorAll('.card .err')].map((e) => e.innerText)")
     want = ["did not renew", "refusing quota reads", "sign in again", "network", "Claude Code was not found"]
     return len(said) == 5 and all(any(w in t for t in said) for w in want), str(said)
+
+
+@check("a plan Claude Code cannot use: the card says why, whatever its quotas' reads say, and offers no reset there; the banner when nobody takes over")
+async def no_plan(p):
+    said = []
+    for why in ("late", "over", "refused"):
+        await p.evaluate("""(why) => { Object.assign(STATE.accounts[0], { no_plan: why, place: 'active', usage_error: 'usage: no plan (HTTP 403)' });
+          STATE.nowhere = { windows: '', partly: false, back: null, choose: false }; STATE.sign_in = null; }""", why)
+        await p.wait_for_timeout(POLL)
+        said.append(await p.evaluate("document.querySelector('.card .err').innerText"))
+    banner = await p.evaluate("document.getElementById('banner').innerText")
+    use = await p.evaluate("document.querySelector('.card').innerText.includes(tr('reset_use'))")
+    # In doubt, and still in use: its quotas could not be read, no more.
+    await p.evaluate("STATE.accounts[0].no_plan = null")
+    await p.wait_for_timeout(POLL)
+    said.append(await p.evaluate("document.querySelector('.card .err').innerText"))
+    want = ["payment is late", "has ended", "refuses this account", "did not give the quotas"]
+    return all(w in t for w, t in zip(want, said)) and "no other account takes over" in banner and not use, f"{said}, {banner!r}, {use}"
 
 
 @check("a refusal that can pass asks for no sign-in, a company that accepts others only is named, and the banner says when Claude Code uses no account")
