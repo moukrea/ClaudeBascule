@@ -651,12 +651,15 @@ def after_a_refused_sign_in(w):
 
 def one_message(s):
     """Claude Bascule sent one, however many requests Claude Code made of it."""
-    rows = []
-    for f in glob.glob(f"{HOME}/.claude/projects/*/{s.id}.jsonl"):
-        rows += [json.loads(line) for line in open(f) if line.strip()]
-    sent = [r for r in rows if (r.get("origin") or {}).get("name") == "bascule"]
-    if len(sent) != 1:
-        raise Failed(f"{len(sent)} messages went out")
+    def sent():
+        rows = []
+        for f in glob.glob(f"{HOME}/.claude/projects/*/{s.id}.jsonl"):
+            rows += [json.loads(line) for line in open(f).read().split("\n")[:-1]]  # without a line it is writing
+        return [r for r in rows if (r.get("origin") or {}).get("name") == "bascule"]
+    # Claude Code can write it a moment after the server answered it.
+    s.world.wait(f"a message for {s.name} is in its transcript", sent, 10)
+    if len(sent()) != 1:
+        raise Failed(f"{len(sent())} messages went out")
 
 
 def gives_up(w, s):
@@ -1591,7 +1594,8 @@ def pages_refused(w):
     w.api.artifacts.refuses = 503
     w.run("bascule", "switch", "two", "--yes")
     waits = lambda: [d for _, kind, d in w.journal() if kind == "artifacts.waits"]
-    said = w.wait("the service will try again", waits, 60)[0]
+    # Three tries, once Claude Code has started: forty seconds on a computer that does four of these at once.
+    said = w.wait("the service will try again", waits, 120)[0]
     if "503" not in said["error"] or w.api.artifacts.of("two"):
         raise Failed(f"the journal says {said}; account two has {w.api.artifacts.of('two')}")
     w.api.artifacts.refuses = 0
