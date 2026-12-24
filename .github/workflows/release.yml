@@ -183,7 +183,7 @@ jobs:
         shell: bash
         run: |
           python=python3; command -v python3 >/dev/null || python=python
-          $python -u tools/update-lab.py --new dl/new --next dl/next --only scratch,bad-first,published,later,next
+          $python -u tools/update-lab.py --new dl/new --next dl/next --only scratch,bad-first,published,later,next,leaves
 
   publish:
     needs: [plan, test, build, try]

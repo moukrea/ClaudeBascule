@@ -169,9 +169,14 @@ fn an_idle_service_leaves_the_disk_alone() {
     let (read, written) = s.io();
     std::thread::sleep(Duration::from_secs(10));
     let (read, written) = (s.io().0 - read, s.io().1 - written);
-    // It is alive: its state is of this second.
-    let state = s.call("state", json!({}));
-    assert!(state["at"].as_i64().unwrap() - at > 5_000, "{at}");
+    // It is alive: its state goes on (a busy computer holds a turn of its loop for some seconds).
+    let mut state = json!(null);
+    let goes_on = (0..60).any(|_| {
+        std::thread::sleep(Duration::from_millis(500));
+        state = s.call("state", json!({}));
+        state["at"].as_i64().unwrap() - at > 5_000
+    });
+    assert!(goes_on, "{at}, then {}", state["at"]);
     assert_eq!(state["active"], "a0");
     // Claude Code's config did not change: not read again (at most once, for a change of ours).
     assert!(

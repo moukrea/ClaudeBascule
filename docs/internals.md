@@ -1651,9 +1651,10 @@ What this rests on in Claude Code, checked with 2.1.347 and 2.1.352 against a st
 ## What it puts in other programs
 
 `bascule uninstall` takes all of it out (`leave.rs`), once it has stopped the service, which would put it back, and
-what starts it: systemd's unit, launchd's agent, the desktop's or Windows' startup entry (`revive::end`). The questions
-on the screen go too: their button would do nothing. The README's
+what starts it: systemd's unit, launchd's agent, the desktop's or Windows' startup entry (`revive::end`). The window
+and the questions on the screen go too: their buttons would do nothing. The README's
 commands remove the programs after it, and only when it worked. The accounts and settings stay in their folder.
+`tools/update-lab.py --only leaves` types those commands on the three systems.
 
 | | Where | When |
 | --- | --- | --- |
@@ -1662,6 +1663,7 @@ commands remove the programs after it, and only when it worked. The accounts and
 | Native messaging hosts | the browser's folder; on Windows the registry | a browser is installed |
 | Flatpak browsers (Linux) | `~/.var/app/<id>/data/claude-bascule` and its host | one is installed |
 | Flatpak's file about such a browser (Linux) | `~/.local/share/flatpak/overrides/<id>`, two lines | Claude in Chrome follows |
+| The user's PATH (Windows) | `HKCU\Environment` | at the install; the rest of it stays as it is written |
 | The mod | Claude Code's plugins | the user installed it |
 
 ## Backups

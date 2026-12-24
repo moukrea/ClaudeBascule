@@ -65,6 +65,12 @@ fn an_update_that_did_not_install_is_reported_once_and_kept_for_the_window() {
     assert_eq!(ev.len(), 1);
     assert_eq!(ev[0]["data"]["to"], "99.0.0");
     assert_eq!(ev[0]["data"]["why"], "the archive could not be read");
+    // Most have no window open: a notification says it.
+    let said = told(&d);
+    assert!(
+        said.len() == 1 && said[0].contains("99.0.0"),
+        "told: {said:?}"
+    );
     let shown = |d: &Daemon| {
         d.publish();
         d.shared.lock().unwrap()["update"].clone()
@@ -77,6 +83,7 @@ fn an_update_that_did_not_install_is_reported_once_and_kept_for_the_window() {
     d.upd = Default::default();
     d.auto_update_tick();
     assert_eq!(events_of(&d, "update.failed").len(), 1);
+    assert!(told(&d).is_empty());
     // A window opened after a restart still knows; once a newer version runs, it is over.
     *d.updates.lock().unwrap() = Default::default();
     d.update_start_on("98.0.0");
