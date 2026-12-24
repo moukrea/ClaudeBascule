@@ -371,7 +371,10 @@ impl Daemon {
         }
         let state: String = state.chars().take(40).collect();
         let (left, before) = (r.out(now), r.state.replace(state.clone()));
-        r.state_ms = now;
+        // Kept on the disk: not written at each look.
+        if before.as_ref() != Some(&state) || now - r.state_ms > HOUR_MS {
+            r.state_ms = now;
+        }
         if !left {
             self.plan_is_left(&name, Some(&state));
         } else if before.as_ref() != Some(&state) {

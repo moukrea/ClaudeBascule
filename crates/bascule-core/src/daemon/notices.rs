@@ -273,9 +273,15 @@ impl Daemon {
     }
 
     /// Its profile says why the plan of an account is refused: `late`, a payment is awaited, or it is over.
-    /// Only they can do something about it. Not once more after « nobody left », which says it.
+    /// Only they can do something about it. Not once more after « nobody left », which says it; and only its card
+    /// says it of an account they keep out of the rotation.
     pub(super) fn tell_plan(&self, name: &str, late: bool) {
-        if self.said.has("nowhere no_plan") && self.active().as_deref() == Some(name) {
+        let said = self.said.has("nowhere no_plan");
+        let quiet = match self.active().as_deref() == Some(name) {
+            true => said,
+            false => self.aside(name),
+        };
+        if quiet {
             return;
         }
         let (title, body) = match late {

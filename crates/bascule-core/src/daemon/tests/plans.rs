@@ -828,6 +828,31 @@ fn what_its_profile_says_is_told_once() {
         }
         assert!(told(&d).is_empty());
     }
+    // One they keep out of the rotation has its card.
+    let (mut d, _t) = both("told-aside");
+    d.settings.rotation = vec!["perso".into()];
+    over(&mut d, "pro", "past_due");
+    assert!(told(&d).is_empty());
+}
+
+/// While an account is left out, nothing is written at each turn, nor at each look at its profile.
+#[test]
+fn the_disk_is_left_alone_meanwhile() {
+    let (mut d, _t) = both("disk");
+    over(&mut d, "pro", "past_due");
+    d.remember();
+    let files = [d.paths.state_file(), d.paths.log_file()];
+    let seen = |p: &PathBuf| {
+        std::fs::metadata(p)
+            .and_then(|m| Ok((m.modified()?, m.len())))
+            .unwrap()
+    };
+    let before = files.each_ref().map(seen);
+    for _ in 0..5 {
+        asked_now(&mut d);
+        d.remember();
+    }
+    assert_eq!(files.each_ref().map(seen), before);
 }
 
 /// The pause is over: the account is shown, and gone to, from that very turn on.
