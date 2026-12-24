@@ -968,6 +968,30 @@ def scenario_rapid(l):
     check(l.session().startswith("F-a3"), "claude.ai is where they put it last")
 
 
+def scenario_unlisted_twice(l):
+    """The same, the browser ending with the window they close in the middle; they ask again, and sign in: their own account, saved nowhere, is there afterwards."""
+    l.settings(["active", "a1"])
+    l.account("active", l.dir + "/main", days=20)
+    l.account("a1", l.slot("a1"))
+    l.web.person = lambda email: None
+    l.prepare("zed")
+    l.start()
+    answers(l)
+    p = renew(l, "a1")
+    l.wait("claude.ai's sign-in page", lambda: ("claude.ai/login", "a1") in l.web.seen, 120)
+    time.sleep(3)
+    close_window()
+    said(p, 60)
+    l.wait("the browser ends by itself", lambda: not l.chromes(), 40)
+    l.web.person = lambda email: email.split("@")[0]
+    said(renew(l, "a1"))
+    renewed(l, ["a1"])
+    l.wait("the browser ends by itself", lambda: not l.chromes(), 60)
+    l.stop()
+    key, pages = l.browser_after()
+    check(key == "S-zed" and pages == PAGES, f"claude.ai is on it ({key} {pages})")
+
+
 def scenario_switched(l):
     """During the sitting they put claude.ai on another account, from Claude Bascule's window."""
     l.settings(["active", "a1", "a2"])
@@ -1190,7 +1214,7 @@ def scenario_no_connector(l):
 
 SCENARIOS = {f.__name__[len("scenario_"):].replace("_", "-"): f for f in (
     scenario_sitting, scenario_fresh, scenario_again, scenario_closed, scenario_quit, scenario_other, scenario_refused, scenario_skip, scenario_mail,
-    scenario_too_soon, scenario_rapid, scenario_switched, scenario_unlisted, scenario_two_browsers, scenario_profile, scenario_frozen, scenario_offline, scenario_unsaved, scenario_unsaved_after,
+    scenario_too_soon, scenario_rapid, scenario_switched, scenario_unlisted, scenario_unlisted_twice, scenario_two_browsers, scenario_profile, scenario_frozen, scenario_offline, scenario_unsaved, scenario_unsaved_after,
     scenario_no_connector, scenario_click, scenario_real_press)}
 
 

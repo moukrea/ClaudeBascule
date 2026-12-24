@@ -336,6 +336,8 @@ pub struct WebHub {
     /// heard of: they are left alone.
     pub client: Option<String>,
     pub others: std::collections::BTreeMap<String, i64>,
+    /// When a Connector was first heard, whichever it was.
+    first_heard_ms: Option<i64>,
     /// Commands for the extension, taken by `web.next`.
     pub queue: VecDeque<Value>,
     /// Last time the extension asked for commands (it does so constantly while connected).
@@ -535,7 +537,13 @@ impl WebHub {
     /// account takes its turn back, to put it right.
     pub fn heard(&mut self, client: &str, now_ms: i64) -> bool {
         if self.client.as_deref() != Some(client) {
-            let alone = self.client.is_none() || !self.connected(now_ms);
+            // Right after a start, the one that was in charge has the first turn: it is about to be heard.
+            let former = (self.cic.client.as_deref()).is_some_and(|c| c != client);
+            let first = *self.first_heard_ms.get_or_insert(now_ms);
+            let alone = match self.client {
+                None => !former || (now_ms - first).abs() > 15_000,
+                Some(_) => !self.connected(now_ms),
+            };
             let owed = |b: &crate::renew::Back| b.client.as_deref() == Some(client);
             let due = self.owed.iter().any(owed) && self.free();
             if !(alone || due) {
@@ -633,6 +641,8 @@ impl WebHub {
         self.queue.clear();
         self.left_ms = crate::observe::now_ms();
         self.stopped(self.left_ms);
+        // It goes back before anything else starts there: an account outside the list has no other copy.
+        self.restore_first |= self.renew_back.is_some();
     }
 
     /// The Connector was last there at `last_ms`. Its browser closed right after claude.ai went back? That
@@ -1366,6 +1376,29 @@ mod tests {
         hub.hello_ms = at(6);
         hub.seen(at(9_000));
         assert_eq!(hub.connected_ms, at(5));
+    }
+
+    /// Two profiles have the Connector: an update restarts the service, and does not hand the work over.
+    #[test]
+    fn after_a_start_the_one_that_was_in_charge_comes_first() {
+        let at = |s: i64| 1_000_000 + s * 1_000;
+        let start = || {
+            let mut hub = WebHub::default();
+            hub.cic.client = Some("a".into());
+            hub
+        };
+        let mut hub = start();
+        assert!(!hub.heard("b", at(1)) && hub.heard("a", at(3)));
+        assert!(!hub.heard("b", at(4)));
+        // Its browser is closed.
+        let mut hub = start();
+        assert!(!hub.heard("b", at(1)) && !hub.heard("b", at(15)));
+        assert!(hub.heard("b", at(17)) && !hub.heard("a", at(18)));
+        // Nor for hours when the computer's clock is set back.
+        let mut hub = start();
+        assert!(!hub.heard("b", at(1)) && hub.heard("b", at(-3_600)));
+        // Nobody was.
+        assert!(WebHub::default().heard("b", at(1)));
     }
 
     /// The browser closes as claude.ai goes back: what it says it did may not be on its disk.

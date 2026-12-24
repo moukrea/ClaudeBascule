@@ -1538,6 +1538,7 @@ fn web_next(ctx: &Ctx, p: &Value, gone: &dyn Fn() -> bool) -> Value {
     let client = p.get("client").and_then(Value::as_str);
     let pid = p.get("pid").and_then(Value::as_u64).map(|n| n as u32);
     let until = std::time::Instant::now() + Duration::from_millis(timeout);
+    let hello = ctx.web.lock().unwrap().hello_ms;
     loop {
         {
             let mut hub = ctx.web.lock().unwrap();
@@ -1545,6 +1546,8 @@ fn web_next(ctx: &Ctx, p: &Value, gone: &dyn Fn() -> bool) -> Value {
             if gone() {
                 match client {
                     Some(c) if !mine => drop(hub.others.remove(c)),
+                    // It loaded itself again, and has said hello since: the program of the one before ends.
+                    _ if hub.hello_ms != hello => {}
                     _ => hub.left(),
                 }
                 return Value::Null;

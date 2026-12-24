@@ -1791,3 +1791,32 @@ fn every_notice_has_its_words_in_the_six_languages() {
         assert!(day(lang, now + HOUR, now).contains(':'));
     }
 }
+
+/// claude.ai is on an account of theirs outside the list, whose session is saved nowhere. They close the window of a
+/// sign-in, the browser ends with it, and they click « Sign in » again: claude.ai goes back before anything else.
+#[test]
+fn claude_ai_goes_back_before_a_second_sign_in_takes_it() {
+    let mut l = lab("twice");
+    l.set("pro", &ended());
+    let now = now_ms();
+    l.there("a", now, "perso");
+    {
+        let mut hub = l.d.web.lock().unwrap();
+        (hub.account, hub.unknown_email) = (None, Some("zed@example.org".into()));
+    }
+    sit(&mut l.d, Some("pro"), true);
+    assert_eq!(l.put()["to"], "pro");
+    l.d.web.lock().unwrap().left();
+    let end = Instant::now() + Duration::from_secs(20);
+    while l.running().is_some() {
+        assert!(Instant::now() < end, "it never ends");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    l.turn(now + 1_000);
+    assert!(l.d.sitting.is_none());
+    sit(&mut l.d, Some("pro"), true);
+    l.there("a", now_ms(), "pro");
+    l.turn(now_ms());
+    let asked = l.commands();
+    assert_eq!(asked[0]["type"], "renew_end", "{asked:?}");
+}
