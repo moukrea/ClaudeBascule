@@ -207,6 +207,7 @@ class World:
 
     def __init__(self, flags):
         self.lines, self.sessions, self.opened, self.service = [], [], 0, None
+        self.again = False  # whether a refused request is made again in its turn (`scenario`)
         # The second is the least used: the one Claude Bascule picks after the first.
         self.accounts = [api.Account("one", "1", 50), api.Account("two", "3", 10), api.Account("three", "5", 30)]
         self.one, self.two, self.three = self.accounts
@@ -314,7 +315,8 @@ class World:
 
     def start(self, *argv, env=None, cwd=WORK):
         """A program that runs meanwhile, its output in logs/<its name>.out."""
-        return subprocess.Popen(argv, env={**ENV, **(env or {})}, cwd=cwd, stdin=subprocess.DEVNULL,
+        off = {} if self.again else {"BASCULE_NO_AGAIN": "1"}
+        return subprocess.Popen(argv, env={**ENV, **off, **(env or {})}, cwd=cwd, stdin=subprocess.DEVNULL,
                                 stdout=open(f"{ROOT}/logs/{argv[0]}.out", "a"), stderr=subprocess.STDOUT)
 
     def tmux(self, *args, check=True):

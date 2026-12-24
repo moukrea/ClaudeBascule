@@ -150,6 +150,8 @@ class Api:
         self.trouble, self.slow, self.agents, self.keeps = None, 0, 0, 0
         self.agents_model = None
         self.tokens = 10  # what each answer says that the conversation takes
+        self.thinks = 0  # the seconds each answer thinks first, with no word of it
+        self.busy = None  # a word of the prompts that every model but `sonnet` is too busy for
         self.kept = {}
         # How the next requests to use an offered reset end, one after the other: `lost` (it is used, the answer
         # never comes), `held` (the same, and the connection stays open), `down` (500, it is not used).
@@ -267,6 +269,8 @@ class Api:
             refusal["error"]["details"] = {"error_visibility": "user_facing", "error_code": "oauth_not_allowed_for_organization"}
             return self.send(h, call, 403, refusal)
         trouble = self.trouble or account.trouble
+        if self.busy and self.busy in call["text"] and "sonnet" not in str(body.get("model")):
+            trouble = "overloaded"
         if trouble:
             say(trouble)
         if trouble == "overloaded":
@@ -317,6 +321,9 @@ class Api:
             h.send_header(k, str(v))
         h.end_headers()
         blocks = [({"type": "text", "text": ""}, {"type": "text_delta", "text": text})]
+        thinks = self.thinks if call["kind"] == "prompt" else 0
+        if thinks:
+            blocks.insert(0, ({"type": "thinking", "thinking": "", "signature": ""}, {"type": "signature_delta", "signature": "c2lnbmVk"}))
         work = {"model": self.agents_model} if self.agents_model else {}
         used = [("Agent", {"description": f"part {n}", "prompt": f"Agent work number {n}.", **work}) for n in range(starts)]
         used += [act for asked, act in self.acts.items() if call["kind"] == "prompt" and asked in call["text"]]
@@ -338,7 +345,9 @@ class Api:
         if blocked:  # the answer has begun: the error has no status
             words = "Output blocked by content filtering policy"
             events[3:] = [("error", {"error": {"type": "invalid_request_error", "message": words}})]
-        for kind, data in events:
+        for n, (kind, data) in enumerate(events):
+            if thinks and n == 2:  # its thinking has begun
+                time.sleep(thinks)
             h.wfile.write(f"event: {kind}\ndata: {json.dumps({**data, 'type': kind})}\n\n".encode())
         h.close_connection = True
         call["status"] = 400 if blocked else 200

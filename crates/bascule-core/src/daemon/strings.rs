@@ -1215,6 +1215,14 @@ pub(crate) fn tr(lang: &str, key: &str) -> String {
             "Limite di utilizzo: se ne occupa Claude Bascule.",
             "Limite de utilização: o Claude Bascule trata disso.",
         ],
+        "request_held" => [
+            "This request waits while Claude Bascule finds an account that can answer it.",
+            "Cette requête attend que Claude Bascule trouve un compte qui peut y répondre.",
+            "Diese Anfrage wartet, bis Claude Bascule ein Konto findet, das sie beantworten kann.",
+            "Esta solicitud espera a que Claude Bascule encuentre una cuenta que pueda responderla.",
+            "Questa richiesta attende che Claude Bascule trovi un account che possa rispondere.",
+            "Este pedido espera que o Claude Bascule encontre uma conta que lhe possa responder.",
+        ],
         "service_away" => [
             "Claude Bascule is not running on this computer any more: this session will not resume on its own.",
             "Claude Bascule ne tourne plus sur cet ordinateur : cette session ne repartira pas toute seule.",

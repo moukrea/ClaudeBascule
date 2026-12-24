@@ -106,7 +106,11 @@ impl Daemon {
         }
         alive::pulse().step("rest");
         alive::feed_systemd(&mut self.fed);
-        let rest = if self.asks_a_profile() { 50 } else { 1_000 };
+        let rest = if self.asks_a_profile() || !self.steps.is_empty() {
+            50
+        } else {
+            1_000
+        };
         match self.rx.recv_timeout(Duration::from_millis(rest)) {
             Ok(cmd) => self.command(cmd),
             Err(RecvTimeoutError::Timeout) => {}

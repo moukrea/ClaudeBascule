@@ -350,7 +350,7 @@ impl Daemon {
     /// Whether this limit is the one of the account Claude Code has left: met before the switch, or
     /// just after it with the window and the reset that account has. A session goes on for a moment
     /// with the sign-in it had, and a report can wait its turn behind others.
-    fn is_the_one_left(&self, by: &LastTurn) -> bool {
+    pub(super) fn is_the_one_left(&self, by: &LastTurn) -> bool {
         let Some(ls) = &self.last_switch else {
             return false;
         };
@@ -370,13 +370,26 @@ impl Daemon {
     /// active one is handled as `limit.report` does; the answer is `limit.report`'s, with the
     /// message the mod shows in the session.
     pub(super) fn on_limit(&mut self, s: &Session, agent: bool) -> Value {
+        self.on_refusal(s, agent, false)
+    }
+
+    /// The same of a refusal its mod holds (`steps.rs`): nothing is stopped yet. What there is to say when
+    /// nobody can take over comes with the report of the stop, which follows.
+    pub(super) fn on_held(&mut self, s: &Session, agent: bool) -> Value {
+        self.rules.hushed = true;
+        let answer = self.on_refusal(s, agent, true);
+        self.rules.hushed = false;
+        answer
+    }
+
+    fn on_refusal(&mut self, s: &Session, agent: bool, held: bool) -> Value {
         let now = now_ms();
         let by = &s.last_turn;
         let active = self.active();
         let mut of_left = self.is_the_one_left(by);
         let left = self.last_switch.as_ref().and_then(|ls| ls.from.clone());
         let stopped_on = if of_left { left } else { active.clone() };
-        if !s.interactive || self.list_stop(s, stopped_on) {
+        if !held && (!s.interactive || self.list_stop(s, stopped_on)) {
             let data = json!({"lastTurn": by, "agent": agent});
             self.session_event("session.limit", &s.session, data);
         }
@@ -389,7 +402,7 @@ impl Daemon {
         let at = by.ended_at_ms.unwrap_or(now);
         let what = Refused {
             // An agent's own: it can be another one than its session's.
-            model: if agent {
+            model: if agent || held {
                 by.model.clone()
             } else {
                 self.session_model(s.conversation())

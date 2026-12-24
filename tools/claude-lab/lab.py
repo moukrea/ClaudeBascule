@@ -34,7 +34,7 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 import api  # noqa: E402
 import sandbox  # noqa: E402
-from scenarios import LONG, SCENARIOS  # noqa: E402
+from scenarios import AGAIN, LONG, SCENARIOS  # noqa: E402
 
 PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 DEADLINE = 600  # seconds for one scenario, whatever it waits for
@@ -100,6 +100,7 @@ def inside(name, real_home, claude, claude_here):
             os._exit(os.waitstatus_to_exitcode(status) & 255)
     sandbox.isolate(real_home, claude, claude_here)
     world = sandbox.World(json.load(open(f"{sandbox.ROOT}/flags.json")))
+    world.again = name in AGAIN
     result = {"outcome": "pass", "why": ""}
     try:
         SCENARIOS[name][2](world)

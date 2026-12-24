@@ -22,16 +22,20 @@ import browser
 from api import DAY, HOUR, Account
 from sandbox import HOME, RESUME, ROOT, STATE, WORK, Failed, write
 
-SCENARIOS, LONG = {}, set()
+SCENARIOS, LONG, AGAIN = {}, set(), set()
 
 
-def scenario(title, known=None, long=False):
-    """`long`, for more than a minute: it starts before the others, so that the end does not wait for it alone."""
+def scenario(title, known=None, long=False, again=False):
+    """`long`, for more than a minute: it starts before the others, so that the end does not wait for it alone.
+    `again`: a refused request is made again in its turn, as on a user's computer. The others try what is left
+    when that cannot be: the session stops, and goes on with a message."""
     def add(f):
         name = f.__name__.replace("_", "-")
         SCENARIOS[name] = title, known, f
         if long:
             LONG.add(name)
+        if again:
+            AGAIN.add(name)
         return f
     return add
 
@@ -1666,6 +1670,7 @@ def pages(w):
     changes = lambda link: (CONNECTOR, {"title": "Plan", "slug": link.split("/")[-1], "files": [
         {"as": "index.html", "path": f"{WORK}/plan.html"}]})
     w.api.acts = {"Change the plan.": changes(first), "Change it there.": changes(plan)}
+    time.sleep(1)  # each session's mod asks for its news four times a second
     s.type("Change the plan.")
     w.wait("the call with account one's link is not made", lambda: refused(w, plan), 30)
     s.rests()
@@ -1799,3 +1804,256 @@ def backup(w):
     each_in_its_place(w, w.two, but=[w.one])
     if w.three.serial != before + 1:
         raise Failed("account three's sign-in was told as restored without a renewal")
+
+
+# ---- a refused request is made again in its turn --------------------------------------------------------
+
+
+def nothing_showed(w, s):
+    """The session went on in its turn: no message, no refusal on its screen or in its transcript, no menu."""
+    time.sleep(3)
+    if w.api.prompts(RESUME):
+        raise Failed("Claude Bascule's message went out")
+    if s.shows("hit your") or s.shows("rate-limit-options"):
+        raise Failed("the refusal shows")
+    if errors := [r.get("error") for r in s.rows() if r.get("isApiErrorMessage")]:
+        raise Failed(f"the transcript has {errors}")
+    if on_the_list(w):
+        raise Failed(f"the list says {on_the_list(w)}")
+
+
+@scenario("A limit in a turn: its request goes again on another account, and the turn goes on as if nothing had happened", again=True)
+def limit_in_a_turn(w):
+    write(f"{HOME}/.claude/settings.json", {"permissions": {"allow": ["Bash"], "defaultMode": "default"}})
+    s = w.ready()
+    w.one.limit("seven_day", 3 * DAY)
+    s.ask("Do the next step.", "two")
+    nothing_showed(w, s)
+    nobody_else_is_out(w, "one")
+    # Between two steps of a turn: the result of a command is on its way.
+    w.api.acts = {"Work for a while.": ("Bash", {"command": "sleep 3 && echo it-is-done"})}
+    s.type("Work for a while.")
+    w.wait("the command runs", lambda: w.api.prompts("Work for a while.", "two", ok=True), 30)
+    w.two.limit("five_hour", 2 * HOUR)
+    w.wait("its next step is on the third account",
+           lambda: [c for c in w.api.prompts("", "three", ok=True) if "it-is-done" in c["told"]], 60)
+    s.rests()
+    nothing_showed(w, s)
+
+
+def parts(count):
+    """A workflow whose agents come one after the other, and whether all of them answered."""
+    return "Workflow", {"script": """export const meta = { name: 'parts', description: 'Parts, one after the other' }
+const said = []
+for (let n = 0; n < COUNT; n++) said.push(await agent(`Workflow part ${n}.`))
+return said.every(Boolean) ? 'ALL ANSWERED' : 'SOME ARE LOST'
+""".replace("COUNT", str(count))}
+
+
+def all_answered(w, s, account):
+    """The workflow ends with the work of all its agents, and its session is told so on this account."""
+    told = lambda: [c["told"] for c in list(w.api.calls) if "<task-notification>" in c.get("told", "")]
+    w.wait("the workflow is over", told, 90)
+    if "SOME ARE LOST" in told()[-1] or "ALL ANSWERED" not in told()[-1]:
+        raise Failed("agents were lost")
+    s.rests()
+    s.ask("And the next step.", account)
+    nothing_showed(w, s)
+
+
+@scenario("A workflow meets a limit: none of its agents is lost", long=True, again=True)
+def workflow_in_a_turn(w):
+    write(f"{HOME}/.claude/settings.json", {"permissions": {"allow": ["Workflow"], "defaultMode": "default"}})
+    s = w.ready()
+    w.api.acts["Start the workflow."], w.api.slow = parts(8), 1
+    s.type("Start the workflow.")
+    w.wait("its second agent is at work", lambda: w.api.prompts("Workflow part 1."), 60)
+    w.one.limit("seven_day", 3 * DAY)
+    all_answered(w, s, "two")
+    nobody_else_is_out(w, "one")
+
+
+@scenario("A payment is late as a workflow runs: none of its agents is lost", long=True, again=True)
+def workflow_paid_late(w):
+    write(f"{HOME}/.claude/settings.json", {"permissions": {"allow": ["Workflow"], "defaultMode": "default"}})
+    s = w.ready()
+    w.api.acts["Start the workflow."], w.api.slow = parts(8), 1
+    s.type("Start the workflow.")
+    w.wait("its second agent is at work", lambda: w.api.prompts("Workflow part 1."), 60)
+    w.one.plan = "past_due"
+    all_answered(w, s, "two")
+
+
+@scenario("Twelve agents and their session meet the limit together: all of them go on", again=True)
+def agents_in_a_turn(w):
+    write(f"{HOME}/.claude/settings.json", {"permissions": {"allow": ["Agent"], "defaultMode": "default"}})
+    s = w.ready()
+    w.api.agents, w.api.slow = 12, 1
+    s.type("Start twelve agents.")
+    w.wait("they start", lambda: w.api.prompts("Start twelve agents.", "one", ok=True), 30)
+    w.one.limit("seven_day", 3 * DAY)
+    w.wait("the twelve are answered",
+           lambda: len({c["text"] for c in w.api.prompts("Agent work number", ok=True)}) == 12, 60)
+    s.rests()
+    nothing_showed(w, s)
+    nobody_else_is_out(w, "one")
+
+
+@scenario("The session keeps its sign-in for 30 seconds after a switch, as on macOS: its request waits, and goes again", long=True, again=True)
+def old_sign_in_in_a_turn(w):
+    s = w.ready()
+    w.api.keeps = 30
+    s.ask("And this one.", "one")
+    w.one.limit("seven_day", 3 * DAY)
+    s.type("Do the next step.")
+    w.wait("it is answered on the second account", lambda: w.api.prompts("Do the next step.", "two", ok=True), 100)
+    s.rests()
+    nothing_showed(w, s)
+    nobody_else_is_out(w, "one")
+
+
+@scenario("The week of the model a turn or its agents use is over: they go on where it has room", again=True)
+def model_in_a_turn(w):
+    write(f"{HOME}/.claude/settings.json", {"permissions": {"allow": ["Agent"], "defaultMode": "default"}})
+    s = w.ready()
+    w.one.limit_model("fable", 3 * DAY)
+    w.api.agents, w.api.agents_model = 3, "fable"
+    s.type("Start the agents.")
+    w.wait("they are answered on the second account", lambda: len(w.api.prompts("Agent work number", "two", ok=True)) == 3, 40)
+    s.rests()
+    nothing_showed(w, s)
+    w.two.limit_model("fable", 3 * DAY)
+    takes_fable(s)
+    s.ask("Do the next step.", "three")
+    nothing_showed(w, s)
+
+
+@scenario("A script (claude -p) meets a limit: it ends with its answer", again=True)
+def script_in_a_turn(w):
+    w.ready()
+    w.one.limit("five_hour", 2 * HOUR)
+    r = w.run("claude", "-p", "Work for the script.")
+    if "on account two" not in r.stdout:
+        raise Failed(f"the script says {r.stdout + r.stderr}")
+
+
+@scenario("No account left in a turn: the session stops, and goes on by itself once one comes back", again=True)
+def nobody_in_a_turn(w):
+    s = w.ready()
+    w.two.limit("five_hour", 40)
+    w.three.limit("seven_day", 4 * DAY)
+    w.restart_service()  # it reads every account's quotas again: only the first is left
+    w.one.limit("seven_day", 3 * DAY)
+    s.refused("Do the next step.", "one")
+    s.rests()
+    s.goes_on("two", 80)
+
+
+def held_in_a_turn(w):
+    """A limit in a turn, and the switch waits: another Claude Code renews the tokens of the other accounts."""
+    s = w.ready()
+    locks = [f"{w.place(a)}/.oauth_refresh.lock" for a in (w.two, w.three)]
+    for lock in locks:
+        os.mkdir(lock)
+    w.one.limit("seven_day", 3 * DAY)
+    s.type("Do the next step.")
+    w.wait("it is refused", lambda: w.api.prompts("Do the next step.", "one", ok=False), 30)
+    w.wait("the switch waits", lambda: any(kind == "switch.waits" for _, kind, _ in w.journal()), 30)
+    time.sleep(2)
+    if s.shows("hit your"):
+        raise Failed("the refusal shows already")
+    return s, locks
+
+
+@scenario("Escape while a refused request is held: the turn ends at once, and nothing is sent later", again=True)
+def escape_in_a_turn(w):
+    s, locks = held_in_a_turn(w)
+    s.escape()
+    w.wait("the turn is over", lambda: (s.info() or {}).get("status") == "idle", 10)
+    for lock in locks:
+        os.rmdir(lock)
+    w.wait("Claude Code is on another account", lambda: w.state()["active"] != "one", 30)
+    time.sleep(20)
+    if len(w.api.prompts("Do the next step.")) != 1 or w.api.prompts(RESUME):
+        raise Failed("the request went again, or a message did")
+    s.ask("Something else.", w.state()["active"])
+
+
+@scenario("The service is killed while a refused request is held: the session goes on by itself all the same", long=True, again=True)
+def killed_in_a_turn(w):
+    s, locks = held_in_a_turn(w)
+    w.service.kill()
+    w.service.wait()
+    w.wait("the refusal shows", lambda: s.shows("hit your"), 20)
+    for lock in locks:
+        os.rmdir(lock)
+    w.start_service()
+    w.wait("the session goes on", lambda: [c for c in w.api.prompts(RESUME, ok=True) if c["account"] != "one"], 90)
+
+
+@scenario("Anthropic refuses the token in use before its time: it is renewed, and the turn goes on", again=True)
+def token_in_a_turn(w):
+    s = w.ready()
+    w.one.retired, before = w.one.access(), w.one.serial
+    s.ask("Do the next step.", "one")
+    nothing_showed(w, s)
+    if w.one.serial != before + 1:
+        raise Failed(f"{w.one.serial - before} new tokens were asked for")
+
+
+@scenario("The API is overloaded in a turn for good: the refusal shows at once, and the session is tried again as before", long=True, again=True)
+def outage_in_a_turn(w):
+    s = w.ready()
+    w.api.trouble = "overloaded"
+    s.type("Do the next step.")
+    gives_up(w, s)
+    w.api.trouble = None
+    s.goes_on("one", 60)
+
+
+@scenario("The model thinks for a while before it answers: the session shows that it does", again=True)
+def it_thinks(w):
+    s = w.ready()
+    w.api.thinks = 6
+    s.type("Weigh this.")
+    w.wait("it shows", lambda: s.shows("thinking"), 5)
+    s.answered("Weigh this.", "one")
+
+
+@scenario("A limit sends a workflow to an account whose plan has ended: its agents go on on the third one", long=True, again=True)
+def two_refusals_in_a_turn(w):
+    write(f"{HOME}/.claude/settings.json", {"permissions": {"allow": ["Workflow"], "defaultMode": "default"}})
+    s = w.ready()
+    w.two.plan = "canceled"
+    w.api.acts["Start the workflow."], w.api.slow = parts(6), 1
+    s.type("Start the workflow.")
+    w.wait("its second agent is at work", lambda: w.api.prompts("Workflow part 1."), 60)
+    w.one.limit("five_hour", 2 * HOUR)
+    all_answered(w, s, "three")
+
+
+@scenario("The network goes as a limit was met: no other account is blamed for it", long=True, again=True)
+def outage_after_a_limit(w):
+    s = w.ready()
+    w.one.limit("five_hour", 4 * HOUR)
+    w.two.trouble = "cut"
+    s.type("Do the next step.")
+    w.wait("Claude Code is on the second account", lambda: w.state()["active"] == "two", 30)
+    w.api.trouble = "cut"
+    w.wait("the turn fails", lambda: s.shows("API Error") and (s.info() or {}).get("status") == "idle", 480)
+    out = [a["name"] for a in w.state()["accounts"] if a["exhausted"]]
+    if out != ["one"] or w.state()["active"] != "two":
+        raise Failed(f"marked as out: {out}, in use: {w.state()['active']}")
+    w.api.trouble = w.two.trouble = None
+    w.wait("the session goes on", lambda: w.api.prompts(RESUME, "two", ok=True), 120)
+
+
+@scenario("An agent's model is overloaded, and it has another one to fall back on: it goes there at once", again=True)
+def fallback_in_a_turn(w):
+    write(f"{HOME}/.claude/settings.json", {"permissions": {"allow": ["Agent"], "defaultMode": "default"}})
+    w.ready()
+    w.api.busy, w.api.agents = "Agent work number", 1
+    w.run("claude", "-p", "--fallback-model", "sonnet", "Start an agent for the script.")
+    its = w.api.prompts("Agent work number")
+    if not its or its[-1]["status"] != 200 or its[-1]["at"] - its[0]["at"] > 12:
+        raise Failed(f"its requests: {[(round(c['at'] - its[0]['at'], 1), c['status']) for c in its]}")

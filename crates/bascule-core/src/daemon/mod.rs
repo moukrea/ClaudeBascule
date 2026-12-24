@@ -23,6 +23,7 @@ mod resume;
 mod rules;
 mod signin;
 mod sitting;
+mod steps;
 pub(crate) mod strings;
 mod turns;
 mod unseen;
@@ -84,6 +85,13 @@ pub enum Cmd {
         /// A subagent met it: the session itself goes on.
         agent: bool,
         by: LastTurn,
+        reply: Reply,
+    },
+    /// A request of a session was refused in the middle of a turn: answered once it is known whether it can
+    /// be made again (`steps.rs`).
+    ModStep {
+        session: String,
+        step: crate::claude_mod::Step,
         reply: Reply,
     },
     Send {
@@ -172,6 +180,7 @@ impl Cmd {
             Cmd::Reread { .. } => "reread",
             Cmd::LimitReport { .. } => "limit report",
             Cmd::ModLimit { .. } => "session limit",
+            Cmd::ModStep { .. } => "a refused request",
             Cmd::Send { .. } => "resume",
             Cmd::Dismiss { .. } => "dismiss",
             Cmd::Add { .. } => "resume list",
@@ -253,6 +262,10 @@ pub struct Daemon {
     /// The accounts whose plan Claude Code cannot use, and what their profiles say of it (`plans.rs`).
     plans: plans::Plans,
     plan_looks: plans::Looks,
+    steps: Vec<steps::Held>,
+    /// The account last read for one of them, and when; how many of these reads found nothing in a row.
+    steps_looked: Option<(String, Instant, i64)>,
+    steps_vain: u32,
     /// The offered resets being used (`resets.rs`).
     claims: resets::Claims,
     /// What the rules keep between two looks, what was told already, and the sessions the mod does
@@ -518,6 +531,9 @@ impl Daemon {
             exhausted: ExhaustedMap::new(),
             plans: plans::Plans::new(),
             plan_looks: Default::default(),
+            steps: vec![],
+            steps_looked: None,
+            steps_vain: 0,
             claims,
             rules: Default::default(),
             said: Default::default(),
@@ -760,6 +776,11 @@ impl Daemon {
             } => {
                 let _ = reply.send(Ok(self.mod_limit(&session, by, agent)));
             }
+            Cmd::ModStep {
+                session,
+                step,
+                reply,
+            } => self.step_refused(&session, step, reply),
             // Answered once they are read (`take_reads`).
             Cmd::Reread { reply } => {
                 let names = self.read_due(true);
@@ -1041,6 +1062,7 @@ impl Daemon {
             self.step("mod", |d| d.look_after_mod());
             self.step("sessions", |d| d.mod_tick());
             self.accounts_tick();
+            self.step("refused requests", |d| d.steps_tick());
             self.step("resume", |d| d.process_resume());
             self.step("pages", |d| d.pages_tick());
             self.step("recheck", |d| d.recheck());

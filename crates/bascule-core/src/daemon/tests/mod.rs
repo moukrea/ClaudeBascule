@@ -16,6 +16,7 @@ mod renewal;
 mod resets;
 mod resume;
 mod rules;
+mod steps;
 mod updates;
 mod window;
 

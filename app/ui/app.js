@@ -1508,7 +1508,7 @@ function renderSessions(root) {
 
 // ---------- journal ----------
 let filter = "all";
-const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.failed": "lim", "resume.cut": "warn", "resume.retry": "warn", "claude_mod.broken": "lim", "resume.needs_you": "lim", all_exhausted: "lim", "all_exhausted.over": "ok", "plan.refused": "lim", "plan.works": "ok", "reset.used": "ok", "reset.failed": "warn", "reset.unclear": "warn",
+const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.in_turn": "ok", "resume.failed": "lim", "resume.cut": "warn", "resume.retry": "warn", "claude_mod.broken": "lim", "resume.needs_you": "lim", all_exhausted: "lim", "all_exhausted.over": "ok", "plan.refused": "lim", "plan.works": "ok", "reset.used": "ok", "reset.failed": "warn", "reset.unclear": "warn",
   "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "usage.unreadable": "warn", "usage.readable": "ok", "claude.signed_out": "warn", "claude.unlisted": "warn", "claude.replaced": "warn", "cic.switched": "sw", "cic.signed_out": "warn", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn", "web.ask": "warn",
   "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim", "update.error": "lim", "update.waits": "warn", "update.repaired": "ok", "update.went_back": "lim", "update.check_failed": "warn", "claude.missing": "lim", "renew.done": "ok", "renew.failed": "lim", "renew.again": "warn", "renew.ask": "warn", "sitting.end": "ok", "login.failed": "lim",
   "notify.failed": "warn", "file.unreadable": "warn", "accounts.rebuilt": "warn", "service.revived": "warn", keychain: "warn", credential_manager: "warn", obstacle: "warn", "step.failing": "lim", error: "lim" };
@@ -1541,6 +1541,7 @@ function evText(e) {
     case "session.limit": return tr("ev_limit", { s: s + whichLimit((d.lastTurn || {}).limit_kind) });
     case "resume.sent": return tr("ev_resume_sent", { s });
     case "resume.resumed": return tr("ev_resume_resumed", { s });
+    case "resume.in_turn": return tr("ev_resume_in_turn", { s });
     case "resume.failed": return tr("ev_resume_failed", { s });
     case "resume.cut": return tr("ev_resume_cut", { s });
     case "resume.retry": return tr("ev_resume_retry", { s, t: fmtWhen(d.next_ms) });

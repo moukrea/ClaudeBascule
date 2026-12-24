@@ -19,6 +19,8 @@ type Opts = {
   slowLimit?: Promise<void>
   /** Holds its answer to a session that is about to use Claude in Chrome. */
   slowBrowser?: Promise<void>
+  /** Holds its answer about a refused request. */
+  slowStep?: Promise<void>
   /** The service is away: `bascule mod report` exits 1. */
   down?: () => boolean
   /** What `$.session.id()` answers, in place of `conv-1`; it may throw. */
@@ -103,6 +105,7 @@ function stubs(on: any, o: Opts = {}, engine: any = null) {
     const out = body.kind === 'limit' ? (o.answer ?? '{"switched":true,"message":"Switched to the next account."}') : ((typeof o.says === 'function' ? o.says() : o.says) ?? '{"ok":true}')
     if (body.kind === 'limit' && o.slowLimit) await o.slowLimit
     if (body.kind === 'browser' && o.slowBrowser) await o.slowBrowser
+    if (body.kind === 'step' && o.slowStep) await o.slowStep
     return { value: { exitCode: 0, stdout: out + '\n', stderr: '' } }
   })
   on('process.spawn', async function* ($: any, e: any) {
@@ -1609,3 +1612,154 @@ for (const broken of ['session.info', 'session.usage', 'session.messages', 'proc
     expect(await $.command.run({ command: 'usage', args: '', origin: { kind: 'composer' } })).toEqual({ text: '' })
   })
 }
+
+// ---- a refused request ----------------------------------------------------------------------------
+
+const STREAM = [{ kind: 'text', index: 0, text: 'All ' }, { kind: 'text', index: 0, text: 'done.' }, { kind: 'stop', stopReason: 'end_turn', usage: null }]
+
+/**
+ * Claude Code's requests: each streams what one of `all` holds (the last one stays); nothing: it is refused.
+ * (What Claude Code says of a refusal is a chunk no test can make: the lab tries it.)
+ */
+function requests(on: any, all: any[][]) {
+  const seen: any[] = []
+  on('turn.step', async function* ($: any, e: any) {
+    seen.push(e)
+    const chunks = all[Math.min(seen.length, all.length) - 1]
+    for (const c of chunks) yield c
+    const answer = chunks.map((c) => c.text ?? '').join('')
+    return { turnId: e.turnId, index: e.index, answer, toolUses: [], stopReason: chunks.length ? 'end_turn' : null, usage: null }
+  })
+  return seen
+}
+
+/** One request of a turn, as Claude Code makes it: what leaves the mod, and its result. */
+async function asksClaude($: any, more: object = {}) {
+  const stream = $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 3, ...more })
+  const kinds: string[] = []
+  for (;;) {
+    const c = await stream.next()
+    if (c.done) return { kinds, result: c.value }
+    kinds.push(c.value.kind)
+  }
+}
+
+const steps = (s: any) => s.reports.filter((r: any) => r.kind === 'step')
+
+test('a request that is answered goes through as it came', async ($, on) => {
+  const s = stubs(on)
+  const seen = requests(on, [STREAM])
+  await start($, s.clock)
+  const { kinds: chunks, result } = await asksClaude($)
+  expect(chunks).toEqual(['text', 'text', 'stop'])
+  expect([result.answer, result.stopReason]).toEqual(['All done.', 'end_turn'])
+  expect(seen).toHaveLength(1)
+  expect(kinds(s)).toEqual(['hello'])
+})
+
+test('a refused request goes again once the service says so', async ($, on) => {
+  const s = stubs(on, { limits: WEEK, says: '{"again":true,"message":"Weekly limit: switched to max."}' })
+  const seen = requests(on, [[], [], STREAM])
+  await start($, s.clock)
+  const { kinds: chunks, result } = await asksClaude($, { agentId: 'a1' })
+  expect(chunks).toEqual(['text', 'text', 'stop'])
+  expect(result.answer).toBe('All done.')
+  expect(seen).toHaveLength(3)
+  expect(steps(s).map((r: any) => [r.agent, r.model, r.claim, r.tries])).toEqual([
+    [true, 'claude-opus-5-5', 'seven_day', 0],
+    [true, 'claude-opus-5-5', 'seven_day', 1],
+  ])
+  // That window was full before: nothing says that this is what refused it.
+  expect(steps(s).map((r: any) => r.stale)).toEqual([true, true])
+  expect(steps(s)[0].session).toBe('conv-1.4242')
+  expect(steps(s)[0].sent_ms <= steps(s)[0].at_ms).toBe(true)
+  expect(s.toasts).toEqual(['Weekly limit: switched to max.', 'Weekly limit: switched to max.'])
+})
+
+test('a refusal goes its way when nothing can be done, or the service is not there', async ($, on) => {
+  let down = false
+  const s = stubs(on, { says: () => (steps(s).length ? '{"again":false}' : '{"ok":true}'), down: () => down })
+  const seen = requests(on, [[]])
+  await start($, s.clock)
+  for (down of [false, true]) expect((await asksClaude($)).result.stopReason).toBe(null)
+  expect(seen).toHaveLength(2)
+  expect(steps(s)).toHaveLength(1)
+  expect(s.toasts).toEqual([])
+})
+
+test('a refused request is not made again for ever', async ($, on) => {
+  const s = stubs(on, { says: '{"again":true}' })
+  const seen = requests(on, [[]])
+  await start($, s.clock)
+  expect((await asksClaude($)).result.stopReason).toBe(null)
+  expect(seen).toHaveLength(9)
+})
+
+test('the menu Claude Code opens for a limit met in a step is answered, once the turn is over', async ($, on) => {
+  const s = stubs(on, { limits: WEEK, says: STANDING }, $)
+  requests(on, [[]])
+  await start($, s.clock)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await asksClaude($)
+  await $.turn.complete({ turnId: 't1', reason: 'aborted', answer: '', durationMs: 5, isAborted: true })
+  await s.clock.settle()
+  const r = await $.command.run(typed('rate-limit-options'))
+  expect(r.text).toContain('Claude Bascule takes this session on.')
+})
+
+test('a window that the refusal filled is told as what refused it, once', async ($, on) => {
+  const limits: any[] = [{ kind: 'seven_day', percentUsed: 97, resetsAt: WEEK[0].resetsAt }]
+  const s = stubs(on, { limits, says: '{"again":true}' })
+  let n = 0
+  on('turn.step', async function* ($: any, e: any) {
+    // The answer that refuses it says how full the week is.
+    limits[0] = { ...limits[0], percentUsed: 100 }
+    n += 1
+    if (n === 3) yield STREAM[2]
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: n === 3 ? 'end_turn' : null, usage: null }
+  })
+  await start($, s.clock)
+  await asksClaude($)
+  expect(steps(s).map((r: any) => [r.claim, r.stale])).toEqual([
+    ['seven_day', false],
+    ['seven_day', true],
+  ])
+})
+
+test('the question about a refused request does not wait behind the reports, and says whose it is', async ($, on) => {
+  const report = deferred()
+  const s = stubs(on, { limits: WEEK, slowLimit: report.promise, says: '{"again":false}' })
+  requests(on, [[]])
+  await start($, s.clock)
+  // An agent's limit is being told, and the service is slow to answer.
+  const told = $.classic.StopFailure({ error: 'rate_limit', agent_id: 'a1' })
+  await asksClaude($)
+  expect(steps(s).map((r: any) => r.agent)).toEqual([false])
+  report.resolve()
+  await told
+})
+
+/** The service takes its time over a refused request: what the session shows after so long, and once it is over. */
+async function waitsFor($: any, on: any, more: object) {
+  const answer = deferred()
+  const s = stubs(on, { slowStep: answer.promise, says: '{"again":false,"standing":{"holds":"It waits."}}' })
+  requests(on, [[]])
+  await start($, s.clock)
+  const done = asksClaude($, more)
+  await s.clock.advance(7000)
+  const before = [...s.toasts]
+  await s.clock.advance(1000)
+  const after = [...s.toasts]
+  answer.resolve()
+  await done
+  await s.clock.advance(20000)
+  return [before, after, s.toasts]
+}
+
+test('a request that waits for long is told of once', async ($, on) => {
+  expect(await waitsFor($, on, {})).toEqual([[], ['It waits.'], ['It waits.']])
+})
+
+test("nothing is said of an agent's that waits", async ($, on) => {
+  expect(await waitsFor($, on, { agentId: 'a1' })).toEqual([[], [], []])
+})
