@@ -722,7 +722,7 @@ impl Daemon {
                 }
                 Step::Failed(why) => {
                     if let Some(s) = s.as_ref().filter(|_| l.plan) {
-                        self.plan_refused(s, l.failed_ms);
+                        self.plan_refused(s, false, l.failed_ms);
                     }
                     // What wakes it while no account is left (a command in the background that ends) is no try.
                     if l.out {

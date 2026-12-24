@@ -190,11 +190,12 @@ impl Daemon {
             let hub = self.web.lock().unwrap();
             hub.renew_pending.get(n).map_or(0, |p| p.failures)
         };
-        // A plan that is over needs no sign-in: its card has the button all the same.
-        let all = self.list.accounts.iter();
-        let all = all.filter(|a| !self.plan_is_over(&a.name));
-        let all = all.filter_map(|a| {
+        let all = self.list.accounts.iter().filter_map(|a| {
             let s = self.standing(&a.name, now)?;
+            // A plan that is over needs no sign-in: its card has the button all the same.
+            if self.plan_is_over(&a.name) {
+                return Some((a.name.clone(), Stood::default()));
+            }
             let stage = renew::stage(&s);
             let own = renew::by_itself(&s).filter(|_| !self.in_a_terminal(&a.name));
             let ago = self.web_sign_in(&a.name).and_then(|w| w.at_ms);

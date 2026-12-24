@@ -453,12 +453,10 @@ impl Daemon {
         };
         // Begun before a limit, and sessions have been stopped since, by that limit or as Claude Code can do
         // nothing more with the account: it is waited for as one of theirs.
-        let why = why.or_else(|| {
-            self.signed_out(&active)
-                .then(|| self.why_signed_out(&active))
-        });
+        let out = self.signed_out(&active);
+        let out = out.then(|| self.why_signed_out(&active));
         if let Some(h) = self.held_switch.as_mut() {
-            if let (Why::Over(_), Some(why)) = (&h.why, why) {
+            if let (Why::Over(_), Some(why)) = (&h.why, why.or(out)) {
                 h.why = why;
             }
             return Moved::Waits(h.to.clone());
@@ -958,7 +956,8 @@ impl Daemon {
             self.plan_signed_in(name);
         }
         // What was asked for is there: refused in its turn, it is asked for again.
-        if let Some(asked) = self.kept.asked.as_mut().filter(|_| new) {
+        let there = new && before.is_some();
+        if let Some(asked) = self.kept.asked.as_mut().filter(|_| there) {
             asked.accounts.retain(|n| n != name);
         }
         if new && *now == Where::Resting && self.rules.started.is_some() {
@@ -981,7 +980,7 @@ impl Daemon {
         if manual {
             self.exhausted.remove(to);
             // They may have just paid: the first request says.
-            self.plans.remove(to);
+            self.plan_unknown(to);
         }
         self.last_switch = Some(SwitchInfo {
             at_ms: now,

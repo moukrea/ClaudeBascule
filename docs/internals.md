@@ -725,12 +725,15 @@ a limit, a sign-in, a setting) and once a minute, and applies the answer.
     `organization.subscription_status`: its biller's word). It is asked at once, which takes a second, then
     every five minutes. On another word than `active` or `trialing`, the account is left.
   - **Without that word** (`active`, or a profile that cannot be read), an account is left only when it refuses
-    again 45 s later or more, and serves nobody meanwhile (a turn answered, or one that runs): for a quarter of
-    an hour, then an hour, six, a day. Never two accounts within the hour: what is refused everywhere is the
-    session itself, or an incident, and three healthy accounts would be left one after the other.
+    a session again 45 s later or more, and serves nobody meanwhile (a turn answered, or one that runs): for a
+    quarter of an hour, then an hour, six, a day. Never two accounts within the hour: what is refused everywhere
+    is the session itself, or an incident, and three healthy accounts would be left one after the other. A script
+    (`claude -p`) can have a token of its own that nothing tells, and the neighbours of an agent may be answered:
+    what refuses these has the profile asked, no more.
   - **It is over** when the profile says `active` after another word, when Claude answers there in a turn begun
     since, or when the person chooses that account. A new sign-in has the profile asked again. The last word
-    holds for a day once the profile has none.
+    holds for a day once the profile has none; the computer was off for longer, it is asked before anybody goes
+    there (an hour at most).
   - **Meanwhile** nobody is asked to sign that account in, no reset is spent on it, and the sessions that wait
     are tried again only once it is over. The card and the Log say it (`plan.refused`, `plan.works`), and one
     notification what there is to do: a payment is late (`past_due`, `unpaid`, `incomplete`), or the plan is
@@ -872,9 +875,9 @@ its kind names only, and no turn.
 - `StopFailure` comes for a subagent too (`agent_id`): the report says `agent`, with Claude Code's words
   and the agent's model (`message`, `model`; not up to 0.18.1), which can be another one than its
   session's. The account is handled, and the session is left alone, since its main loop works on: what it
-  is told promises nothing of its going on. The hook waits for the answer, which comes once Claude Code has
-  changed account: the agents after this one work there. The account's plan refused to an agent is told the
-  same way (`plan`).
+  is told promises nothing of its going on. The account's plan refused to an agent is told the same way
+  (`plan`). Claude Code starts the next agent some 60 ms later, whatever the hook waits for: those started
+  before it changed account are refused too.
 - A process that comes to show a stopped conversation (`claude --resume`, `/resume`, the agents view,
   which moves it to a new process under a new id, a reload of the mod) knows it from
   `$.session.messages()`: the last answer is « You've hit your … limit ». Its stop says

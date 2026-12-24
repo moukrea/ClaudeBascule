@@ -4,7 +4,7 @@
 use super::resume::WRITTEN_MS;
 use super::rules::SAME_RESET_MS;
 use super::{Daemon, Entry, EntryState};
-use crate::claude_mod::{Session, SessionLimit};
+use crate::claude_mod::Session;
 use crate::engine;
 use crate::observe::now_ms;
 use crate::resume::{self, Cut};
@@ -48,6 +48,8 @@ pub(super) struct Cuts {
     sign_in: Option<(String, Option<i64>)>,
     /// The sessions of older mods seen at work, and since when they rest.
     old: HashMap<String, Option<i64>>,
+    /// The sessions whose usage figures were an account's of the list, and which ones (`limits_at_ms`).
+    ours: HashMap<String, Option<i64>>,
 }
 
 impl Daemon {
@@ -56,6 +58,7 @@ impl Daemon {
     /// One that opens a conversation cut before (`--resume`, `/resume`, a move to the background) too.
     /// Looked for once the list is up to date: the turn of a conversation it has is one of its tries.
     pub(super) fn new_cuts(&mut self) {
+        self.whose_figures();
         let now = now_ms();
         let sessions = &self.sessions;
         self.cuts.again.retain(|c, a| {
@@ -110,7 +113,7 @@ impl Daemon {
             let end = self.end_of(s.conversation()).and_then(|e| e.error);
             let refused = end.filter(|f| f.plan && now - f.at_ms < WRITTEN_MS);
             if let Some(f) = &refused {
-                self.plan_refused(&s, f.at_ms);
+                self.plan_refused(&s, false, f.at_ms);
             }
             if refused.is_some() || now - since >= SOON_MS {
                 self.cuts.old.remove(&s.session);
@@ -150,7 +153,7 @@ impl Daemon {
         let (c, opened) = (s.conversation().to_string(), s.opened());
         // Said by a session at work: a conversation opened again ends on the refusal of another day.
         if f.plan && !opened {
-            self.plan_refused(s, f.at_ms);
+            self.plan_refused(s, false, f.at_ms);
         }
         let Some(cut) = f.cut.filter(|_| s.interactive) else {
             return;
@@ -212,28 +215,54 @@ impl Daemon {
     fn uses_ours(&self, s: &Session, opened: bool, plan: bool) -> bool {
         let out = || self.active().is_none_or(|a| self.signed_out(&a));
         let ours = || plan || !s.limits.is_empty() || out();
-        !self.on_a_key() && (opened || (ours() && !self.on_its_own(s)))
+        !self.on_a_key() && (opened || (ours() && !(plan && self.on_its_own(s))))
     }
 
     /// Whether a session has a sign-in of its own (a token in its shell): the usage windows it was told of end
     /// when no account's of the list do. In doubt it is one of ours: an account that is signed out has no
-    /// numbers here to compare them with.
+    /// numbers here to compare them with, and figures of another day may be of one taken off the list since.
     pub(super) fn on_its_own(&self, s: &Session) -> bool {
         let now = now_ms();
-        let all = || self.accounts.values().map(|v| v.usage.as_ref());
-        let theirs = |l: &SessionLimit| {
-            all().flatten().any(|u| {
+        let mut its = s.limits.iter().filter(|l| l.kind == "five_hour");
+        let lately = its.any(|l| l.resets_at_ms > Some(now));
+        let known = self.cuts.ours.get(&s.session) == Some(&s.limits_at_ms);
+        lately && !known && self.told_of_ours(s) == Some(false)
+    }
+
+    /// Noted as they come: an account's windows can begin again since (a new plan, a reset that was used).
+    fn whose_figures(&mut self) {
+        let mut ours = std::mem::take(&mut self.cuts.ours);
+        ours.retain(|id, at| self.sessions.get(id).is_some_and(|s| s.limits_at_ms == *at));
+        let new = |s: &&Session| !s.limits.is_empty() && !ours.contains_key(&s.session);
+        let new = self.sessions.values().filter(new);
+        let new = new.filter(|s| self.told_of_ours(s) == Some(true));
+        let new: Vec<_> = new.map(|s| (s.session.clone(), s.limits_at_ms)).collect();
+        ours.extend(new);
+        self.cuts.ours = ours;
+    }
+
+    /// Whether the usage windows a session was told of are an account's of the list: they end together. None
+    /// when its numbers do not say: a window can have begun after they were read.
+    fn told_of_ours(&self, s: &Session) -> Option<bool> {
+        let now = now_ms();
+        let told = s.limits_at_ms.unwrap_or(now);
+        let mut sure = true;
+        for l in s.limits.iter().filter(|l| l.resets_at_ms > Some(now)) {
+            for u in self.accounts.values().map(|v| v.usage.as_ref()) {
+                let Some(u) = u else {
+                    sure = false;
+                    continue;
+                };
                 let its = u.window(&l.kind).and_then(|w| w.resets_at.as_deref());
-                let ends = its.and_then(engine::parse_ms).zip(l.resets_at_ms);
-                ends.is_none_or(|(a, b)| (a - b).abs() < SAME_RESET_MS)
-            })
-        };
-        let mut runs = s
-            .limits
-            .iter()
-            .filter(|l| l.resets_at_ms > Some(now))
-            .peekable();
-        all().all(|u| u.is_some()) && runs.peek().is_some() && !runs.any(theirs)
+                let ends = its.and_then(engine::parse_ms);
+                let same = |(a, b): (i64, i64)| (a - b).abs() < SAME_RESET_MS;
+                if ends.zip(l.resets_at_ms).is_some_and(same) {
+                    return Some(true);
+                }
+                sure &= u.fetched_at > told || ends > Some(told);
+            }
+        }
+        sure.then_some(false)
     }
 
     /// Claude Code works with an API key or another provider, by its settings: no account of the list, nor a

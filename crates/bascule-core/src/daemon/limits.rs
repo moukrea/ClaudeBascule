@@ -82,18 +82,19 @@ impl Daemon {
             let hub = self.mods.lock().unwrap();
             hub.sessions.get(session).cloned()
         };
-        let Some(s) = known else {
-            // A session the mod did not register (it started before the service): the account is
-            // handled all the same; the session is once it introduced itself.
-            let unknown = Session {
-                session: session.to_string(),
-                last_turn: by,
-                ..Default::default()
-            };
-            return self.on_limit(&unknown, agent);
-        };
+        let unknown = known.is_none();
+        let s = known.unwrap_or_else(|| Session {
+            session: session.to_string(),
+            last_turn: by.clone(),
+            ..Default::default()
+        });
         if agent && by.plan {
             return self.agent_without_a_plan(&s, by.ended_at_ms.unwrap_or_else(now_ms));
+        }
+        // A session the mod did not register (it started before the service): the account is handled all
+        // the same; the session is once it introduced itself.
+        if unknown {
+            return self.on_limit(&s, agent);
         }
         if agent {
             // A subagent met it: the main loop works on, or stops by itself. Claude Code opens its

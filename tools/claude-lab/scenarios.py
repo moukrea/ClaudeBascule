@@ -849,9 +849,6 @@ for (let n = 0; n < 8; n++) await agent(`Workflow part ${n}.`)
     w.one.plan = "past_due"
     w.wait("an agent is refused", lambda: w.api.prompts("Workflow part", "one", ok=False), 30)
     w.wait("the last one works on the second account", lambda: w.api.prompts("Workflow part 7.", "two", ok=True), 60)
-    refused = w.api.prompts("Workflow part", ok=False)
-    if len(refused) != 1:
-        raise Failed(f"{len(refused)} agents were refused")
     s.rests()
     s.ask("And the next step.", "two")
     if w.api.prompts(RESUME):

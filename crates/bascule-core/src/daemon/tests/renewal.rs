@@ -1820,3 +1820,29 @@ fn claude_ai_goes_back_before_a_second_sign_in_takes_it() {
     let asked = l.commands();
     assert_eq!(asked[0]["type"], "renew_end", "{asked:?}");
 }
+
+/// A question is on the screen as an update restarts the service: it stays there for as long as it stands, since
+/// it is not put again.
+#[test]
+fn a_question_on_the_screen_outlives_an_update() {
+    for (tag, left) in [("soon", Some(2.5)), ("ended", None)] {
+        let mut l = lab(&format!("question-{tag}"));
+        let now = now_ms();
+        match left {
+            Some(days) => l.set("pro", &ends_in("RT-pro", days)),
+            None => l.set("pro", &ended()),
+        }
+        l.turn(now);
+        assert_eq!((l.told().len(), on_screen(&mut l.d)), (1, 1), "{tag}");
+        l.restarts();
+        // The desktop keeps it: the service that starts finds it again (`questions::look`).
+        let file = l.d.paths.state.join("question-0.json");
+        let asks = Some(crate::question::Asks::SignIn);
+        let open = crate::question::Open { file, asks };
+        l.d.questions.lock().unwrap().push(open.into());
+        for h in 0..3 {
+            l.turn(now + MIN + h * HOUR);
+        }
+        assert_eq!((l.told().len(), on_screen(&mut l.d)), (0, 1), "{tag}");
+    }
+}
