@@ -590,6 +590,8 @@ impl Daemon {
                 _ => false,
             };
         let every = match e.state {
+            // Nothing goes to it while it works: for hours, with agents.
+            EntryState::Pending if l.busy => OLDER_LOOK_MS,
             // Claude may have answered before the API failed.
             _ if due || l.error.is_some() => 0,
             _ if l.went_on || e.state == EntryState::Sent => LOOK_MS,

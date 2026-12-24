@@ -728,6 +728,26 @@ fn an_older_mods_session_goes_by_its_transcript() {
     writes(&d, "s1", &[prompt("plugin", t), answer(t + 50)]);
     look_again(&mut d);
     assert_eq!(state(&mut d, "s1"), EntryState::Resumed);
+    // While its agents work it is asked nothing, and its transcript is not read at each turn; it goes on as
+    // soon as they are done.
+    let (mut d, _t) = daemon("older-agents", true);
+    hello(&d, "s1", true);
+    d.mod_tick();
+    let at = now_ms() - 1_000;
+    writes(&d, "s1", &[prompt("human", at - 100), refusal(at)]);
+    limit(&mut d, "s1", at);
+    old(&d, "busy");
+    turn(&mut d);
+    due(&mut d, "s1");
+    let looked = listed(&mut d, "s1").looked_ms;
+    std::thread::sleep(Duration::from_millis(5));
+    turn(&mut d);
+    assert_eq!(listed(&mut d, "s1").looked_ms, looked);
+    assert_eq!(state(&mut d, "s1"), EntryState::Pending);
+    assert_eq!(requests(&d, "s1"), 0);
+    old(&d, "idle");
+    turn(&mut d);
+    assert_eq!(requests(&d, "s1"), 1);
     // With no transcript, nobody knows what became of the stop: the person decides.
     let (mut d, _t) = daemon("older-blind", true);
     hello(&d, "s1", true);
