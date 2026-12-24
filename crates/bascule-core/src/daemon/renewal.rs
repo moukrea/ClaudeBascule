@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 const RESTORE_MS: i64 = 150_000;
 /// How old a look at who is at the computer may be: to ask them something, and to start what must not
 /// happen under their hands.
-const SEEN_MS: i64 = 180_000;
-const JUST_MS: i64 = 5_000;
+pub(super) const SEEN_MS: i64 = 180_000;
+pub(super) const JUST_MS: i64 = 5_000;
 
 /// Where an account's sign-in stands, worked out once a turn (`renew_drive_at`): how close its end is,
 /// what can be tried without the user, and whether it is theirs to do.
@@ -211,10 +211,14 @@ impl Daemon {
             .any(|n| n == name)
     }
 
-    /// Whether nothing may start in the browser now: something else drives it, or claude.ai goes back
-    /// first.
+    /// Whether nothing may start in the browser now: something else drives it, or claude.ai is on its way
+    /// to an account, or goes back first.
     pub(super) fn browser_busy(hub: &crate::web::WebHub) -> bool {
-        Self::browser_driven(hub) || hub.restoring.is_some() || hub.restore_first
+        Self::browser_driven(hub)
+            || hub.web_goes
+            || hub.restoring.is_some()
+            || hub.restore_first
+            || hub.restarting
     }
 
     /// Whether something drives the browser or signs in now.
@@ -276,7 +280,6 @@ impl Daemon {
                 presses: hub.can(renew::SIGN_IN),
                 // These bring the page in view: only when nobody is there.
                 access: hub.a11y_state == "ready" && here == Some(false),
-                devtools: hub.devtools && here == Some(false),
             };
             if connected && !self.renew_linked {
                 // The browser is back: a chance for what waited.
@@ -463,8 +466,18 @@ impl Daemon {
             hub.renew_back = None;
             hub.restores = 0;
         }
+        // What was to begin did not: nothing was opened nor changed.
+        if !started && !Self::browser_driven(&hub) {
+            hub.renew_back.take_if(|b| b.untouched);
+        }
         if hub.renew_back.is_none() {
             hub.restore_first = false;
+            // The pages of a move are closed. Long after, they have gone on to something else.
+            let over = !Self::browser_driven(&hub);
+            let front = hub.front.take_if(|_| over);
+            if let Some((was, _)) = front.filter(|(_, at)| (now - at).abs() < 300_000) {
+                let _ = alive::spawn("the program in front", move || crate::a11y::back_to(was));
+            }
             return;
         }
         // Without the Connector there is nobody to ask, nor with that of another browser: it is done
@@ -485,7 +498,7 @@ impl Daemon {
 
     /// Whether somebody is at the computer, looked at in the background, once a minute while it matters;
     /// None until a look less than `within` old.
-    fn somebody(&mut self, now: i64, within: i64) -> Option<bool> {
+    pub(super) fn somebody(&mut self, now: i64, within: i64) -> Option<bool> {
         let last = *self.here.lock().unwrap();
         let age = last.map_or(i64::MAX, |(at, _)| (now - at).abs());
         if age > within.min(60_000) {

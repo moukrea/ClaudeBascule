@@ -164,8 +164,8 @@ or on its own from an account's menu. It needs its small companion extension,
 1. Open **Settings → Browser** in Claude Bascule: it shows the extension's folder for the browser
    you pick (Chrome, Chromium, Brave, Edge or Vivaldi; on Linux, Flatpak installs too, each with
    its own copy of the extension).
-2. In the browser, open `chrome://extensions`, turn on **Developer mode**, click
-   **Load unpacked** and choose that folder.
+2. In the browser, open `chrome://extensions`, turn on **Developer mode** (and leave it on: the browser
+   stops the extension without it), click **Load unpacked** and choose that folder.
 3. Sign each account in to claude.ai once in that browser (the button **Sign in in the browser**
    opens the page). Claude Bascule keeps each session in its private folder, like the tokens.
 
@@ -174,31 +174,40 @@ the extension reloads its new code. Its toolbar button (pin it from the puzzle-p
 small Claude Bascule, even with the window closed: your accounts and their quotas, switching,
 the sessions to resume, and the automatic switch.
 
+claude.ai changes account while you are not using it: with one of its pages in front of you, it waits
+until you leave it. A page where you typed something is not loaded again. Where you sign in to claude.ai
+yourself, it stays until the next switch, and an account that is not in your list is never taken away.
+
 The Claude in Chrome extension keeps its own sign-in, and Claude Code's browser tools only reach
 it when it is signed in with the same account. Claude Bascule moves it to the new account by itself, when
 one of your sessions uses it (it did in the last day, or is about to: its call then waits a few seconds). It
-presses the extension's buttons through your system's accessibility like a screen reader (or
-through Chrome's DevTools, when you already allowed Chrome's remote debugging).
+presses the extension's buttons through your system's accessibility like a screen reader: a window with its page
+opens for a few seconds, once you have not typed for a moment. It is signed out only when your claude.ai session
+for the new account is known to work.
 
 Signing Claude in Chrome out also removes the shortcuts and scheduled tasks saved in it. So
 Claude Bascule does not do it for nothing: a Claude in Chrome that follows claude.ai's account by itself, as its
-recent versions can, is not signed out, and one no session uses stays where it is until one does, or until
-you press **Move it now** in **Settings → Browser**. Nothing to set up at a switch:
+recent versions can, is not signed out (claude.ai switches with it), and one no session uses stays where it is until
+one does, or until you press **Move it now** in **Settings → Browser**. When a move fails all the same, it is signed
+in again on the account it was on, and tried again a minute, then five minutes later. After three failures the next try
+is yours to ask for, and a notification says so. Nothing to set up at a switch:
 
 - **Windows**: nothing to set up.
-- **Linux**: nothing to set up either. Claude Bascule prepares Chrome's launchers by itself (they
-  start Chrome with its accessibility on); a Chrome that was already open follows from its next
-  start. Claude Bascule never closes Chrome.
+- **Linux**: nothing to set up either, on a desktop that has Python 3 with its GLib bindings (`python3-gi`,
+  `python3-gobject`) and `at-spi2-core`, as GNOME and KDE do. A Chrome that was already open when Claude Bascule
+  was installed, or that a program started apart from your desktop, has to start again once: Claude Bascule asks,
+  and **Restart Chrome** does it on your click; the tabs come back. It never closes Chrome by itself.
 - **macOS**: only you can allow Claude Bascule to use the accessibility. The first time it is
   needed, Claude Bascule asks once (a notification and macOS's prompt, or **Settings → Browser →
   Allow**), then moves Claude in Chrome as soon as you allowed it. macOS ties that permission to one
   version: after an update Claude Bascule asks again. Remove its old line from the list (**−**) first:
   ticking it again is not enough.
 
-A move that cannot run yet (Chrome closed, or started before its accessibility was on) waits and
-runs at the next chance; one that failed is tried again by itself. The only other thing Claude
-Bascule may ask, once per account: to sign that account in to claude.ai in Chrome, when no session
-is saved for it or claude.ai no longer accepts the saved one. It then finishes on its own.
+A move that cannot run yet (Chrome closed or started before its accessibility was on, the screen locked,
+claude.ai in use) waits and runs at the next chance: **Settings → Browser** says what it waits for. One that
+failed is tried again by itself. The only other thing Claude Bascule may ask, once per account: to sign that
+account in to claude.ai in Chrome, when no session is saved for it or claude.ai no longer accepts the saved
+one. It then finishes on its own.
 
 ## Artifacts follow the switch (optional)
 
@@ -234,10 +243,12 @@ the first to renew keeps it and the other has to sign in again. From a terminal:
 
 ## Uninstall
 
-- **Linux**: `systemctl --user disable --now claude-bascule; rm -rf ~/.local/bin/bascule ~/.local/bin/bascule-app ~/.local/share/claude-bascule ~/.config/systemd/user/claude-bascule.service ~/.config/autostart/claude-bascule-service.desktop ~/.local/share/applications/claude-bascule.desktop`
-- **macOS**: `launchctl bootout gui/$(id -u)/io.github.moukrea.claudebascule; rm -rf ~/Applications/Claude\ Bascule.app ~/Applications/.claude-bascule ~/Library/LaunchAgents/io.github.moukrea.claudebascule.plist ~/.local/bin/bascule`
-- **Windows**: in PowerShell `Get-Process bascule-app, bascule -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run ClaudeBascule; Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\ClaudeBascule", "$([Environment]::GetFolderPath('Programs'))\Claude Bascule.lnk"`
+- **Linux**: `~/.local/bin/bascule uninstall && rm -rf ~/.local/bin/bascule ~/.local/bin/bascule-app ~/.local/share/claude-bascule ~/.config/systemd/user/claude-bascule.service ~/.config/autostart/claude-bascule-service.desktop ~/.local/share/applications/claude-bascule.desktop`
+- **macOS**: `~/.local/bin/bascule uninstall && rm -rf ~/Applications/Claude\ Bascule.app ~/Applications/.claude-bascule ~/Library/LaunchAgents/io.github.moukrea.claudebascule.plist ~/.local/bin/bascule`
+- **Windows**: in PowerShell `& "$env:LOCALAPPDATA\Programs\ClaudeBascule\bascule.exe" uninstall; if ($?) { Get-Process bascule -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\ClaudeBascule", "$([Environment]::GetFolderPath('Programs'))\Claude Bascule.lnk" }`
 
+`bascule uninstall` stops the service and takes out what Claude Bascule put in your browsers, your desktop and Claude
+Code (its mod); its programs are only removed once that worked, and it says what did not.
 Your settings and the saved accounts stay in a private folder ([docs/internals.md](docs/internals.md#folders))
 until you delete it.
 

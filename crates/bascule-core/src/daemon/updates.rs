@@ -538,6 +538,10 @@ impl Daemon {
         {
             return Some("claude_in_chrome");
         }
+        // The browser closes, and this service starts it again.
+        if self.web.lock().unwrap().restarting {
+            return Some("browser");
+        }
         if self.mods.lock().unwrap().working {
             return Some("claude_mod");
         }

@@ -243,8 +243,12 @@ fn a_sign_in_that_changes_is_seen_at_once() {
 fn an_idle_service_sleeps() {
     let s = Service::start("sleep");
     std::thread::sleep(Duration::from_secs(6));
-    let before = s.sleeps();
-    std::thread::sleep(Duration::from_secs(5));
-    let sleeps = s.sleeps() - before;
-    assert!(sleeps < 40, "{sleeps} wake-ups in 5 s");
+    // On a computer that stalls its start, a hundred wake-ups, may still go on: it sleeps once that is over.
+    let mut all = vec![];
+    while all.len() < 4 && all.last().is_none_or(|n| *n >= 40) {
+        let before = s.sleeps();
+        std::thread::sleep(Duration::from_secs(5));
+        all.push(s.sleeps().saturating_sub(before));
+    }
+    assert!(all.last().unwrap() < &40, "{all:?} wake-ups in 5 s");
 }

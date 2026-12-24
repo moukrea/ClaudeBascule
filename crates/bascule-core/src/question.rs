@@ -35,25 +35,36 @@ pub enum Asks {
     /// The sitting that signs the accounts in again.
     #[default]
     SignIn,
+    /// This account's sign-in alone, with claude.ai signed in to it in the browser.
+    OneSignIn { account: String },
     /// This offered reset (`usage::Grant::id`).
     Reset { account: String, grant: String },
+    /// This run of the browser started again, with its tabs, so that its pages can be reached (`daemon/reach.rs`).
+    Restart { run: String },
 }
 
 impl Asks {
     fn call(&self) -> (&'static str, serde_json::Value) {
         match self {
             Asks::SignIn => ("renew.start", json!({"by": "notification"})),
+            Asks::OneSignIn { account } => (
+                "renew.start",
+                json!({"account": account, "only": true, "by": "notification"}),
+            ),
             Asks::Reset { account, grant } => (
                 "reset.use",
                 json!({"account": account, "grant": grant, "by": "notice"}),
             ),
+            Asks::Restart { run } => ("browser.restart", json!({"run": run, "by": "notification"})),
         }
     }
 
     /// Whether the service does it. Else the window opens, which says why and has the other ways.
     fn done(&self, answer: &serde_json::Value) -> bool {
         match self {
-            Asks::SignIn => answer["mode"] == "auto",
+            Asks::SignIn | Asks::OneSignIn { .. } | Asks::Restart { .. } => {
+                answer["mode"] == "auto"
+            }
             // One that serves no more is told by the service.
             Asks::Reset { .. } => answer["started"].is_boolean(),
         }
@@ -74,6 +85,7 @@ impl Question {
 
 /// Put it to the user, in a program that lives until they answered or closed it.
 pub fn put(paths: &Paths, q: &Question) -> Result<()> {
+    crate::platform::not_in_a_test()?;
     let now = crate::observe::now_ms();
     // In a private file: it names accounts, and a command line can be read by anybody.
     let file = paths.state.join(format!("question-{now}.json"));

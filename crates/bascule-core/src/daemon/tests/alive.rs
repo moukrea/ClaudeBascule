@@ -393,13 +393,17 @@ fn a_lost_settings_file_undoes_no_pause() {
 #[test]
 fn a_start_remembers_what_was_read() {
     let (mut d, _t) = daemon("remember", false);
-    d.sign_in_asked.insert("pro".into());
+    let paths = d.paths.clone();
+    d.web.lock().unwrap().keep_cic(&paths, |k| {
+        k.sign_in_told.insert("pro".into());
+    });
     d.publish_last();
     let mut new = restarted(&d);
     new.begin();
     new.observe_only = false;
     new.recall();
-    assert!(new.sign_in_asked.contains("pro"), "asked again");
+    let told = new.web.lock().unwrap().cic.sign_in_told.clone();
+    assert!(told.contains("pro"), "asked again");
     assert_eq!(new.accounts["pro"].state.place, Where::Resting);
     assert_eq!(
         new.usage_of("pro")
@@ -442,7 +446,6 @@ fn a_clock_set_back_an_hour_stops_no_timer() {
     let (mut d, _t) = daemon("clock", false);
     let ahead = now_ms() + 3_600_000;
     d.clock = crate::daemon::turns::Clock::new(ahead);
-    d.a11y_checked_ms = ahead - 1000;
     d.last_switch = Some(SwitchInfo {
         at_ms: ahead - 1000,
         from: Some("pro".into()),
@@ -450,16 +453,18 @@ fn a_clock_set_back_an_hour_stops_no_timer() {
         reason: "test".into(),
         manual: false,
     });
-    d.web_tried = Some(("pro".into(), ahead - 1000));
+    let mut p = crate::cic::Pending::new("pro", ahead);
+    p.waits(crate::cic::Wait::Offline, ahead);
+    d.web.lock().unwrap().web_pending = Some(p);
     d.mark_exhausted("pro", vec!["model:Fable".into()], ahead + 86_400_000);
     let e = d.exhausted.get_mut("pro").unwrap();
     e.ends.get_mut("model:Fable").unwrap().at_ms = ahead - 1000;
     d.look_at_clock();
     let near = |t: i64, off: i64| (t - (now_ms() + off)).abs() < 5_000;
     assert_eq!(events_of(&d, "clock.set").len(), 1);
-    assert!(near(d.a11y_checked_ms, -1000));
     assert!(near(d.last_switch.as_ref().unwrap().at_ms, -1000));
-    assert!(near(d.web_tried.as_ref().unwrap().1, -1000));
+    let next = d.web.lock().unwrap().web_pending.as_ref().unwrap().next_ms;
+    assert!(near(next.unwrap(), 0), "what the browser owes is tried now");
     assert!(near(d.exhausted["pro"].ends["model:Fable"].at_ms, -1000));
     // Nothing more to put right.
     d.look_at_clock();

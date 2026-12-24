@@ -951,7 +951,7 @@ async def sign_in_cut(p):
 
 @check("a Claude in Chrome move that failed stays on screen once the service has forgotten it")
 async def failed_move_stays(p):
-    flow = {"id": 9, "to": "lab", "restore": None, "started_ms": uc.NOW, "stage": "working", "mode": "auto", "by_user": True}
+    flow = {"id": 9, "to": "lab", "started_ms": uc.NOW, "stage": "working", "mode": "auto", "by_user": True}
     await p.evaluate("(f) => { STATE.web.cic_flow = f; return refresh(); }", flow)
     await p.evaluate("Object.assign(STATE.web.cic_flow, { stage: 'failed', error: 'timeout' }); refresh()")
     await p.wait_for_timeout(100)
@@ -961,23 +961,86 @@ async def failed_move_stays(p):
     return "took too long" in text, text.replace("\n", " | ") or "no dialog"
 
 
-@check("a move of Claude in Chrome that nobody needs waits, says what it costs, and starts on a click only")
+@check("a move of Claude in Chrome that nobody needs, or that signed it out for nothing, says what it costs and starts on a click only")
 async def unused_move(p):
-    await p.evaluate("Object.assign(STATE.web, { cic_pending: { to: 'lab', next_ms: Date.now() }, cic_hold: 'unused' }); refresh()")
     await p.evaluate("openSettings('browser')")
-    await p.wait_for_timeout(300)
-    text = await p.evaluate("document.body.innerText")
+    for hold, why in (("tried", "It is no longer tried by itself"), ("unused", "no session has used it for a day")):
+        await p.evaluate("Object.assign(STATE.web, { cic_pending: { to: 'lab', next_ms: Date.now() }, cic_hold: '%s' }); refresh()" % hold)
+        await p.wait_for_timeout(2 * POLL + 300)
+        text = await p.evaluate("document.body.innerText")
+        if not (why in text and "Move it now" in text and "This removes the shortcuts" in text):
+            return False, hold + ": " + text.replace("\n", " | ")[-600:]
     before = await p.evaluate("LOG.filter((c) => c.m === 'web.cic_begin' || c[0] === 'web.cic_begin').length")
     await p.click("text=Move it now")
     await p.wait_for_timeout(300)
     asked = await p.evaluate("JSON.stringify(LOG).includes('web.cic_begin')")
-    good = "no session has used it for a day" in text and "This removes the shortcuts" in text
-    return good and before == 0 and asked, text.replace("\n", " | ")[-600:] if not good else f"asked {asked}"
+    return before == 0 and asked, f"asked {before} times before, then {asked}"
+
+
+@check("an account they were asked to sign in to has its button in the browser's settings, whatever is saved for it")
+async def asked_to_sign_in(p):
+    await p.evaluate("Object.assign(STATE.web, { account: S.accounts[1].name, asked: [S.accounts[1].name, S.accounts[2].name] }); refresh()")
+    await p.evaluate("openSettings('browser')")
+    await p.wait_for_timeout(2 * POLL + 300)
+    rows = await p.evaluate("[...document.querySelectorAll('.web-item')].map((r) => [r.dataset.k, r.querySelector('button').innerText.trim(), r.querySelector('button').disabled])")
+    asked = [r for r in rows if r[0] in await p.evaluate("STATE.web.asked")]
+    good = len(asked) == 2 and all(r[1] == "Sign in in the browser" and not r[2] for r in asked)
+    return good and any(r[1] == "Switch claude.ai here" for r in rows), str(rows)
+
+
+@check("a move asked for that cannot run yet says what it waits for")
+async def move_waits(p):
+    await p.evaluate("RESULT['web.cic_begin'] = { mode: 'waits', why: 'not_installed' }; startCic(S.accounts[2])")
+    await p.wait_for_timeout(300)
+    text = await p.evaluate("(document.querySelector('.toast') || {}).innerText || ''")
+    return "is not installed in Chrome" in text, text or "nothing is said"
+
+
+@check("claude.ai asked for on another account while it does not answer: said at once, not after 45 s")
+async def web_waits(p):
+    await p.evaluate("switchWeb(S.accounts[2]); setTimeout(() => { Object.assign(STATE.web, { web_pending: { to: S.accounts[2].name }, web_hold: 'offline' }); }, 300)")
+    text = ""
+    # A busy computer takes its time, but not 45 s.
+    for _ in range(100):
+        text = await p.evaluate("(document.querySelector('.toast') || {}).innerText || ''") or text
+        if "once it answers" in text:
+            break
+        await p.wait_for_timeout(200)
+    return "once it answers" in text, text or "nothing is said"
+
+
+@check("the browser's settings say what claude.ai and Claude in Chrome wait for, and why claude.ai goes along")
+async def browser_waits(p):
+    await p.evaluate("""Object.assign(STATE.web, { web_pending: { to: 'lab' }, web_hold: 'in_use', cic_pending: { to: 'lab', next_ms: Date.now() + 60000, error: 'timeout' },
+      cic_hold: 'later', cic_follows_site: true }); STATE.settings.web_follow = false; refresh()""")
+    await p.evaluate("openSettings('browser')")
+    await p.wait_for_timeout(300)
+    text = await p.evaluate("document.body.innerText")
+    good = all(x in text for x in ("once you leave its pages", "claude.ai switches with it", "Next try, by itself"))
+    await p.evaluate("Object.assign(STATE.web, { web_hold: null, web_pending: null, cic_hold: null, cic_pending: null }); refresh()")
+    await p.wait_for_timeout(2 * POLL)
+    left = await p.evaluate("document.body.innerText")
+    return good and "Next try" not in left and "leave its pages" not in left, text.replace("\n", " | ")[-900:]
+
+
+@check("with Developer mode off, the settings ask for that and do not say that the browser is closed", st=state(3, variant="a11y_developer"))
+async def developer_mode_off(p):
+    await p.evaluate("""Object.assign(STATE.web, { web_pending: { to: 'lab' }, web_hold: 'browser', cic_pending: { to: 'lab' }, cic_hold: 'browser' });
+      STATE.settings.web_follow = true; refresh()""")
+    await p.evaluate("openSettings('browser')")
+    await p.wait_for_timeout(300)
+    asked = await p.evaluate("document.querySelector('.modal').innerText")
+    # On again: what is owed waits for the browser, if it does.
+    await p.evaluate("STATE.web.developer_off = false; refresh()")
+    await p.wait_for_timeout(2 * POLL)
+    then = await p.evaluate("document.querySelector('.modal').innerText")
+    closed = "when the browser is open"
+    return "Developer mode" in asked and closed not in asked and then.count(closed) == 2, asked.replace("\n", " | ")[-700:]
 
 
 @check("a guided move ticks its first step once claude.ai is on the account, and names buttons that exist")
 async def guided_move(p):
-    flow = {"id": 9, "to": "lab", "restore": "alex", "started_ms": uc.NOW, "stage": "waiting", "mode": "manual", "by_user": True}
+    flow = {"id": 9, "to": "lab", "started_ms": uc.NOW, "stage": "waiting", "mode": "manual", "by_user": True}
     await p.evaluate("(f) => { STATE.language = 'fr'; STATE.settings.language = 'fr'; STATE.web.cic_flow = f; return refresh(); }", flow)
     await p.wait_for_timeout(100)
     before, text = await p.evaluate("[!!document.querySelector('.modal .sn.done'), document.querySelector('.modal').innerText]")
@@ -1160,13 +1223,26 @@ async def closed_browser(p):
     return text == "browser" and "is closed, or its extension is off" in tip and "idle" in lamp and "is closed, or its extension is off" in pane and "Install it again" in pane and "Not installed" not in pane, f"{text} / {tip} / {lamp} / {pane[:80]!r}"
 
 
-@check("without a browser that could have the extension, the guide says which ones would do", st=state(3, variant="offline"), browsers=[])
+@check("without a browser that could have the extension, the guide and the settings say which ones would do", st=state(3, variant="offline"), browsers=[])
 async def no_browser(p):
     lamp = await p.evaluate("document.querySelector('#web .lamp').className")
     await p.click("#web")
     await p.wait_for_timeout(100)
     text = await p.evaluate("document.querySelector('.modal').innerText")
-    return "idle" in lamp and "Vivaldi" in text and "chrome://" not in text and "Waiting" not in text, f"{lamp} / {text!r}"
+    ok = "idle" in lamp and "Vivaldi" in text and "chrome://" not in text and "Waiting" not in text
+    # Windows says that its accessibility is ready, whatever is installed.
+    settings = "modals.at(-1).close(); openSettings('browser')"
+    await p.evaluate("STATE.web.a11y = 'ready'")
+    await p.wait_for_timeout(POLL)
+    await p.evaluate(settings)
+    pane = await p.evaluate("document.querySelector('.modal').innerText")
+    ok = ok and "Vivaldi" in pane and not any(t in pane for t in ("Ready: ", "Connect the browser", "Not signed in"))
+    # One was installed since: seen when the settings open.
+    await p.evaluate("BROWSERS_.push({ id: 'chrome', name: 'Google Chrome', page: 'chrome://extensions', extension_dir: null }); " + settings)
+    await p.wait_for_timeout(100)
+    then = await p.evaluate("document.querySelector('.modal').innerText")
+    ok = ok and "Connect the browser" in then and "Vivaldi" not in then and "Ready: " not in then
+    return ok, f"{lamp} / {text!r} / {pane!r} / {then!r}"
 
 
 @check("an action says how it ended: done, done in part, or not", st=state(3, resume=[ready(0), ready(1)]))
@@ -1417,6 +1493,16 @@ async def popup_down(p):
     await p.wait_for_timeout(200)
     text, inert = await p.evaluate("[document.getElementById('banner').innerText, page.children.length > 0 && [...page.children].every((e) => e.inert)]")
     return "is not running" in text and inert, f"{text!r}, inert {inert}"
+
+
+@check("the popup: on Windows, where only the installer makes the link, it asks for nothing else", popup=popup_view())
+async def popup_no_link(p):
+    said = []
+    for system in ("Windows NT 10.0; Win64; x64", "X11; Linux x86_64"):
+        await p.evaluate("(s) => { Object.defineProperty(navigator, 'userAgent', { value: `Mozilla/5.0 (${s})`, configurable: true }); down = 'host'; paintBanner(); }", system)
+        said.append(await p.evaluate("document.getElementById('banner').innerText"))
+    right = "Install Claude Bascule again" in said[0] and "by itself" not in said[0] and "by itself within a minute" in said[1]
+    return right, " / ".join(said)
 
 
 async def one(browser, name, kw, run):

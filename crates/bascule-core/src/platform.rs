@@ -58,6 +58,33 @@ impl Stream {
         }
     }
 
+    /// The process that started the one at the other end (Linux): the browser, for its native messaging
+    /// host.
+    pub fn parent_of_peer(&self) -> Option<u32> {
+        #[cfg(target_os = "linux")]
+        if let Stream::Unix(s) = self {
+            use std::os::fd::AsRawFd;
+            let mut c = libc::ucred {
+                pid: 0,
+                uid: 0,
+                gid: 0,
+            };
+            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            // SAFETY: a socket that is open, and room for what is asked, of the size given.
+            let r = unsafe {
+                libc::getsockopt(
+                    s.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    (&raw mut c).cast(),
+                    &mut len,
+                )
+            };
+            return parent(c.pid as u32).filter(|_| r == 0);
+        }
+        None
+    }
+
     pub fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
         or_closed(match self {
             #[cfg(unix)]
@@ -157,6 +184,14 @@ pub fn random_key() -> String {
             format!("{:016x}", h.finish())
         })
         .collect()
+}
+
+/// The process that started `pid`.
+#[cfg(target_os = "linux")]
+pub(crate) fn parent(pid: u32) -> Option<u32> {
+    // `<pid> (<name>) <state> <parent>`: the name can hold anything.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split(' ').nth(2)?.parse().ok()
 }
 
 /// Hide the console of a child on Windows and detach it from ours.
@@ -899,6 +934,9 @@ pub fn cli_path() -> Option<PathBuf> {
 
 /// Start the mini-app on its own (it outlives the service). Whether it was started.
 pub fn launch_app() -> bool {
+    if not_in_a_test().is_err() {
+        return false;
+    }
     #[cfg(target_os = "macos")]
     {
         // Our binaries live in `Claude Bascule.app/Contents/MacOS/`.
@@ -1008,6 +1046,7 @@ pub struct Notice {
 
 /// Show a notification. Whether its button was clicked; an error when it was not shown.
 pub fn notify(n: &Notice) -> Result<bool> {
+    not_in_a_test()?;
     notify_with("notify-send", n)
 }
 
@@ -1016,6 +1055,11 @@ pub fn notify(n: &Notice) -> Result<bool> {
 fn notify_with(linux: &str, n: &Notice) -> Result<bool> {
     let run = |c: &mut Command| -> Result<String> {
         let out = c.stdin(Stdio::null()).output()?;
+        // Taken off the screen (`question::close`): it was shown.
+        #[cfg(unix)]
+        if std::os::unix::process::ExitStatusExt::signal(&out.status) == Some(libc::SIGINT) {
+            return Ok(String::new());
+        }
         if !out.status.success() {
             let said = String::from_utf8_lossy(&out.stderr);
             let said: String = said.trim().chars().take(300).collect();
@@ -1245,8 +1289,27 @@ fn shell_vars(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// A unit test reaches neither the desktop nor the browser of whoever runs it: one had opened a page in theirs
+/// (December 2026). Each way there begins with this.
+pub(crate) fn not_in_a_test() -> Result<()> {
+    anyhow::ensure!(!cfg!(test), "nothing is opened in a test");
+    Ok(())
+}
+
+/// The person has just clicked in this program, in front, for something the service will have the browser show. Windows
+/// lets no other program come to the front unless this one allows it: the browser's window opened behind.
+pub fn others_may_come_in_front() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+        // SAFETY: a number.
+        let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    }
+}
+
 /// Open a URL in the default browser.
 pub fn open_url(url: &str) -> Result<()> {
+    not_in_a_test()?;
     if !url.starts_with("https://") {
         bail!("only https links");
     }
@@ -1304,6 +1367,7 @@ pub fn extension_dir() -> Option<PathBuf> {
 
 /// Open a folder in the file manager.
 pub fn open_folder(path: &Path) -> Result<()> {
+    not_in_a_test()?;
     #[cfg(target_os = "linux")]
     let mut c = apart("xdg-open");
     #[cfg(target_os = "macos")]
@@ -1451,6 +1515,9 @@ impl Browser {
 /// Chrome, Chromium, Brave, Edge and Vivaldi, when installed (Chrome first; on Linux, Flatpak
 /// installs too).
 pub fn browsers() -> Vec<Browser> {
+    if not_in_a_test().is_err() {
+        return vec![];
+    }
     let mut out = Vec::new();
     let ext = extension_dir();
     let mut add = |id: &str, name: &str, page: &str, exe: Option<PathBuf>| {
@@ -1646,6 +1713,7 @@ pub fn chosen_browser(paths: &crate::paths::Paths) -> Option<Browser> {
 /// Open a page (also chrome:// pages) in a given browser (by id, else of the same family), or the
 /// first one found.
 pub fn open_in_browser(id: &str, url: &str) -> Result<()> {
+    not_in_a_test()?;
     let all = browsers();
     let family = id.trim_end_matches("-flatpak");
     let b = all
@@ -1661,16 +1729,64 @@ pub fn open_in_browser(id: &str, url: &str) -> Result<()> {
     } else {
         url.to_string()
     };
-    let mut c = apart(&b.exe);
-    with_desktop(detach(c.arg(url)))
-        .spawn()
-        .map(|_| ())
-        .context("start the browser")
+    // As its icon does, with its accessibility on: this may be what starts it.
+    crate::opener::open_page(b, &crate::paths::home_dir(), &url)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_unit_test_reaches_neither_the_browser_nor_the_desktop() {
+        use crate::{a11y, opener, question};
+        let paths = crate::paths::Paths::from_env();
+        let (title, body) = ("Title".to_string(), "Body".to_string());
+        let b = Browser {
+            id: "chrome".into(),
+            name: "Google Chrome".into(),
+            exe: "/nowhere/chrome".into(),
+            page: String::new(),
+            extension_dir: None,
+            works: true,
+        };
+        let not = |r: std::result::Result<(), opener::Not>| r.map_err(|e| anyhow::anyhow!("{e:?}"));
+        // Nothing here would open anything if it did not refuse.
+        for r in [
+            open_url("nowhere"),
+            open_folder(Path::new("/nowhere")),
+            open_in_browser("nowhere", "nowhere"),
+            opener::show(&b, Path::new("/nowhere"), "Default", "nowhere"),
+            opener::open_page(&b, Path::new("/nowhere"), "nowhere"),
+            not(opener::open(&paths)),
+            not(opener::restart(&paths, None)),
+            a11y::Hand::new(a11y::Pages::for_sign_in(""), &Default::default()).map(|_| ()),
+            a11y::prepare(None).map(|_| ()),
+            a11y::open_settings(),
+            question::put(
+                &paths,
+                &question::Question {
+                    title: title.clone(),
+                    body: body.clone(),
+                    button: "Open".into(),
+                    asks: Default::default(),
+                },
+            ),
+            notify(&Notice {
+                title,
+                body,
+                action: None,
+                for_you: false,
+            })
+            .map(|_| ()),
+        ] {
+            let e = r.expect_err("it was let through");
+            assert!(e.to_string().contains("in a test"), "{e:#}");
+        }
+        assert!(browsers().is_empty() && !launch_app());
+        assert_eq!(a11y::on_bus(&[1]), None);
+        assert!(crate::leave::run(&paths).is_empty());
+    }
 
     /// A desktop session hands the service its environment: none of what replaces the sign-in may
     /// reach Claude Code, whose runs would then end well and renew nothing.
@@ -1724,6 +1840,41 @@ mod tests {
         let (none, _) = stub("none", "echo 'no notification service' >&2; exit 1");
         let why = notify_with(&none, &n).unwrap_err().to_string();
         assert!(why.contains("no notification service"), "{why}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Taken off the screen, a question does not come back without its button (`question::close`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_notification_that_is_interrupted_was_shown() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("bascule-notify-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let shown = |how: &str| {
+            let (program, log) = (d.join("notify-send"), d.join("log"));
+            let _ = std::fs::remove_file(&log);
+            let text = format!("#!/bin/sh\necho shown >> '{}'\n{how}\n", log.display());
+            std::fs::write(&program, text).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let n = Notice {
+                title: "Title".into(),
+                body: "Body".into(),
+                action: Some("Open".into()),
+                for_you: true,
+            };
+            let r = notify_with(program.to_str().unwrap(), &n);
+            (
+                r.ok(),
+                std::fs::read_to_string(&log).unwrap().lines().count(),
+            )
+        };
+        assert_eq!(shown("kill -INT $$; sleep 5"), (Some(false), 1));
+        // One that has no buttons shows it without.
+        assert_eq!(
+            shown("case \"$*\" in *--action*) exit 1;; esac"),
+            (Some(false), 2)
+        );
+        assert_eq!(shown("echo open"), (Some(true), 1));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1894,6 +2045,15 @@ mod tests {
             xdg_download_dir("XDG_DOWNLOAD_DIR=\"/data/dl\"", home),
             Some(PathBuf::from("/data/dl"))
         );
+    }
+
+    /// The browser started its native messaging host: this program's parent, at both ends of the socket.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn who_started_the_program_at_the_other_end() {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let parent = std::os::unix::process::parent_id();
+        assert_eq!(Stream::Unix(a).parent_of_peer(), Some(parent));
     }
 
     /// What the user browses in does not end with the service, nor with the window.

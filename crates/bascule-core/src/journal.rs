@@ -15,6 +15,10 @@ const LEFT_OUT: &[&str] = &[
     "artifacts.none",
     "artifacts.waits",
     "browser.no_socket",
+    "browser.restart",
+    "cic.access",
+    "cic.ask",
+    "cic.hold",
     "claude_mod.status",
     "clock.set",
     "daemon.stop",
@@ -43,6 +47,7 @@ const LEFT_OUT: &[&str] = &[
     "update.cut",
     "update.giving_up",
     "update.repair_failed",
+    "web.hold",
 ];
 
 /// How large the journal is: another number, another line.

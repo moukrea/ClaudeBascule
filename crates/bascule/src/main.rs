@@ -102,9 +102,6 @@ enum Cmd {
         #[command(subcommand)]
         step: SetupStep,
     },
-    /// Keep the connection to Chrome's DevTools open (started by the service when needed).
-    #[command(hide = true)]
-    CdpKeeper,
     /// Each account's usage windows as the service last read them: percentages and reset times
     /// only (no name, address or token), without any network request. --json for programs.
     Usage {
@@ -132,6 +129,9 @@ enum Cmd {
     /// Add the accounts of a backup made by `bascule export`, and give the accounts already
     /// here what they lack, Claude Code sign-in included (nothing here is overwritten).
     Import { file: std::path::PathBuf },
+    /// Stop the service, and take out what Claude Bascule put in the browsers, the desktop and Claude Code, before
+    /// its programs are removed (the README says how). The accounts and the settings stay.
+    Uninstall,
     /// Effective settings.
     Config,
     /// Remove a vault copy of the live tokens left by an interrupted switch.
@@ -1101,9 +1101,6 @@ fn run() -> Result<()> {
                 bascule_core::update::went_back(&paths, &version, &back_to, &why, notify);
             }
         },
-        Cmd::CdpKeeper => {
-            bascule_core::cdp::run_keeper(&Paths::from_env())?;
-        }
         Cmd::State => {
             let paths = Paths::from_env();
             let state = control::call(&paths, "state", json!({}))?;
@@ -1117,6 +1114,24 @@ fn run() -> Result<()> {
                 toml::to_string_pretty(&settings)?
             );
             println!("# resume message: {}", settings.resume_text());
+        }
+        Cmd::Uninstall => {
+            let paths = Paths::from_env();
+            // Running, it would put everything back.
+            bascule_core::revive::end(&paths).context("nothing was taken out")?;
+            let mut failed = false;
+            for p in bascule_core::leave::run(&paths) {
+                if let Some(e) = p.error {
+                    failed = true;
+                    println!("{}: {e}", p.what);
+                } else if !p.gone.is_empty() {
+                    println!("{}: {}", p.what, p.gone.join(", "));
+                }
+            }
+            println!("Accounts and settings stay in {}", paths.state.display());
+            if failed {
+                std::process::exit(1);
+            }
         }
         Cmd::Mod { cmd } => run_mod(cmd)?,
         Cmd::Heal => {

@@ -103,7 +103,7 @@ impl Lab {
         hub.renew_back = Some(Back {
             account: Some(was.into()),
             client: hub.client.clone(),
-            moved: false,
+            ..Back::default()
         });
         hub.renew_flow = Some(crate::renew::Flow {
             id: 1,
@@ -113,7 +113,6 @@ impl Lab {
             started_ms: now_ms(),
             ended_ms: None,
             error: None,
-            follow: None,
         });
     }
 }
@@ -216,7 +215,8 @@ fn a_browser_that_closed_takes_no_command() {
     let p = json!({"timeout_ms": 0, "client": "x"});
     assert_eq!(web_next(&l.ctx, &p, &|| true), Value::Null);
     let hub = l.ctx.web.lock().unwrap();
-    assert!(!hub.connected(now_ms()) && hub.queue.len() == 1);
+    // It took no command, and what it was asked is worked out again when it is back.
+    assert!(!hub.connected(now_ms()) && hub.queue.is_empty());
 }
 
 #[test]
@@ -331,4 +331,234 @@ fn a_sign_in_by_hand_nobody_finishes_is_given_up() {
     // The next one can start, and nothing is left of this one.
     assert_eq!(l.ctx.web.lock().unwrap().signing.busy(), None);
     assert!(!l.ctx.paths.signin_slot("a").dir.exists());
+}
+
+#[test]
+fn a_guess_takes_the_place_of_no_saved_session() {
+    let l = lab("guess");
+    l.hello("x");
+    for n in ["a", "b"] {
+        let slot = l.ctx.paths.account_slot(n);
+        let object = json!({"emailAddress": format!("{n}@example.com"), "organizationUuid": n});
+        slot.set_account(Some(&object)).unwrap();
+    }
+    l.sees("x", "a", "ka", json!({}));
+    let key = |n: &str| crate::web::load(&l.ctx.paths, n).unwrap().cookies[0]["value"].clone();
+    // b has just signed in; claude.ai answers with a challenge page, and the browser still carries a's
+    // organization.
+    let unsaid = json!({"email": null, "session": "unknown"});
+    let r = l.sees("x", "a", "kb", unsaid.clone());
+    assert_eq!(
+        (&r["account"], &r["checked"]),
+        (&json!(null), &json!(false))
+    );
+    assert_eq!(key("a"), "ka");
+    // The same session: what else changed in it is kept. And one is better than none.
+    l.sees("x", "a", "ka", unsaid.clone());
+    l.sees("x", "b", "kb", unsaid);
+    assert_eq!((key("a"), key("b")), (json!("ka"), json!("kb")));
+}
+
+#[test]
+fn what_went_wrong_with_claude_ai_ends_once_it_names_an_account() {
+    let l = lab("error");
+    l.hello("x");
+    // Said by a Connector from before, which numbers no answer, of any failure: tried again later and later.
+    let owed = crate::cic::Pending::new("a", 1);
+    l.ctx.web.lock().unwrap().web_pending = Some(owed);
+    let bad =
+        json!({"ok": false, "to": "a", "error": "claude.ai did not accept the saved session"});
+    l.call("web.result", bad).unwrap();
+    let owed = l.ctx.web.lock().unwrap().web_pending.clone().unwrap();
+    assert_eq!(
+        (owed.failures, owed.cause),
+        (1, Some(crate::cic::Cause::Other))
+    );
+    let error = || l.ctx.web.lock().unwrap().last_error.clone();
+    assert!(error().is_some());
+    l.sees("x", "b", "k", json!({"email": null, "session": "unknown"}));
+    assert!(error().is_some());
+    l.sees("x", "b", "k", json!({}));
+    assert_eq!(error(), None);
+}
+
+#[test]
+fn where_they_put_claude_ai_is_theirs_until_the_next_switch() {
+    let l = lab("put");
+    // Claude Code is on a.
+    let paths = &l.ctx.paths;
+    let object =
+        json!({"emailAddress": "a@example.com", "accountUuid": "a", "organizationUuid": "a"});
+    paths.main.set_account(Some(&object)).unwrap();
+    let block = json!({"accessToken": "A", "refreshToken": "R", "expiresAt": 4102444800000_i64});
+    paths.main.set_oauth(Some(&block)).unwrap();
+    l.hello("x");
+    l.sees("x", "a", "ka", json!({"signed_in": false}));
+    let kept = || l.ctx.web.lock().unwrap().cic.clone();
+    assert_eq!(kept().web_for, None);
+    {
+        let mut hub = l.ctx.web.lock().unwrap();
+        hub.web_pending = Some(crate::cic::Pending::new("a", 1));
+        hub.keep_cic(paths, |k| {
+            k.sign_in_told.insert("b".into());
+        });
+    }
+    // They sign in with b, which they were asked for.
+    l.sees("x", "b", "kb", json!({"signed_in": true}));
+    assert_eq!(
+        (kept().web_for.as_deref(), kept().sign_in_told.len()),
+        (Some("a"), 0)
+    );
+    assert!(l.ctx.web.lock().unwrap().web_pending.is_none());
+    // With an account outside the list: the same.
+    l.ctx.web.lock().unwrap().cic.web_for = None;
+    l.sees("x", "zed", "kz", json!({"signed_in": true}));
+    assert_eq!(kept().web_for.as_deref(), Some("a"));
+    assert_eq!(l.ctx.web.lock().unwrap().seat(), crate::cic::Seat::Other);
+    // Signed out, and a session claude.ai no longer takes: nobody is there.
+    l.sees("x", "b", "kb", json!({"email": null, "session": "invalid"}));
+    assert_eq!(l.ctx.web.lock().unwrap().seat(), crate::cic::Seat::Out);
+    // In the sitting's window, for the account whose turn it is, it is not their choice of a place.
+    l.ctx.web.lock().unwrap().cic.web_for = None;
+    l.renews("b", "a", true);
+    l.sees("x", "b", "kb2", json!({"signed_in": true, "ours": true}));
+    assert_eq!(kept().web_for, None);
+}
+
+/// Two profiles of a browser have a Connector: a page opened for the one in charge may open in the other one.
+#[test]
+fn a_page_of_a_move_in_another_profile_is_known_to_be_there() {
+    let l = lab("page");
+    l.hello("x");
+    l.hello("y");
+    let web = &l.ctx.web;
+    web.lock().unwrap().cic_flow = Some(crate::web::CicFlow {
+        id: 7,
+        stage: "working".into(),
+        ..Default::default()
+    });
+    let sees = |client: &str, id: i64| {
+        let page = crate::a11y::cic_options(id, 0);
+        let r = l.call("web.page", json!({"client": client, "page": page}));
+        (
+            r.unwrap()["ours"].clone(),
+            web.lock().unwrap().strayed.len(),
+        )
+    };
+    assert_eq!(sees("x", 7), (json!(true), 0));
+    assert_eq!(sees("y", 6), (json!(false), 0), "another move's");
+    assert_eq!(sees("y", 7), (json!(false), 1));
+}
+
+/// Its sandbox may hold anything: what it says of itself is not believed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flatpak_browser_gets_no_session_meant_for_another_one() {
+    let root = PathBuf::from("/tmp").join(format!("cb-flat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut p = Paths::from_env();
+    (p.home, p.state, p.vault) = (root.join("h"), root.join("s"), root.join("s/accounts"));
+    p.config_dir = root.join("c");
+    p.files_only = true;
+    p.main = crate::store::Slot::config_dir(root.join("m")).files_only();
+    crate::store::private_dir(&p.state).unwrap();
+    // Chromium is installed with Flatpak, and was never used here.
+    let bin = p.home.join(".local/share/flatpak/exports/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("org.chromium.Chromium"), "").unwrap();
+    let key = |v: &str| vec![json!({"name": "sessionKey", "domain": ".claude.ai", "value": v})];
+    // One an older version saved, one of the user's own browser, and two of this one's, as up to 0.20.0.
+    let mut list = AccountList::default();
+    for (n, client) in [
+        ("a", None),
+        ("b", Some("x")),
+        ("c", Some("u")),
+        ("d", Some("u")),
+    ] {
+        let email = format!("{n}@x.io");
+        list.add(&email).unwrap();
+        crate::web::keep(&p, n, email, key(n), client, false, 1).unwrap();
+    }
+    std::fs::create_dir_all(&p.config_dir).unwrap();
+    list.save(&p.accounts_file()).unwrap();
+    let web: Arc<Mutex<crate::web::WebHub>> = Default::default();
+    let (tx, _rx) = channel();
+    serve(
+        p.clone(),
+        Default::default(),
+        tx,
+        Default::default(),
+        web.clone(),
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let app = crate::flatpak::APPS.iter().find(|a| a.family == "chromium");
+    let sock = crate::flatpak::socket(&p.home, app.unwrap());
+    // It says that it is the user's browser.
+    let hello = json!({"client": "x", "version": "1", "can": ["sign_in", "move"]});
+    call_socket(&sock, "web.hello", hello).unwrap();
+    let client = web.lock().unwrap().client.clone();
+    assert_eq!(client.as_deref(), Some("org.chromium.Chromium/x"));
+    let served = |client: &str| -> Vec<&str> {
+        let all = ["a", "b", "c", "d"].into_iter();
+        all.filter(|n| crate::web::has_for(&p, n, Some(client)))
+            .collect()
+    };
+    assert!(served("org.chromium.Chromium/x").is_empty());
+    assert!(call_socket(&sock, "accounts.export", json!({})).is_err());
+    // Its own Connector shows one of those it saved before: they serve in it again, and only they.
+    web.lock().unwrap().left();
+    let seen = json!({"client": "u", "email": "c@x.io", "session": "valid", "cookies": key("c")});
+    call_socket(&sock, "web.capture", seen).unwrap();
+    assert_eq!(served("org.chromium.Chromium/u"), ["a", "c", "d"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// At an update the Connector loads itself again. The program Chrome had started for the one before ends a moment before
+/// the new one says hello, or a moment after: the browser has not left.
+#[test]
+fn a_connector_that_loads_itself_again_is_settled_at_once() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    for after in [false, true] {
+        let l = lab(&format!("reload-{after}"));
+        let gone = Arc::new(AtomicBool::new(false));
+        let (ctx, ends) = (l.ctx.clone(), gone.clone());
+        l.hello("x");
+        l.sees("x", "a", "K-a", json!({}));
+        let old = std::thread::spawn(move || {
+            let p = json!({"client": "x", "timeout_ms": 20_000});
+            web_next(&ctx, &p, &|| ends.load(SeqCst))
+        });
+        let pause = || std::thread::sleep(Duration::from_millis(300));
+        pause();
+        if after {
+            l.hello("x");
+            gone.store(true, SeqCst);
+            pause();
+        } else {
+            gone.store(true, SeqCst);
+            pause();
+            l.hello("x");
+        }
+        l.sees("x", "a", "K-a", json!({}));
+        old.join().unwrap();
+        assert!(l.ctx.web.lock().unwrap().settled(now_ms(), None), "{after}");
+    }
+}
+
+/// Claude in Chrome was signed out for it often enough, and waits for them: that is what they were to do.
+#[test]
+fn their_own_sign_in_has_claude_in_chrome_try_again() {
+    let l = lab("tries-again");
+    l.hello("x");
+    l.sees("x", "a", "k2", json!({}));
+    l.sees("x", "b", "k1", json!({}));
+    let lost = Some(("a".to_string(), crate::cic::TRIES));
+    l.ctx.web.lock().unwrap().cic.lost = lost.clone();
+    // claude.ai is put on it by itself, then by them.
+    l.sees("x", "a", "k2", json!({"signed_in": false}));
+    assert_eq!(l.ctx.web.lock().unwrap().cic.lost, lost);
+    l.sees("x", "a", "k3", json!({"signed_in": true}));
+    assert_eq!(l.ctx.web.lock().unwrap().cic.lost, None);
 }

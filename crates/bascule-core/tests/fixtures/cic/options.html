@@ -63,12 +63,14 @@ function h(tag, attrs, ...kids) {
   return e;
 }
 
+const menuIs = (open) => fetch("/menu", { method: "POST", body: String(open) }).catch(() => {});
+
 // A menu button as the extension's: opens on mousedown; the click that follows from no pointer
 // (screen readers, keyboard) within 500 ms does not close it again.
 function menuButton(button, menu, place) {
   let open = false, openedAt = -Infinity, pointer = false;
   const set = (v, t) => {
-    open = v; button.setAttribute("aria-expanded", String(v));
+    open = v; button.setAttribute("aria-expanded", String(v)); menuIs(v);
     if (v) { openedAt = t; place.append(menu); } else menu.remove();
   };
   // The test traces what the page saw.
@@ -133,9 +135,13 @@ function signedOut(st) {
     } }, T.login));
 }
 
+let loads = null;
 async function refresh() {
   try {
     const st = await (await fetch("/state", { cache: "no-store" })).json();
+    // The Connector has it loaded again.
+    if (loads !== null && st.loads !== loads) return location.reload();
+    loads = st.loads;
     // The page changes when the account does (the extension reloads it after a sign-in).
     const now = JSON.stringify([st.cic, st.busy, st.site_out]);
     if (now !== shown) {
@@ -144,6 +150,7 @@ async function refresh() {
     }
   } catch (e) {}
 }
+menuIs(false);
 refresh();
 setInterval(refresh, 700);
 const seen = () => fetch("/event", { method: "POST", body: `page ${document.visibilityState}, focus ${document.hasFocus()}` }).catch(() => {});

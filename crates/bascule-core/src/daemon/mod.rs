@@ -14,6 +14,7 @@ mod memory;
 mod mods;
 mod notices;
 mod questions;
+mod reach;
 mod reads;
 mod renewal;
 mod resets;
@@ -113,6 +114,13 @@ pub enum Cmd {
         by: String,
         reply: Reply,
     },
+    /// The user asked something of the browser: it is looked at now.
+    Follow,
+    /// The user asks for Claude in Chrome on an account.
+    MoveCic {
+        to: String,
+        reply: Reply,
+    },
     /// The user goes on without the account whose turn it is.
     SkipSignIn {
         reply: Reply,
@@ -139,6 +147,11 @@ pub enum Cmd {
     /// The « Update » button: install that version (the latest when none is named).
     Update {
         version: Option<String>,
+        reply: Reply,
+    },
+    /// The user clicked « Restart Chrome » (`reach.rs`); `run`: the run of it the question was about.
+    RestartBrowser {
+        run: Option<String>,
         reply: Reply,
     },
     /// Accounts or their sign-ins changed on disk (an import, an account added or removed):
@@ -168,6 +181,7 @@ impl Cmd {
             Cmd::Restate => "accounts",
             Cmd::Pages { .. } => "pages",
             Cmd::Imported { .. } => "an import",
+            Cmd::Follow | Cmd::MoveCic { .. } | Cmd::RestartBrowser { .. } => "browser",
             Cmd::Asked(cmd, _) => cmd.what(),
             Cmd::Wake => "wake",
         }
@@ -308,22 +322,23 @@ pub struct Daemon {
     remembered: memory::Memory,
     /// The sign-in under way, shared with the control endpoint: no update stops it.
     pub login: Arc<Mutex<Option<crate::login::Login>>>,
-    a11y_checked_ms: i64,
-    /// A background look at Chrome's accessibility and DevTools is running.
-    a11y_busy: Arc<std::sync::atomic::AtomicBool>,
+    /// The looks at how the browser can be reached (`reach.rs`), in the background.
+    reach: Arc<Mutex<reach::Reach>>,
+    reach_at: Option<Instant>,
+    /// The browser the last look was about.
+    reach_pid: Option<u32>,
+    reach_busy: Arc<std::sync::atomic::AtomicBool>,
+    /// What the user was asked to do so that the browser can be reached, in the state folder.
+    reach_kept: reach::Kept,
+    /// What is missing, and since when; looked at more often until then (a browser started again).
+    reach_since: Option<(String, i64)>,
+    reach_soon: Option<Instant>,
     follow_override: Option<(bool, bool)>,
-    /// Accounts the user was asked to sign in to claude.ai for Claude in Chrome (once each), and
-    /// has not yet: a move needing it waits instead of asking again.
-    sign_in_asked: std::collections::HashSet<String>,
     /// macOS: the version the user was asked to give the Accessibility permission to (once each:
     /// macOS ties it to the program, and each version is another one).
     permission_asked: Option<String>,
-    /// Linux: Chrome's launchers were prepared by the service itself (once per run).
-    access_prepared: bool,
     /// The Connector was connected at the last look (a new connection is a chance to move).
     was_connected: bool,
-    /// The last time claude.ai, found signed out, was put on the active account's saved session.
-    web_tried: Option<(String, i64)>,
     /// Windows: Claude Code keeps its sign-in in the Credential Manager, as last looked at: nothing
     /// is switched any more (`credman.rs`).
     credman: Option<crate::credman::Credman>,
@@ -378,6 +393,7 @@ pub struct Daemon {
 type HereFn = dyn Fn() -> bool + Send + Sync;
 type OpenFn = dyn Fn(&Paths) -> Result<(), crate::opener::Not> + Send + Sync;
 type ProveFn = dyn Fn(&crate::store::Slot, bool) -> crate::login::Proof + Send + Sync;
+type RestartFn = dyn Fn(&Paths, Option<u32>) -> Result<(), crate::opener::Not> + Send + Sync;
 type RunFn = dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync;
 type ClaimFn =
     dyn Fn(&Paths, &AccountList, &crate::resets::Claim) -> crate::resets::Said + Send + Sync;
@@ -387,6 +403,7 @@ type ClaimFn =
 struct Hands {
     here: Arc<HereFn>,
     open: Arc<OpenFn>,
+    restart: Arc<RestartFn>,
     prove: Arc<ProveFn>,
     /// Asks Anthropic to use an offered reset.
     claim: Arc<ClaimFn>,
@@ -394,6 +411,8 @@ struct Hands {
     program: crate::login::Program,
     /// How what takes its time is run: beside the service's loop; in it, in tests.
     run: Arc<RunFn>,
+    /// What a move of Claude in Chrome asks of the browser.
+    moves: crate::web::moves::Hands,
 }
 
 impl Default for Hands {
@@ -401,12 +420,14 @@ impl Default for Hands {
         Hands {
             here: Arc::new(crate::presence::here),
             open: Arc::new(crate::opener::open),
+            restart: Arc::new(crate::opener::restart),
             prove: Arc::new(crate::login::prove),
             claim: Arc::new(crate::resets::send),
             program: Default::default(),
             run: Arc::new(|work| {
                 let _ = alive::spawn("request", work);
             }),
+            moves: Default::default(),
         }
     }
 }
@@ -440,9 +461,11 @@ impl Daemon {
             hub.renew_back = kept.back.clone();
             hub.owed = kept.owed.clone();
             hub.restore_first = kept.back.is_some();
+            hub.cic = crate::cic::Kept::load(&paths);
         }
         Daemon {
             kept_written: kept.clone(),
+            reach_kept: reach::Kept::load(&paths),
             kept,
             signins: BTreeMap::new(),
             proving: BTreeMap::new(),
@@ -530,14 +553,15 @@ impl Daemon {
             last_asked: 0,
             mod_asked: HashMap::new(),
             login: Default::default(),
-            a11y_checked_ms: 0,
-            a11y_busy: Default::default(),
+            reach: Default::default(),
+            reach_at: None,
+            reach_pid: None,
+            reach_since: None,
+            reach_soon: None,
+            reach_busy: Default::default(),
             follow_override: None,
-            sign_in_asked: Default::default(),
             permission_asked: None,
-            access_prepared: false,
             was_connected: false,
-            web_tried: None,
             credman: None,
             use_looked: None,
             #[cfg(test)]
@@ -708,6 +732,7 @@ impl Daemon {
             Cmd::Restate => {
                 // Settings may have changed too: the state shown next has them.
                 self.reload_settings();
+                self.sessions_restored();
                 self.restate();
                 self.publish();
             }
@@ -793,6 +818,14 @@ impl Daemon {
                 by,
                 reply,
             } => self.sit(account.as_deref(), only, &by, Some(reply), now_ms()),
+            Cmd::Follow => self.cic_reconcile(),
+            Cmd::MoveCic { to, reply } => {
+                let r = self.move_cic(&to);
+                let _ = reply.send(r.map_err(|e| format!("{e:#}")));
+            }
+            Cmd::RestartBrowser { run, reply } => {
+                let _ = reply.send(self.restart_browser(run.as_deref()));
+            }
             Cmd::SkipSignIn { reply } => {
                 let skip = json!({"type": "renew_skip"});
                 self.web.lock().unwrap().queue.push_front(skip);
@@ -980,7 +1013,10 @@ impl Daemon {
                 d.cic_tick();
                 d.cic_reconcile();
             });
-            self.step("chrome", |d| d.a11y_tick());
+            self.step("chrome", |d| {
+                d.reach_tick();
+                d.reach_ask(now_ms());
+            });
             self.step("browser", |d| d.take_web_notes());
             self.commands();
             self.step("sign-ins", |d| {
@@ -1047,6 +1083,11 @@ fn left_alone(file: &std::path::Path, since: &mut Option<Instant>, held: bool) -
         return false;
     }
     since.get_or_insert_with(Instant::now).elapsed() < kept::LEFT
+}
+
+/// Whether what an older version had put in the user's launchers was taken out (`launcher::take_over`).
+pub fn took_over(paths: &Paths) -> bool {
+    reach::Kept::load(paths).took_over
 }
 
 /// Whether the mini-app's window runs.

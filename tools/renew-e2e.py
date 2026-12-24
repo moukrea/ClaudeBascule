@@ -17,6 +17,7 @@ CC_CLIENT = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 HOSTS = ["claude.ai", "claude.com", "platform.claude.com", "api.anthropic.com"]
 CHROME = os.environ.get("BASCULE_TEST_CHROME") or shutil.which("google-chrome-stable") or shutil.which("google-chrome")
 DAY = 86_400_000
+WAYLAND = bool(os.environ.get("WAYLAND_DISPLAY"))
 PAGES = ["https://claude.ai/one", "https://claude.ai/two"]  # the person's own
 
 
@@ -31,6 +32,8 @@ lab, args = os.environ["LAB"], sys.argv[1:]
 with open(lab + "/calls", "a") as f: f.write("claude " + " ".join(args) + "\n")
 if args[:1] == ["--version"]: print("2.1.352 (Claude Code)")
 elif args[:2] == ["plugin", "list"]: print("[]")
+elif args[:2] == ["plugin", "uninstall"]: print('{"success": false, "failureCode": "not_installed"}')
+elif args[:3] == ["plugin", "marketplace", "remove"]: print('{"success": false, "failureCode": "not_configured"}')
 elif args[:2] == ["auth", "login"]:
     email, slot = args[args.index("--email") + 1], os.environ["CLAUDE_CONFIG_DIR"]
     got = {}
@@ -65,11 +68,13 @@ FAKE = {
     "gdbus": '#!/bin/sh\ncat "$LAB/idle"\n',
     "busctl": "#!/bin/sh\nexit 1\n",
     # With a button, it stays until it is clicked ($LAB/click).
-    "notify-send": '#!/bin/sh\necho "notify-send $*" >> "$LAB/calls"\ncase "$*" in *--wait*) while [ -d "$LAB" ]; do [ -e "$LAB/click" ] && echo open && exit; sleep 0.2; done;; esac\n',
+    # Interrupted, the real one closes its notification and ends well.
+    "notify-send": '#!/bin/sh\ntrap "exit 0" INT\necho "notify-send $*" >> "$LAB/calls"\ncase "$*" in *--wait*) while [ -d "$LAB" ]; do [ -e "$LAB/click" ] && echo open && exit; sleep 0.2; done;; esac\n',
     "gsettings": "#!/bin/sh\nexit 0\n",
     "update-desktop-database": "#!/bin/sh\nexit 0\n",
-    "systemctl": '#!/bin/sh\n[ "$2" = show-environment ] && printf "DISPLAY=%s\\nXDG_CURRENT_DESKTOP=TEST\\nXDG_SESSION_TYPE=x11\\n" "$DISPLAY"\n',
-    # A unit of its own is a process group of its own here.
+    "systemctl": '#!/bin/sh\n[ "$2" = show-environment ] && env | grep -E "^(DISPLAY|WAYLAND_DISPLAY|XDG_CURRENT_DESKTOP|XDG_SESSION_TYPE)="\n',
+    # A unit of its own is a process group of its own here. What systemd does when the unit's first process ends (Chrome's
+    # own « Relaunch », a launcher that starts it and is done) is not played: `opener::start::unit`.
     "systemd-run": '''#!/usr/bin/python3 -I
 import os, subprocess, sys
 args = sys.argv[1:]
@@ -148,6 +153,8 @@ class Web:
                     token = self.headers.get("authorization", "").removeprefix("Bearer ")
                     ok = token.startswith("AT-") and token.split("-")[1] not in web.refused
                     self.send(200 if ok else 401, json.dumps({"five_hour": {"utilization": 3.0, "resets_at": None}, "seven_day": {"utilization": 10.0, "resets_at": None}} if ok else {}), "application/json")
+                elif web.more(self, host, path, who, q):
+                    pass
                 elif host == "claude.com":
                     self.send(307, location="https://claude.ai/oauth/authorize?" + self.path.split("?", 1)[-1])
                 elif host == "platform.claude.com":
@@ -174,7 +181,7 @@ class Web:
                     web.signed.append(q["as"])
                     self.send_response(302)
                     for k, v in (("sessionKey", f"F-{q['as']}-{len(web.signed)}"), ("lastActiveOrg", "o-" + q["as"])):
-                        self.send_header("set-cookie", f"{k}={v}; Domain=.claude.ai; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=2000000")
+                        self.send_header("set-cookie", f"{k}={v}; Domain=.claude.ai; Path=/; Secure; {'HttpOnly; ' if k == 'sessionKey' else ''}SameSite=Lax; Max-Age=2000000")
                     self.send_header("location", q["from"] if web.comes_back else "/new")
                     self.send_header("content-length", "0")
                     self.end_headers()
@@ -204,6 +211,10 @@ class Web:
         # The service's requests go through it, and nowhere else.
         self.proxy = socket.create_server(("127.0.0.1", 0))
         threading.Thread(target=self.relay, daemon=True).start()
+
+    def more(self, page, host, path, who, q):
+        """Another test's own pages: whether it answered."""
+        return False
 
     def relay(self):
         def pipe(a, b):
@@ -242,8 +253,12 @@ class Web:
 
 
 class Lab:
+    TRACE = 0  # how many lines of the service's own output are shown when a scenario fails
+    WEB = Web
+
     def __init__(self, program):
-        self.dir = tempfile.mkdtemp(prefix="bascule-renew-", dir=os.environ.get("TMPDIR") or "/tmp")
+        # Short: the path of a socket in there has a hundred characters at most.
+        self.dir = tempfile.mkdtemp(prefix="bsc-", dir=os.environ.get("TMPDIR") or "/tmp")
         os.chmod(self.dir, 0o700)
         self.home, self.bin = self.dir + "/home", self.dir + "/bin"
         self.profiles = self.home + "/.config/google-chrome"
@@ -255,19 +270,19 @@ class Lab:
             self.write(f"{self.bin}/{name}", text, 0o755)
         self.idle(0)
         self.certificates()
-        self.web = Web(self)
+        self.web = self.WEB(self)
         self.env = {"HOME": self.home, "LAB": self.dir, "PATH": self.bin + ":/usr/bin:/bin", "LANG": "en_US.UTF-8", "TMPDIR": self.dir,
-            "DISPLAY": os.environ["DISPLAY"], "XDG_RUNTIME_DIR": os.environ["XDG_RUNTIME_DIR"], "DBUS_SESSION_BUS_ADDRESS": os.environ["DBUS_SESSION_BUS_ADDRESS"],
+            "XDG_SESSION_TYPE": "wayland" if WAYLAND else "x11", "XDG_RUNTIME_DIR": os.environ["XDG_RUNTIME_DIR"], "DBUS_SESSION_BUS_ADDRESS": os.environ["DBUS_SESSION_BUS_ADDRESS"],
             "XDG_CURRENT_DESKTOP": "TEST", "BASCULE_STATE": self.dir + "/state", "BASCULE_CONFIG": self.dir + "/config", "BASCULE_CLAUDE_DIR": self.dir + "/main",
             "HTTPS_PROXY": "http://127.0.0.1:%d" % self.web.proxy.getsockname()[1], "SSL_CERT_FILE": self.dir + "/ca.pem", "DISABLE_AUTOUPDATER": "1",
-            **{k: os.environ[k] for k in ("XAUTHORITY",) if k in os.environ}}
+            **{k: os.environ[k] for k in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY") if k in os.environ}}
         # The Connector where the installer puts it, its native host, and the launcher the user has.
         shutil.copytree(ROOT + "/extension/chrome", self.home + "/.local/share/claude-bascule/chrome-extension")
         self.ext = self.home + "/.local/share/claude-bascule/chrome-extension"
         self.write(self.profiles + "/NativeMessagingHosts/io.github.moukrea.claudebascule.json", json.dumps({"name": "io.github.moukrea.claudebascule",
             "description": "Claude Bascule", "path": self.program, "type": "stdio", "allowed_origins": [f"chrome-extension://{EXT}/"]}))
         rules = ", ".join(f"MAP {h}:443 127.0.0.1:{self.web.port}" for h in HOSTS) + ", MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1"
-        self.flags = ["--password-store=basic", "--no-first-run", "--no-default-browser-check", "--ignore-certificate-errors", "--ozone-platform=x11", f"--host-resolver-rules={rules}"]
+        self.flags = ["--password-store=basic", "--no-first-run", "--no-default-browser-check", "--ignore-certificate-errors", "--ozone-platform=" + ("wayland" if WAYLAND else "x11"), f"--host-resolver-rules={rules}"]
         self.launcher(CHROME)
         self.service, self.chrome, self.pid = None, None, None
 
@@ -312,7 +327,7 @@ class Lab:
 
     def cookies(self, name):
         def c(k, v):
-            return {"name": k, "value": v, "domain": ".claude.ai", "path": "/", "secure": True, "httpOnly": True, "sameSite": "lax", "hostOnly": False, "session": False, "expirationDate": time.time() + 20 * 86400, "storeId": "0"}
+            return {"name": k, "value": v, "domain": ".claude.ai", "path": "/", "secure": True, "httpOnly": k == "sessionKey", "sameSite": "lax", "hostOnly": False, "session": False, "expirationDate": time.time() + 20 * 86400, "storeId": "0"}
 
         return [c("sessionKey", "S-" + name), c("lastActiveOrg", "o-" + name)]
 
@@ -326,7 +341,7 @@ class Lab:
     # ---- the browser, as the person used it before ----
     def pipe(self, *args, access="0"):
         """Chrome driven through its DevTools pipe (this test's own steps only). It refuses that on a
-        user's usual folder: from another home, this one is not."""
+        user's usual folder: from another home, this one is not. `access`: its accessibility variable."""
         r3, w3 = os.pipe()
         r4, w4 = os.pipe()
 
@@ -337,7 +352,7 @@ class Lab:
 
         log = open(self.dir + "/chrome.log", "a")
         p = subprocess.Popen([CHROME, *self.flags, "--user-data-dir=" + self.profiles, "--remote-debugging-pipe", "--enable-unsafe-extension-debugging", *args],
-            env={**self.env, "HOME": self.dir + "/elsewhere", "ACCESSIBILITY_ENABLED": access},
+            env={**self.env, "HOME": self.dir + "/elsewhere", **({"ACCESSIBILITY_ENABLED": access} if access else {})},
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, preexec_fn=fds, close_fds=False, start_new_session=True)
         os.close(r3)
         os.close(w4)
@@ -346,12 +361,16 @@ class Lab:
         def call(method, session=None, **params):
             state["id"] += 1
             page = {"sessionId": session} if session else {}
-            out.write(json.dumps({"id": state["id"], "method": method, "params": params, **page}).encode() + b"\0")
+            ended = lambda: RuntimeError(f"Chrome ended ({p.poll()}): " + open(self.dir + "/chrome.log").read()[-900:])
+            try:
+                out.write(json.dumps({"id": state["id"], "method": method, "params": params, **page}).encode() + b"\0")
+            except BrokenPipeError:
+                raise ended() from None
             while True:
                 while b"\0" not in state["buf"]:
                     d = os.read(r4, 65536)
                     if not d:
-                        raise RuntimeError("Chrome ended: " + open(self.dir + "/chrome.log").read()[-600:])
+                        raise ended()
                     state["buf"] += d
                 line, state["buf"] = state["buf"].split(b"\0", 1)
                 m = json.loads(line)
@@ -361,6 +380,13 @@ class Lab:
                     return m["result"]
 
         return p, call
+
+    def extensions(self):
+        """Those the person has, by their id: the folder of each."""
+        return {EXT: self.ext}
+
+    def sign_in(self, call, name):
+        call("Storage.setCookies", cookies=[{"name": c["name"], "value": c["value"], "domain": c["domain"], "path": "/", "secure": True, "httpOnly": c["httpOnly"], "expires": c["expirationDate"]} for c in self.cookies(name)])
 
     def prepare(self, signed_in):
         """The Connector loaded from its folder, claude.ai signed in with `signed_in`, two pages open."""
@@ -375,7 +401,8 @@ class Lab:
         # Loaded that way it goes with this run; as « Load unpacked » does it, it stays.
         with open(prefs) as f:
             v = json.load(f)
-        v["extensions"]["settings"][EXT]["creation_flags"] = 38
+        for i in self.extensions():
+            v["extensions"]["settings"][i]["creation_flags"] = 38
         v["extensions"].setdefault("ui", {})["developer_mode"] = True
         self.write(prefs, json.dumps(v))
         os.path.exists(self.dir + "/calls") and os.remove(self.dir + "/calls")
@@ -387,14 +414,17 @@ class Lab:
             try:
                 if db.execute("select 1 from cookies where host_key like '%claude.ai' and name = 'sessionKey'").fetchone():
                     return True
+            except sqlite3.OperationalError:
+                pass  # it ended in the middle of writing: its next run puts that right
             finally:
                 db.close()
         return False
 
     def first_run(self, signed_in, pages):
         p, call = self.pipe(*pages)
-        call("Extensions.loadUnpacked", path=self.ext)
-        call("Storage.setCookies", cookies=[{"name": c["name"], "value": c["value"], "domain": c["domain"], "path": "/", "secure": True, "httpOnly": True, "expires": c["expirationDate"]} for c in self.cookies(signed_in)])
+        for folder in self.extensions().values():
+            call("Extensions.loadUnpacked", path=folder)
+        self.sign_in(call, signed_in)
         self.wait("the person's pages open", lambda: self.open_pages(call) == PAGES and self.loaded() == PAGES, 60, lambda: self.open_pages(call))
         self.wait("claude.ai is signed in", lambda: self.session(call), 20)
         time.sleep(4)  # Chrome writes its session down every few seconds
@@ -442,7 +472,7 @@ class Lab:
 
     def open_browser(self, access="0", forget=True):
         """The person's own Chrome, open with their pages (their first load is forgotten: `loaded`)."""
-        self.chrome, self.cdp = self.pipe(*([] if access == "0" else ["--force-renderer-accessibility"]), access=access)
+        self.chrome, self.cdp = self.pipe(access=access)
         self.wait("the person's pages are back", lambda: self.pages() == PAGES and self.loaded() == PAGES and self.session(), 90, lambda: f"{self.pages()} {self.loaded()} {self.session()}")
         time.sleep(1)
         if forget:
@@ -940,6 +970,30 @@ def scenario_rapid(l):
     check(l.session().startswith("F-a3"), "claude.ai is where they put it last")
 
 
+def scenario_unlisted_twice(l):
+    """The same, the browser ending with the window they close in the middle; they ask again, and sign in: their own account, saved nowhere, is there afterwards."""
+    l.settings(["active", "a1"])
+    l.account("active", l.dir + "/main", days=20)
+    l.account("a1", l.slot("a1"))
+    l.web.person = lambda email: None
+    l.prepare("zed")
+    l.start()
+    answers(l)
+    p = renew(l, "a1")
+    l.wait("claude.ai's sign-in page", lambda: ("claude.ai/login", "a1") in l.web.seen, 120)
+    time.sleep(3)
+    close_window()
+    said(p, 60)
+    l.wait("the browser ends by itself", lambda: not l.chromes(), 40)
+    l.web.person = lambda email: email.split("@")[0]
+    said(renew(l, "a1"))
+    renewed(l, ["a1"])
+    l.wait("the browser ends by itself", lambda: not l.chromes(), 60)
+    l.stop()
+    key, pages = l.browser_after()
+    check(key == "S-zed" and pages == PAGES, f"claude.ai is on it ({key} {pages})")
+
+
 def scenario_switched(l):
     """During the sitting they put claude.ai on another account, from Claude Bascule's window."""
     l.settings(["active", "a1", "a2"])
@@ -1026,6 +1080,37 @@ def scenario_profile(l):
     check(key == "S-active" and pages == PAGES, f"the Connector's profile is as they left it ({key} {pages})")
 
 
+def scenario_frozen(l):
+    """The same, and it does not answer for half a minute when they click (a computer out of memory): it keeps its windows, and the sign-in goes on once it does."""
+    l.settings(["active", "a1"])
+    l.account("active", l.dir + "/main", days=20)
+    l.account("a1", l.slot("a1"))
+    l.prepare("active")
+    p, call = l.pipe("--profile-directory=Profile 1", "https://claude.ai/three")
+    l.wait("it is open", lambda: l.open_pages(call) == ["https://claude.ai/three"], 60)
+    l.start()
+    answers(l)
+    # By its own number: for a moment after it wakes, Chrome gives its page an empty address.
+    page = lambda: {t["targetId"] for t in call("Target.getTargets")["targetInfos"] if t["type"] == "page"}
+    chrome, theirs = l.chromes(), page()
+    os.kill(chrome[0], signal.SIGSTOP)
+    try:
+        first = renew(l, "a1")
+        time.sleep(35)
+        with open(f"/proc/{chrome[0]}/stat") as f:
+            how = f.read().rsplit(")", 1)[1].split()[0]
+    finally:
+        os.kill(chrome[0], signal.SIGCONT)
+    check(how == "T" and l.chromes() == chrome, f"it is the same one ({how}, {l.chromes()})")
+    check(len(theirs) == 1 and theirs <= page() and first.poll() is None, "its window is there, and the sign-in goes on")
+    said(first)
+    journal(l)
+    renewed(l, ["a1"])
+    l.wait("our window is gone", lambda: l.open_pages(call) == ["https://claude.ai/three"], 30, lambda: l.open_pages(call))
+    check(page() == theirs, "theirs is the same one")
+    l.quit(p, call)
+
+
 def scenario_offline(l):
     """Nobody is there and claude.ai does not answer: nothing of theirs is touched, and it is tried again."""
     l.settings(["active", "a1"])
@@ -1062,6 +1147,29 @@ def scenario_unsaved(l):
     journal(l)
     check(p.returncode == 1 and "could not be saved" in out, "the command says why")
     l.back("S-active")
+    l.left_alone()
+
+
+def scenario_unsaved_after(l):
+    """They sign in in the window, and that session cannot be saved: claude.ai stays on it until it can be, then goes back."""
+    l.settings(["active", "a1"])
+    l.account("active", l.dir + "/main", days=20)
+    l.account("a1", l.slot("a1"), session=False)
+    l.prepare("active")
+    l.open_browser()
+    l.start()
+    connected(l)
+    saved = l.slot("a1") + "/web-session.json"
+    os.makedirs(saved + "/x")
+    out = said(renew(l))
+    check("signed in again" in out.lower(), "Claude Code is signed in all the same")
+    time.sleep(20)
+    check(l.session() == "F-a1-1", f"claude.ai stays on it ({l.session()})")
+    shutil.rmtree(saved)
+    l.wait("claude.ai is on S-active", lambda: l.session() == "S-active", 200, l.session)
+    journal(l)
+    with open(saved) as f:
+        check("F-a1-1" in f.read(), "it is saved")
     l.left_alone()
 
 
@@ -1111,19 +1219,30 @@ def scenario_no_connector(l):
 
 SCENARIOS = {f.__name__[len("scenario_"):].replace("_", "-"): f for f in (
     scenario_sitting, scenario_fresh, scenario_again, scenario_closed, scenario_quit, scenario_other, scenario_refused, scenario_skip, scenario_mail,
-    scenario_too_soon, scenario_rapid, scenario_switched, scenario_unlisted, scenario_two_browsers, scenario_profile, scenario_offline, scenario_unsaved,
+    scenario_too_soon, scenario_rapid, scenario_switched, scenario_unlisted, scenario_unlisted_twice, scenario_two_browsers, scenario_profile, scenario_frozen, scenario_offline, scenario_unsaved, scenario_unsaved_after,
     scenario_no_connector, scenario_click, scenario_real_press)}
 
 
-def together(names, jobs):
-    """Several at once, each in a program and on a display of its own; the one that uses the accessibility
-    bus, which they share, comes last and alone."""
+def together(names, jobs, apart=None, wayland=()):
+    """Several at once, each in a program and on a display of its own. The one that uses the accessibility
+    bus, which they share, comes last and alone; where all of them do, each has a whole session (`apart`: the
+    option of cic-e2e-linux.sh that gives one). `wayland`: those that need GNOME's compositor."""
+    # Each its own number: xvfb-run's own choice of a free one is not made for several at once. At random: in sandboxes
+    # of their own, two runs may have the same process number.
+    first = 200 + int.from_bytes(os.urandom(2), "big") % 5000 * 10
 
     def run(name):
-        # Each its own number: xvfb-run's own choice of a free one is not made for several at once.
-        display = str(150 + names.index(name))
+        display = str(first + names.index(name))
         c = ["xvfb-run", "-n", display, "-s", "-screen 0 1280x900x24", sys.executable, "-I", os.path.abspath(__file__), sys.argv[1], name]
-        r = subprocess.run(c, env={**os.environ, "RENEW_E2E_JOBS": "1"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if apart:
+            c = [ROOT + "/tools/cic-e2e-linux.sh", apart, name]
+        env = {**os.environ, "RENEW_E2E_JOBS": "1", "BASCULE_E2E_DISPLAY": display, "BASCULE_BIN": sys.argv[1]}
+        if name in wayland:
+            if not shutil.which("mutter"):
+                print(f"== {name}: not played, there is no mutter here", flush=True)
+                return 0
+            env["BASCULE_E2E_DESKTOP"] = "wayland"
+        r = subprocess.run(c, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         print(r.stdout, end="", flush=True)
         return r.returncode
 
@@ -1133,38 +1252,44 @@ def together(names, jobs):
     return bad + sum(bool(run(n)) for n in alone)
 
 
-def main():
+def main(scenarios=SCENARIOS, lab=Lab, apart=None, wayland=()):
     if len(sys.argv) < 2 or not CHROME:
         sys.exit("usage: renew-e2e.py <bascule program> [scenario...] (and Chrome installed)")
     rt = os.environ.get("XDG_RUNTIME_DIR", "")
-    if not rt or rt.startswith("/run/user/") or not os.environ.get("DISPLAY") or "/run/user/" in os.environ.get("DBUS_SESSION_BUS_ADDRESS", "/run/user/"):
+    if not rt or rt.startswith("/run/user/") or not (WAYLAND or os.environ.get("DISPLAY")) or "/run/user/" in os.environ.get("DBUS_SESSION_BUS_ADDRESS", "/run/user/"):
         sys.exit("run it through tools/cic-e2e-linux.sh: it needs a session of its own")
     os.umask(0o077)
-    names, jobs = sys.argv[2:] or list(SCENARIOS), int(os.environ.get("RENEW_E2E_JOBS", "1"))
+    names, jobs = sys.argv[2:] or list(scenarios), int(os.environ.get("RENEW_E2E_JOBS", "1"))
     if jobs > 1 and len(names) > 1:
-        sys.exit(1 if together(names, jobs) else 0)
+        sys.exit(1 if together(names, jobs, apart, wayland) else 0)
     bad = 0
     for name in names:
+        if name in wayland and not WAYLAND:
+            bad += together([name], 1, apart, wayland)
+            continue
         t0 = time.time()
-        print(f"== {name}: {SCENARIOS[name].__doc__.splitlines()[0]}", flush=True)
+        print(f"== {name}: {scenarios[name].__doc__.splitlines()[0]}", flush=True)
         # A step that hangs says where, and ends the run.
         faulthandler.dump_traceback_later(int(os.environ.get("RENEW_E2E_SECS", "900")), exit=True)
-        lab = Lab(sys.argv[1])
+        l = lab(sys.argv[1])
         try:
-            SCENARIOS[name](lab)
+            scenarios[name](l)
         except Exception as e:
             bad += 1
             print(f"   FAILED: {type(e).__name__}: {e}")
-            for ev in lab.events()[-60:]:
+            for ev in l.events()[-60:]:
                 print("     ", ev["at"][11:23], ev["kind"], json.dumps(ev["data"])[:400])
-            if os.path.exists(lab.dir + "/state/renewals.json"):
-                print("      kept:", open(lab.dir + "/state/renewals.json").read().strip())
-            print("      last pages:", lab.web.seen[-20:])
-            print("      calls:", [c.strip()[:160] for c in lab.calls("")][-12:])
+            if os.path.exists(l.dir + "/state/renewals.json"):
+                print("      kept:", open(l.dir + "/state/renewals.json").read().strip())
+            print("      last pages:", l.web.seen[-20:])
+            print("      calls:", [c.strip()[:160] for c in l.calls("")][-12:])
+            for t in open(l.dir + "/service.log").read().splitlines()[-lab.TRACE:] if lab.TRACE and l.service else []:
+                print("      ", t[:330])
         finally:
-            lab.close()
+            l.close()
         print("   (%.0f s)" % (time.time() - t0), flush=True)
     sys.exit(1 if bad else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -136,7 +136,7 @@ def fake_state(lang, n, variant=""):
     "offline" (a browser that never had the Connector and the Claude Code mod to update: the top bar's
     longest labels), "closed" (the browser had the Connector and is closed), "no_claude" (no Claude Code),
     "mod_absent" (Claude Code without the mod), "mod_broken" (which it cannot load), "a11y_<state>" (the unattended Claude in Chrome move's
-    readiness: ready, restart, permission), "renew" (the active account's sign-in ends in a day: the user is
+    readiness: ready, or the gesture that is missing), "renew" (the active account's sign-in ends in a day: the user is
     signing it in, in the browser's window), "ended" (the active account's sign-in ended: Claude Code is
     signed out; its renewal failed and is tried again later), "credman" (Claude Code keeps the active
     account's sign-in in Windows' Credential Manager, out of reach, as the user chose), "obstacle" (nothing
@@ -190,26 +190,30 @@ def fake_state(lang, n, variant=""):
               {"at": NOW - 3 * HOUR, "kind": "session.limit", "data": {"session": "s2", "title": SESSION_TITLES[2][0], "lastTurn": {"limit_kind": "seven_day"}}}]
     events += [{"at": NOW - (2 - i * 0.3) * HOUR, "kind": "usage.rate_limited", "data": {"account": a0, "retry_after_s": 3600}} for i in range(3)]
     web = {"connected": True, "browser": "Mozilla/5.0 (X11; Linux x86_64) Chrome/141.0 Safari/537.36", "version": "1.0.0",
-           "cic_account": a1, "cic_flow": None, "cdp": "connected", "a11y": "off", "account": a0, "unknown_email": None, "last_error": None,
+           "cic_account": a1, "cic_flow": None, "a11y": "off", "account": a0, "unknown_email": None, "last_error": None,
            "known": True, "seen_ms": NOW, "browser_name": "Google Chrome", "pending": False, "sessions": [a["name"] for a in accts if a["place"] != "signed_out"],
            "extension_dir": "/home/user/.local/share/claude-bascule/extension/chrome-unpacked-connector"}
     if variant == "offline":
-        web.update(connected=False, cdp="off", account=None, cic_account=None, sessions=[], version=None, known=False)
+        web.update(connected=False, account=None, cic_account=None, sessions=[], version=None, known=False)
     if variant == "closed":
-        web.update(connected=False, cdp="off", known=True, seen_ms=NOW - 3 * DAY)
-        # A move that no session needs: the longest line, with what it costs and its button.
-        web.update(cic_hold="unused", cic_pending={"to": names[-1], "failures": 0, "cause": None, "next_ms": NOW, "error": None})
+        web.update(connected=False, known=True, seen_ms=NOW - 3 * DAY)
+        # A move that failed, for them to ask again: the longest line, with what it costs and its button.
+        web.update(cic_hold="tried", cic_pending={"to": names[-1], "failures": 0, "cause": None, "next_ms": NOW, "error": None})
     if variant.startswith("a11y_"):
         web["a11y"] = variant[len("a11y_"):]
+        if web["a11y"] == "developer":
+            web.update(a11y="ready", developer_off=True, connected=False)
+        if web["a11y"] == "restarting":
+            web.update(a11y="restart", restarting=True)
         # The Connector in another browser too.
         web["elsewhere"] = 1
         # A move Claude in Chrome still owes, and what it waits for (the longest line: a retry).
-        hold = {"ready": "later", "restart": "chrome", "permission": "permission"}[web["a11y"]]
+        hold = {"ready": "later", "permission": "permission"}.get(web["a11y"], "chrome")
         web["cic_hold"] = hold
         web["cic_pending"] = {"to": names[-1], "failures": 2, "cause": "slow", "next_ms": NOW + 300_000,
-                              "error": "DevTools: not connected to Chrome; the desktop's accessibility did not answer in time"}
+                              "error": "the desktop's accessibility did not answer in time"}
     if variant == "cic":
-        web["cic_flow"] = {"id": 7, "to": names[-1], "restore": a0, "started_ms": NOW - 20_000, "stage": "waiting", "mode": "manual"}
+        web["cic_flow"] = {"id": 7, "to": names[-1], "started_ms": NOW - 20_000, "stage": "waiting", "mode": "manual"}
     # The Claude Code mod: installed and current; older than the app ("offline"); missing ("mod_absent"); not
     # loaded by this Claude Code ("mod_broken").
     mod = {"claude": "2.1.337", "supported": True, "installed": "1.0.0", "enabled": True, "current": True, "checked_ms": NOW, "error": None}
@@ -249,7 +253,7 @@ BROWSERS = [{"id": "chrome", "name": "Google Chrome", "page": "chrome://extensio
 SHIM = """
 localStorage.setItem('bascule.accent', 'coral'); localStorage.setItem('bascule.page', 'accounts');
 localStorage.setItem('bascule.wcorder', 'classic'); localStorage.setItem('bascule.wcside', 'right');
-window.__STATE__ = %s; window.__BROWSERS__ = %s; window.__CALLS__ = {}; window.__FAIL__ = {};
+window.__STATE__ = %s; window.__BROWSERS__ = window.__INSTALLED__ = %s; window.__CALLS__ = {}; window.__FAIL__ = {};
 const __noop = () => Promise.resolve();
 window.__TAURI__ = {
   core: { invoke: (cmd, args) => {
@@ -267,6 +271,8 @@ window.__TAURI__ = {
 LOGIN = ("const last = S.accounts[S.accounts.length - 1]; __STATE__.login = { account: last.name, status: 'running', url: 'https://claude.ai/oauth/authorize?made-up' }; "
          "startLogin(last); await new Promise((r) => setTimeout(r, 60)); %s")
 # Each view: JavaScript run in the page (it sees app.js's globals) once the state is loaded.
+# Whether Claude in Chrome can be reached, or what is missing (`reachable` in app.js).
+REACH = ("ready", "restart", "restarting", "permission", "developer", "no_gi", "no_bus")
 VIEWS = {
     "accounts": "page = 'accounts'; showDisabled = false; render(true);",
     "accounts-hidden": "page = 'accounts'; showDisabled = true; render(true);",
@@ -288,7 +294,8 @@ VIEWS = {
     **{f"settings:{t}": f"openSettings('{t}');" for t in SETTINGS_TABS},
     "settings:claude_code-absent": "openSettings('claude_code');",
     "settings:claude_code-broken": "openSettings('claude_code');",
-    **{f"settings:browser-{ax}": "openSettings('browser');" for ax in ("ready", "restart", "permission", "closed", "offline")},
+    **{f"settings:browser-{ax}": "openSettings('browser');" for ax in (*REACH, "closed", "offline")},
+    "settings:browser-none": "BROWSERS = window.__BROWSERS__ = []; openSettings('browser');",
     "switch": "confirmSwitch(S.accounts.find((a) => a.place === 'resting') || S.accounts[0]);",
     "cic": "",
     "resets": "openResets(S.accounts.find((a) => a.usage && a.usage.resets) || S.accounts[0]);",
@@ -313,10 +320,11 @@ VIEWS = {
 }
 VARIANT = {"accounts-hidden": "hidden", "accounts-banner": "banner", "accounts-offline": "offline", "cic": "cic",
            "accounts-closed": "closed", "accounts-no-claude": "no_claude", "settings:browser-closed": "closed", "settings:browser-offline": "offline",
+           "settings:browser-none": "offline",
            "accounts-renew": "renew", "accounts-ended": "ended", "accounts-credman": "credman",
            "accounts-obstacle": "obstacle", "accounts-empty": "empty",
            "settings:claude_code-absent": "mod_absent", "settings:claude_code-broken": "mod_broken",
-           **{f"settings:browser-{ax}": f"a11y_{ax}" for ax in ("ready", "restart", "permission")}}
+           **{f"settings:browser-{ax}": f"a11y_{ax}" for ax in REACH}}
 # Views whose content changes with the number of accounts.
 PER_COUNT = ["accounts", "accounts-hidden", "accounts-renew", "accounts-ended", "accounts-credman", "menu", "settings:accounts", "settings:browser", "switch", "import"]
 
@@ -328,7 +336,7 @@ PREPARE = """
     cicShown = 0; cicSignShown = 0;
     window.__CALLS__ = { 'mod.status': st.claude_mod.status, 'accounts.export': { accounts: st.accounts.length, with_web: st.accounts.length - 1,
       path: '/home/user/Downloads/claude-bascule-backup-2026-12-05-made-up.json', dir: '/home/user/Downloads' } };
-    theme = th; applyTheme();
+    theme = th; applyTheme(); BROWSERS = window.__BROWSERS__ = window.__INSTALLED__;
     window.__STATE__ = st; lastJson = ''; await refresh(); render(true);
     await (async () => {}).constructor(code)();
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));

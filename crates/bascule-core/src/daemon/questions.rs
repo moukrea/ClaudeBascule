@@ -49,9 +49,13 @@ pub(super) fn look(paths: &Paths, all: &Mutex<Vec<Put>>) {
 impl Daemon {
     /// A new one takes the place of those on the same subject.
     pub(super) fn replaces(&self, asks: &Asks) {
-        let subject = std::mem::discriminant(asks);
+        let same = |q: &Asks| match (q, asks) {
+            // Each account has its own.
+            (Asks::OneSignIn { account: old }, Asks::OneSignIn { account: new }) => old == new,
+            _ => std::mem::discriminant(q) == std::mem::discriminant(asks),
+        };
         for p in self.questions.lock().unwrap().iter_mut() {
-            p.over |= p.q.asks.as_ref().map(std::mem::discriminant) == Some(subject);
+            p.over |= p.q.asks.as_ref().is_some_and(same);
         }
     }
 
@@ -82,7 +86,16 @@ impl Daemon {
     fn stands(&self, asks: Option<&Asks>) -> bool {
         match asks {
             Some(Asks::SignIn) => self.sign_in_stands(),
+            // What waits for it does until then, whatever is saved for that account (`cic_drive`).
+            Some(Asks::OneSignIn { account }) => {
+                self.list.by_name(account).is_some()
+                    && self.web.lock().unwrap().cic.sign_in_told.contains(account)
+            }
             Some(Asks::Reset { account, grant }) => self.reset_stands(Some((account, grant))),
+            // That very run of the browser is there, and cannot be reached.
+            Some(Asks::Restart { run }) => {
+                crate::opener::still(run) && self.web.lock().unwrap().a11y_state != "ready"
+            }
             // Nobody knows which: for as long as there is anything to ask.
             None => self.sign_in_stands() || self.reset_stands(None),
         }

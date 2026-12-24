@@ -1797,7 +1797,6 @@ fn after_a_sign_out_only_the_person_puts_somebody_in_the_place() {
         started_ms: now_ms(),
         ended_ms: Some(now_ms()),
         error: None,
-        follow: None,
     };
     let new = |d: &mut Daemon, rt: Option<&str>| {
         let slot = d.paths.account_slot("pro");
