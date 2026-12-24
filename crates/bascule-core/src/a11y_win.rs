@@ -123,6 +123,28 @@ fn program(pid: u32) -> Option<String> {
     }
 }
 
+/// Whether the process `pid` has a window on the screen.
+pub(crate) fn has_a_window(pid: u32) -> bool {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    struct Look {
+        pid: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn each(window: HWND, look: LPARAM) -> BOOL {
+        let look = &mut *(look.0 as *mut Look);
+        let mut of = 0;
+        GetWindowThreadProcessId(window, Some(&mut of));
+        look.found |= of == look.pid && IsWindowVisible(window).as_bool();
+        (!look.found).into()
+    }
+    let mut look = Look { pid, found: false };
+    // SAFETY: `each` runs during this call only. Stopped before the last window, it answers an error.
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut look as *mut Look as isize)) };
+    look.found
+}
+
 impl Uia {
     pub(crate) fn new(browser: &Browser) -> anyhow::Result<Uia> {
         unsafe {

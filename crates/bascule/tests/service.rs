@@ -87,6 +87,12 @@ mod fake {
         match words.as_slice() {
             ["--version"] => println!("2.1.352 (Claude Code)"),
             ["plugin", "list", ..] => println!("[]"),
+            ["plugin", "uninstall", ..] => {
+                println!("{}", json!({"failureCode": "not_installed"}))
+            }
+            ["plugin", "marketplace", "remove", ..] => {
+                println!("{}", json!({"failureCode": "not_configured"}))
+            }
             // Lists the account's connectors, and refreshes an expired token on the way.
             ["mcp", "list"] | ["mcp", "get", ..] => {
                 let creds = slot.unwrap().join(".credentials.json");
@@ -109,7 +115,7 @@ mod fake {
             ["auth", "login", "--email", email] => {
                 let url = format!(
                     "https://claude.com/cai/oauth/authorize?code=true&client_id={}&login_hint={email}",
-                    bascule_core::cdp::CC_CLIENT
+                    bascule_core::pages::CC_CLIENT
                 );
                 println!("Opening browser to sign in…");
                 match std::env::var_os("BROWSER") {
@@ -143,20 +149,58 @@ mod fake {
         }
     }
 
-    /// The accessibility helper: `python3 -I - <what> ...`, its script on stdin.
+    /// The accessibility helper: `python3 -I - <what> ...`, its script on stdin; or `python3 -I -c <start>
+    /// <length> serve`, its requests after the script. The browser shows the last page opened: Claude in
+    /// Chrome's options, which follow the account claude.ai is on, or Claude Code's consent.
     pub fn python(args: &[String]) {
+        use std::io::BufRead;
         record("python3", args);
-        let mut script = String::new();
-        let _ = std::io::stdin().read_to_string(&mut script);
-        match args.get(2).map(String::as_str) {
-            Some("bus") => println!("{}", json!({"chrome": true})),
-            Some("authorize") => {
-                std::fs::write(dir().join("approved"), "").unwrap();
-                println!("{}", json!({"ok": true}));
+        let mut input = std::io::stdin().lock();
+        if args.last().map(String::as_str) != Some("serve") {
+            let mut script = String::new();
+            let _ = input.read_to_string(&mut script);
+            match args.get(2).map(String::as_str) {
+                Some("bus") => {
+                    // Every process is on it: a browser somebody has open on this computer too.
+                    let all = std::fs::read_dir("/proc").unwrap().flatten();
+                    let pid = |e: std::fs::DirEntry| e.file_name().to_str()?.parse::<u32>().ok();
+                    let pids: Vec<u32> = all.filter_map(pid).collect();
+                    println!("{}", json!({"bus": true, "on": true, "pids": pids}))
+                }
+                _ => println!("{}", json!({"ok": false, "error": "not in this test"})),
             }
-            Some("look") => println!("{}", json!({"who": "other"})),
-            Some("resign") => println!("{}", json!({"ok": true})),
-            _ => println!("{}", json!({"ok": false, "error": "not in this test"})),
+            return;
+        }
+        let mut script = vec![0; args[3].parse().unwrap()];
+        input.read_exact(&mut script).unwrap();
+        println!("{}", json!({"a": "ready"}));
+        let approved = dir().join("approved");
+        for line in input.lines().map_while(Result::ok) {
+            let asked: Value = serde_json::from_str(&line).unwrap();
+            let opened = lines(&dir().join("calls.jsonl"));
+            let page = (opened.iter().rev())
+                .find(|c| c["program"] == "google-chrome")
+                .and_then(|c| c["args"].as_array()?.last()?.as_str())
+                .unwrap_or_default();
+            let consent = page.contains("client_id=");
+            let answer = match asked["do"].as_str() {
+                Some("documents") if consent && approved.exists() => json!([]),
+                Some("documents") => json!([[
+                    0,
+                    page.replace("https://claude.com/cai/", "https://claude.ai/")
+                ]]),
+                Some("page") => {
+                    let on = std::fs::read_to_string(dir().join("claude")).unwrap_or_default();
+                    let button = if consent { "Authorize" } else { "Log out" };
+                    json!({"controls": [[1, "button", button]], "text": format!("{on}@example.com")})
+                }
+                Some("press") => {
+                    std::fs::write(&approved, "").unwrap();
+                    json!(true)
+                }
+                _ => json!(true),
+            };
+            println!("{}", json!({"a": answer}));
         }
     }
 
@@ -582,6 +626,7 @@ impl World {
                 "BASCULE_TEST_SERVER",
                 format!("http://127.0.0.1:{}", self.port),
             )
+            .env("BASCULE_TEST_PYTHON", self.root.join("bin/python3"))
             .env("FAKE_DIR", self.root.join("fake"))
             .env("TMPDIR", std::env::temp_dir())
             .envs(self.more.clone());
@@ -1333,6 +1378,42 @@ fn systemds_own_waits_and_says_that_it_turns() {
     hear("WATCHDOG=1");
     ask(&own);
     hear("STOPPING=1");
+}
+
+/// Without a systemd session, `bascule uninstall` ends the service itself, and what would start it again.
+#[cfg(target_os = "linux")]
+fn an_uninstall_ends_the_service_for_good() {
+    let mut w = World::new("leave", &["perso", "pro"]);
+    w.usual_folders();
+    let entry = (w.paths.home).join(".config/autostart/claude-bascule-service.desktop");
+    std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+    // As the desktop starts it at login, without systemd.
+    let text = format!("[Desktop Entry]\nExec={} daemon\n", w.program.display());
+    std::fs::write(&entry, text).unwrap();
+    w.start();
+    assert!(w.pid().is_some());
+    // A question is on the screen.
+    std::fs::write(w.root.join("fake/asks"), "").unwrap();
+    let mut asks = Command::new(w.root.join("bin/notify-send"));
+    asks.args(["--action=open=Restart", "--wait", "title", "body"])
+        .env_clear()
+        .env("FAKE_DIR", w.root.join("fake"))
+        .env("BASCULE_QUESTION", w.paths.state.join("question-1.json"));
+    let asks = asks.spawn().unwrap();
+    w.children.lock().unwrap().push(asks);
+    w.wait("the question", 10, |_| w.calls("notify-send").len() == 1);
+    let o = w.command(&["uninstall"]).output().unwrap();
+    let said = String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).to_string();
+    assert!(o.status.success(), "{said}");
+    assert_eq!(w.calls("taken back").len(), 1, "{said}");
+    assert!(w.pid().is_none(), "still there: {said}");
+    assert_eq!(w.events("daemon.stop").len(), 1, "it ended by itself");
+    // One of our programs that finds it gone does not bring it back.
+    let o = w.command(&["sessions"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not running"));
+    assert!(w.pid().is_none() && w.events("daemon.start").len() == 1);
+    // Nothing is left to stop.
+    assert!(w.command(&["uninstall"]).output().unwrap().status.success());
 }
 
 /// Without a systemd session (WSL, a container) nothing starts the service again: the command line
@@ -2141,7 +2222,8 @@ fn a_sign_ins_browser_is_not_the_services() {
 }
 
 /// The Connector, as the service sees it: it says hello, polls for as long as that computer is there, puts
-/// claude.ai on the account asked, and approves Claude Code's page. Returns the accounts it was asked for.
+/// claude.ai on the account asked, and approves Claude Code's page. Returns the accounts it was asked for. Claude
+/// in Chrome follows claude.ai here: no consent of its own comes.
 #[cfg(target_os = "linux")]
 fn connector(w: &World, accounts: &[&str]) -> Arc<Mutex<Vec<String>>> {
     let capture = |who: &str| {
@@ -2153,40 +2235,39 @@ fn connector(w: &World, accounts: &[&str]) -> Arc<Mutex<Vec<String>>> {
     w.call(
         "web.hello",
         json!({"client": "c1", "version": "0.0.0", "browser": "Chrome", "self_update": true,
-            "can": ["sign_in"]}),
+            "can": ["sign_in", "move"]}),
     )
     .unwrap();
+    let fake = w.root.join("fake");
     for a in accounts {
         w.call("web.capture", capture(a)).unwrap();
+        std::fs::write(fake.join("claude"), a).unwrap();
     }
     let asked = Arc::new(Mutex::new(vec![]));
-    let (a2, paths, fake) = (asked.clone(), w.paths.clone(), w.root.join("fake"));
+    let (a2, paths) = (asked.clone(), w.paths.clone());
     std::thread::spawn(move || {
         while paths.state.exists() {
             let next = json!({"timeout_ms": 1000, "client": "c1"});
-            match control::call(&paths, "web.next", next) {
-                // A renewal's commands, each answered by its number.
-                Ok(c) if c["type"].as_str().is_some_and(|t| t.starts_with("renew_")) => {
-                    if let Some(to) = c["to"].as_str().filter(|_| c["type"] != "renew_consent") {
-                        a2.lock().unwrap().push(to.to_string());
-                        let _ = control::call(&paths, "web.capture", capture(to));
-                    }
-                    if c["type"] == "renew_consent" {
-                        assert!(c["url"].as_str().unwrap().contains("client_id="));
-                        std::fs::write(fake.join("approved"), "").unwrap();
-                    }
-                    let _ = control::call(&paths, "web.result", json!({"id": c["id"], "ok": true}));
-                }
-                Ok(c) if c["type"] == "switch" || c["type"] == "cic_begin" => {
-                    let to = c["to"].as_str().unwrap().to_string();
-                    a2.lock().unwrap().push(to.clone());
-                    let _ = control::call(&paths, "web.capture", capture(&to));
-                    let _ = control::call(&paths, "web.result", json!({"ok": true, "to": to}));
-                }
-                Ok(_) => {}
+            let Ok(c) = control::call(&paths, "web.next", next) else {
                 // As the real one: again a moment later.
-                Err(_) => std::thread::sleep(Duration::from_millis(200)),
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            };
+            match (c["type"].as_str().unwrap_or_default(), c["to"].as_str()) {
+                ("switch" | "renew_put" | "renew_end", Some(to)) => {
+                    std::fs::write(fake.join("claude"), to).unwrap();
+                    let _ = control::call(&paths, "web.capture", capture(to));
+                    a2.lock().unwrap().push(to.to_string());
+                }
+                ("renew_consent", _) => {
+                    assert!(c["url"].as_str().unwrap().contains("client_id="));
+                    std::fs::write(fake.join("approved"), "").unwrap();
+                }
+                ("move_look" | "move_page" | "renew_end", _) => {}
+                _ => continue,
             }
+            // Each is answered by its number.
+            let _ = control::call(&paths, "web.result", json!({"id": c["id"], "ok": true}));
         }
     });
     asked
@@ -2222,12 +2303,30 @@ fn a_sign_in_ending_soon_is_renewed() {
     });
 }
 
-/// The launcher of a Chrome whose accessibility answers (as `a11y::prepare` leaves it).
+/// A Chrome whose accessibility answers (its launcher as `launcher::prepare` leaves it), which runs, with the
+/// Connector and Claude in Chrome in its profile.
 #[cfg(target_os = "linux")]
 fn prepared_chrome(w: &World) {
+    let root = w.paths.home.join(".config/google-chrome");
+    std::fs::create_dir_all(root.join("Default")).unwrap();
+    let on = json!({"location": 4, "disable_reasons": []});
+    let mut all = json!({});
+    for id in [
+        bascule_core::flatpak::EXTENSION_ID,
+        bascule_core::pages::CIC_ID,
+    ] {
+        all[id] = on.clone();
+    }
+    let prefs = json!({"extensions": {"ui": {"developer_mode": true}, "settings": all}});
+    write(&root.join("Default/Preferences"), &prefs);
+    let runs = format!("a-computer-{}", std::process::id());
+    std::os::unix::fs::symlink(runs, root.join("SingletonLock")).unwrap();
+    // The launcher's own program.
+    std::os::unix::fs::symlink("/usr/bin/env", w.root.join("bin/env")).unwrap();
     let apps = w.paths.home.join(".local/share/applications");
     std::fs::create_dir_all(&apps).unwrap();
-    let exec = "Exec=env ACCESSIBILITY_ENABLED=1 google-chrome --force-renderer-accessibility %U\n";
+    // Whole: another entry is looked for otherwise, down to the computer's own Chrome.
+    let exec = "[Desktop Entry]\nExec=env ACCESSIBILITY_ENABLED=1 google-chrome %U\n";
     std::fs::write(apps.join("google-chrome.desktop"), exec).unwrap();
 }
 
@@ -2253,11 +2352,13 @@ fn claude_ai_alone_follows_a_switch() {
 /// themselves; a claude.ai session that died is forgotten, never restored.
 #[cfg(target_os = "linux")]
 fn the_browser_follows_a_switch() {
-    let w = World::new("follow", &["perso", "pro"]);
+    let mut w = World::new("follow", &["perso", "pro"]);
+    // What the page shows is in the service's output when this fails.
+    w.more = vec![("BASCULE_A11Y_DEBUG".into(), "1".into())];
     prepared_chrome(&w);
     let s = SETTINGS.replace("cic_follow = false", "cic_follow = true\nweb_follow = true");
     std::fs::write(w.paths.settings_file(), s).unwrap();
-    // On perso, and used by a session a moment ago.
+    // On perso, and used by a session a moment ago (as 0.19.0 left it).
     let kept = json!({"account": "perso", "follows_site": false, "used_ms": now()});
     write(&w.paths.state.join("claude-in-chrome.json"), &kept);
     w.start();
@@ -2274,6 +2375,8 @@ fn the_browser_follows_a_switch() {
     w.wait("claude.ai on the new account", 5, |s| {
         s["web"]["account"] == "pro"
     });
+    // The second time once the move is over: its pages close, and claude.ai stays.
+    w.wait("the move's end", 10, |_| asked.lock().unwrap().len() >= 2);
     assert!(asked.lock().unwrap().iter().all(|a| a == "pro"));
     // Known by its organisation when claude.ai does not say who it is; then refused: dead.
     let cookies = json!([{"name": "sessionKey", "value": "web-pro", "domain": ".claude.ai"},
@@ -2474,6 +2577,11 @@ fn main() {
         (
             "a_service_that_is_gone_is_started_again",
             a_service_that_is_gone_is_started_again,
+        ),
+        #[cfg(target_os = "linux")]
+        (
+            "an_uninstall_ends_the_service_for_good",
+            an_uninstall_ends_the_service_for_good,
         ),
         (
             "a_paused_service_never_switches",

@@ -9,6 +9,7 @@ mod imports;
 mod limits;
 mod mods;
 mod pages;
+mod reach;
 mod reads;
 mod renewal;
 mod resets;
@@ -273,11 +274,17 @@ fn quiet_hands() -> Hands {
     Hands {
         here: Arc::new(|| true),
         open: Arc::new(|_| Ok(())),
+        restart: Arc::new(|_, _| Ok(())),
         prove: Arc::new(|_, _| crate::login::Proof::Works(Box::default())),
         claim: Arc::new(|_, _, c| unreachable!("a reset is asked for: {c:?}")),
         // Without one, no sign-in starts at all (`login::Program`).
         program: Default::default(),
         run: Arc::new(|work| work()),
+        // No window opens and nothing looks at the desktop.
+        moves: crate::web::moves::Hands {
+            open: Arc::new(|_| anyhow::bail!("a test")),
+            look: Arc::new(Default::default),
+        },
     }
 }
 

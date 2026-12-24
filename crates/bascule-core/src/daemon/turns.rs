@@ -126,6 +126,9 @@ impl Daemon {
         self.step("last update", |d| {
             d.recall();
             d.update_start();
+            if !d.observe_only {
+                d.end_keeper();
+            }
         });
         if let Some(why) = crate::proxy::current().unusable() {
             self.event("error", json!({"where": "proxy", "error": why}));
@@ -153,8 +156,8 @@ impl Daemon {
             }
         });
         self.step("last state", |d| {
-            d.web.lock().unwrap().cic = crate::cic::Kept::load(&d.paths);
             d.start_accounts();
+            d.followed_so_far();
         });
         self.step("questions", |d| {
             super::questions::look(&d.paths, &d.questions)
@@ -217,32 +220,30 @@ impl Daemon {
     }
 
     /// The computer's clock was set back (a clock kept in local time by another system, put right by
-    /// the network some seconds after the start): the times noted before are ahead of now. Those that
-    /// would hold something for as long, « at least an hour since », are brought back by the same step.
+    /// the network some seconds after the start): the times noted before are ahead of now. One that
+    /// would hold something for as long, « at least an hour since », is brought back by the same step.
     pub(super) fn look_at_clock(&mut self) {
         let now = now_ms();
         let Some(back) = self.clock.set_back(now, Instant::now()) else {
             return;
         };
         self.event("clock.set", json!({"back_s": back / 1000}));
-        let noted = [
-            Some(&mut self.a11y_checked_ms),
-            self.web_tried.as_mut().map(|(_, t)| t),
-            // A limit reached since would be taken for one of before the switch.
-            self.last_switch.as_mut().map(|s| &mut s.at_ms),
-        ];
+        // A limit reached since would be taken for one of before the switch.
+        let switch = self.last_switch.as_mut().map(|s| &mut s.at_ms);
         // And numbers read since for older than a limit's mark.
         let marks = self
             .exhausted
             .values_mut()
             .flat_map(|e| e.ends.values_mut());
-        let noted = noted.into_iter().flatten();
-        for t in noted
+        for t in switch
+            .into_iter()
             .chain(marks.map(|m| &mut m.at_ms))
             .filter(|t| **t > now)
         {
             *t -= back;
         }
+        // What the browser owes is tried now rather than so much later.
+        self.web.lock().unwrap().nudge(now);
     }
 }
 

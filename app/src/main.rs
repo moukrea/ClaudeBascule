@@ -22,12 +22,18 @@ static QUIET: AtomicU32 = AtomicU32::new(0);
 /// The window was moved, resized or left since its place was last kept.
 static MOVED: AtomicBool = AtomicBool::new(false);
 
+/// What the person clicks that has the browser show a window.
+const SHOWS: [&str; 4] = ["renew.start", "login.start", "web.login", "web.cic_begin"];
+
 /// Any service method (state, switch, resume.*, settings.*, login.*, accounts.*, update.*), off the
 /// main thread. A service that is gone is started again: the window asks for its state all the time,
 /// and finds it back a moment later.
 #[tauri::command]
 async fn call(method: String, params: Value) -> Result<Value, String> {
     QUIET.store(0, Ordering::Relaxed);
+    if SHOWS.contains(&method.as_str()) {
+        platform::others_may_come_in_front();
+    }
     off_main(move || {
         let paths = Paths::from_env();
         let r = control::call(&paths, &method, params);
@@ -71,15 +77,8 @@ fn browsers() -> Vec<platform::Browser> {
 
 /// Open a browser on its extensions page.
 #[tauri::command]
-fn open_extensions_page(id: String) -> Result<(), String> {
-    platform::open_extensions_page(&id).map_err(|e| format!("{e:#}"))
-}
-
-/// Open Chrome's remote debugging page (to allow Claude Bascule to drive Claude in Chrome).
-#[tauri::command]
-fn open_remote_debugging(id: String) -> Result<(), String> {
-    platform::open_in_browser(&id, "chrome://inspect/#remote-debugging")
-        .map_err(|e| format!("{e:#}"))
+async fn open_extensions_page(id: String) -> Result<(), String> {
+    off_main(move || platform::open_extensions_page(&id)).await
 }
 
 /// Show a folder (the browser extension's) in the file manager.
@@ -358,8 +357,7 @@ fn main() {
             apply_update,
             open_folder,
             browsers,
-            open_extensions_page,
-            open_remote_debugging
+            open_extensions_page
         ])
         .on_window_event(|_, e| {
             use tauri::WindowEvent::{Focused, Moved, Resized};

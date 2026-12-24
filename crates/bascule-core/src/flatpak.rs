@@ -56,15 +56,20 @@ pub const HOST: &str = "io.github.moukrea.claudebascule";
 /// The Connector's fixed extension id (from its manifest's key).
 pub const EXTENSION_ID: &str = "comipnngbifajjpfbagbmlfgckllcobj";
 
-/// The command Flatpak exports for an installed app (user installation first).
-pub fn launcher(home: &Path, app: &App) -> Option<PathBuf> {
+/// What Flatpak shows of the apps to the desktop: the user's installation, then the system's.
+pub fn exports(home: &Path) -> [PathBuf; 2] {
     [
-        home.join(".local/share/flatpak/exports/bin"),
-        PathBuf::from("/var/lib/flatpak/exports/bin"),
+        home.join(".local/share/flatpak/exports"),
+        PathBuf::from("/var/lib/flatpak/exports"),
     ]
-    .into_iter()
-    .map(|d| d.join(app.id))
-    .find(|p| p.is_file())
+}
+
+/// The command Flatpak exports for an installed app.
+pub fn launcher(home: &Path, app: &App) -> Option<PathBuf> {
+    exports(home)
+        .into_iter()
+        .map(|d| d.join("bin").join(app.id))
+        .find(|p| p.is_file())
 }
 
 /// Claude Bascule's folder inside the app's own folder.
@@ -192,22 +197,28 @@ pub fn listen(
     if let Some(src) = extension {
         dir.below("chrome-extension")?.put_all(src)?;
     }
-    let manifest = serde_json::json!({
-        "name": HOST,
-        "description": "Claude Bascule",
-        "path": data_dir(home, app).join("bascule"),
-        "type": "stdio",
-        "allowed_origins": [format!("chrome-extension://{EXTENSION_ID}/")],
-    });
+    let program = data_dir(home, app).join("bascule");
     own.below(&format!("config/{}/NativeMessagingHosts", app.conf))?
         .put(
             &format!("{HOST}.json"),
-            format!("{}\n", serde_json::to_string_pretty(&manifest)?).as_bytes(),
+            manifest(&program).as_bytes(),
             0o644,
         )?;
     let sock = dir.path("bascule.sock");
     let _ = std::fs::remove_file(&sock);
     std::os::unix::net::UnixListener::bind(&sock).context("listen for the browser")
+}
+
+/// What tells a browser which program to start for the Connector.
+pub fn manifest(program: &Path) -> String {
+    let manifest = serde_json::json!({
+        "name": HOST,
+        "description": "Claude Bascule",
+        "path": program,
+        "type": "stdio",
+        "allowed_origins": [format!("chrome-extension://{EXTENSION_ID}/")],
+    });
+    format!("{manifest:#}\n")
 }
 
 /// Which socket is on the disk for that browser now (None: none): the one listened on is gone when

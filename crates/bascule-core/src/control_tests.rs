@@ -217,7 +217,7 @@ fn a_service_answers_and_only_with_its_key() {
     let (tx, rx) = channel();
     let ctx = ctx(&s.paths, tx, Some("k"));
     let (mut c, theirs) = pair();
-    let served = std::thread::spawn(move || client(&ctx, theirs, false));
+    let served = std::thread::spawn(move || client(&ctx, theirs, None));
     for (key, ok) in [(None, false), (Some("x"), false), (Some("k"), true)] {
         let mut m = json!({"id": 7, "method": "ping"});
         if let Some(k) = key {
@@ -691,7 +691,7 @@ fn a_call_of_claude_in_chrome_waits_for_its_move() {
     {
         let mut hub = s.web.lock().unwrap();
         hub.cic_pending = Some(crate::cic::Pending::new("b", now_ms()));
-        hub.cic_hold = Some("browser".into());
+        hub.cic_hold = Some(Wait::Browser);
     }
     assert!(ask() < short);
     // It failed a moment ago: its next try is not the call's.
@@ -699,45 +699,45 @@ fn a_call_of_claude_in_chrome_waits_for_its_move() {
         let mut hub = s.web.lock().unwrap();
         let p = hub.cic_pending.as_mut().unwrap();
         p.failed(crate::cic::Cause::Other, "x", now_ms());
-        hub.cic_hold = Some("later".into());
+        hub.cic_hold = Some(Wait::Later);
     }
     assert!(ask() < short);
     // It is about to begin, then runs, then is over.
     let flow = |stage: &str| crate::web::CicFlow {
         id: 1,
         to: "b".into(),
-        restore: None,
-        started_ms: now_ms(),
         stage: stage.into(),
-        error: None,
         mode: "auto".into(),
-        ended_ms: None,
-        by_user: false,
+        ..Default::default()
     };
     // The person has to finish it: that may take ten minutes.
-    for stage in ["waiting", "sign_in"] {
-        s.web.lock().unwrap().cic_flow = Some(flow(stage));
-        assert!(ask() < short);
-    }
-    {
-        let mut hub = s.web.lock().unwrap();
-        (hub.cic_flow, hub.cic_hold) = (None, Some("later".into()));
-        // The last of its tries was in the night.
-        hub.cic_pending.as_mut().unwrap().next_ms = Some(now_ms() - 400_000 + 60_000);
-    }
-    let web = s.web.clone();
-    let moves = [flow("working"), flow("done")];
-    std::thread::spawn(move || {
-        for f in moves {
-            std::thread::sleep(Duration::from_millis(1200));
-            let mut hub = web.lock().unwrap();
-            (hub.cic_flow, hub.cic_hold) = (Some(f), None);
+    s.web.lock().unwrap().cic_flow = Some(flow("waiting"));
+    assert!(ask() < short);
+    // The last of its tries was in the night; or somebody types, and a pause comes.
+    for hold in [Wait::Later, Wait::InUse] {
+        {
+            let mut p = crate::cic::Pending::new("b", now_ms());
+            p.failed(crate::cic::Cause::Other, "x", now_ms() - 400_000);
+            if hold == Wait::InUse {
+                p.waits(hold, now_ms());
+            }
+            let mut hub = s.web.lock().unwrap();
+            (hub.cic_flow, hub.cic_hold, hub.cic_pending) = (None, Some(hold), Some(p));
         }
-        web.lock().unwrap().cic_pending = None;
-    });
-    let waited = ask();
-    assert!(waited > Duration::from_millis(2300), "{waited:?}");
-    assert!(waited < Duration::from_secs(10), "{waited:?}");
+        let web = s.web.clone();
+        let moves = [flow("working"), flow("done")];
+        std::thread::spawn(move || {
+            for f in moves {
+                std::thread::sleep(Duration::from_millis(1200));
+                let mut hub = web.lock().unwrap();
+                (hub.cic_flow, hub.cic_hold) = (Some(f), None);
+            }
+            web.lock().unwrap().cic_pending = None;
+        });
+        let waited = ask();
+        assert!(waited > Duration::from_millis(2300), "{waited:?}");
+        assert!(waited < Duration::from_secs(10), "{waited:?}");
+    }
 }
 
 /// Two people whose addresses start the same get the same id, one after the other.

@@ -23,7 +23,8 @@ paint(null);
 setTimeout(() => {
   if (shown) return;
   const lang = document.documentElement.lang;
-  document.getElementById("body").textContent = I18N[lang].popup_no_host;
+  const lost = /Windows/.test(navigator.userAgent) ? "popup_no_host_win" : "popup_no_host";
+  document.getElementById("body").textContent = I18N[lang][lost];
   document.getElementById("wait").hidden = true;
 }, 100000);
 chrome.storage.session.get("sitting").then((r) => { if (r.sitting) paint(r.sitting); });
