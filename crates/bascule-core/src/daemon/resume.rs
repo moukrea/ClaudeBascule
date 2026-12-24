@@ -616,6 +616,7 @@ impl Daemon {
         l.went_on |= older && end.prompt_ms.is_some_and(|t| t > since);
         if let Some(f) = end.error.filter(|f| f.at_ms > since) {
             (l.error, l.cut, l.hopeless) = (Some(f.name), f.cut, f.cut.is_none());
+            l.failed_ms = f.at_ms;
         }
         l
     }
@@ -708,7 +709,13 @@ impl Daemon {
                     e.note = Some(self.next_try("api error", e.ready_at_ms));
                     self.read_any_soon();
                 }
-                Step::Failed(why) => self.try_failed(&mut e, why, l.cut),
+                Step::Failed(why) => {
+                    if l.cut == Some(Cut::Plan) {
+                        let turn = s.as_ref().and_then(|s| s.turn_at_ms);
+                        self.plan_refused_in(turn, l.failed_ms);
+                    }
+                    self.try_failed(&mut e, why, l.cut)
+                }
                 Step::GivesUp(why) => {
                     self.give_up(&mut e, why);
                     e.refused = false;
@@ -834,6 +841,7 @@ impl Daemon {
             "api error" | "server_error" | "overloaded" | "unknown" | "authentication_failed" => {
                 "api_error"
             }
+            "oauth_org_not_allowed" => "plan_refused",
             other => return other.to_string(),
         };
         tr(&self.lang(), key)

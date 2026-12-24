@@ -126,10 +126,14 @@ impl Daemon {
         if !now_open && now - f.at_ms >= LATE_MS {
             return;
         }
-        if cut == Cut::SignIn {
+        if !cut.is_outage() {
             self.look_into(cut);
-            if !self.uses_ours(s, opened) {
+            if !self.uses_ours(s, opened, cut) {
                 return;
+            }
+            // Said by a session at work: a conversation opened again ends on the refusal of another day.
+            if cut == Cut::Plan && !opened {
+                self.plan_refused_in(s.turn_at_ms, f.at_ms);
             }
         }
         let copy = opened && self.has_a_copy(&c, &f.id);
@@ -165,10 +169,10 @@ impl Daemon {
 
     /// Whether a session whose sign-in was refused works with the account in use, and not with a key of its
     /// own (its shell's, which the service does not see): its answers came with usage windows, or that
-    /// account is signed out here too. One that just `opened` had no answer yet.
-    fn uses_ours(&self, s: &Session, opened: bool) -> bool {
+    /// account is signed out here too. One that just `opened` had no answer yet. A plan is no key's.
+    fn uses_ours(&self, s: &Session, opened: bool, cut: Cut) -> bool {
         let out = || self.active().is_none_or(|a| self.signed_out(&a));
-        !self.on_a_key() && (opened || !s.limits.is_empty() || out())
+        !self.on_a_key() && (opened || cut == Cut::Plan || !s.limits.is_empty() || out())
     }
 
     /// Claude Code works with an API key or another provider, by its settings: no account of the list, nor a

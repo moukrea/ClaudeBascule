@@ -367,17 +367,21 @@ pub fn fetch(access_token: &str, with_resets: bool) -> Result<Usage> {
 
 /// Who refused a read (401, 403): Anthropic, which refuses the sign-in and says so in its own JSON
 /// (`{"type": "error", "error": {"type": "authentication_error"…}}`), or something on the way (a
-/// company's filter, a VPN exit, the CDN's own page), which a new sign-in does not help.
+/// company's filter, a VPN exit, the CDN's own page), which a new sign-in does not help. Nor does it help an
+/// account whose plan is over, which Anthropic words as Claude Code reads it (`oauth_org_not_allowed`).
 fn refusal(code: u16, body: &str) -> String {
-    let anthropics = serde_json::from_str::<Value>(body).is_ok_and(|v| {
-        let kind = v["error"]["type"].as_str().unwrap_or_default();
-        v["type"] == "error" && matches!(kind, "authentication_error" | "permission_error")
-    });
-    if anthropics {
-        format!("usage: refused (HTTP {code})")
-    } else {
-        format!("usage: blocked (HTTP {code})")
-    }
+    let v: Value = serde_json::from_str(body).unwrap_or_default();
+    let kind = v["error"]["type"].as_str().unwrap_or_default();
+    let words = v["error"]["message"].as_str().unwrap_or_default();
+    let of_plan = words.contains("not allowed for this organization")
+        || body.contains("oauth_not_allowed_for_organization");
+    let what = match kind {
+        _ if v["type"] != "error" => "blocked",
+        "permission_error" if of_plan => "no plan",
+        "authentication_error" | "permission_error" => "refused",
+        _ => "blocked",
+    };
+    format!("usage: {what} (HTTP {code})")
 }
 
 /// What kept an account's quotas from being read, from the error's text (`vault::refresh`'s, or
@@ -395,6 +399,8 @@ pub fn error_kind(e: &str) -> &'static str {
         "refused"
     } else if e.starts_with("usage: blocked") {
         "blocked"
+    } else if e.starts_with("usage: no plan") {
+        "no_plan"
     } else if e.starts_with("usage: unknown answer") {
         "unknown_answer"
     } else if e.starts_with("run claude") {
@@ -406,9 +412,9 @@ pub fn error_kind(e: &str) -> &'static str {
     }
 }
 
-/// The address of the account a token is for, as Anthropic says it (Claude Code asks the same at each
+/// The account and the organization a token is for, as Anthropic says it (Claude Code asks the same at each
 /// start).
-pub fn whose(access_token: &str) -> Result<String> {
+fn profile(access_token: &str) -> Result<Value> {
     let url = "https://api.anthropic.com/api/oauth/profile";
     let resp = crate::net::agent()
         .get(url)
@@ -418,15 +424,26 @@ pub fn whose(access_token: &str) -> Result<String> {
         .set("User-Agent", "bascule")
         .timeout(std::time::Duration::from_secs(20))
         .call();
-    let body: Value = match resp {
-        Ok(r) => r.into_json().context("profile: bad JSON")?,
+    match resp {
+        Ok(r) => r.into_json().context("profile: bad JSON"),
         Err(ureq::Error::Status(code, _)) => anyhow::bail!("profile: HTTP {code}"),
-        Err(e) => return Err(e).context("profile: request failed"),
-    };
-    body.pointer("/account/email")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .context("profile: no address")
+        Err(e) => Err(e).context("profile: request failed"),
+    }
+}
+
+/// The address of the account a token is for.
+pub fn whose(access_token: &str) -> Result<String> {
+    let its = profile(access_token)?;
+    let email = its.pointer("/account/email").and_then(Value::as_str);
+    email.map(str::to_string).context("profile: no address")
+}
+
+/// Where the plan of a token's account stands, in its biller's words (`active`, `past_due`, `canceled`…).
+pub fn plan_state(access_token: &str) -> Result<String> {
+    let its = profile(access_token)?;
+    let state = its.pointer("/organization/subscription_status");
+    let state = state.and_then(Value::as_str);
+    state.map(str::to_string).context("profile: no plan")
 }
 
 /// Seconds to wait after a 429 from the usage API, read from the error message.
@@ -620,6 +637,11 @@ mod tests {
             kind(403, &json.replace("authentication", "permission")),
             "refused"
         );
+        // The account's plan, whatever its sign-in.
+        let words = "OAuth authentication is currently not allowed for this organization.";
+        let plan =
+            json!({"type": "error", "error": {"type": "permission_error", "message": words}});
+        assert_eq!(kind(403, &plan.to_string()), "no_plan");
         for other in [
             "<html><title>Blocked</title></html>",
             r#"{"error":{"type":"authentication_error"}}"#,

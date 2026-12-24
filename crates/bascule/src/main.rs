@@ -291,6 +291,13 @@ fn ended_note(name: &str, why: &str, next: Option<&str>) -> String {
 /// Where an account's next sign-in stands, from the service's state (`renew` in its view), in the
 /// words of the app's card. None when nothing is under way nor asked.
 fn renew_note(account: &serde_json::Value) -> Option<String> {
+    if account["no_plan"].is_i64() {
+        return Some(
+            "Claude Code cannot use its plan: it ended, or a payment is late \
+             (https://claude.ai/settings/billing)"
+                .into(),
+        );
+    }
     let r = &account["renew"];
     if !r.is_object() {
         return None;

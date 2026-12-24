@@ -2,6 +2,7 @@
 //! said once, or learned of an account, must not be said or found out again each time.
 
 use super::notices::Said;
+use super::plans::Plans;
 use super::strings::tr;
 use super::Daemon;
 use crate::credman::Credman;
@@ -15,6 +16,7 @@ use std::collections::BTreeSet;
 pub(super) struct Memory {
     /// The windows a limit was met on, and until when.
     exhausted: ExhaustedMap,
+    plans: Plans,
     said: Said,
     /// The accounts 0.19.0 and 0.20.0 had asked the user to sign in to claude.ai: in `cic::Kept` since.
     #[serde(skip_serializing)]
@@ -49,6 +51,8 @@ impl Daemon {
         };
         self.exhausted = m.exhausted;
         self.exhausted.retain(|n, _| here(n));
+        self.plans = m.plans;
+        self.plans.retain(|n, _| here(n));
         self.said = m.said;
         // An older version left one there after they had signed in: waited for, it would be for good.
         let waits = |n: &String| here(n) && !self.has_web_session(n, None);
@@ -99,6 +103,7 @@ impl Daemon {
     pub(super) fn remember(&mut self) {
         let m = Memory {
             exhausted: self.exhausted.clone(),
+            plans: self.plans.clone(),
             said: self.said.clone(),
             sign_in_asked: BTreeSet::new(),
             permission_asked: self.permission_asked.clone(),

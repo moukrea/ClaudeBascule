@@ -76,6 +76,14 @@ pub(crate) fn tr(lang: &str, key: &str) -> String {
             "L'accesso a Claude Code di {a} è terminato.",
             "A sessão do Claude Code de {a} terminou.",
         ],
+        "why_no_plan" => [
+            "Claude Code cannot use {a}'s plan any more: it ended, or a payment is late (claude.ai/settings/billing).",
+            "Claude Code ne peut plus se servir de l'abonnement de {a} : il a pris fin, ou un paiement est en retard (claude.ai/settings/billing).",
+            "Claude Code kann das Abo von {a} nicht mehr nutzen: Es ist beendet, oder eine Zahlung steht aus (claude.ai/settings/billing).",
+            "Claude Code ya no puede usar la suscripción de {a}: ha terminado o hay un pago pendiente (claude.ai/settings/billing).",
+            "Claude Code non può più usare l'abbonamento di {a}: è terminato o un pagamento è in ritardo (claude.ai/settings/billing).",
+            "O Claude Code já não pode usar a subscrição de {a}: terminou ou há um pagamento em atraso (claude.ai/settings/billing).",
+        ],
         "signed_out_alone" => [
             "Claude Bascule renews it by itself.",
             "Claude Bascule la renouvelle tout seul.",
@@ -435,6 +443,14 @@ pub(crate) fn tr(lang: &str, key: &str) -> String {
             "Ninguna otra cuenta puede tomar el relevo.",
             "Nessun altro account può subentrare.",
             "Nenhuma outra conta pode assumir.",
+        ],
+        "no_plan_title" => [
+            "Claude Bascule · {a}'s plan is refused",
+            "Claude Bascule · l'abonnement de {a} est refusé",
+            "Claude Bascule · Abo von {a} abgelehnt",
+            "Claude Bascule · suscripción de {a} rechazada",
+            "Claude Bascule · abbonamento di {a} rifiutato",
+            "Claude Bascule · subscrição de {a} recusada",
         ],
         "signed_out_title" => [
             "Claude Bascule · Claude Code is signed out",
@@ -1118,6 +1134,14 @@ pub(crate) fn tr(lang: &str, key: &str) -> String {
             "Reanúdala desde Claude Bascule.",
             "Riprendila da Claude Bascule.",
             "Retome-a a partir do Claude Bascule.",
+        ],
+        "plan_refused" => [
+            "its account's plan was refused",
+            "l'abonnement de son compte a été refusé",
+            "das Abo ihres Kontos wurde abgelehnt",
+            "la suscripción de su cuenta fue rechazada",
+            "l'abbonamento del suo account è stato rifiutato",
+            "a subscrição da sua conta foi recusada",
         ],
         "not_restarted" => [
             "the session did not restart",

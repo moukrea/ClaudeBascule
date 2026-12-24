@@ -13,6 +13,7 @@ mod limits;
 mod memory;
 mod mods;
 mod notices;
+mod plans;
 mod questions;
 mod reach;
 mod reads;
@@ -249,6 +250,9 @@ pub struct Daemon {
     failures: HashMap<String, u32>,
     retry_at: HashMap<String, Instant>,
     exhausted: ExhaustedMap,
+    /// The accounts whose plan Claude Code cannot use, and what their profiles say of it (`plans.rs`).
+    plans: plans::Plans,
+    plan_looks: plans::Looks,
     /// The offered resets being used (`resets.rs`).
     claims: resets::Claims,
     /// What the rules keep between two looks, what was told already, and the sessions the mod does
@@ -512,6 +516,8 @@ impl Daemon {
             failures: HashMap::new(),
             retry_at: HashMap::new(),
             exhausted: ExhaustedMap::new(),
+            plans: plans::Plans::new(),
+            plan_looks: Default::default(),
             claims,
             rules: Default::default(),
             said: Default::default(),
@@ -911,6 +917,7 @@ impl Daemon {
         let names: Vec<String> = self.list.accounts.iter().map(|a| a.name.clone()).collect();
         self.accounts.retain(|k, _| names.contains(k));
         self.exhausted.retain(|k, _| names.contains(k));
+        self.plans.retain(|k, _| names.contains(k));
         self.backoff.retain(|k, _| names.contains(k));
         self.reader.forget(&names);
         self.look_for_a_new_sign_in();

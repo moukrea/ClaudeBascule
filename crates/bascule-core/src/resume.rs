@@ -49,12 +49,14 @@ pub enum Cut {
     Outage,
     /// The sign-in ended, or was refused.
     SignIn,
+    /// The account's plan ended, is not paid, or gives no Claude Code (`daemon/plans.rs`).
+    Plan,
 }
 
 impl Cut {
     /// It ends by itself.
     pub fn is_outage(self) -> bool {
-        self != Cut::SignIn
+        !matches!(self, Cut::SignIn | Cut::Plan)
     }
 }
 
@@ -202,9 +204,10 @@ pub struct Look {
     pub answered: bool,
     pub touched: bool,
     pub error: Option<String>,
-    /// What that error was, when another try can get over it; the transcript says that none can.
+    /// What that error was, when another try can get over it; the transcript says that none can; when it came.
     pub cut: Option<Cut>,
     pub hopeless: bool,
+    pub failed_ms: i64,
     /// The person cancelled Claude Code's own continue.
     pub cancelled: bool,
     /// Nothing says what became of it: an older mod, and a transcript that cannot be read.

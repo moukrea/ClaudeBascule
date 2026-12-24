@@ -2,6 +2,7 @@
 //! back, a limit that nears with nowhere to go, an account whose numbers stopped. Each says what
 //! happens next, once per situation, and names what the person can do only when there is something.
 
+use super::plans::NO_PLAN;
 use super::resets::Offered;
 use super::strings::{tr, when};
 use super::Daemon;
@@ -190,6 +191,7 @@ impl Daemon {
             Why::Manual | Why::InClaudeCode => String::new(),
             Why::FirstSignIn => tr(lang, "why_first").replace("{a}", &self.label(to)),
             Why::Return => tr(lang, "why_return").replace("{a}", &self.label(to)),
+            Why::SignedOut(why) if why == NO_PLAN => tr(lang, "why_no_plan").replace("{a}", &a),
             // Else the person is asked for it, with a button (`renewal.rs`).
             Why::SignedOut(_) => {
                 let alone = self.renews_alone(from);
@@ -267,7 +269,11 @@ impl Daemon {
                 self.sessions_words(&lang, true)
             },
         ]);
-        self.notify(&title, &body, false);
+        // Only they can pay.
+        match why {
+            Why::SignedOut(why) if why == NO_PLAN => self.notify_you(&title, &body, true),
+            _ => self.notify(&title, &body, false),
+        }
     }
 
     /// The model nobody has room for, when the sessions of the others go on.
@@ -353,7 +359,7 @@ impl Daemon {
         let mut out: Vec<Offered> = self
             .accounts
             .values()
-            .filter(|v| v.state.place != Where::SignedOut)
+            .filter(|v| !self.signed_out(&v.state.name))
             .filter_map(|v| {
                 let in_use = active.as_ref() == Some(&v.state.name);
                 let mut u = self.numbers(&v.state.name, in_use)?;
@@ -409,7 +415,9 @@ impl Daemon {
     pub(super) fn tell_nowhere(&mut self, active: &str, s: &Stuck) {
         let at = s.back.as_ref().map_or(0, |(_, at)| *at);
         // A model out for days, and meanwhile everybody for an hour: two situations.
+        let no_plan = s.cause == Cause::SignedOut && self.no_plan(active);
         let kind = match &s.cause {
+            Cause::SignedOut if no_plan => NO_PLAN.to_string(),
             Cause::SignedOut => "signed_out".to_string(),
             Cause::Wall(w) if s.partly => w.join(","),
             _ => "all".to_string(),
@@ -428,11 +436,15 @@ impl Daemon {
         );
         if s.cause == Cause::SignedOut {
             // One notice for one thing: the question that asks for this sign-in says it too.
-            if self.asks_about(active) {
+            if !no_plan && self.asks_about(active) {
                 return;
             }
-            let title = tr(&lang, "signed_out_title");
-            let body = self.why_words(&lang, &Why::SignedOut(String::new()), active, "");
+            let (title, why) = match no_plan {
+                true => ("no_plan_title", NO_PLAN),
+                false => ("signed_out_title", ""),
+            };
+            let title = tr(&lang, title).replace("{a}", &self.label(active));
+            let body = self.why_words(&lang, &Why::SignedOut(why.into()), active, "");
             // With the automatic switch off, another account may have room.
             let others = if self.can_auto() {
                 "nobody_else"
@@ -608,8 +620,8 @@ impl Daemon {
                     let title = tr(&lang, "claude_missing_title");
                     self.notify_you(&title, &tr(&lang, "claude_missing_body"), true);
                 }
-            } else if self.is_refused(name) {
-                // Its sign-in is asked for as one that ended (`renewal.rs`).
+            } else if self.is_refused(name) || u.kind == NO_PLAN {
+                // Its sign-in is asked for as one that ended (`renewal.rs`); its plan is said elsewhere.
             } else if is_active && since(u, HOUR_MS) && self.at_work() {
                 if self.said.first(&key, "active", 0) {
                     let title = tr(&lang, "unread_title").replace("{a}", &self.label(name));

@@ -3,6 +3,7 @@
 //! room. Looked at again whenever something changes, and once a minute.
 
 use super::notices::Why;
+use super::plans::NO_PLAN;
 use super::{Daemon, Entry, SwitchInfo};
 use crate::engine::{self, Candidate, Cause, Need, Room, Situation, Stuck, Trust};
 use crate::observe::{now_ms, AccountView};
@@ -141,6 +142,7 @@ impl Daemon {
         self.step("account in use", |d| d.who_is_in_use());
         self.step("sessions without the mod", |d| d.look_for_unseen());
         self.step("claude auth", |d| d.auth_tick());
+        self.step("plans", |d| d.plans_tick());
         self.step("rules", |d| d.look_at_rules());
     }
 
@@ -347,18 +349,20 @@ impl Daemon {
         self.rules.named = windows.to_vec();
     }
 
-    /// Whether Claude Code has no usable sign-in with this account: it ended, or Anthropic refuses it.
+    /// Whether Claude Code can do nothing with this account: its sign-in ended, or Anthropic refuses it, or
+    /// its plan.
     pub(super) fn signed_out(&self, name: &str) -> bool {
         let out = |v: &AccountView| v.state.place == Where::SignedOut;
-        self.is_refused(name) || self.accounts.get(name).is_some_and(out)
+        self.is_refused(name) || self.no_plan(name) || self.accounts.get(name).is_some_and(out)
     }
 
-    /// Whether an account cannot be taken now: a switch to it failed, Anthropic refuses its sign-in,
-    /// or this computer's company does not accept its organization.
+    /// Whether an account cannot be taken now: a switch to it failed, Anthropic refuses its sign-in or its
+    /// plan, or this computer's company does not accept its organization.
     fn left_out(&self, name: &str) -> bool {
         let unfit = self.rules.unfit.get(name);
         unfit.is_some_and(|u| Instant::now() < u.until)
             || self.is_refused(name)
+            || self.no_plan(name)
             || self.auth.barred.contains(name)
     }
 
@@ -468,6 +472,7 @@ impl Daemon {
             let signed_out = self.signed_out(&active);
             let ended = state.and_then(|s| s.ended.clone());
             let ended = ended.or(refused.then(|| "refused".into()));
+            let ended = ended.or(self.no_plan(&active).then(|| NO_PLAN.into()));
             let gap = self.settings.min_switch_gap_seconds as i64 * 1000;
             // Sessions wait: an account that was full when the person chose it is theirs no more.
             let waits = self.resume.values().any(|e| e.waits());
@@ -631,7 +636,9 @@ impl Daemon {
                 now: now_ms(),
                 settings: &self.settings,
                 active: Some(&own),
-                signed_out: self.is_refused(&active) || known == Some(&Where::SignedOut),
+                signed_out: self.is_refused(&active)
+                    || self.no_plan(&active)
+                    || known == Some(&Where::SignedOut),
                 others: &others,
                 marks: &self.exhausted,
                 need: &need,
@@ -940,6 +947,10 @@ impl Daemon {
         self.rules.unfit.remove(name);
         self.rules.look_again = true;
         let new = !matches!(before, Some(Where::Resting | Where::Active));
+        // Signed in again: with another organization's plan, maybe.
+        if new && self.rules.started.is_some() {
+            self.plan_works(name);
+        }
         if new && *now == Where::Resting && self.rules.started.is_some() {
             self.rules.arrived.push(name.to_string());
         }
@@ -959,6 +970,8 @@ impl Daemon {
         self.rules.unfit.remove(to);
         if manual {
             self.exhausted.remove(to);
+            // They may have just paid: the first request says.
+            self.plans.remove(to);
         }
         self.last_switch = Some(SwitchInfo {
             at_ms: now,
@@ -973,6 +986,7 @@ impl Daemon {
         if !manual {
             self.said.forget("nowhere all");
             self.said.forget("nowhere signed_out");
+            self.said.forget("nowhere no_plan");
         }
         self.said.forget("no switch");
         self.web_follow(to);

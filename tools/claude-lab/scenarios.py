@@ -788,6 +788,54 @@ def sign_in_ends_alone(w):
     s.goes_on("one", 90)
 
 
+def out_for_its_plan(w, account):
+    """The window says that this account is left out for its plan."""
+    return next(a for a in w.state()["accounts"] if a["name"] == account.name)["no_plan"]
+
+
+@scenario("A payment is late on the account in use (403): the session goes on with another one, nobody goes back there, and all works again once it is paid",
+          long=True)
+def payment_late(w):
+    s = w.ready()
+    w.one.plan = "past_due"
+    s.type("Do the next step.")
+    w.wait("Claude Code says that it cannot use the plan", lambda: s.shows("use your Claude subscription"), 30)
+    s.goes_on("two")
+    one_message(s)
+    each_in_its_place(w, w.two)
+    if not out_for_its_plan(w, w.one):
+        raise Failed("the window does not say why the first account is left out")
+    # The others are full in their turn: the account with room is the one nobody can use.
+    w.three.limit("seven_day", 4 * DAY)
+    w.restart_service()
+    w.two.limit("seven_day", 3 * DAY)
+    before = len(w.api.prompts("", "one"))
+    s.refused("And the one after.", "two")
+    s.rests()
+    time.sleep(25)
+    if len(w.api.prompts("", "one")) != before:
+        raise Failed("the session went back to the account whose payment is late")
+    w.one.plan = "active"
+    w.restart_service()  # it asks its profile at once, not in five minutes
+    w.wait("it goes on there once it is paid", lambda: w.api.prompts(RESUME, "one", ok=True), 60)
+    s.rests()
+    if out_for_its_plan(w, w.one):
+        raise Failed("the account is still left out")
+
+
+@scenario("A limit sends the session to an account whose plan has ended: it goes on on the third one")
+def limit_to_an_ended_plan(w):
+    s = w.ready()
+    w.two.plan = "canceled"
+    w.one.limit("five_hour", 2 * HOUR)
+    s.refused("Do the next step.", "one")
+    w.wait("it goes on on the third account", lambda: w.api.prompts(RESUME, "three", ok=True), 90)
+    s.rests()
+    each_in_its_place(w, w.three)
+    if not out_for_its_plan(w, w.two):
+        raise Failed("the window does not say why the second account is left out")
+
+
 @scenario("In an outage, a turn the person stopped and a session that had finished are left alone")
 def not_cut(w):
     s, other = w.ready(), w.open()

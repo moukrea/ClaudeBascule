@@ -186,6 +186,7 @@ fn what_cut(name: &str, status: Option<u64>, kind: Option<&str>) -> Option<Cut> 
             Some(Cut::Network)
         }
         ("authentication_failed", ..) => Some(Cut::SignIn),
+        ("oauth_org_not_allowed", ..) => Some(Cut::Plan),
         ("server_error" | "overloaded", Some(_), _) => Some(Cut::Outage),
         ("server_error" | "overloaded", None, None) => Some(Cut::Network),
         ("server_error" | "overloaded", None, _) => Some(Cut::Outage),
@@ -397,6 +398,7 @@ mod tests {
             ("forbidden_here", Some(Cut::Network)),
             ("login_over", Some(Cut::SignIn)),
             ("login_refused", Some(Cut::SignIn)),
+            ("no_plan", Some(Cut::Plan)),
             ("too_long", None),
             ("bad_request", None),
             ("no_credit", None),

@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 impl Daemon {
-    /// The sessions no account can take now: their full windows (none: Claude Code is signed out),
+    /// The sessions no account can take now: their full windows (none: Claude Code is signed out, or can do
+    /// nothing with the account's plan),
     /// whether the others go on, who comes back first, and whether another account has room, which is
     /// the person's to choose with the automatic switch off. None: the account in use has room.
     fn nowhere_view(&self, active: Option<&String>) -> Value {
@@ -65,6 +66,8 @@ impl Daemon {
                     "refused": self.is_refused(&a.name),
                     // This computer's company does not accept its organization (`claude_auth.rs`).
                     "barred": self.auth.barred.contains(&a.name),
+                    // Since when Anthropic refuses its plan, which leaves it out (`plans.rs`).
+                    "no_plan": self.plans.get(&a.name).filter(|_| self.no_plan(&a.name)).map(|r| r.since_ms),
                     "exhausted": self.exhausted.get(&a.name),
                     // A reset Anthropic offers it, being used (`claim_view`).
                     "reset": self.claim_view(&a.name),

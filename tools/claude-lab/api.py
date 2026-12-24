@@ -34,6 +34,7 @@ class Account:
         self.used = {"five_hour": used, "seven_day": used}
         self.models = {}  # when the week of a model resets, by a word of its name: it is over until then
         self.trouble = None  # what its prompts end with, as `Api.trouble` for every account's
+        self.plan = "active"  # its biller's word; any other: every request is refused
         self.resets = {"five_hour": time.time() + 3 * HOUR, "seven_day": time.time() + 4 * DAY}
         self.offers = []  # the resets Anthropic offers it (`offer`)
         self.claims = {}  # the requests that used one: by their id, which one
@@ -125,7 +126,7 @@ class Account:
                             "has_claude_max": True, "has_claude_pro": False, "created_at": "2026-01-01T00:00:00Z"},
                 "organization": {"uuid": self.org, "name": self.name, "organization_type": "claude_max",
                                  "rate_limit_tier": "default_claude_max_20x", "has_extra_usage_enabled": False,
-                                 "billing_type": "stripe_subscription", "subscription_status": "active"}}
+                                 "billing_type": "stripe_subscription", "subscription_status": self.plan}}
 
 
 def iso(t):
@@ -258,6 +259,11 @@ class Api:
                 self.kept[session] = account, time.time()
             account = self.kept[session][0]
             call["account"] = account.name
+        if account.plan != "active":
+            say(f"403, the plan of {account.name} is {account.plan}")
+            refusal = error("permission_error", "OAuth authentication is currently not allowed for this organization.")
+            refusal["error"]["details"] = {"error_visibility": "user_facing", "error_code": "oauth_not_allowed_for_organization"}
+            return self.send(h, call, 403, refusal)
         trouble = self.trouble or account.trouble
         if trouble:
             say(trouble)

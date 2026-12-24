@@ -123,6 +123,8 @@ fn error_kind(e: &str) -> &'static str {
         "unread"
     } else if has(&["429"]) {
         "rate_limited"
+    } else if has(&["no plan (HTTP"]) {
+        "no_plan"
     } else if has(&["refused (HTTP", "HTTP 401", "no token"]) {
         "auth"
     } else if has(&["blocked", "HTTP 403"]) {
@@ -183,6 +185,8 @@ pub fn view(state: &Value) -> Value {
                 .map(error_kind)
                 // A refusal of Anthropic's can pass: only one that lasts asks for a sign-in.
                 .map(|k| if k == "auth" && a["refused"] == false { "server" } else { k });
+            // Its quotas are read all the same.
+            let error = if a["no_plan"].is_i64() { Some("no_plan") } else { error };
             json!({
                 "name": name,
                 // Its place in the account list, which sets its colour in the app.
@@ -340,6 +344,7 @@ mod tests {
         for (error, word) in [
             ("usage: refused (HTTP 401)", "auth"),
             ("no token", "auth"),
+            ("usage: no plan (HTTP 403)", "no_plan"),
             ("usage: blocked (HTTP 403)", "blocked"),
             ("usage: HTTP 429, retry after 0s", "rate_limited"),
             ("refresh: Claude Code did not refresh the token", "refresh"),
