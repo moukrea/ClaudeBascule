@@ -1222,8 +1222,9 @@ def together(names, jobs, apart=None, wayland=()):
     """Several at once, each in a program and on a display of its own. The one that uses the accessibility
     bus, which they share, comes last and alone; where all of them do, each has a whole session (`apart`: the
     option of cic-e2e-linux.sh that gives one). `wayland`: those that need GNOME's compositor."""
-    # Each its own number: xvfb-run's own choice of a free one is not made for several at once.
-    first = 200 + os.getpid() % 5000 * 10
+    # Each its own number: xvfb-run's own choice of a free one is not made for several at once. At random: in sandboxes
+    # of their own, two runs may have the same process number.
+    first = 200 + int.from_bytes(os.urandom(2), "big") % 5000 * 10
 
     def run(name):
         display = str(first + names.index(name))
