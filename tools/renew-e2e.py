@@ -414,6 +414,8 @@ class Lab:
             try:
                 if db.execute("select 1 from cookies where host_key like '%claude.ai' and name = 'sessionKey'").fetchone():
                     return True
+            except sqlite3.OperationalError:
+                pass  # it ended in the middle of writing: its next run puts that right
             finally:
                 db.close()
         return False
@@ -1088,7 +1090,9 @@ def scenario_frozen(l):
     l.wait("it is open", lambda: l.open_pages(call) == ["https://claude.ai/three"], 60)
     l.start()
     answers(l)
-    chrome = l.chromes()
+    # By its own number: for a moment after it wakes, Chrome gives its page an empty address.
+    page = lambda: {t["targetId"] for t in call("Target.getTargets")["targetInfos"] if t["type"] == "page"}
+    chrome, theirs = l.chromes(), page()
     os.kill(chrome[0], signal.SIGSTOP)
     try:
         first = renew(l, "a1")
@@ -1098,11 +1102,12 @@ def scenario_frozen(l):
     finally:
         os.kill(chrome[0], signal.SIGCONT)
     check(how == "T" and l.chromes() == chrome, f"it is the same one ({how}, {l.chromes()})")
-    check(l.open_pages(call) == ["https://claude.ai/three"] and first.poll() is None, "its window is there, and the sign-in waits")
+    check(len(theirs) == 1 and theirs <= page() and first.poll() is None, "its window is there, and the sign-in goes on")
     said(first)
     journal(l)
     renewed(l, ["a1"])
     l.wait("our window is gone", lambda: l.open_pages(call) == ["https://claude.ai/three"], 30, lambda: l.open_pages(call))
+    check(page() == theirs, "theirs is the same one")
     l.quit(p, call)
 
 

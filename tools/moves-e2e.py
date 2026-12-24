@@ -776,7 +776,7 @@ def scenario_frozen(l):
     finally:
         os.kill(chrome, signal.SIGCONT)
     check(how == "T" and l.chromes() == [chrome] and not started(l), f"it is the same one, and nothing was started ({how})")
-    check(l.pages() == pages, "its windows are there")
+    l.wait("its windows are there", lambda: l.pages() == pages, 20, l.pages)
     l.cic_on("b", 200)
     journal(l)
     l.back("S-a")
