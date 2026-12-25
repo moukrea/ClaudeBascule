@@ -150,6 +150,8 @@ once. In each Claude Code session of a terminal, the mod:
 - does the same for a session an outage cut (no network, Anthropic's servers in trouble, a computer that
   slept) or a sign-in that ended, once Claude Code has stopped trying by itself: it goes on as soon as the API
   answers again, or with another account;
+- says, after a switch, which account the session goes on with and how much of the conversation Claude had to read
+  again there (see [Questions](#questions));
 - keeps Claude Code's usage-limit menu ("What do you want to do?") from holding the session when
   Claude Bascule takes the limit on: the session shows what happens instead. Typing
   `/rate-limit-options` yourself still opens the menu. A menu that is open waits for you: the session
@@ -269,6 +271,12 @@ until you delete it.
   Windows a service that is only ended is started again.
 - **Is it allowed?** Claude Bascule switches between accounts that are yours; check that your use
   of several accounts follows [Anthropic's terms](https://www.anthropic.com/legal).
+- **What does "Claude can't use thinking from another organization" mean?** Claude Code says it in each session
+  that goes on with another account. It is normal, and nothing is lost for good: Claude reads that conversation
+  again once, which takes some of the new account's quota (a long one is a few hundred thousand tokens), without its
+  earlier thinking. Anthropic lets only the account that thinking was written on read it. Everything written in the
+  conversation is still there, and the thinking can be read again once Claude Code is back on that account. The mod
+  adds a line that says which account it is, and what was read again.
 - **Can another program trigger a switch?** A proxy in front of Claude Code can report a refused
   request with `bascule limit`, and `bascule usage --json` gives the quotas: see
   [For other programs](docs/internals.md#for-other-programs).

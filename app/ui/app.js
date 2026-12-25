@@ -1549,6 +1549,7 @@ function evText(e) {
     case "resume.sent": return tr("ev_resume_sent", { s });
     case "resume.resumed": return tr("ev_resume_resumed", { s });
     case "resume.in_turn": return tr("ev_resume_in_turn", { s });
+    case "session.reread": return tr("ev_reread", { s, n: (d.tokens || 0).toLocaleString(lang) });
     case "resume.failed": return tr("ev_resume_failed", { s });
     case "resume.cut": return tr("ev_resume_cut", { s });
     case "resume.retry": return tr("ev_resume_retry", { s, t: fmtWhen(d.next_ms) });

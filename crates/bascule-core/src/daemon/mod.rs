@@ -1063,6 +1063,7 @@ impl Daemon {
             self.step("sessions", |d| d.mod_tick());
             self.accounts_tick();
             self.step("refused requests", |d| d.steps_tick());
+            self.step("conversations read again", |d| d.rereads_tick());
             self.step("resume", |d| d.process_resume());
             self.step("pages", |d| d.pages_tick());
             self.step("recheck", |d| d.recheck());

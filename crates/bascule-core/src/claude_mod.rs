@@ -695,6 +695,8 @@ pub struct ModHub {
     pub notes: Vec<(&'static str, Value)>,
     /// The sessions that introduced themselves since the daemon last looked.
     pub hellos: Vec<String>,
+    /// The sessions whose conversation Claude has read again on another account, and how many tokens that took.
+    pub rereads: Vec<(String, u64)>,
 }
 
 /// The mod is being installed, removed or looked at: one at a time, and over whatever happens.
@@ -744,6 +746,10 @@ impl ModHub {
         let kind = r.get("kind").and_then(Value::as_str).unwrap_or("");
         if kind == "hello" && !self.hellos.contains(&id) {
             self.hellos.push(id.clone());
+        }
+        if kind == "reread" {
+            let tokens = r.get("tokens").and_then(Value::as_u64).unwrap_or(0);
+            self.rereads.push((id.clone(), tokens));
         }
         // Since protocol 2, every report says it all: none depends on one that was lost.
         if protocol >= 2 || kind == "hello" {

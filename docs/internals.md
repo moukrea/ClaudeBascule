@@ -36,6 +36,31 @@ observation (Claude Code 2.1.x, November 2026); they can change with any Claude 
   live copy: copying it makes two holders, and the first refresh invalidates the other. Claude Code
   saves the answer only if the token it sent is still in place, and drops it otherwise.
 
+### What a switch costs a conversation
+
+Two things of a conversation stay with the account it was held on:
+
+- What Anthropic keeps of it to read it fast (the prompt cache, one hour): caches are apart between organizations.
+  Each session's first request on another account has the whole conversation read, and written to that account's
+  cache. Measured on 25 December 2026, on ten long sessions: 120,000 to 330,000 tokens each, a million for a switch.
+  Over two days and a half with eight switches, that was a tenth of all they wrote there, and half of what their own
+  compactions had them write.
+- Claude's thinking, for the later models: a block of Claude Fable 5.2, Mythos 5.2, Opus 5.6, Sonnet 5.6, Sonnet 5.5
+  or Haiku 5.5 is read on the account that produced it alone. Elsewhere the API leaves it out, without an error nor a
+  charge; back on that account, it is read again
+  ([Preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#account-bound-thinking)).
+  Nothing can take it along: the blocks are sealed. A compaction has the same effect on the account itself.
+
+Claude Code notes it in the transcript: an attachment `credential_org` when the organization is another one, a notice
+(« Claude can't use thinking from another organization ») before the request, then `thinking_drop` with how many blocks
+were left out. The mod says what it was about after that request's answer: the service tells each session of a switch
+(the command `account`), and the first answer of the main loop on the other account that wrote 40,000 tokens or more
+has the session say so (`readAgain`), and the journal (`session.reread`). Back on the account of its last answer
+before it made any request, a session has missed nothing, and nothing is said.
+
+So a switch is made when it has to be, and Claude Code never goes back to an account for its own sake
+(`engine.rs`).
+
 ### Whose tokens they are
 
 Since December 2026 a sign-in writes who it is for next to the tokens: `claudeAiOauth.accountUuid` and
