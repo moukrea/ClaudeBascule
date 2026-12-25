@@ -97,9 +97,18 @@ function rpc(method, params) {
 // The service's commands run one after the other: two at once would mix two accounts' cookies. One
 // that hangs lets the next go after its time (one where the user signs in has much more).
 let chain = Promise.resolve();
+// How long the person is given to answer claude.ai's check that somebody is there: from when it shows, then from each
+// sign of them; and at most.
+const CHECK_MS = 300000, CHECK_MOST_MS = 1800000;
 function run(cmd) {
   const most = cmd.type === "move_consent" ? cmd.within + 5000 : cmd.type !== "renew_consent" ? 60000 : cmd.sitting ? 2100000 : 120000;
-  chain = chain.then(() => Promise.race([handle(cmd), sleep(most)])).catch(() => {});
+  // A consent that waits for the person has more, while it is followed.
+  const late = async () => {
+    const start = Date.now();
+    await sleep(most);
+    while (cmd.type === "move_consent" && following && following.checked && Date.now() - start < CHECK_MOST_MS + most) await sleep(1000);
+  };
+  chain = chain.then(() => Promise.race([handle(cmd), late()])).catch(() => {});
 }
 
 function onMessage(m) {
@@ -108,6 +117,7 @@ function onMessage(m) {
     // Not behind the page the user is signing in on: its window comes to the front, it is over, or the
     // service restarted meanwhile and asks who is there.
     if (m.push.type === "renew_show") { showSitting(); return; }
+    if (m.push.type === "move_show") { showMove(); return; }
     if (m.push.type === "renew_skip") { skipped = true; return; }
     if (m.push.type === "reload") { hello(); capture(true); return; }
     // Its account's menu closes with it. At once: a consent may be waited for meanwhile.
@@ -361,7 +371,8 @@ const CC_CLIENT = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"; // Claude Code's (clau
 let sittingOver = false;
 let forgets = 0; // the copy of an unlisted account's session, soon removed (renewEnd)
 let skipped = false; // the user goes on without the account whose turn it is
-let following = null; // { over }: the sign-in page followed now (approve)
+// The sign-in page followed now (approve): { over, tab, checked (it waits for them), shown (when they last asked to see it) }.
+let following = null;
 
 // The browser was opened on that page for a sitting that is over by now: it goes, and the browser with it.
 async function closeWaiting() {
@@ -382,8 +393,19 @@ async function sittingTab(open) {
 
 async function showSitting() {
   const tab = await sittingTab(false);
-  const w = tab && (await chrome.windows.get(tab.windowId).catch(() => null));
+  if (tab) await toFront(tab);
+}
+
+async function toFront(tab) {
+  const w = await chrome.windows.get(tab.windowId).catch(() => null);
   if (w) await chrome.windows.update(w.id, w.state === "minimized" ? { focused: true, state: "normal" } : { focused: true }).catch(() => {});
+}
+
+// The consent page that waits for them (`approve`).
+async function showMove() {
+  if (following) following.shown = Date.now();
+  const tab = following && following.tab && (await chrome.tabs.update(following.tab, { active: true }).catch(() => null));
+  if (tab) await toFront(tab);
 }
 
 async function renewPut(cmd) {
@@ -477,8 +499,10 @@ const PAST = {
   [CIC_CLIENT]: (u) => (u.origin === "https://claude.ai" && u.pathname.startsWith("/chrome/")) || (u.protocol === "chrome-extension:" && u.hostname === CIC_ID),
 };
 
-// Runs in claude.ai's page: whether it names `email` (a whole address), and its button among
-// `labels`, which is pressed only when `press` and the page names the account at that moment.
+// Runs in claude.ai's page: whether it names `email` (a whole address), its button among
+// `labels`, which is pressed only when `press` and the page names the account at that moment, and whether
+// it asks for a check that a person is there (hCaptcha's challenge, in a frame of its own, there from the start and out
+// of view until then): nothing is pressed then.
 function consentLook(email, labels, press) {
   // Our own bar names the account too: not in the page's text, and gone from here on.
   document.getElementById("claude-bascule-bar")?.remove();
@@ -488,9 +512,17 @@ function consentLook(email, labels, press) {
   const buttons = [...document.querySelectorAll("button, [role=button], input[type=submit]")].filter((b) => word(b));
   const button = buttons.find((b) => labels.includes(word(b)) && !b.disabled);
   const mine = named.includes(email.toLowerCase());
-  const pressed = !!(press && button && mine);
+  const challenge = /^https:\/\/([a-z0-9-]+\.)*hcaptcha\.com\/.*[#&?]frame=challenge/;
+  const inView = (f) => {
+    const r = f.getBoundingClientRect();
+    return r.width > 20 && r.height > 20 && r.bottom > 0 && r.right > 0 && f.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+  };
+  const check = [...document.querySelectorAll("iframe")].some((f) => challenge.test(f.src) && inView(f));
+  const pressed = !!(press && button && mine && !check);
+  // They have just clicked or typed here, that frame included.
+  const active = !!(navigator.userActivation && navigator.userActivation.isActive);
   if (pressed) button.click();
-  return { mine, others: named.some((n) => n !== email.toLowerCase()), button: !!button, pressed, buttons: buttons.map(word).slice(0, 8) };
+  return { mine, others: named.some((n) => n !== email.toLowerCase()), button: !!button, pressed, check, active, buttons: buttons.map(word).slice(0, 8) };
 }
 
 // Runs in claude.ai's sign-in page, in the sitting's window only: a bar over it says which account is
@@ -554,20 +586,23 @@ async function renewConsent(cmd) {
 // Follow the consent page of `client` in the tab `id` to its end. By itself a minute at most, and claude.ai's
 // sign-in page ends it: `again` (with `reauth` in its address: the session works, Anthropic wants a more
 // recent sign-in). In a sitting the user signs in there; it ends when they close the window, or a quarter
-// of an hour after their last step.
+// of an hour after their last step. A check that a person is there (a captcha) is theirs: nothing is pressed any
+// more, which would start it over, and the page is left to them, in view, until they are done with it, close it, or
+// show no sign for `CHECK_MS`. With nobody asked to be there (a renewal by itself), it ends the page: `check`.
 async function approve(id, cmd, client) {
   const start = Date.now();
-  const me = (following = { over: false });
+  const me = (following = { over: false, tab: id });
   const { sitting } = cmd.sitting ? await chrome.storage.session.get("sitting") : {};
-  let seen = null, page = "", at = "", moved = start, sent = start, back = 0, pressed = 0, since = 0, wrong = 0, nobody = 0, barred = 0;
+  let seen = null, page = "", at = "", moved = start, sent = start, back = 0, pressed = 0, since = 0, wrong = 0, nobody = 0, barred = 0, checked = cmd.person ? start : 0, told = false;
   const shown = () => (seen ? `${page} [${seen.buttons.join(", ")}]` : page || "nothing");
-  while (cmd.sitting ? Date.now() - moved < 900000 : Date.now() - start < 60000) {
+  const goes = (now) => (cmd.sitting ? now - moved < 900000 : checked ? now - checked < CHECK_MS && now - start < CHECK_MOST_MS : now - start < 60000);
+  while (goes(Date.now())) {
     await sleep(cmd.sitting ? 300 : 500);
     if (cmd.sitting && skipped) return { ok: false, skipped: true };
     if (cmd.sitting && sittingOver) return { ok: false, closed: true };
     if (me.over) return { ok: false, error: "another sign-in began" };
     const tab = await chrome.tabs.get(id).catch(() => null);
-    if (!tab) return cmd.sitting ? { ok: false, closed: true } : { ok: pressed > 0, error: "the sign-in page was closed" };
+    if (!tab) return cmd.sitting ? { ok: false, closed: true } : { ok: pressed > 0 && !checked, check: !!checked, error: "the sign-in page was closed" };
     let u = null;
     try { u = new URL(tab.url || ""); } catch { /* not loaded yet */ }
     if (!u) continue;
@@ -598,18 +633,35 @@ async function approve(id, cmd, client) {
     const look = (press) => chrome.scripting.executeScript({ target: { tabId: id }, func: consentLook, args: [cmd.email, cmd.labels || [], press] }).then((x) => x[0].result);
     try {
       seen = await look(false);
+      if (seen && seen.check && !checked) {
+        if (!cmd.sitting && client === CC_CLIENT) return { ok: false, check: true, page: shown(), error: "claude.ai asks for a check that a person is there" };
+        checked = Date.now();
+        if (!cmd.sitting) await chrome.tabs.update(id, { active: true });
+        // They asked for the move: its window comes to the front too.
+        if (cmd.front) await toFront(tab);
+      }
+      if (checked && seen && !told && client === CIC_CLIENT) {
+        told = true;
+        rpc("web.cic_check", { client: await CLIENT }).catch(() => {});
+      }
+      if (checked) {
+        me.checked = true;
+        checked = Math.max(checked, me.shown || 0, seen && seen.active ? Date.now() : 0);
+      }
       if (!seen || !seen.button) continue;
       if (!seen.mine) {
         // The page names the account a moment after its button shows.
         if (seen.others) {
           wrong = wrong || Date.now();
           if (Date.now() - wrong > (cmd.sitting ? 3000 : 10000)) return { ok: false, other: true, page: shown(), error: "claude.ai's page names another account" };
-        } else if (!cmd.sitting) {
+        } else if (!cmd.sitting && !checked) { // theirs, it may be loaded again
           nobody = nobody || Date.now();
           if (Date.now() - nobody > 20000) return { ok: false, page: shown(), error: "claude.ai's page did not name its account" };
         }
         continue;
       }
+      wrong = nobody = 0;
+      if (checked) continue;
       // In a sitting the user may press it themselves.
       if (pressed >= 3 && Date.now() - since > 8000 && !cmd.sitting) return { ok: false, page: shown(), error: "claude.ai's consent was not accepted" };
       if (pressed < 3 && (!pressed || Date.now() - since > 6000)) {
@@ -622,6 +674,7 @@ async function approve(id, cmd, client) {
     }
   }
   if (cmd.sitting) return { ok: false, late: true };
+  if (checked) return { ok: false, check: true, page: shown(), error: "claude.ai asks for a check that a person is there" };
   return { ok: false, page: shown(), error: pressed ? "claude.ai's consent was not accepted" : "the sign-in page did not open" };
 }
 
@@ -696,6 +749,17 @@ async function moveReload(cmd) {
   for (const t of (await optionsPages()).filter(at(cmd.page))) chrome.tabs.reload(t.id).catch(() => {});
 }
 
+// claude.ai has just let Claude in Chrome in. By a move, the service knows; else they signed it in themselves, and what
+// waited for that is over.
+chrome.tabs.onUpdated.addListener(async (id, info) => {
+  let u = null;
+  try { u = new URL(info.url || ""); } catch { return; }
+  if (u.origin !== "https://claude.ai" || !PAST[CIC_CLIENT](u)) return;
+  // Whose account that is comes first: they may have signed in to it a moment ago.
+  await capture();
+  rpc("web.cic_done", { client: await CLIENT }).catch(() => {});
+});
+
 // claude.ai's tabs, and before claude.ai went to the account of the move (renewPut): its consent page may open before
 // this one is told to look for it.
 let tabsBefore = null;
@@ -713,10 +777,13 @@ async function moveConsent(cmd) {
     tab = (await chrome.tabs.query({})).find((t) => [t.url, t.pendingUrl].some((u) => u && before.get(t.id) !== u && cicSignIn(u)));
   }
   await ours(tab.id);
-  // It opened in front: the page that was there comes back, and this one is pressed behind it.
+  // It opened in front: the page that was there comes back, and this one is pressed behind it. Not when it is theirs
+  // to press.
   const was = behind.get(tab.windowId);
-  if (was && was !== tab.id) await chrome.tabs.update(was, { active: true }).catch(() => {});
+  if (cmd.person) await toFront(tab);
+  else if (was && was !== tab.id) await chrome.tabs.update(was, { active: true }).catch(() => {});
   const r = await approve(tab.id, cmd, CIC_CLIENT);
+  if (following) following.checked = false;
   if (r.ok) await closePast(tab.id);
   else if (!r.again) {
     // For the system's accessibility to press: it only sees the page in front.

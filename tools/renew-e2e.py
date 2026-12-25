@@ -14,7 +14,7 @@ import urllib.parse
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXT = "comipnngbifajjpfbagbmlfgckllcobj"
 CC_CLIENT = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
-HOSTS = ["claude.ai", "claude.com", "platform.claude.com", "api.anthropic.com"]
+HOSTS = ["claude.ai", "claude.com", "platform.claude.com", "api.anthropic.com", "newassets.hcaptcha.com"]
 CHROME = os.environ.get("BASCULE_TEST_CHROME") or shutil.which("google-chrome-stable") or shutil.which("google-chrome")
 DAY = 86_400_000
 WAYLAND = bool(os.environ.get("WAYLAND_DISPLAY"))

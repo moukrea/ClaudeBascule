@@ -290,10 +290,10 @@ pub enum Try {
 }
 
 /// What to try by itself for an account, from its state alone: a restart forgets nothing. Nothing once
-/// Anthropic wanted a more recent claude.ai sign-in, until there is one.
+/// Anthropic wanted a more recent claude.ai sign-in, until there is one, or once claude.ai wanted to see a person there.
 pub fn by_itself(s: &Standing) -> Option<Try> {
     let web = s.web?;
-    if !s.auto || s.checking || web.old_ms.is_some() {
+    if !s.auto || s.checking || web.old_ms.is_some() || web.check_ms.is_some() {
         return None;
     }
     // Right after a renewal that « worked », an ended sign-in would come back at once for ever.
@@ -434,11 +434,12 @@ pub fn decide(s: &Situation) -> Decision {
     Decision::Start(ways)
 }
 
-/// The cause that decides once every way failed: claude.ai's sign-in when one of them met it. A
-/// permission the last way lacks does not hold the others: they are tried again.
+/// The cause that decides once every way failed: claude.ai's sign-in when one of them met it, or its check that a
+/// person is there. A permission the last way lacks does not hold the others: they are tried again.
 pub fn verdict(causes: &[Cause]) -> Cause {
     let first = |f: &dyn Fn(Cause) -> bool| causes.iter().copied().find(|c| f(*c));
     first(&Cause::is_sign_in)
+        .or(first(&|c| c == Cause::Check))
         .or(first(&|c| !c.needs_user()))
         .or(causes.first().copied())
         .unwrap_or(Cause::Other)
@@ -669,6 +670,7 @@ pub fn start(
                     // The other ways would meet the same.
                     if stop.is_some()
                         || cause.is_sign_in()
+                        || cause == Cause::Check
                         || e.contains(OFFLINE)
                         || e.contains(OTHER_ORG)
                     {
@@ -996,6 +998,9 @@ impl Job<'_> {
                 return Err(stop.into());
             }
         }
+        if r["check"] == true {
+            bail!("{}", crate::a11y::CHECK);
+        }
         // claude.ai took the saved session a moment ago: it still works there.
         if r["again"] == true {
             bail!("{REAUTH}");
@@ -1196,6 +1201,18 @@ mod tests {
             ..later
         };
         assert_eq!(by_itself(&tried), None);
+        // claude.ai wanted to see a person: theirs to begin, however soon it ends.
+        for ends in [17 * DAY, DAY / 2] {
+            let s = Standing {
+                web: Some(SignIn {
+                    check_ms: Some(NOW),
+                    ..web(14)
+                }),
+                ends_ms: Some(NOW + ends),
+                ..standing()
+            };
+            assert_eq!(by_itself(&s), None);
+        }
         // An age known to be refused, or a rule so strict that a day is too old: nothing to try.
         for refused_ms in [14 * DAY, 20 * HOUR] {
             let recent = Recent {
@@ -1514,6 +1531,8 @@ mod tests {
         assert_eq!(verdict(&[Slow, Chrome]), Slow);
         assert_eq!(verdict(&[Other, SignIn]), SignIn);
         assert_eq!(verdict(&[Other, Reauth]), Reauth);
+        // Trying again by itself would only bring claude.ai's check back.
+        assert_eq!(verdict(&[Slow, Check]), Check);
         assert_eq!(verdict(&[]), Other);
     }
 
@@ -1521,6 +1540,7 @@ mod tests {
     fn the_errors_of_a_renewal_have_their_cause() {
         for (e, c) in [
             (format!("Connector: {REAUTH}"), Cause::Reauth),
+            (format!("Connector: {}", crate::a11y::CHECK), Cause::Check),
             (
                 "claude.ai is signed out in this browser: b@x.io's saved session has expired".into(),
                 Cause::SignIn,

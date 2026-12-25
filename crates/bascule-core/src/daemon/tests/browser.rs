@@ -629,6 +629,127 @@ fn a_claude_ai_sign_in_too_old_is_asked_for_and_kept() {
     assert_eq!(l.moved(), ["pro"]);
 }
 
+/// claude.ai wanted to see a person before it let Claude in Chrome in, and nobody was there.
+#[test]
+fn a_check_that_a_person_is_there_is_theirs_to_begin_again() {
+    let mut l = lab("check", false, true);
+    let paths = l.d.paths.clone();
+    l.opens(Some("perso"));
+    l.switch("pro", None);
+    l.turn();
+    assert_eq!(l.moved(), ["pro"]);
+    // It waits for them: its page is in front of them.
+    let note = |l: &mut Lab, kind: &str, data: Value| {
+        let mut hub = l.d.web.lock().unwrap();
+        hub.notes.push_back((kind.into(), data));
+        drop(hub);
+        l.d.take_web_notes();
+        l.told()
+    };
+    let flow = |stage: &str| crate::web::moves::CicFlow {
+        to: "pro".into(),
+        stage: stage.into(),
+        ..Default::default()
+    };
+    l.d.web.lock().unwrap().cic_flow = Some(flow("check"));
+    let told = note(&mut l, "cic.check", json!({"account": "pro"}));
+    assert!(
+        told.len() == 1 && told[0].contains("press “Authorize” there"),
+        "{told:?}"
+    );
+    assert_eq!(on_screen(&mut l.d), 1);
+    // Their click brings it to the front, and starts nothing.
+    let r = l.d.move_cic("pro").unwrap();
+    assert_eq!((r["mode"].as_str(), l.moved()), (Some("auto"), NONE));
+    let shown = |c: &Value| c["type"] == "move_show";
+    assert!(l.d.web.lock().unwrap().queue.iter().any(shown));
+    assert!(l.d.move_cic("perso").is_err());
+    // Answered, the question goes.
+    l.d.web.lock().unwrap().cic_flow = Some(flow("done"));
+    assert_eq!(on_screen(&mut l.d), 0);
+    {
+        let mut hub = l.d.web.lock().unwrap();
+        hub.cic_flow = None;
+        hub.keep_cic(&paths, |k| {
+            (k.account, k.out, k.check) = (None, true, Some("pro".into()));
+        });
+        let p = hub.cic_pending.as_mut().unwrap();
+        p.failed(Cause::Check, crate::a11y::CHECK, now_ms());
+    }
+    let told = note(
+        &mut l,
+        "cic.failed",
+        json!({"account": "pro", "cause": "check"}),
+    );
+    assert!(
+        told.len() == 1 && told[0].contains("Nobody answered"),
+        "{told:?}"
+    );
+    // Never without them, however long it is, and whichever service is there.
+    l.turn();
+    let waits = Some(Wait::Check);
+    assert_eq!(
+        (l.moved(), l.holds().1, on_screen(&mut l.d)),
+        (NONE, waits, 1)
+    );
+    l.restarts();
+    l.opens(Some("perso"));
+    l.turn();
+    assert_eq!((l.told(), l.moved(), l.holds().1), (NONE, NONE, waits));
+    // What they were asked stays on the screen, whatever the browser is at.
+    l.d.ask_check("pro", "cic_check_ask");
+    l.d.web.lock().unwrap().cic_pending = None;
+    assert_eq!((l.told().len(), on_screen(&mut l.d)), (1, 1));
+    // Their click begins it again, once: not for the next service, which has it from the disk that they asked.
+    let r = l.d.move_cic("pro").unwrap();
+    assert_eq!(r["mode"], "auto");
+    l.turn();
+    assert_eq!(l.moved(), ["pro"]);
+    l.turn();
+    assert_eq!((l.moved(), l.holds().1), (NONE, waits));
+    l.restarts();
+    l.opens(Some("perso"));
+    l.turn();
+    l.turn();
+    let asked = l.d.web.lock().unwrap().cic.asked.clone();
+    assert_eq!(asked.as_deref(), Some("pro"));
+    assert_eq!((l.moved(), l.holds().1), (NONE, waits));
+    // They signed it in themselves meanwhile: it is looked at. Not on another account, nor in another browser.
+    {
+        let mut hub = l.d.web.lock().unwrap();
+        hub.keep_cic(&paths, |k| (k.asked, k.client) = (None, Some("x".into())));
+        hub.client = Some("x".into());
+        for (on, client) in [("perso", "x"), ("pro", "y")] {
+            hub.account = Some(on.into());
+            hub.let_in(&paths, Some(client), now_ms());
+            assert_eq!(hub.cic.check.as_deref(), Some("pro"));
+        }
+        let p = hub.cic_pending.as_mut().unwrap();
+        p.failed(Cause::Check, crate::a11y::CHECK, now_ms());
+    }
+    l.turn();
+    assert_eq!((l.moved(), l.holds().1), (NONE, waits));
+    l.d.web.lock().unwrap().let_in(&paths, Some("x"), now_ms());
+    l.turn();
+    assert_eq!(l.moved(), ["pro"]);
+    // Claude Code goes elsewhere: what is owed there begins afresh.
+    let again = |k: &mut Kept| k.check = Some("pro".into());
+    l.d.web.lock().unwrap().keep_cic(&paths, again);
+    l.switch("perso", None);
+    l.turn();
+    assert_eq!(l.moved(), ["perso"]);
+    assert_eq!(l.d.web.lock().unwrap().cic.check, None);
+    // It does not follow Claude Code any more: nobody is asked for anything.
+    let again = |k: &mut Kept| k.check = Some("perso".into());
+    l.d.web.lock().unwrap().keep_cic(&paths, again);
+    l.d.ask_check("perso", "cic_check_ask");
+    assert_eq!(on_screen(&mut l.d), 1);
+    l.d.settings.cic_follow = false;
+    l.turn();
+    assert_eq!(on_screen(&mut l.d), 0);
+    assert_eq!(l.d.web.lock().unwrap().cic.check, None);
+}
+
 #[test]
 fn a_move_asked_for_stays_where_it_was_put() {
     let mut l = lab("hand", false, true);
@@ -1016,7 +1137,9 @@ impl crate::web::moves::Options for Its {
     fn resign(
         &mut self,
         _: &str,
+        _: bool,
         may: &dyn Fn() -> bool,
+        _: &dyn Fn() -> crate::a11y::Word,
         stage: &mut dyn FnMut(&str),
     ) -> anyhow::Result<crate::a11y::How> {
         assert!(may());

@@ -31,6 +31,22 @@ document.getElementById("yes").onclick = (e) => {
 };
 </script>"""
 
+# The same, which answers a press with a check that a person is there, as hCaptcha's does: a frame of its own over the page,
+# there from the start and out of view until then. `answer()` is the person's.
+CAPTCHA = """<div id="check" aria-hidden="true" style="position:absolute;top:-10000px;visibility:hidden;opacity:0">
+<iframe title="hCaptcha challenge" width="400" height="300" src="https://newassets.hcaptcha.com/captcha/v1/lab/static/hcaptcha.html#frame=challenge&id=0"></iframe></div>
+<script>
+const box = document.getElementById("check"), yes = document.getElementById("yes"), goes = yes.onclick;
+yes.onclick = (e) => {
+  fetch("/pressed");
+  box.removeAttribute("aria-hidden");
+  box.style = "position:absolute;top:20px;visibility:visible;opacity:1";
+};
+const answer = () => { box.style.visibility = "hidden"; goes({ isTrusted: true }); };
+</script>"""
+CHALLENGE = """<!doctype html><title>hCaptcha</title><p>Please click each image containing a boat</p><button>Skip Challenge</button>
+<button aria-haspopup="true" aria-label="About hCaptcha & Accessibility Options">…</button><button aria-label="hCaptcha logo, opens new window with more information">h</button>"""
+
 # A page of claude.ai's where the person writes.
 CHAT = """<!doctype html><meta charset="utf-8"><title>Claude</title><p>%s</p><textarea autofocus></textarea>"""
 
@@ -42,6 +58,8 @@ class Web(base.Web):
         self.cics, self.others, self.profiles, self.cic_again, self.cic_changed = [], [], False, set(), set()
         # The account claude.ai answers with an error page for, and how long it takes to say whose session it has.
         self.flaky, self.slow = None, 0
+        # Those whose consent wants to see a person there, and how often it was pressed.
+        self.captcha, self.pressed = set(), 0
         super().__init__(lab)
 
     @property
@@ -49,9 +67,15 @@ class Web(base.Web):
         return self.cics[-1] if self.cics else {}
 
     def more(self, page, host, path, who, q):
+        if host == "newassets.hcaptcha.com":
+            page.send(200, CHALLENGE)
+            return True
         if host != "claude.ai":
             return False
-        if path == "/cic":
+        if path == "/pressed":
+            self.pressed += 1
+            page.send(200, "")
+        elif path == "/cic":
             # That of their other profile, where claude.ai is on zed.
             (self.others if self.profiles and who == "zed" else self.cics).append(json.loads(q["state"]))
             page.send(200, "")
@@ -63,7 +87,7 @@ class Web(base.Web):
         elif path == "/oauth/authorize" and q.get("client_id") == CIC_CLIENT and who in self.cic_changed:
             page.send(200, f"<title>Authorize | Claude</title><p>Logged in as {who}@example.com</p><button>Go on</button>")
         elif path == "/oauth/authorize" and q.get("client_id") == CIC_CLIENT and who and who not in self.cic_again:
-            page.send(200, CONSENT % {"email": who + "@example.com", "who": who, "cic": CIC, "real": "true" if self.real_press else "false"})
+            page.send(200, CONSENT % {"email": who + "@example.com", "who": who, "cic": CIC, "real": "true" if self.real_press else "false"} + (CAPTCHA if who in self.captcha else ""))
         elif path in ("/one", "/two", "/three", "/chat"):
             page.send(200, CHAT % path)
         else:
@@ -218,8 +242,17 @@ def open_it(l):
     second = [CHROME, *l.flags, "--user-data-dir=" + l.profiles, "--profile-directory=Profile 1", "https://claude.ai/three"]
     subprocess.run(second, env={**l.env, "HOME": l.dir + "/elsewhere"}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
     l.wait("it is open there too", lambda: "https://claude.ai/three" in l.pages(), 30, l.pages)
-    theirs = [t for t in l.cdp("Target.getTargets")["targetInfos"] if t["url"] == "https://claude.ai/three"][0]
-    l.cdp("Storage.setCookies", browserContextId=theirs["browserContextId"], cookies=[{"name": c["name"], "value": c["value"], "domain": c["domain"], "path": "/", "secure": True, "httpOnly": c["httpOnly"], "expires": c["expirationDate"]} for c in l.cookies("zed")])
+    zed = [{"name": c["name"], "value": c["value"], "domain": c["domain"], "path": "/", "secure": True, "httpOnly": c["httpOnly"], "expires": c["expirationDate"]} for c in l.cookies("zed")]
+
+    def signed_in():
+        # A profile that has just opened may not take them yet.
+        try:
+            theirs = [t for t in l.cdp("Target.getTargets")["targetInfos"] if t["url"] == "https://claude.ai/three"][0]
+            l.cdp("Storage.setCookies", browserContextId=theirs["browserContextId"], cookies=zed)
+            return True
+        except (RuntimeError, IndexError):
+            return False
+    l.wait("zed is signed in there", signed_in, 30, l.pages)
     l.run_in("https://claude.ai/three", "location.reload()")
     time.sleep(3)
 
@@ -727,6 +760,134 @@ def scenario_consent_changed(l):
     journal(l)
     check(l.web.cic["outs"] == 2 and len(l.events("cic.failed")) == 1, "at the first try after that")
     l.back("S-a")
+
+
+CONSENT_PAGE = "https://claude.ai/oauth/authorize"
+
+
+def scenario_captcha(l):
+    """claude.ai answers the press of its consent with a captcha: the page is left to the person, in front of them, and it goes on from their answer. The next time they close it: nothing is tried again before they ask, and the consent is theirs to press."""
+    l.computer("a", "b", on="a", cic={}, notify=True)
+    l.web.captcha = {"a", "b"}
+    l.kept(account="a", used_ms=now())
+    l.idle(30)
+    l.go()
+    stage = lambda: (l.state()["web"].get("cic_flow") or {}).get("stage")
+    l.switch("b")
+    l.wait("the page is theirs", lambda: stage() == "check", 90, l.where)
+    check(l.web.pressed == 1, f"it was pressed once {l.web.pressed}")
+    check(l.run_in(CONSENT_PAGE, "document.visibilityState") == "visible", "it is in front of them")
+    time.sleep(20)
+    check(l.web.pressed == 1 and stage() == "check", "nothing is pressed while they answer")
+    # Behind another page: their click on the notification brings it back.
+    l.cdp("Target.activateTarget", targetId=l.attach(OURS)[0])
+    l.wait("it is behind", lambda: l.run_in(CONSENT_PAGE, "document.visibilityState") == "hidden", 10)
+    check(l.ask("web.cic_begin", to="b")["result"]["mode"] == "auto", "they click on it")
+    l.wait("it is in front again", lambda: l.run_in(CONSENT_PAGE, "document.visibilityState") == "visible", 10)
+    l.run_in(CONSENT_PAGE, "answer()")
+    l.cic_on("b", 60)
+    journal(l)
+    l.back("S-a")
+    l.tidy()
+    told = [t for t in l.told() if "wants to see that it is you" in t]
+    check(len(told) == 1, f"they are told once {told}")
+    # They close it.
+    l.switch("a")
+    l.wait("the page is theirs", lambda: stage() == "check", 90, l.where)
+    l.cdp("Target.closeTarget", targetId=l.attach(CONSENT_PAGE)[0])
+    l.wait("it is given up", lambda: l.events("cic.failed"), 15, l.where)
+    l.holds("Claude in Chrome", "check")
+    check(l.events("cic.failed")[0]["data"]["cause"] == "check" and l.web.cic["outs"] == 2, "it is not signed in again elsewhere")
+    pressed = l.web.pressed
+    l.calls_it()
+    time.sleep(70)
+    check(len(l.events("cic.failed")) == 1 and l.web.pressed == pressed, "nothing is tried again without them")
+    check(sum("Nobody answered" in t for t in l.told()) == 1, f"they are asked once {l.told()}")
+    # Their click on it.
+    l.web.captcha = set()
+    check(l.ask("web.cic_begin", to="a")["result"]["mode"] == "auto", "they open it again")
+    l.wait("the consent is theirs", lambda: stage() == "check", 60, l.where)
+    seen = len(l.web.seen)
+    time.sleep(15)
+    check(stage() == "check" and not [s for s in l.web.seen[seen:] if s[0] == "claude.ai/seen"], "nobody presses it for them")
+    l.run_in(CONSENT_PAGE, "document.getElementById('yes').click()")
+    l.cic_on("a", 60)
+    l.tidy()
+
+
+def checks(l):
+    """claude.ai's page waits for them."""
+    l.wait("the page is theirs", lambda: (l.state()["web"].get("cic_flow") or {}).get("stage") == "check", 90, l.where)
+
+
+def scenario_captcha_switch(l):
+    """Claude Code goes to a third account while claude.ai waits to see them: Claude in Chrome goes there, and they are asked for nothing any more."""
+    l.computer("a", "b", "c", on="a", cic={}, notify=True)
+    l.web.captcha = {"b"}
+    l.kept(account="a", used_ms=now())
+    l.idle(30)
+    l.go()
+    l.switch("b")
+    checks(l)
+    l.switch("c")
+    l.cic_on("c", 90)
+    journal(l)
+    check(not l.events("cic.failed") and l.web.cic["outs"] == 1, "nothing failed, and it was signed out once")
+    l.back("S-a")
+    l.tidy()
+
+
+def scenario_captcha_killed(l):
+    """The service stops as claude.ai waits to see them: the next one leaves that consent to them, and begins nothing by itself."""
+    l.computer("a", "b", on="a", cic={}, notify=True)
+    l.web.captcha = {"b"}
+    l.kept(account="a", used_ms=now())
+    l.idle(30)
+    l.go()
+    l.switch("b")
+    checks(l)
+    pressed = l.web.pressed
+    l.stop(signal.SIGKILL)
+    l.start()
+    l.wait("the service answers", lambda: l.state().get("web"), 30)
+    l.holds("Claude in Chrome", "check")
+    l.back("S-a")
+    time.sleep(75)
+    journal(l)
+    check(l.web.pressed == pressed and not l.events("cic.failed"), "nothing is tried again without them")
+    l.tidy()
+    l.web.captcha = set()
+    check(l.ask("web.cic_begin", to="b")["result"]["mode"] == "auto", "they open it again")
+    checks(l)
+    l.run_in(CONSENT_PAGE, "document.getElementById('yes').click()")
+    l.cic_on("b", 60)
+    l.tidy()
+
+
+def scenario_captcha_by_hand(l):
+    """claude.ai wanted to see them, and they were not there: they sign Claude in Chrome in themselves later, and nothing waits for them any more."""
+    l.computer("a", "b", on="a", cic={}, notify=True)
+    l.web.captcha = {"b"}
+    l.kept(account="a", used_ms=now())
+    l.idle(30)
+    l.go()
+    l.switch("b")
+    checks(l)
+    l.cdp("Target.closeTarget", targetId=l.attach(CONSENT_PAGE)[0])
+    l.holds("Claude in Chrome", "check", 20)
+    l.tidy()
+    l.web.captcha = set()
+    l.sign_in(l.cdp, "b")
+    page = f"chrome-extension://{CIC}/options.html"
+    its = l.cdp("Target.createTarget", url=page)["targetId"]
+    l.wait("its page is there", lambda: page in l.pages(), 20, l.pages)
+    l.run_in(page, "chrome.runtime.sendMessage({ type: 'sign_in' }).then(() => 1)")
+    l.wait("its consent is there", lambda: any(p.startswith(CONSENT_PAGE) for p in l.pages()), 20, l.pages)
+    l.run_in(CONSENT_PAGE, "document.getElementById('yes').click()")
+    l.cic_on("b", 60)
+    journal(l)
+    check(l.state()["web"].get("cic_hold") is None and len(l.events("cic.failed")) == 1, "nothing waits any more")
+    l.cdp("Target.closeTarget", targetId=its)
 
 
 def scenario_no_plan(l):

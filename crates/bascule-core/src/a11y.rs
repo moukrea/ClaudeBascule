@@ -30,8 +30,8 @@ mod win;
 
 #[cfg(test)]
 pub(crate) use flow::UNNAMED;
-pub use flow::{cic_options, How, Pages, Plan, Who, SIGNED_OUT, SIGNING_OUT};
-pub(crate) use flow::{Flow, LEFT, UNSEEN};
+pub use flow::{cic_options, How, Pages, Plan, Who, Word, CHECKING, SIGNED_OUT, SIGNING_OUT};
+pub(crate) use flow::{Flow, CHECK, LEFT, UNSEEN};
 
 #[cfg(target_os = "linux")]
 use anyhow::Context;
@@ -968,6 +968,7 @@ impl Hand {
         open: &mut dyn FnMut() -> bool,
         reload: &mut dyn FnMut(),
         on_stage: &mut dyn FnMut(&str),
+        word: &dyn Fn() -> Word,
         run: impl FnOnce(&mut Flow<Reader>) -> std::result::Result<T, String>,
     ) -> Result<T> {
         run(&mut Flow {
@@ -976,40 +977,49 @@ impl Hand {
             open,
             reload,
             on_stage,
+            word,
         })
         .map_err(|e| anyhow::anyhow!(e))
     }
 
     /// Wait for Claude in Chrome's options page, which was just opened: nothing is pressed.
     pub fn show(&mut self) -> Result<()> {
-        self.flow(&mut || false, &mut || {}, &mut |_| {}, |f| f.shown())
+        let word = || Word::Nothing;
+        self.flow(&mut || false, &mut || {}, &mut |_| {}, &word, |f| f.shown())
     }
 
     /// Whom Claude in Chrome is signed in with, from its options page. `reload` has that page loaded again.
     pub fn look(&mut self, email: &str, mut reload: impl FnMut()) -> Result<Who> {
-        self.flow(&mut || false, &mut reload, &mut |_| {}, |f| f.look(email))
+        let word = || Word::Nothing;
+        let look = |f: &mut Flow<Reader>| f.look(email);
+        self.flow(&mut || false, &mut reload, &mut |_| {}, &word, look)
     }
 
     /// Claude in Chrome goes to the account claude.ai has just gone to; `SIGNING_OUT` is said before its
-    /// Log out is pressed, if it `may`, and `SIGNED_OUT` once it is out.
-    /// `open` opens its options page again, when another page stays in front of it; `reload` is as above.
+    /// Log out is pressed, if it `may`, `SIGNED_OUT` once it is out, and `CHECKING` when claude.ai waits for the
+    /// person themselves.
+    /// `open` opens its options page again, when another page stays in front of it; `reload` is as above; `word` is what
+    /// is known of the consent beside its page.
+    #[allow(clippy::too_many_arguments)]
     pub fn resign(
         &mut self,
         email: &str,
         plan: &Plan,
         may: &dyn Fn() -> bool,
+        word: &dyn Fn() -> Word,
         mut open: impl FnMut() -> bool,
         mut reload: impl FnMut(),
         mut on_stage: impl FnMut(&str),
     ) -> Result<How> {
-        self.flow(&mut open, &mut reload, &mut on_stage, |f| {
+        self.flow(&mut open, &mut reload, &mut on_stage, word, |f| {
             f.resign(email, plan, may)
         })
     }
 
     /// Press Authorize on Claude Code's consent page, open already, only when it names `email`.
     pub fn authorize(&mut self, email: &str) -> Result<()> {
-        self.flow(&mut || false, &mut || {}, &mut |_| {}, |f| {
+        let word = || Word::Nothing;
+        self.flow(&mut || false, &mut || {}, &mut |_| {}, &word, |f| {
             f.authorize(email)
         })
     }

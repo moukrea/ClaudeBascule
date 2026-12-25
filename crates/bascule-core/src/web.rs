@@ -55,6 +55,8 @@ pub struct SignIn {
     pub old_ms: Option<i64>,
     /// When the one quiet renewal it allows was tried (`renew::Try::Quiet`).
     pub quiet_ms: Option<i64>,
+    /// When claude.ai asked a renewal that ran by itself for a check that a person is there: the next one is theirs.
+    pub check_ms: Option<i64>,
 }
 
 fn file(paths: &Paths, name: &str) -> PathBuf {
@@ -371,6 +373,8 @@ pub struct WebHub {
     pub cic: crate::cic::Kept,
     /// A move of Claude in Chrome in progress, or just ended.
     pub cic_flow: Option<CicFlow>,
+    /// The account claude.ai let Claude in Chrome in with while that move ran (`let_in`).
+    pub was_let_in: Option<String>,
     /// When the browser last reported its claude.ai session (0: not since the service started).
     pub captured_ms: i64,
     /// When the browser that is connected now first was (`seen`), and when one last closed.
@@ -877,6 +881,48 @@ impl WebHub {
         ((now_ms - last).abs() < 3_000).then_some(now_ms - since)
     }
 
+    /// claude.ai asks for a check that a person is there (a captcha), on the consent page of the move in progress: that
+    /// page is theirs from now on, and they are told. Written down at once: whatever ends this move, the next one to
+    /// that account waits for them. Not on the way back to the former account, which nobody asked for: it is given up.
+    pub(crate) fn checks(&mut self, paths: &Paths) {
+        let its = self.cic_flow.as_mut();
+        let Some(f) = its.filter(|f| moves::moving(f) && !f.checked) else {
+            return;
+        };
+        f.checked = true;
+        if f.way_back {
+            return;
+        }
+        let to = f.to.clone();
+        // They have the page in front of them already, and what to press there.
+        let guided = f.stage == "waiting";
+        if !guided {
+            f.stage = "check".into();
+        }
+        self.keep_cic(paths, |k| k.check = Some(to.clone()));
+        if !guided {
+            let note = json!({"account": to});
+            self.notes.push_back(("cic.check".into(), note));
+        }
+    }
+
+    /// Claude in Chrome was signed in, in the browser of the Connector `client`: with claude.ai's account. By the
+    /// person themselves, where claude.ai had asked for them (`Kept::check`): its page is looked at again, which says
+    /// so. While a move runs, once that one is over, if it does not see it.
+    pub fn let_in(&mut self, paths: &Paths, client: Option<&str>, now_ms: i64) {
+        if client.is_none() || client != self.client.as_deref() || self.account.is_none() {
+            return;
+        }
+        if self.cic_flow.as_ref().is_some_and(moves::moving) {
+            self.was_let_in = self.account.clone();
+        } else if self.cic.check == self.account {
+            self.keep_cic(paths, |k| k.check = None);
+            if let Some(p) = &mut self.cic_pending {
+                p.solved(now_ms);
+            }
+        }
+    }
+
     /// The move in progress ended: what is owed is updated at once (the daemon must not start the same one
     /// again before it reads the note). claude.ai goes back by itself (`renew_back`).
     pub(crate) fn end_cic(&mut self, paths: &Paths, end: moves::End) {
@@ -913,6 +959,14 @@ impl WebHub {
             End::Failed(cause, error) => {
                 let mut p = owed(self);
                 p.failed(cause, &error, now);
+                if cause == crate::cic::Cause::Check {
+                    self.keep_cic(paths, |k| k.check = Some(flow.to.clone()));
+                }
+                let theirs = self.cic.check.as_ref() == Some(&flow.to);
+                if theirs && self.was_let_in.take().as_ref() == Some(&flow.to) {
+                    self.keep_cic(paths, |k| k.check = None);
+                    p.solved(now);
+                }
                 self.cic_pending = Some(p);
                 (Some(error), Some(cause))
             }
