@@ -87,14 +87,19 @@ impl Daemon {
     }
 
     /// A move the user makes in part waits for them at most 10 minutes (one Claude Bascule drives has
-    /// deadlines of its own at each step); an outcome shows 30 s.
+    /// deadlines of its own at each step), and half an hour once claude.ai asked for them (`WebHub::checks`); an
+    /// outcome shows 30 s.
     pub(super) fn cic_tick(&mut self) {
         let mut hub = self.web.lock().unwrap();
         let now = now_ms();
         let Some(f) = hub.cic_flow.as_ref() else {
             return;
         };
-        let limit = if f.mode == "auto" { 1_200_000 } else { 660_000 };
+        let limit = match f.mode.as_str() {
+            _ if f.checked => 2_100_000,
+            "auto" => 1_200_000,
+            _ => 660_000,
+        };
         if crate::web::moving(f) && (now - f.started_ms).abs() > limit {
             let end = moves::End::Failed(cic::Cause::Slow, "timeout".into());
             hub.end_cic(&self.paths, end);
@@ -253,6 +258,7 @@ impl Daemon {
             },
             access: &access,
             installed: hub.cic_here,
+            check: false,
             has_session: false,
             theirs: kept.follows_site && seat == cic::Seat::Other,
             tried: false,
@@ -260,8 +266,17 @@ impl Daemon {
         };
         let Some(to) = s.target().map(str::to_string) else {
             (hub.cic_pending, hub.cic_hold) = (None, None);
+            // It does not follow any more: nobody is waited for.
+            if active.is_some() && kept.check.is_some() {
+                hub.keep_cic(&self.paths, |k| k.check = None);
+            }
             return;
         };
+        // Another switch begins afresh.
+        if kept.check.as_ref().is_some_and(|c| *c != to) {
+            hub.keep_cic(&self.paths, |k| k.check = None);
+        }
+        s.check = kept.check.as_ref() == Some(&to);
         // Left signed out, it has nothing more to lose.
         s.tried = !kept.out && kept.gave_up(&to);
         // One they were asked about waits for them, whatever is saved for it.
@@ -345,6 +360,11 @@ impl Daemon {
         let (now, active) = (now_ms(), self.active());
         let guided = {
             let mut hub = self.web.lock().unwrap();
+            // Its page is open, and waits for them: it comes to the front.
+            if (hub.cic_flow.as_ref()).is_some_and(|f| f.stage == "check" && f.to == to) {
+                hub.push(json!({"type": "move_show"}));
+                return Ok(json!({"mode": "auto"}));
+            }
             anyhow::ensure!(
                 !hub.cic_flow.as_ref().is_some_and(crate::web::moving),
                 "Claude in Chrome is already being moved"
@@ -355,7 +375,7 @@ impl Daemon {
                 k.sign_in_told.remove(to);
                 k.lost = None;
             });
-            hub.cic_pending = Some(Pending::new(to, now));
+            hub.cic_pending = Some(Pending::asked_for(to, now));
             let never = crate::a11y::is_missing(&hub.a11y_state) || hub.a11y_state == "unsupported";
             hub.connected(now) && never
         };
@@ -440,6 +460,26 @@ impl Daemon {
         });
     }
 
+    /// claude.ai asked for a check that a person is there, on the way to `to`. Its page is open, and the button brings
+    /// it to the front; or nobody answered (`words`), and it opens it again, for them to press the consent.
+    pub(super) fn ask_check(&mut self, to: &str, words: &str) {
+        let lang = self.lang();
+        let body = self.about_browser(&tr(&lang, words), to);
+        self.put_question(Question {
+            title: tr(&lang, "cic_check_title"),
+            // Only Linux's notifications take a click here.
+            body: if cfg!(target_os = "linux") {
+                body
+            } else {
+                format!("{body} {}", tr(&lang, "cic_check_where"))
+            },
+            button: tr(&lang, "cic_check_go"),
+            asks: Asks::Check {
+                account: to.to_string(),
+            },
+        });
+    }
+
     /// A move of Claude in Chrome failed (what it owes now was updated by `WebHub::end_cic`). claude.ai wants a
     /// more recent sign-in before it lets it in: the session stays, which works for claude.ai itself, and
     /// serves nothing here before there is a new one.
@@ -453,6 +493,12 @@ impl Daemon {
         }
         if data["cause"] == "reauth" || data["cause"] == "sign_in" {
             self.ask_web_sign_in(&to);
+            return;
+        }
+        // claude.ai's check that a person is there showed, and whatever ended the move then, it waits for them.
+        let check = self.web.lock().unwrap().cic.check.clone();
+        if check.as_ref() == Some(&to) {
+            self.ask_check(&to, "cic_check_ask");
             return;
         }
         // It is not tried again by itself from now on: said as that begins.
@@ -568,6 +614,10 @@ impl Daemon {
         for (kind, data) in notes {
             if kind == "cic.failed" {
                 self.cic_failed(&data);
+            }
+            if kind == "cic.check" {
+                let to = data["account"].as_str().unwrap_or_default().to_string();
+                self.ask_check(&to, "cic_check_body");
             }
             if kind == "cic.signed_out" && data["by_user"] != true {
                 self.tell_cost(data["account"].as_str().unwrap_or_default());

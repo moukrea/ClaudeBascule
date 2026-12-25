@@ -37,6 +37,8 @@ pub enum Asks {
     SignIn,
     /// This account's sign-in alone, with claude.ai signed in to it in the browser.
     OneSignIn { account: String },
+    /// claude.ai's check that a person is there, before Claude in Chrome goes to this account (`Cause::Check`).
+    Check { account: String },
     /// This offered reset (`usage::Grant::id`).
     Reset { account: String, grant: String },
     /// This run of the browser started again, with its tabs, so that its pages can be reached (`daemon/reach.rs`).
@@ -51,6 +53,7 @@ impl Asks {
                 "renew.start",
                 json!({"account": account, "only": true, "by": "notification"}),
             ),
+            Asks::Check { account } => ("web.cic_begin", json!({"to": account})),
             Asks::Reset { account, grant } => (
                 "reset.use",
                 json!({"account": account, "grant": grant, "by": "notice"}),
@@ -62,7 +65,7 @@ impl Asks {
     /// Whether the service does it. Else the window opens, which says why and has the other ways.
     fn done(&self, answer: &serde_json::Value) -> bool {
         match self {
-            Asks::SignIn | Asks::OneSignIn { .. } | Asks::Restart { .. } => {
+            Asks::SignIn | Asks::OneSignIn { .. } | Asks::Check { .. } | Asks::Restart { .. } => {
                 answer["mode"] == "auto"
             }
             // One that serves no more is told by the service.

@@ -370,6 +370,7 @@ fn the_state_has_every_field_the_window_reads() {
             mode: "auto".into(),
             ended_ms: None,
             by_user: true,
+            ..Default::default()
         });
         hub.cic_pending = Some(crate::cic::Pending::new("pro", now_ms()));
         hub.web_pending = hub.cic_pending.clone();

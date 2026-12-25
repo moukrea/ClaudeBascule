@@ -39,12 +39,27 @@ struct Room {
     /// By then, the service has given the move up (the computer slept), or Claude in Chrome is on the account after all.
     given_up: bool,
     late: bool,
+    /// claude.ai asks for a check that a person is there before it lets this account in, and what they do. Who was to
+    /// press each consent.
+    check: Option<(String, They)>,
+    person: Vec<bool>,
     /// Another switch comes as it is about to be signed out.
     overtaken: bool,
     /// The consent the Connector was asked to press. The person signs in themselves.
     consent: Option<i64>,
     by_hand: bool,
     did: Vec<String>,
+}
+
+/// What the person does of a check that somebody is there.
+#[derive(Clone, Copy, PartialEq)]
+enum They {
+    Answer,
+    ClosePage,
+    /// Nothing, for as long as nobody ends it.
+    Nothing,
+    /// They close the page, having signed it in on another one.
+    SignIn,
 }
 
 struct Test {
@@ -228,9 +243,12 @@ impl Options for Page {
     fn resign(
         &mut self,
         _: &str,
+        person: bool,
         may: &dyn Fn() -> bool,
+        word: &dyn Fn() -> Word,
         stage: &mut dyn FnMut(&str),
     ) -> Result<How> {
+        self.room.lock().unwrap().person.push(person);
         if self.room.lock().unwrap().panics {
             panic!("a bug");
         }
@@ -265,6 +283,32 @@ impl Options for Page {
             self.room.lock().unwrap().consent.take()
         });
         let id = id.context("the Connector was not asked")?;
+        let check = {
+            let room = self.room.lock().unwrap();
+            let its = |(n, _): &&(String, They)| Some(n) == room.claude.as_ref();
+            room.check.as_ref().filter(its).map(|(_, they)| *they)
+        };
+        assert_eq!(word(), Word::Nothing);
+        if let Some(they) = check {
+            stage(CHECKING);
+            if matches!(they, They::ClosePage | They::SignIn) {
+                let mut hub = self.web.lock().unwrap();
+                if they == They::SignIn {
+                    hub.account = Some("b".into());
+                    hub.let_in(&self.paths, Some("x"), now_ms());
+                    self.room.lock().unwrap().cic = Some("b".into());
+                }
+                hub.answered(id, json!({"ok": false, "check": true}));
+            }
+            let end = std::time::Instant::now() + Duration::from_secs(20);
+            while they != They::Answer || word() != Word::Theirs {
+                if let Word::Over(e) = word() {
+                    bail!(e);
+                }
+                assert!(std::time::Instant::now() < end, "it never ends");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         let mut room = self.room.lock().unwrap();
         let fails = room
             .consent_fails
@@ -752,6 +796,127 @@ fn signed_out_for_nothing_it_is_signed_in_again_where_it_was() {
     }
 }
 
+/// claude.ai wants to see a person: a captcha on its consent page. Another consent, to go back, would ask the same.
+#[test]
+fn a_check_nobody_answers_waits_for_them() {
+    let t = test("check");
+    t.set(|r| r.check = Some(("b".into(), They::ClosePage)));
+    t.moves(t.plan("b"));
+    assert_eq!(t.did(), ["page", "claude.ai on b", "signed out"]);
+    let (p, k) = (t.owes(), t.cic());
+    assert_eq!((p.cause, p.next_ms), (Some(Cause::Check), None));
+    assert_eq!((k.check.as_deref(), k.out), (Some("b"), true));
+    assert_eq!(Kept::load(&t.paths).check.as_deref(), Some("b"));
+    let noted = ["cic.signed_out", "cic.check", "cic.failed"];
+    assert_eq!(t.noted(), noted);
+    // They open it again, and press the consent themselves.
+    t.set(|r| r.check = None);
+    t.moves(Plan {
+        by_user: true,
+        ..t.plan("b")
+    });
+    assert_eq!(t.room.lock().unwrap().person, [false, true]);
+    let k = t.cic();
+    assert_eq!((k.account.as_deref(), k.check), (Some("b"), None));
+    // They were there the first time: it went on from their answer.
+    let t = test("answered");
+    t.set(|r| r.check = Some(("b".into(), They::Answer)));
+    t.moves(t.plan("b"));
+    let k = t.cic();
+    assert_eq!((k.account.as_deref(), k.check), (Some("b"), None));
+    assert_eq!(t.noted(), ["cic.signed_out", "cic.check", "cic.switched"]);
+}
+
+/// It can last: it is known from its first moment, whatever ends the move then.
+#[test]
+fn a_check_that_shows_is_known_whatever_ends_the_move() {
+    // The computer slept, say.
+    let t = test("slept");
+    t.set(|r| r.check = Some(("b".into(), They::Nothing)));
+    let (web, paths) = (t.web.clone(), t.paths.clone());
+    let ends = std::thread::spawn(move || {
+        let stage = |hub: &WebHub| hub.cic_flow.as_ref().map(|f| f.stage.clone());
+        while stage(&web.lock().unwrap()).as_deref() != Some("check") {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(Kept::load(&paths).check.as_deref(), Some("b"));
+        let end = End::Failed(Cause::Slow, "timeout".into());
+        web.lock().unwrap().end_cic(&paths, end);
+    });
+    t.moves(t.plan("b"));
+    ends.join().unwrap();
+    assert_eq!(t.cic().check.as_deref(), Some("b"));
+    // Another switch does not wait for their answer, nor one that Claude in Chrome does not follow, and nothing is said
+    // to have failed.
+    let switched: fn(&mut WebHub) =
+        |hub| hub.cic_pending = Some(crate::cic::Pending::new("a", now_ms()));
+    let not_followed: fn(&mut WebHub) = |hub| (hub.cic_pending, hub.cic.check) = (None, None);
+    for (tag, change) in [("switched", switched), ("not-followed", not_followed)] {
+        let t = test(tag);
+        t.set(|r| r.check = Some(("b".into(), They::Nothing)));
+        let web = t.web.clone();
+        let switch = std::thread::spawn(move || loop {
+            let mut hub = web.lock().unwrap();
+            if hub.cic_flow.as_ref().is_some_and(|f| f.stage == "check") {
+                return change(&mut hub);
+            }
+            drop(hub);
+            std::thread::sleep(Duration::from_millis(5));
+        });
+        t.moves(t.plan("b"));
+        switch.join().unwrap();
+        assert_eq!(t.did(), ["page", "claude.ai on b", "signed out"], "{tag}");
+        assert_eq!(t.noted(), ["cic.signed_out", "cic.check"], "{tag}");
+    }
+    // Whatever that move said last, another consent on the way back would ask them the same.
+    let t = test("unread");
+    t.set(|r| {
+        r.check = Some(("b".into(), They::Answer));
+        r.consent_fails = Some(("b".into(), json!({"ok": false, "error": "x"})));
+    });
+    t.moves(t.plan("b"));
+    assert_eq!(t.did(), ["page", "claude.ai on b", "signed out"]);
+    let k = t.cic();
+    assert_eq!((k.check.as_deref(), k.out), (Some("b"), true));
+}
+
+/// They signed it in themselves, on another page than the one that waited for them.
+#[test]
+fn signed_in_by_hand_while_a_check_waits_it_is_looked_at() {
+    let t = test("by-hand");
+    {
+        let mut hub = t.web.lock().unwrap();
+        hub.client = Some("x".into());
+        hub.cic.client = Some("x".into());
+    }
+    t.set(|r| r.check = Some(("b".into(), They::SignIn)));
+    t.moves(t.plan("b"));
+    let p = t.owes();
+    assert_eq!((t.cic().check, p.next_ms.is_some()), (None, true));
+    t.set(|r| r.check = None);
+    t.did();
+    t.moves(t.plan("b"));
+    assert_eq!(
+        (t.did(), t.cic().account.as_deref()),
+        (vec!["page".to_string()], Some("b"))
+    );
+}
+
+/// On the way back to the account it was on, nobody asked for a captcha.
+#[test]
+fn a_check_on_the_way_back_is_not_asked_of_them() {
+    let t = test("way-back");
+    let again = json!({"ok": false, "again": true, "reauth": true});
+    t.set(|r| {
+        r.consent_fails = Some(("b".into(), again));
+        r.check = Some(("a".into(), They::Nothing));
+    });
+    t.moves(t.plan("b"));
+    let (p, k) = (t.owes(), t.cic());
+    assert_eq!((p.cause, k.check, k.out), (Some(Cause::Reauth), None, true));
+    assert_eq!(t.noted(), ["cic.signed_out", "cic.failed"]);
+}
+
 /// The way back failed too: each later try that fails takes it again.
 #[test]
 fn it_is_known_where_it_was_until_it_is_signed_in_again() {
@@ -880,7 +1045,9 @@ impl Options for Stops {
     fn resign(
         &mut self,
         _: &str,
+        _: bool,
         _: &dyn Fn() -> bool,
+        _: &dyn Fn() -> Word,
         stage: &mut dyn FnMut(&str),
     ) -> Result<How> {
         // Already before Log out is pressed, it is shown on no account.

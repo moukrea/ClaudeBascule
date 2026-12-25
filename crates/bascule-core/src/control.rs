@@ -48,6 +48,7 @@ pub const BROWSER_METHODS: &[&str] = &[
     "web.capture",
     "web.result",
     "web.page",
+    "web.cic_check",
     "web.cic_done",
 ];
 
@@ -1478,9 +1479,21 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             let cmd = |reply| Cmd::RestartBrowser { run, reply };
             ask(ctx, cmd, Duration::from_secs(10))
         }
-        // A Connector from before says it of any move, from the consent page alone: Claude in Chrome's own page
-        // is read since.
-        "web.cic_done" => Ok(json!({"ok": true})),
+        // The Connector sees claude.ai's check that a person is there on the consent page of the move in progress.
+        "web.cic_check" => {
+            let mut hub = ctx.web.lock().unwrap();
+            if hub.heard(client_of(p), now_ms()) {
+                hub.checks(&ctx.paths);
+            }
+            Ok(json!({"ok": true}))
+        }
+        // claude.ai has just let Claude in Chrome in: by a move, which reads Claude in Chrome's own page, or by the
+        // person's hand.
+        "web.cic_done" => {
+            let client = p.get("client").and_then(Value::as_str);
+            (ctx.web.lock().unwrap()).let_in(&ctx.paths, client, now_ms());
+            Ok(json!({"ok": true}))
+        }
         "web.cic_cancel" => {
             let mut hub = ctx.web.lock().unwrap();
             if hub.cic_flow.as_ref().is_some_and(crate::web::moving) {
