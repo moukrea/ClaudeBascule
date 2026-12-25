@@ -74,6 +74,7 @@ function stubs(on: any, o: Opts = {}, engine: any = null) {
   const spawns: any[] = []
   const prompts: any[] = []
   const toasts: string[] = []
+  const logs: string[] = []
   let state = o.state ?? { status: 'idle' }
   let turn = 0
   const call = (name: string, f: (...a: any[]) => any) =>
@@ -143,8 +144,13 @@ function stubs(on: any, o: Opts = {}, engine: any = null) {
     toasts.push(e.text)
     return { value: undefined }
   })
+  call('ui.log', ($: any, e: any) => {
+    logs.push(e.text)
+    return { value: undefined }
+  })
   return {
     clock,
+    logs,
     reports,
     runs,
     spawns,
@@ -1762,4 +1768,98 @@ test('a request that waits for long is told of once', async ($, on) => {
 
 test("nothing is said of an agent's that waits", async ($, on) => {
   expect(await waitsFor($, on, { agentId: 'a1' })).toEqual([[], [], []])
+})
+
+// ---- another account ------------------------------------------------------------------------
+
+/** What the service says as Claude Code goes to another account. */
+const went = (from: string, to: string, at_ms = 0) =>
+  line('account', { from, to, at_ms, lang: 'en', text: `Now on ${to}: read again ({n} tokens).`, more: 'Its thinking stays there.' })
+
+/** Requests that are answered, having had `written[i]` tokens written to the cache of the account (the last one stays). */
+function answers(on: any, written: number[]) {
+  let n = 0
+  on('turn.step', async function* ($: any, e: any) {
+    const cache_creation_input_tokens = written[Math.min(n++, written.length - 1)]
+    for (const c of STREAM) yield c
+    const usage = { model: e.model, input_tokens: 2, output_tokens: 9, cache_read_input_tokens: 21000, cache_creation_input_tokens }
+    return { turnId: e.turnId, index: e.index, answer: 'All done.', toolUses: [], stopReason: 'end_turn', usage }
+  })
+}
+
+const rereads = (s: any) => s.reports.filter((r: any) => r.kind === 'reread').map((r: any) => r.tokens)
+
+test("Claude's first answer on another account says that it read the conversation again, once", async ($, on) => {
+  const s = stubs(on, { link: [went('Pro', 'Max')] })
+  answers(on, [90000, 313836, 90000])
+  await start($, s.clock)
+  // An agent's own conversation is not this one.
+  await asksClaude($, { agentId: 'a1', model: 'claude-opus-5-6' })
+  expect(s.logs).toEqual([])
+  for (let i = 0; i < 2; i++) await asksClaude($, { model: 'claude-opus-5-6[1m]' })
+  await s.clock.settle()
+  expect(s.logs).toEqual(['Now on Max: read again (314,000 tokens). Its thinking stays there.'])
+  expect(rereads(s)).toEqual([313838])
+})
+
+test('of a model whose thinking any account can read, nothing is said to stay behind', async ($, on) => {
+  const s = stubs(on, { link: [went('Pro', 'Max')] })
+  answers(on, [50000])
+  await start($, s.clock)
+  await asksClaude($, { model: 'claude-opus-5-5' })
+  expect(s.logs).toEqual(['Now on Max: read again (50,000 tokens).'])
+})
+
+for (const [what, link, written] of [
+  ['back on the account of its last answer', [went('Pro', 'Max'), went('Max', 'Pro')], 90000],
+  ['a conversation that has just begun', [went('Pro', 'Max')], 30000],
+  ['a request made before the switch', [went('Pro', 'Max', 5000)], 90000],
+] as const) {
+  test(`nothing is said to be read again: ${what}`, async ($, on) => {
+    const s = stubs(on, { link: [...link] })
+    answers(on, [written])
+    await start($, s.clock)
+    await asksClaude($)
+    await s.clock.settle()
+    expect(s.logs).toEqual([])
+    expect(rereads(s)).toEqual([])
+  })
+}
+
+test('the next switch is told of too, from where the session has come to', async ($, on) => {
+  const s = stubs(on, { link: [went('Pro', 'Max')], later: [went('Max', 'Pro')], stays: false })
+  answers(on, [90000])
+  await start($, s.clock)
+  await asksClaude($, { model: 'claude-opus-5-5' })
+  await s.clock.advance(10000)
+  await asksClaude($, { model: 'claude-opus-5-5' })
+  expect(s.logs).toEqual(['Now on Max: read again (90,000 tokens).', 'Now on Pro: read again (90,000 tokens).'])
+})
+
+test('a switch the session hears of after the answer is told of all the same', async ($, on) => {
+  const s = stubs(on, { link: [], later: [went('Pro', 'Max', 1500)] })
+  answers(on, [3000, 90000, 700])
+  await start($, s.clock)
+  for (const ms of [0, 1000, 1000]) {
+    await s.clock.advance(ms)
+    await asksClaude($)
+  }
+  expect(s.logs).toEqual([])
+  await s.clock.advance(8000)
+  expect(s.logs).toEqual(['Now on Max: read again (90,000 tokens).'])
+  expect(rereads(s)).toEqual([90002])
+})
+
+test('a refused request that goes again on another account counts from then', async ($, on) => {
+  const s = stubs(on, { limits: WEEK, link: [went('Pro', 'Max')], says: '{"again":true}' })
+  let n = 0
+  on('turn.step', async function* ($: any, e: any) {
+    n += 1
+    if (n > 1) for (const c of STREAM) yield c
+    const usage = n > 1 ? { model: e.model, input_tokens: 0, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 90000 } : null
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: n > 1 ? 'end_turn' : null, usage }
+  })
+  await start($, s.clock)
+  await asksClaude($)
+  expect(s.logs).toEqual(['Now on Max: read again (90,000 tokens).'])
 })

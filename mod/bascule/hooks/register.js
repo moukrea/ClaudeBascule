@@ -22,6 +22,8 @@
 // - Tells the model the links its pages (artifacts) have on the account in use after a switch, when
 //   it needs them (pages.js): nothing is sent for it.
 //
+// - Says once, after Claude's first answer on another account, that it has read the conversation again for it:
+//   Claude Code warns of it in words of its own, which name no cause.
 // - Says when the session is about to use Claude in Chrome, which the service then takes to Claude
 //   Code's account, and holds that call until it is there.
 //
@@ -54,6 +56,16 @@ const AGAIN_TIMES = 8
 const ENDS_MS = 500
 /** A request held for longer than this is told of in the session. */
 const WAITS_MS = 8000
+/**
+ * Fewer tokens than this are no conversation read again: an account it left a moment ago, or a new one, whose first
+ * request has Claude Code's instructions and tools (some 25,000).
+ */
+const REREAD = 40000
+/**
+ * The models whose thinking any account can read. That of the later ones is read on the account it was written on
+ * alone, and Claude goes on without it elsewhere (docs/internals.md).
+ */
+const READ_ANYWHERE = /^claude-(3|(opus|sonnet|haiku)-4|(opus|sonnet|fable|mythos)-5(-20\d{6})?$|(opus-5-5|fable-5-1|mythos-5-1)(-20\d{6})?$|mythos-preview)/
 /** What the service did not hear is said again after this, then less and less often. */
 const AGAIN_MS = 10000
 const AGAIN_MAX_MS = 300000
@@ -136,6 +148,11 @@ let landing = null
  * said then in the place of Claude Code's own continue, which it still has in store.
  */
 let early = null
+/** The account of the main loop's last answer (by its label; null: not known), and where Claude Code went since. */
+let home = null
+let moved = null
+/** Its last answers (`readAgain`). */
+const answers = []
 /** Resume requests already taken, by id. */
 const taken = new Set()
 /**
@@ -237,7 +254,9 @@ export function register(on) {
         held = null
         if (c.value.kind !== 'engine') {
           yield c.value
-          return yield* stream
+          result = yield* stream
+          await quietly(() => readAgain($, e, result, sent))
+          return result
         }
         held = c.value
         said += 1
@@ -248,6 +267,7 @@ export function register(on) {
       if (refused && tries < AGAIN_TIMES && (await maybe(() => goesAgain($, e, next, asked), false))) continue
       // Interrupted meanwhile: the person asks for nothing more, and has no use for the refusal.
       if (held && !(refused && isCut(next))) yield held
+      await quietly(() => readAgain($, e, result, sent))
       return result
     }
   })
@@ -630,6 +650,33 @@ function lasts($, coming) {
   return Promise.race([comes, $.clock.sleep(ENDS_MS).then(() => true, () => false)])
 }
 
+/** Claude answered a request made at `sent`: how much it read anew for it, as the API counts. */
+async function readAgain($, e, result, sent) {
+  if (e.agentId !== undefined || !result || !result.usage) return
+  const { cache_creation_input_tokens: written, input_tokens: rest, model } = result.usage
+  answers.push({ sent, tokens: (written || 0) + (rest || 0), model: String(model || e.model).replace(/\[.*$/, '') })
+  if (answers.length > 8) answers.shift()
+  await sayRead($)
+}
+
+/**
+ * Its first answer on another account: it has read the whole conversation again, of which nothing was kept there.
+ * That Claude Code went there can be known a moment after the answer.
+ */
+async function sayRead($) {
+  const first = moved && answers.find((a) => a.sent >= moved.at_ms)
+  if (!first) return
+  const { to, text, more, lang } = moved
+  home = to
+  moved = null
+  const { tokens, model } = first
+  if (tokens < REREAD) return
+  void report($, { kind: 'reread', tokens })
+  if (!me || !me.interactive || !text) return
+  const said = await maybe(() => (Math.round(tokens / 1000) * 1000).toLocaleString(lang), String(tokens))
+  $.ui.log(text.replace('{n}', said) + (more && !READ_ANYWHERE.test(model) ? ' ' + more : ''))
+}
+
 /** The person interrupted what this hook is at (Escape). */
 function isCut(next) {
   return Boolean(next.signal && next.signal.aborted)
@@ -962,6 +1009,12 @@ async function order($, line) {
       return
     case 'reload':
       return void reload($).catch(() => {})
+    // Claude Code went to another account. Back on the one of its last answer, the session has missed nothing.
+    case 'account':
+      if (typeof c.to !== 'string' || typeof c.at_ms !== 'number') return
+      if (home === null) home = c.from ?? null
+      moved = c.to === home ? null : c
+      return sayRead($)
     // The links the session's pages have on the account in use.
     case 'pages':
       return pages.are(c)

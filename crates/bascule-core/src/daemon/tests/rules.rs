@@ -2065,3 +2065,55 @@ fn an_account_of_an_organization_the_company_refuses_is_left_out() {
     assert_eq!(published(&d, "pro")["barred"], true);
     assert_eq!(d.review(), Moved::To("third".into()));
 }
+
+/// Each session learns where Claude Code went, for the mod to say what Claude had to read again there; what it was
+/// goes to the journal.
+#[test]
+fn the_sessions_learn_of_a_switch_and_say_what_was_read_again() {
+    let week = |p: f64| usage(&[("seven_day", p)]);
+    let (mut d, _t) = three("sessions", week(10.0), week(10.0), week(10.0));
+    d.settings.language = "en".into();
+    d.settings.display_names.insert("pro".into(), "Work".into());
+    hello(&d, "old", true);
+    let with = |id: &str| json!({"kind": "hello", "protocol": 2, "session": id, "interactive": true, "status": "idle"});
+    for id in ["s1", "s2"] {
+        d.mods.lock().unwrap().report(&with(id), now_ms());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    d.handle(Cmd::Switch {
+        to: "pro".into(),
+        follow: None,
+        reply: tx,
+    });
+    rx.recv().unwrap().unwrap();
+    let told = |d: &Daemon, id: &str| {
+        let mut hub = d.mods.lock().unwrap();
+        let next = || hub.next(id, now_ms());
+        std::iter::from_fn(next).find(|c| c["type"] == "account")
+    };
+    for id in ["s1", "s2"] {
+        let c = told(&d, id).unwrap();
+        assert_eq!(
+            (&c["from"], &c["to"]),
+            (&json!("perso@example.com"), &json!("Work"))
+        );
+        assert!(c["at_ms"].as_i64().unwrap() <= now_ms());
+        assert_eq!(
+            c["text"],
+            "Now on Work: Claude has just read this conversation again there ({n} tokens)."
+        );
+        assert!(c["more"].as_str().unwrap().contains("earlier thinking"));
+    }
+    assert_eq!(told(&d, "old"), None);
+    let said = json!({"kind": "reread", "protocol": 2, "session": "s1", "tokens": 313_836});
+    d.mods.lock().unwrap().report(&said, now_ms());
+    d.rereads_tick();
+    let all = events_of(&d, "session.reread");
+    assert_eq!(all.len(), 1);
+    assert_eq!(
+        (&all[0]["data"]["tokens"], &all[0]["data"]["session"]),
+        (&json!(313_836), &json!("s1"))
+    );
+    d.rereads_tick();
+    assert_eq!(events_of(&d, "session.reread").len(), 1);
+}

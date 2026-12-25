@@ -1841,6 +1841,24 @@ def limit_in_a_turn(w):
     nothing_showed(w, s)
 
 
+@scenario("After a switch, each session says once which account it is on and what Claude has read again there", again=True)
+def says_what_was_read_again(w):
+    s = w.ready()
+    w.api.whole = 123456
+    w.one.limit("seven_day", 3 * DAY)
+    s.ask("Do the next step.", "two")
+    line = "Claude has just read this conversation again there"
+    w.wait("the session says so", lambda: s.shows(line) and s.shows("123,000 tokens"), 20)
+    s.ask("And the one after.", "two")
+    if (n := " ".join(s.screen().split()).count(line)) != 1:
+        raise Failed(f"said {n} times")
+    told = lambda: [data["tokens"] for _, kind, data in w.journal() if kind == "session.reread"]
+    w.wait("the journal has it", told, 10)
+    if told() != [123456 + w.api.tokens]:
+        raise Failed(f"the journal has {told()}")
+    nothing_showed(w, s)
+
+
 def parts(count):
     """A workflow whose agents come one after the other, and whether all of them answered."""
     return "Workflow", {"script": """export const meta = { name: 'parts', description: 'Parts, one after the other' }

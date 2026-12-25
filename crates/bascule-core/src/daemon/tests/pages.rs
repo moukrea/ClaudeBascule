@@ -75,8 +75,7 @@ fn introduces(d: &mut Daemon, session: &str) {
 
 /// What the session is told of its pages since it was last asked: each one's link here, and the others.
 fn told(d: &Daemon) -> Option<Vec<(String, Vec<String>)>> {
-    let mut hub = d.mods.lock().unwrap();
-    let c = hub.next("s1", now_ms()).filter(|c| c["type"] == "pages")?;
+    let c = next(d, "s1").filter(|c| c["type"] == "pages")?;
     assert_eq!(c["conversation"], "s1");
     let link = |v: &Value| v.as_str().unwrap()[LINK.len()..].to_string();
     let pages = c["pages"].as_array().unwrap().iter();
