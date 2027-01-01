@@ -179,7 +179,8 @@ LANGS.forEach((l, i) => {
   for (const [k, row] of Object.entries(service)) if (row[i]) texts.push([l, `the service's ${k} (${l})`, row[i]]);
 });
 for (const [l, name, t] of texts) {
-  const bare = t.replace(/\{\w+\}|\b[A-Z]+(_[A-Z]+)+\b/g, " "); // nor a variable's name
+  // Nor a variable's name, nor what Claude reads, which is counted in tokens (as Claude Code says).
+  const bare = t.replace(/\{n\} (?:tokens?|jetons)/gi, " ").replace(/\{\w+\}|\b[A-Z]+(_[A-Z]+)+\b/g, " ");
   for (const [rules, says] of [[FAMILIAR, "the familiar form"], [FORMAL, "the formal form"], [BANNED, "a word this language has another one for"]]) {
     const m = rules[l] && bare.match(rules[l]);
     if (m) wrong(`${name}: « ${m[0].trim()} » is ${says}: « ${t} »`);

@@ -4,6 +4,7 @@
 
 use super::notices::Why;
 use super::plans::NO_PLAN;
+use super::strings::tr;
 use super::{Daemon, Entry, SwitchInfo};
 use crate::engine::{self, Candidate, Cause, Need, Room, Situation, Stuck, Trust};
 use crate::observe::{now_ms, AccountView};
@@ -884,7 +885,8 @@ impl Daemon {
                     json!({"name": name, "in_rotation": !out}),
                 );
                 self.tell_adopted(&name, out);
-                let before = self.rules.seen.replace(name);
+                let before = self.rules.seen.replace(name.clone());
+                self.tell_sessions(before.as_deref(), &name, now_ms());
                 self.look_for(before);
                 self.restate();
                 // The open sessions go on with it, at their next message.
@@ -967,6 +969,34 @@ impl Daemon {
         }
     }
 
+    /// Each session with the mod learns where Claude Code went: after its first answer there, it says that Claude has
+    /// read the conversation again (`readAgain` in the mod), with what of it an account cannot read of another's. Not
+    /// one with a key or a sign-in of its own: it stays where it is.
+    fn tell_sessions(&self, from: Option<&str>, to: &str, now: i64) {
+        if self.on_a_key() {
+            return;
+        }
+        let (lang, to) = (self.lang(), self.label(to));
+        let its = json!({"type": "account", "from": from.map(|f| self.label(f)), "to": to, "at_ms": now, "lang": lang,
+            "keeps_ms": self.paths.main.keeps_ms(),
+            "text": tr(&lang, "account_reread").replace("{a}", &to), "more": tr(&lang, "account_thinking")});
+        let mut hub = self.mods.lock().unwrap();
+        let all = hub.sessions.values();
+        let all = all.filter(|s| !s.older_mod() && !self.on_its_own(s));
+        let all: Vec<String> = all.map(|s| s.session.clone()).collect();
+        for id in all {
+            hub.give(&id, its.clone());
+        }
+    }
+
+    /// What they said of it.
+    pub(super) fn rereads_tick(&mut self) {
+        let all = std::mem::take(&mut self.mods.lock().unwrap().rereads);
+        for (session, tokens) in all {
+            self.session_event("session.reread", &session, json!({"tokens": tokens}));
+        }
+    }
+
     /// What follows a switch, whoever made it.
     pub(super) fn after_switch(&mut self, from: Option<String>, to: &str, why: &Why, manual: bool) {
         let now = now_ms();
@@ -1002,6 +1032,7 @@ impl Daemon {
         self.said.forget("no switch");
         self.web_follow(to);
         self.account_is(to);
+        self.tell_sessions(from.as_deref(), to, now);
         if self.settings.republish_artifacts {
             self.pages_owed(from, to, false);
         } else {

@@ -1183,6 +1183,22 @@ pub(crate) fn tr(lang: &str, key: &str) -> String {
             "{n} sessioni da riprendere",
             "{n} sessões por retomar",
         ],
+        "account_reread" => [
+            "Now on {a}: Claude has just read this conversation again there ({n} tokens).",
+            "Maintenant sur {a} : Claude vient d'y relire cette conversation ({n} jetons).",
+            "Jetzt auf {a}: Claude hat diese Unterhaltung dort gerade neu gelesen ({n} Tokens).",
+            "Ahora en {a}: Claude acaba de releer allí esta conversación ({n} tokens).",
+            "Ora su {a}: Claude ha appena riletto lì questa conversazione ({n} token).",
+            "Agora em {a}: o Claude acabou de reler lá esta conversa ({n} tokens).",
+        ],
+        "account_thinking" => [
+            "Its earlier thinking can only be read from the account it was written on. The conversation itself is whole.",
+            "Son raisonnement d'avant ne se lit que depuis le compte où il a été écrit. La conversation, elle, est entière.",
+            "Seine früheren Überlegungen lassen sich nur von dem Konto aus lesen, auf dem sie entstanden sind. Die Unterhaltung selbst ist vollständig.",
+            "Su razonamiento anterior solo puede leerse desde la cuenta en la que se escribió. La conversación está completa.",
+            "Il suo ragionamento precedente si può leggere solo dall'account su cui è stato scritto. La conversazione è intera.",
+            "O raciocínio anterior só pode ser lido a partir da conta em que foi escrito. A conversa está completa.",
+        ],
         "limit_switched" => [
             "Usage limit: Claude Bascule switched to {a}.",
             "Limite d'usage : Claude Bascule est passé sur {a}.",
