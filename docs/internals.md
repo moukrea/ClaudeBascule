@@ -1934,7 +1934,9 @@ second good run (a version can start once, then fail on what it wrote), or a wee
 programs are deleted (installing that version again meanwhile keeps them). At the third start in a
 row that did not last two minutes, with no installer at work, the service journals
 `update.giving_up` and starts the installer kept with the trial, which puts the previous version
-back as above. A service that is asked to end does not count.
+back as above. A service that is asked to end does not count, nor one that hung with the whole computer
+(`alive::computer_hangs`, below), five times in a row at most (`on_hang`): seen on 30 December 2026, on a
+computer out of memory, where a version that had run for five days was given up within a quarter of an hour.
 
 ### What is said
 
@@ -2164,11 +2166,16 @@ step the loop is at and since when: `state` gives it past five seconds (`busy_ms
 popup's state since when past a minute (`busy_since`). A watchdog thread ends the process (code 75,
 `loop.stuck` in the journal with the step) when the loop stays 3 minutes in one step, or when its
 endpoint answers nobody for as long, or another process answers there (`endpoint.lost`: the state
-folder was removed, or put back from a copy). The time a computer sleeps does not count. It waits for
-nothing that may hang with the rest: fifteen seconds for its own look at the endpoint, four for the
-journal, and a minute at most for what must not be cut (`stop::hold`: a token being renewed, a
+folder was removed, or put back from a copy). The time a computer sleeps does not count. A computer that
+hangs itself (out of memory, a disk that does not answer) is no service that is stuck: when this very
+program, started anew, has no memory to start or does not say its version within ten seconds
+(`computer_hangs`, looked at once a minute), or when the watchdog itself was held up, the service is given
+some twelve minutes more, since another one would hang there as well, and its three minutes once more when the
+computer is well again. It waits for
+nothing that may hang with the rest: fifteen seconds for its own look at the endpoint, as long for that
+program, four for the journal (thirty on such a computer), and a minute at most for what must not be cut (`stop::hold`: a token being renewed, a
 switch). systemd's own watchdog, fed by the loop only, covers a process that does not run at all: the
-service arms it itself (5 minutes, `WATCHDOG_USEC=` on the socket `NotifyAccess=main` gives), since a
+service arms it itself (half an hour, longer than all that: `WATCHDOG_USEC=` on the socket `NotifyAccess=main` gives), since a
 unit file can outlive a return to an older version that would never feed it.
 
 **A panic** in any thread is written in the journal (`service.panic`: thread, place in the code, what

@@ -1089,6 +1089,15 @@ impl Daemon {
     }
 }
 
+/// The watchdog ends the service. On a computer that hangs itself, that says nothing of its version.
+fn gives_out(paths: &Paths, l: alive::Lost) {
+    if l.computer {
+        crate::update::on_hang(paths);
+    }
+    let data = json!({"step": l.step, "s": l.silent.as_secs(), "computer": l.computer});
+    log_within(paths, l.why, data, Duration::from_secs(2));
+}
+
 /// The last switch, from the journal: what a session stopped before it is the previous account's
 /// limit, also for a service that just started.
 fn last_switch(paths: &Paths) -> Option<SwitchInfo> {
@@ -1224,10 +1233,8 @@ pub fn run_service(paths: Paths, observe_only: bool) -> anyhow::Result<i32> {
     alive::watch(
         alive::silence(),
         move || crate::control::is_open(&asked),
-        move |why, step, silent| {
-            let data = json!({"step": step, "s": silent.as_secs()});
-            log_within(&lost, why, data, Duration::from_secs(2));
-        },
+        alive::computer_hangs,
+        move |l| gives_out(&lost, l),
     )?;
     alive::tell_systemd("READY=1\nSTATUS=");
     daemon.run(&crate::stop::asked)?;

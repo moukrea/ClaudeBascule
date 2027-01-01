@@ -14,7 +14,9 @@ mod trial;
 
 pub use fetch::{clear, fetch, Package};
 pub use run::{install, installer_command, installer_runs, spawn_detached};
-pub use trial::{bad_versions, end_trial, on_start, on_stop, proved, went_back, KEPT, PROVEN};
+pub use trial::{
+    bad_versions, end_trial, on_hang, on_start, on_stop, proved, went_back, KEPT, PROVEN,
+};
 
 use crate::paths::Paths;
 use anyhow::{Context, Result};
