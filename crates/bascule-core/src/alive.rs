@@ -6,7 +6,8 @@
 //!   stopped.
 //! - `Pulse` and `watch`: the service's loop says which step it is at; silent for too long, the
 //!   process ends (`STUCK`), and what looks after it starts it again: systemd, launchd, or `keep`
-//!   on Windows. systemd's own watchdog (`tell_systemd`) is fed by the loop too.
+//!   on Windows. systemd's own watchdog (`tell_systemd`) is fed by the loop too. A computer that hangs
+//!   itself (out of memory, say) is not taken for a service that does (`computer_hangs`).
 //! - `keep`: the parent that starts the service again where the system has nothing for it.
 
 use crate::observe::log_within;
@@ -24,6 +25,10 @@ pub const TAKEN: i32 = 4;
 
 /// How long the loop may stay in one step: no step waits that long for anything.
 pub const SILENCE: Duration = Duration::from_secs(180);
+
+/// How many times as long it may be silent while the computer itself hangs: started again, it would hang as well, and
+/// ask for more of what is missing. Not for ever: this process may be what takes it.
+const PATIENCE: u32 = 5;
 
 /// `SILENCE`, or what a test of the whole service says.
 pub fn silence() -> Duration {
@@ -305,13 +310,132 @@ fn within<T: Send + 'static>(
     rx.recv_timeout(most).ok()
 }
 
+/// Whether the computer itself hangs: this very program, started anew, does not say its version within ten seconds. It
+/// takes some milliseconds otherwise.
+pub fn computer_hangs() -> bool {
+    let most = Duration::from_secs(10);
+    // A test of the whole service has one that hangs.
+    let given = std::env::var_os("BASCULE_TEST_PROGRAM").map(std::path::PathBuf::from);
+    let Some(program) = given.or_else(|| std::env::current_exe().ok()) else {
+        return false;
+    };
+    // Starting a program may be what hangs.
+    let answers = move || says_its_version(&program, most);
+    within(most + Duration::from_secs(5), answers) != Some(true)
+}
+
+/// (A program that is not there any more, replaced by an update, say, tells nothing: as if it did. Nor does one this
+/// process cannot start, out of files of its own.)
+fn says_its_version(program: &std::path::Path, most: Duration) -> bool {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(program);
+    cmd.arg("--version");
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = match crate::platform::quiet(&mut cmd).spawn() {
+        Ok(child) => child,
+        Err(e) => return !no_room(&e),
+    };
+    let began = Instant::now();
+    while began.elapsed() < most {
+        match child.try_wait() {
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            // Killed for the memory it took, or (Windows) never begun for want of some.
+            Ok(Some(status)) => return status.code().is_some_and(|c| c >= 0),
+            Err(_) => return true,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
+/// Whether a program did not start for want of memory, or as the system has no process or file to give.
+fn no_room(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{OutOfMemory, WouldBlock};
+    // ENFILE and ENOMEM; ERROR_NO_SYSTEM_RESOURCES and ERROR_COMMITMENT_LIMIT.
+    let codes = if cfg!(windows) {
+        [1450, 1455]
+    } else {
+        [23, 12]
+    };
+    let known = e.raw_os_error().is_some_and(|c| codes.contains(&c));
+    known || matches!(e.kind(), OutOfMemory | WouldBlock)
+}
+
+/// What the watchdog knows of a service that is silent, from look to look.
+#[derive(Default)]
+struct Doubt {
+    /// When the computer was first found hanging since the service was last heard.
+    first: Option<Instant>,
+    /// When it was last, if it hung at the last look.
+    hung: Option<Instant>,
+}
+
+/// What it does then.
+#[derive(Debug, PartialEq)]
+enum Next {
+    Wait,
+    /// The computer is well again: the service has its whole time once more.
+    Afresh,
+    /// `computer`: no other version would have done better.
+    End {
+        computer: bool,
+    },
+}
+
+impl Doubt {
+    /// The service has been silent for `limit`. `hangs`: whether the computer does, now.
+    fn look(&mut self, now: Instant, limit: Duration, hangs: impl FnOnce() -> bool) -> Next {
+        let most = limit * (PATIENCE - 1);
+        // One that hangs and is well by turns, or whose watchdog is held up all along, is not waited for for ever.
+        if self.first.is_some_and(|t| now - t >= most * 3 / 2) {
+            return Next::End { computer: true };
+        }
+        if self.hung.is_some_and(|at| now - at < limit / 3) {
+            return Next::Wait;
+        }
+        let hangs = hangs();
+        let Some(first) = self.first.or(hangs.then_some(now)) else {
+            return Next::End { computer: false };
+        };
+        self.first = Some(first);
+        let hung = std::mem::replace(&mut self.hung, hangs.then_some(now));
+        match hung {
+            _ if hangs && now - first < most => Next::Wait,
+            Some(_) if !hangs => Next::Afresh,
+            _ => Next::End { computer: true },
+        }
+    }
+
+    /// The watchdog itself was held up: it hangs, whatever a look says once that is over.
+    fn held_up(&mut self, now: Instant) {
+        self.first.get_or_insert(now);
+        self.hung = Some(now);
+    }
+}
+
+/// Why the watchdog ends the process.
+pub struct Lost {
+    /// `loop.stuck`, or `endpoint.lost`.
+    pub why: &'static str,
+    /// The step the loop is at, and for how long it was silent.
+    pub step: &'static str,
+    pub silent: Duration,
+    /// The computer itself hangs, or did since the service was last heard: no other version would do better there.
+    pub computer: bool,
+}
+
 /// Watch over the loop from a thread of its own: silent for `limit` in one step, or its endpoint
 /// closed to everybody for as long, `lost` is told why, and the process ends with `STUCK`: once a
-/// token being renewed is saved and a switch is over, a minute at most.
+/// token being renewed is saved and a switch is over, a minute at most. While the computer itself
+/// hangs (`hangs`), it is given `PATIENCE` times as long.
 pub fn watch(
     limit: Duration,
     reached: impl Fn() -> bool + Send + Sync + 'static,
-    lost: impl FnOnce(&str, &str, Duration) + Send + 'static,
+    hangs: impl Fn() -> bool + Send + 'static,
+    lost: impl FnOnce(Lost) + Send + 'static,
 ) -> std::io::Result<()> {
     let look = (limit / 30).clamp(Duration::from_millis(50), Duration::from_secs(6));
     let reached = std::sync::Arc::new(reached);
@@ -319,8 +443,13 @@ pub fn watch(
         let (mut beats, mut silent) = (pulse().beats.load(Ordering::Relaxed), Duration::ZERO);
         let (mut alone, mut asked) = (Duration::ZERO, Duration::ZERO);
         let mut last = Instant::now();
-        let why = loop {
+        let mut doubt = Doubt::default();
+        let (why, computer) = loop {
+            let began = Instant::now();
             std::thread::sleep(look);
+            if began.elapsed() > look * 2 + Duration::from_secs(5) {
+                doubt.held_up(Instant::now());
+            }
             let now = pulse().beats.load(Ordering::Relaxed);
             silent = silent_for(silent, now != beats, last.elapsed(), look);
             beats = now;
@@ -336,15 +465,38 @@ pub fn watch(
                     alone + limit / 3
                 };
             }
-            if silent >= limit {
-                break "loop.stuck";
+            let why = if silent >= limit {
+                "loop.stuck"
             } else if alone >= limit {
-                break "endpoint.lost";
+                "endpoint.lost"
+            } else {
+                if silent.is_zero() && alone.is_zero() {
+                    doubt = Doubt::default();
+                }
+                continue;
+            };
+            match doubt.look(Instant::now(), limit, &hangs) {
+                Next::Wait => {}
+                Next::Afresh => (silent, alone) = (Duration::ZERO, Duration::ZERO),
+                // That look can take a while: the loop moved meanwhile, and its endpoint is asked once more.
+                Next::End { .. }
+                    if silent >= limit && pulse().beats.load(Ordering::Relaxed) != beats =>
+                {
+                    alone = alone.min(limit * 2 / 3);
+                }
+                Next::End { computer } => break (why, computer),
             }
         };
         // Said if it can be: the disk with the journal may be what hangs.
-        let (step, lasted) = (pulse().silence().1, silent.max(alone));
-        within(Duration::from_secs(4), move || lost(why, step, lasted));
+        let (step, silent) = (pulse().silence().1, silent.max(alone));
+        let its = Lost {
+            why,
+            step,
+            silent,
+            computer,
+        };
+        let most = Duration::from_secs(if computer { 30 } else { 4 });
+        within(most, move || lost(its));
         // A loop that turns ends as when the system asks; one that is stuck is left where it is.
         crate::stop::ask(STUCK);
         let until = Instant::now() + crate::stop::GRACE;
@@ -395,12 +547,12 @@ pub fn tell_systemd(what: &str) {
 }
 
 /// Tell systemd's watchdog that the loop turns; from the loop only. It ends the service when it
-/// hears nothing for five minutes: past `SILENCE`, for a process that does not run at all. The
-/// service asks for it itself, not its unit: a unit outlives a return to an older version, which
-/// would never answer.
+/// hears nothing for half an hour: past what ours gives a computer that hangs (`PATIENCE`), slow as
+/// it is there, for a process that does not run at all. The service asks for it itself, not its unit:
+/// a unit outlives a return to an older version, which would never answer.
 pub fn feed_systemd(last: &mut Option<Instant>) {
-    let most = silence() * 5 / 3;
-    if last.is_some_and(|t| t.elapsed() < most / 4) {
+    let most = silence() * PATIENCE * 2;
+    if last.is_some_and(|t| t.elapsed() < silence() / 3) {
         return;
     }
     if last.is_none() {
@@ -549,6 +701,101 @@ mod tests {
         let fails = || -> u8 { panic!("a bug") };
         assert_eq!(within(Duration::from_secs(10), fails), None);
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    /// Out of memory, or its disk stuck: a service started again there would be stuck again.
+    #[test]
+    fn a_computer_that_hangs_gives_its_service_longer_not_for_ever() {
+        let (start, limit) = (Instant::now(), Duration::from_secs(180));
+        let at = |s: u64| start + Duration::from_secs(s);
+        let not_asked = || -> bool { panic!("looked at again at once") };
+        // The computer is well: the service is what is stuck.
+        let mut d = Doubt::default();
+        let end = |computer| Next::End { computer };
+        assert_eq!(d.look(at(180), limit, || false), end(false));
+        // It hangs for a quarter of an hour: looked at once a minute.
+        let mut d = Doubt::default();
+        assert_eq!(d.look(at(180), limit, || true), Next::Wait);
+        assert_eq!(d.look(at(186), limit, not_asked), Next::Wait);
+        for s in [240, 500, 899] {
+            assert_eq!(d.look(at(s), limit, || true), Next::Wait);
+        }
+        assert_eq!(d.look(at(960), limit, || true), end(true));
+        // By turns, it is not for ever either.
+        let mut d = Doubt::default();
+        let mut next = vec![];
+        for s in (180..).step_by(240) {
+            next.push(d.look(at(s), limit, || true));
+            next.push(d.look(at(s + 60), limit, || false));
+            if next.contains(&end(true)) {
+                assert!(s < 1500, "{s}");
+                break;
+            }
+        }
+        assert_eq!(
+            next[..4],
+            [Next::Wait, Next::Afresh, Next::Wait, Next::Afresh]
+        );
+        // It was well again just before it was looked at: this thread was held up with the rest.
+        let mut d = Doubt::default();
+        d.held_up(at(100));
+        assert_eq!(d.look(at(180), limit, || false), Next::Afresh);
+        assert_eq!(d.look(at(360), limit, || false), end(true));
+        // Held up all along, it is not for ever.
+        let mut d = Doubt::default();
+        for s in (100..).step_by(50) {
+            d.held_up(at(s));
+            if d.look(at(s + 10), limit, not_asked) == end(true) {
+                assert!((1100..1300).contains(&s), "{s}");
+                break;
+            }
+        }
+        // It is well again: so may the service be, in its usual time. Still silent then, it hung with the computer.
+        let mut d = Doubt::default();
+        assert_eq!(d.look(at(180), limit, || true), Next::Wait);
+        assert_eq!(d.look(at(240), limit, || false), Next::Afresh);
+        assert_eq!(d.look(at(420), limit, || false), end(true));
+    }
+
+    #[test]
+    fn the_computer_is_known_by_a_program_started_there() {
+        // This one is well, and a program that is gone says nothing of it.
+        assert!(!computer_hangs());
+        let most = Duration::from_millis(500);
+        let gone = std::env::temp_dir().join("bascule-no-such-program");
+        assert!(says_its_version(&gone, most));
+        // No memory, no process to give; but not this very process out of its own files.
+        let (none, own) = if cfg!(windows) {
+            (vec![8, 1450, 1455], 4)
+        } else {
+            (vec![12, 23], 24)
+        };
+        for code in none {
+            assert!(no_room(&std::io::Error::from_raw_os_error(code)), "{code}");
+        }
+        assert!(!no_room(&std::io::Error::from_raw_os_error(own)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let t = folder("hangs");
+            std::fs::create_dir_all(&t.0.state).unwrap();
+            let program = |name: &str, does: &str| {
+                let at = t.0.state.join(name);
+                std::fs::write(&at, format!("#!/bin/sh\n{does}\n")).unwrap();
+                std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+                at
+            };
+            assert!(says_its_version(
+                &program("fails", "exit 3"),
+                Duration::from_secs(20)
+            ));
+            // Killed, as one the system has no memory for is; or it never comes to an end.
+            assert!(!says_its_version(
+                &program("killed", "kill -9 $$"),
+                Duration::from_secs(20)
+            ));
+            assert!(!says_its_version(&program("slow", "exec sleep 30"), most));
+        }
     }
 
     #[test]

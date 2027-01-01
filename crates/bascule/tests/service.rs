@@ -1258,6 +1258,62 @@ fn a_stuck_loop_ends_the_service() {
     assert_eq!(e["step"], "settings");
 }
 
+/// The whole computer hangs (out of memory, say): a program started there does not even say its version. Another service
+/// would hang as well: this one stays, and goes on once that is over.
+#[cfg(target_os = "linux")]
+fn a_computer_that_hangs_does_not_end_the_service() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = World::new("frozen", &["perso", "pro"]);
+    let program = w.root.join("slow-program");
+    let asked = w.root.join("slow-program.asked");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\n: > \"$0.asked\"\nexec /bin/sleep 60\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    w.more = vec![
+        ("BASCULE_TEST_SILENCE_MS".into(), "20000".into()),
+        ("BASCULE_TEST_PROGRAM".into(), program.display().to_string()),
+    ];
+    w.start();
+    w.wait("both accounts read", 15, read);
+    let settings = w.paths.settings_file();
+    let after = settings.with_extension("after");
+    std::fs::write(&after, SETTINGS).unwrap();
+    std::fs::remove_file(&settings).unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(&settings)
+        .status()
+        .unwrap()
+        .success());
+    w.wait("the loop waits for its settings", 10, |s| {
+        s["busy_ms"].as_u64() > Some(1500) && s["step"] == "settings"
+    });
+    let end = Instant::now() + at_most(40);
+    while !asked.exists() {
+        assert!(Instant::now() < end, "the computer is not looked at");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Longer than that program is given.
+    std::thread::sleep(Duration::from_secs(13));
+    let runs = |w: &World| {
+        let mut its = w.service.lock().unwrap();
+        its.as_mut().unwrap().try_wait().unwrap().is_none()
+    };
+    assert!(runs(&w), "it ended with the computer");
+    // What it waited for answers, and is a file again.
+    let mut pipe = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&settings)
+        .unwrap();
+    std::fs::rename(&after, &settings).unwrap();
+    pipe.write_all(SETTINGS.as_bytes()).unwrap();
+    drop(pipe);
+    w.wait("the loop turns again", 15, |s| s["busy_ms"].is_null());
+    assert!(runs(&w) && w.events("loop.stuck").is_empty());
+}
+
 /// The disk the journal is on is what hangs: the service ends all the same.
 #[cfg(target_os = "linux")]
 fn a_stuck_loop_ends_when_nothing_can_be_written() {
@@ -1374,7 +1430,7 @@ fn systemds_own_waits_and_says_that_it_turns() {
     w.kill();
     hear("READY=1");
     let armed = hear("WATCHDOG_USEC=");
-    assert!(armed.contains("300000000"), "{armed}");
+    assert!(armed.contains("=1800000000"), "{armed}");
     hear("WATCHDOG=1");
     ask(&own);
     hear("STOPPING=1");
@@ -2542,6 +2598,11 @@ fn main() {
         (
             "a_stuck_loop_ends_the_service",
             a_stuck_loop_ends_the_service,
+        ),
+        #[cfg(target_os = "linux")]
+        (
+            "a_computer_that_hangs_does_not_end_the_service",
+            a_computer_that_hangs_does_not_end_the_service,
         ),
         #[cfg(target_os = "linux")]
         (

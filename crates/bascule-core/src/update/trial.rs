@@ -18,6 +18,9 @@ use std::time::Duration;
 pub const PROVEN: Duration = Duration::from_secs(120);
 /// The start at which a version whose service never ran for that long is given up.
 const STARTS: u32 = 3;
+/// How many runs in a row may end with the whole computer and not count (`on_hang`): past that, the version may be what
+/// makes it hang.
+const FORGIVEN: u32 = 5;
 /// Runs that worked, a restart in between (a version may start once, then fail on what it wrote),
 /// or the time, after which the previous programs are no longer kept.
 const GOOD_RUNS: u32 = 2;
@@ -33,6 +36,8 @@ struct Trial {
     /// Its service's starts since the last run that worked, and the runs that worked.
     starts: u32,
     good: u32,
+    /// Those of them that ended with the whole computer.
+    hung: u32,
     /// Times the previous programs were asked for.
     asked: u32,
 }
@@ -61,7 +66,7 @@ impl Trial {
 
     /// The service has run for `PROVEN`; whether the trial is over.
     fn worked(&mut self, now_ms: i64) -> bool {
-        self.starts = 0;
+        (self.starts, self.hung) = (0, 0);
         self.good += 1;
         self.good >= GOOD_RUNS || now_ms - self.at_ms > KEPT.as_millis() as i64
     }
@@ -108,6 +113,16 @@ pub fn on_stop(paths: &Paths) {
     if let Some(mut t) = Trial::load(paths, env!("CARGO_PKG_VERSION")) {
         t.starts = t.starts.saturating_sub(1);
         t.save(paths);
+    }
+}
+
+/// The service ends stuck, on a computer that hangs itself (`alive::computer_hangs`): nor does that run.
+pub fn on_hang(paths: &Paths) {
+    if let Some(mut t) = Trial::load(paths, env!("CARGO_PKG_VERSION")) {
+        if t.hung < FORGIVEN {
+            (t.hung, t.starts) = (t.hung + 1, t.starts.saturating_sub(1));
+            t.save(paths);
+        }
     }
 }
 

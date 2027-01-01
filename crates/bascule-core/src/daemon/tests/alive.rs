@@ -552,3 +552,38 @@ fn an_update_under_way_starts_no_move() {
     d.read_due(false);
     assert!(d.reader.is_quiet());
 }
+
+/// Three starts in a row that do not last give a version up: not those of a computer that hung, out of memory, say, a
+/// few times in a row.
+#[test]
+fn a_computer_that_hangs_says_nothing_of_the_version() {
+    let (d, _t) = daemon("hung", false);
+    let file = d.paths.state.join("update-trial/trial.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let version = env!("CARGO_PKG_VERSION");
+    let trial = json!({"version": version, "from": "0.0.1", "at_ms": now_ms(), "starts": 9});
+    std::fs::write(&file, trial.to_string()).unwrap();
+    let starts = |computer: bool| {
+        gives_out(
+            &d.paths,
+            crate::alive::Lost {
+                why: "loop.stuck",
+                step: "sessions",
+                silent: Duration::from_secs(900),
+                computer,
+            },
+        );
+        let t: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        t["starts"].as_u64()
+    };
+    assert_eq!(starts(false), Some(9));
+    assert_eq!(starts(true), Some(8));
+    let said = crate::observe::last_event(&d.paths, &["loop.stuck"]).unwrap();
+    assert_eq!(
+        (&said["data"]["s"], &said["data"]["computer"]),
+        (&json!(900), &json!(true))
+    );
+    // Each time it is installed, the computer hangs: it may well be why.
+    let more: Vec<_> = (0..6).map(|_| starts(true)).collect();
+    assert_eq!(more, [7, 6, 5, 4, 4, 4].map(Some));
+}
