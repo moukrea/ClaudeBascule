@@ -208,12 +208,15 @@ def fake_state(lang, n, variant=""):
         # The Connector in another browser too.
         web["elsewhere"] = 1
         # A move Claude in Chrome still owes, and what it waits for (the longest line: a retry).
-        hold = {"ready": "later", "permission": "permission"}.get(web["a11y"], "chrome")
+        hold = {"ready": "later", "permission": "permission", "check": "check"}.get(web["a11y"], "chrome")
+        web["a11y"] = "ready" if hold == "check" else web["a11y"]
         web["cic_hold"] = hold
         web["cic_pending"] = {"to": names[-1], "failures": 2, "cause": "slow", "next_ms": NOW + 300_000,
                               "error": "the desktop's accessibility did not answer in time"}
     if variant == "cic":
         web["cic_flow"] = {"id": 7, "to": names[-1], "started_ms": NOW - 20_000, "stage": "waiting", "mode": "manual"}
+    if variant == "cic_check":
+        web["cic_flow"] = {"id": 7, "to": names[-1], "started_ms": NOW - 20_000, "stage": "check", "mode": "auto", "by_user": True}
     # The Claude Code mod: installed and current; older than the app ("offline"); missing ("mod_absent"); not
     # loaded by this Claude Code ("mod_broken").
     mod = {"claude": "2.1.337", "supported": True, "installed": "1.0.0", "enabled": True, "current": True, "checked_ms": NOW, "error": None}
@@ -272,7 +275,7 @@ LOGIN = ("const last = S.accounts[S.accounts.length - 1]; __STATE__.login = { ac
          "startLogin(last); await new Promise((r) => setTimeout(r, 60)); %s")
 # Each view: JavaScript run in the page (it sees app.js's globals) once the state is loaded.
 # Whether Claude in Chrome can be reached, or what is missing (`reachable` in app.js).
-REACH = ("ready", "restart", "restarting", "permission", "developer", "no_gi", "no_bus")
+REACH = ("ready", "check", "restart", "restarting", "permission", "developer", "no_gi", "no_bus")
 VIEWS = {
     "accounts": "page = 'accounts'; showDisabled = false; render(true);",
     "accounts-hidden": "page = 'accounts'; showDisabled = true; render(true);",
@@ -298,6 +301,7 @@ VIEWS = {
     "settings:browser-none": "BROWSERS = window.__BROWSERS__ = []; openSettings('browser');",
     "switch": "confirmSwitch(S.accounts.find((a) => a.place === 'resting') || S.accounts[0]);",
     "cic": "",
+    "cic-check": "",
     "resets": "openResets(S.accounts.find((a) => a.usage && a.usage.resets) || S.accounts[0]);",
     "reset-use": "{ const a = S.accounts.find((x) => x.exhausted) || S.accounts[0]; confirmReset(a, a.usage.resets.grants[0]); }",
     "rename": "openRename(S.accounts[S.accounts.length - 1]);",
@@ -318,7 +322,7 @@ VIEWS = {
                "cli: ['restored_elsewhere', 'retired', 'unchecked', 'none', 'not_theirs', 'here', 'expired', 'error'][i % 8], "
                "web: ['restored', 'other_machine', 'here', 'none'][i % 4], error: i % 3 ? null : 'usage: HTTP 503' })), active: S.accounts[0].name });"),
 }
-VARIANT = {"accounts-hidden": "hidden", "accounts-banner": "banner", "accounts-offline": "offline", "cic": "cic",
+VARIANT = {"accounts-hidden": "hidden", "accounts-banner": "banner", "accounts-offline": "offline", "cic": "cic", "cic-check": "cic_check",
            "accounts-closed": "closed", "accounts-no-claude": "no_claude", "settings:browser-closed": "closed", "settings:browser-offline": "offline",
            "settings:browser-none": "offline",
            "accounts-renew": "renew", "accounts-ended": "ended", "accounts-credman": "credman",

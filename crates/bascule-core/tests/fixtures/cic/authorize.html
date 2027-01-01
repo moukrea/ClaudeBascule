@@ -44,10 +44,21 @@ setTimeout(async () => {
   document.getElementById("who").textContent = T.as + " " + st.claude;
 }, 800);
 document.getElementById("deny").addEventListener("click", () => { location.href = "/oauth/denied"; });
-document.getElementById("go").addEventListener("click", async () => {
+const approve = async () => {
   await fetch("/oauth/approve", { method: "POST" });
   // claude.ai sends the browser on to the extension's callback page.
   location.href = "/oauth/callback?code=fixture&state=" + encodeURIComponent(params.get("state") || "");
+};
+document.getElementById("go").addEventListener("click", async () => {
+  const st = await (await fetch("/state", { cache: "no-store" })).json();
+  if (!st.captcha) return approve();
+  await fetch("/pressed", { method: "POST" });
+  if (document.getElementById("check")) return;
+  // A check that a person is there: a frame of another site, over the page. Somebody answers it after a while.
+  const check = document.createElement("iframe");
+  Object.assign(check, { id: "check", title: "hCaptcha challenge", width: 340, height: 220, src: `http://localhost:${location.port}/captcha` });
+  document.querySelector(".card").append(check);
+  setTimeout(approve, 14000);
 });
 </script>
 </body>

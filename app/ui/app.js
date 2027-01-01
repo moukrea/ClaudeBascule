@@ -900,7 +900,7 @@ const webHas = (name) => ((S.web && S.web.sessions) || []).includes(name);
 // The browser is reachable through the extension.
 const webOn = () => !!(S.web && S.web.connected);
 const webCan = (a) => !!(webOn() && webHas(a.name) && S.web.account !== a.name);
-const cicMoving = (f) => !!f && ["waiting", "working"].includes(f.stage);
+const cicMoving = (f) => !!f && ["waiting", "working", "check"].includes(f.stage);
 const cicCan = (a) => !!(webOn() && webHas(a.name) && S.web.cic_account !== a.name && !cicMoving(S.web.cic_flow));
 // What claude.ai (« web ») or Claude in Chrome (« cic ») still owes, and what it waits for: it goes on by itself.
 function owed(what, p, hold) {
@@ -1001,7 +1001,12 @@ function reachable() {
   // Without its extension, or a browser to have it, there is something else to do first.
   if (!webKnown()) return null;
   switch (w.a11y) {
-    case "ready": return { ok: true, text: tr("ax_ready") };
+    case "ready": {
+      // claude.ai wants to see a person: its page waits for them, or is theirs to open again.
+      const p = w.cic_flow && w.cic_flow.stage === "check" ? w.cic_flow : w.cic_hold === "check" ? w.cic_pending : null;
+      return p ? { theirs: true, text: owed("cic", { to: p.to }, "check"), key: "cic", icon: "puzzle", label: tr("cic_check_go"), go: () => startCic(acct(p.to) || { name: p.to, label: lab(p.to) }) }
+        : { ok: true, text: tr("ax_ready") };
+    }
     case "restart": return { text: tr("ax_restart"), note: tr("ax_restart_note"), key: "restart", icon: "refresh", label: tr("ax_restart_go"), go: restartBrowser };
     case "permission": return { text: tr("ax_permission"), key: "ax", icon: "check", label: tr("ax_allow"), go: () => act(() => call("a11y.prepare"), tr("ax_asked"), { key: "ax" }) };
     case "no_python": case "no_gi": case "no_bus": case "no_answer": return { text: tr("ax_" + w.a11y) };
@@ -1026,6 +1031,7 @@ const cicButton = (k) => (tr(k) === I18N.en[k] ? tr(k) : `${tr(k)} (${I18N.en[k]
 function cicView(f) {
   if (f.stage === "done") return el("div", { class: "ok-line" }, icon("check"), tr("cic_ok", { a: lab(f.to) }));
   if (f.stage === "failed") return el("div", { class: "form" }, el("p", { text: tr("cic_fail") }), el("p", { class: "muted", text: sayError(f.error || "?", f.to), "data-tip": f.error || null }));
+  if (f.stage === "check") return el("div", { class: "wait" }, el("span", { class: "spinner" }), tr("cic_check", { a: lab(f.to), b: browserName(S.web || {}) }));
   if (f.mode === "auto") return el("div", { class: "upd" }, el("div", { class: "wait" }, el("span", { class: "spinner" }), tr("cic_auto", { a: lab(f.to) })),
     el("div", { class: "progress indeterminate" }, el("span")), el("p", { class: "muted small", text: tr("cic_auto_note") }));
   // The first step is Claude Bascule's: done once claude.ai says so itself.
@@ -1052,6 +1058,7 @@ function syncCic() {
   cicModal.setBody(cicView(f));
   // The guided steps end by themselves, once claude.ai let Claude in Chrome in.
   cicModal.setActions(f.stage === "waiting" ? [{ label: tr("cancel"), onClick: () => act(() => call("web.cic_cancel")) }]
+    : f.stage === "check" ? [{ label: tr("close"), onClick: (m) => m.close() }, { label: tr("cic_check_go"), primary: true, onClick: () => act(() => call("web.cic_begin", { to: f.to })) }]
     : f.stage === "working" ? [{ label: tr("close"), onClick: (m) => m.close() }]
     : f.stage === "failed" ? [{ label: tr("close"), onClick: (m) => m.close() }, { label: tr("cic_retry"), primary: true, onClick: (m) => { m.close(); startCic(acct(f.to) || { name: f.to, label: f.to }); } }]
     : [{ label: tr("close"), primary: true, onClick: (m) => m.close() }]);
@@ -1509,7 +1516,7 @@ function renderSessions(root) {
 // ---------- journal ----------
 let filter = "all";
 const KIND = { switch: "sw", "switch.failed": "lim", "switch.waits": "warn", "session.limit": "lim", "limit.reported": "lim", "resume.resumed": "ok", "resume.in_turn": "ok", "resume.failed": "lim", "resume.cut": "warn", "resume.retry": "warn", "claude_mod.broken": "lim", "resume.needs_you": "lim", all_exhausted: "lim", "all_exhausted.over": "ok", "plan.refused": "lim", "plan.works": "ok", "reset.used": "ok", "reset.failed": "warn", "reset.unclear": "warn",
-  "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "usage.unreadable": "warn", "usage.readable": "ok", "claude.signed_out": "warn", "claude.unlisted": "warn", "claude.replaced": "warn", "cic.switched": "sw", "cic.signed_out": "warn", "cic.failed": "lim", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn", "web.ask": "warn",
+  "anticipate.no_room": "warn", "anticipate.model_idle": "warn", "usage.rate_limited": "warn", "usage.unreadable": "warn", "usage.readable": "ok", "claude.signed_out": "warn", "claude.unlisted": "warn", "claude.replaced": "warn", "cic.switched": "sw", "cic.signed_out": "warn", "cic.failed": "lim", "cic.check": "warn", "web.switched": "sw", "web.switch_failed": "lim", "web.no_session": "warn", "web.ask": "warn",
   "artifacts.republished": "sw", "artifacts.failed": "lim", "update.installed": "ok", "update.failed": "lim", "update.error": "lim", "update.waits": "warn", "update.repaired": "ok", "update.went_back": "lim", "update.check_failed": "warn", "claude.missing": "lim", "renew.done": "ok", "renew.failed": "lim", "renew.again": "warn", "renew.ask": "warn", "sitting.end": "ok", "login.failed": "lim",
   "notify.failed": "warn", "file.unreadable": "warn", "accounts.rebuilt": "warn", "service.revived": "warn", keychain: "warn", credential_manager: "warn", obstacle: "warn", "step.failing": "lim", error: "lim" };
 const group = (k) => (k.startsWith("switch") ? "switch" : k.includes("limit") || k.startsWith("all_exhausted") || k.startsWith("anticipate.") || k.startsWith("reset.") ? "limit" : k.startsWith("resume") ? "resume" : "system");
@@ -1589,6 +1596,7 @@ function evText(e) {
     case "cic.switched": return tr("ev_cic_switched", { a: lab(d.account) });
     case "cic.signed_out": return tr("ev_cic_signed_out", { a: lab(d.account) });
     case "cic.failed": return tr("ev_cic_failed", { a: lab(d.account) });
+    case "cic.check": return tr("ev_cic_check", { a: lab(d.account) });
     case "web.no_session": return tr("ev_web_no_session", { a: lab(d.account) });
     case "artifacts.republished": return trn("ev_art_republished", (d.items || []).length, { a: lab(d.to) });
     case "artifacts.failed": return tr("ev_art_failed", { a: lab(d.to) }) + (d.error || !(d.left || []).length ? "" : ` · ${artLeft(d.left)}`);
@@ -1813,8 +1821,8 @@ function openSettings(startTab = "switch", focusKeys = []) {
       out.push(tg("cic_follow"));
       if (w.cic_follows_site) out.push(el("p", { class: "muted small row-note", text: tr("cic_with_site") }));
       // What a move waits for, unless that is the very gesture this line asks for.
-      if (!(reach && reach.go) || !["chrome", "permission"].includes(w.cic_hold)) waits("cic");
-      if (reach && d.cic_follow && !w.developer_off) out.push(el("div", { class: "about way", "data-k": "reach" },
+      if (!(reach && reach.go) || !["chrome", "permission", "check"].includes(w.cic_hold)) waits("cic");
+      if (reach && (d.cic_follow || reach.theirs) && !w.developer_off) out.push(el("div", { class: "about way", "data-k": "reach" },
         el("div", { class: "web-ico" + (reach.ok ? " on" : "") }, icon("puzzle")),
         el("div", {}, el("div", { class: "about-name", text: "Claude in Chrome" }), el("div", { class: "about-st" + (reach.ok ? " hot" : ""), text: reach.text, "data-tip": (!reach.ok && w.a11y_error) || null }),
           reach.note ? el("div", { class: "muted small", text: reach.note }) : null),

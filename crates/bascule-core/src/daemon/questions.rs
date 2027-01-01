@@ -91,6 +91,15 @@ impl Daemon {
                 self.list.by_name(account).is_some()
                     && self.web.lock().unwrap().cic.sign_in_told.contains(account)
             }
+            Some(Asks::Check { account }) => {
+                let hub = self.web.lock().unwrap();
+                match hub.cic_flow.as_ref().filter(|f| crate::web::moving(f)) {
+                    // Its page is open, and waits for them.
+                    Some(f) => f.stage == "check" && f.to == *account,
+                    // Forgotten once it is no longer wanted (`cic_drive`).
+                    None => hub.cic.check.as_ref() == Some(account),
+                }
+            }
             Some(Asks::Reset { account, grant }) => self.reset_stands(Some((account, grant))),
             // That very run of the browser is there, and cannot be reached.
             Some(Asks::Restart { run }) => {

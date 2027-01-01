@@ -48,9 +48,11 @@
   only when they asked, or when a session needs it (`cic::Kept::used`), and reads whom it is on again right before,
   on the page of the very profile the Connector is in: the accessibility reads all of a browser's windows together.
   It is pressed only once claude.ai itself said that it takes the account's session; when the rest fails, Claude in
-  Chrome is signed in again where it was, and is not signed out twice for nothing (`Kept::tried`). The account's menu,
-  which holds Log out, is open only while it is read: our window may have the keyboard. Never write in its storage,
-  never give a site permission back.
+  Chrome is signed in again where it was (but for a captcha, below), and is not signed out twice for nothing
+  (`Kept::tried`). The account's menu, which holds Log out, is open only while it is read: our window may have the
+  keyboard. Never write in its storage, never give a site permission back.
+- **A captcha is the person's to answer.** claude.ai's consent can ask for one (`Kept::check`): nothing here answers it,
+  presses that page again, tries again without them, or tries to look like a person.
 - **Nothing opens nor changes while they are on claude.ai or type**, however late it is, no browser is started for a move (`place.rs`),
   and what is missing is waited for, with a word for it (`cic::Wait`), never guessed: « sign in again » is said only
   when claude.ai said so. What is owed and where claude.ai goes back is written before anything changes.

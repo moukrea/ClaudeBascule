@@ -106,6 +106,11 @@ impl Daemon {
                 let at = self.web_sign_in(&account).and_then(|s| s.at_ms);
                 crate::web::note(&self.paths, &account, at, |s| s.quiet_ms = Some(now));
             }
+            // By itself, it would only bring that check back.
+            if data["cause"] == "check" {
+                let at = self.web_sign_in(&account).and_then(|s| s.at_ms);
+                crate::web::note(&self.paths, &account, at, |s| s.check_ms = Some(now));
+            }
         }
         if data["sitting"] == true {
             self.sitting_turn(&account, Err(error), now);
@@ -131,6 +136,7 @@ impl Daemon {
         let at = self.web_sign_in(account).and_then(|s| s.at_ms);
         crate::web::note(&self.paths, account, at, |s| {
             s.old_ms = (!ok).then_some(now);
+            s.check_ms = s.check_ms.filter(|_| !ok);
             if own == Some(Try::Quiet) {
                 s.quiet_ms = Some(now);
             }

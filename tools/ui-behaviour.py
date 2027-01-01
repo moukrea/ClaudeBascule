@@ -977,6 +977,42 @@ async def unused_move(p):
     return before == 0 and asked, f"asked {before} times before, then {asked}"
 
 
+@check("claude.ai's check that a person is there: the browser's settings say it once, and its button opens the page again")
+async def check_waits(p):
+    said = lambda: p.evaluate("document.querySelector('.modal').innerText.split('wants to see that it is you').length - 1")
+    # While the page waits for them, in a move nobody asked for: no dialog says it.
+    flow = {"id": 9, "to": "lab", "started_ms": uc.NOW, "stage": "check", "mode": "auto", "by_user": False}
+    await p.evaluate("(f) => { Object.assign(STATE.web, { a11y: 'ready', cic_flow: f, cic_hold: null }); return refresh(); }", flow)
+    await p.evaluate("openSettings('browser')")
+    await p.wait_for_timeout(2 * POLL + 300)
+    first = [await said(), await p.locator("text=Open the page").count()]
+    # Nobody answered.
+    await p.evaluate("Object.assign(STATE.web, { cic_flow: null, cic_pending: { to: 'lab', next_ms: null, error: 'x' }, cic_hold: 'check' }); refresh()")
+    await p.wait_for_timeout(2 * POLL + 300)
+    text = await p.evaluate("document.querySelector('.modal').innerText")
+    then = [await said(), await p.locator("text=Open the page").count()]
+    # The same where Claude in Chrome follows nobody: they asked for that account.
+    await p.evaluate("STATE.settings.cic_follow = false; refresh()")
+    await p.wait_for_timeout(2 * POLL + 300)
+    alone = [await said(), await p.locator("text=Open the page").count()]
+    before = await p.evaluate("JSON.stringify(LOG).includes('web.cic_begin')")
+    await p.click("text=Open the page")
+    await p.wait_for_timeout(300)
+    asked = await p.evaluate("JSON.stringify(LOG).includes('web.cic_begin')")
+    return first == then == alone == [1, 1] and not before and asked, f"said {first}, {then}, {alone}, asked {before} then {asked}: " + text.replace("\n", " | ")[-500:]
+
+
+@check("a move that waits for them on claude.ai's page says so, for as long as it does")
+async def move_checks(p):
+    flow = {"id": 9, "to": "lab", "started_ms": uc.NOW, "stage": "working", "mode": "auto", "by_user": True}
+    await p.evaluate("(f) => { STATE.web.cic_flow = f; return refresh(); }", flow)
+    await p.wait_for_timeout(100)
+    await p.evaluate("STATE.web.cic_flow.stage = 'check'; refresh()")
+    await p.wait_for_timeout(2 * POLL + 3000)
+    text = await p.evaluate("(document.querySelector('.modal') || {}).innerText || ''")
+    return "answer it in Chrome, or press “Authorize” there" in text and "may open and close" not in text, text.replace("\n", " | ") or "no dialog"
+
+
 @check("an account they were asked to sign in to has its button in the browser's settings, whatever is saved for it")
 async def asked_to_sign_in(p):
     await p.evaluate("Object.assign(STATE.web, { account: S.accounts[1].name, asked: [S.accounts[1].name, S.accounts[2].name] }); refresh()")

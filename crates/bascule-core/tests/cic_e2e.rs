@@ -15,7 +15,9 @@
 //! another Chrome program. macOS needs the Accessibility permission for the test program (the
 //! accessibility tests say so and stop when it is missing).
 
-use bascule_core::a11y::{Browser, Hand, How, Pages, Plan, Who, SIGNED_OUT, SIGNING_OUT};
+use bascule_core::a11y::{
+    Browser, Hand, How, Pages, Plan, Who, Word, CHECKING, SIGNED_OUT, SIGNING_OUT,
+};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -27,6 +29,10 @@ const OPTIONS: &str = include_str!("fixtures/cic/options.html");
 const AUTHORIZE: &str = include_str!("fixtures/cic/authorize.html");
 const LOGIN: &str = include_str!("fixtures/cic/login.html");
 const CODE_AUTHORIZE: &str = include_str!("fixtures/cic/code-authorize.html");
+/// hCaptcha's frame: its own buttons, by the names they have there.
+const CAPTCHA: &str = r#"<!doctype html><title>hCaptcha</title><p>Please click each image containing a boat</p>
+<button>Skip Challenge</button><button aria-haspopup="true" aria-label="About hCaptcha &amp; Accessibility Options">i</button>
+<button aria-label="hCaptcha logo, opens new window with more information">h</button>"#;
 
 /// What the fixture pages share: Claude in Chrome's account and claude.ai's, in this "browser".
 #[derive(Default, Debug)]
@@ -46,6 +52,9 @@ struct State {
     /// How many times its options page was loaded again, as the Connector does. One of its menus is open.
     loads: u32,
     menu: bool,
+    /// claude.ai answers a press of its consent with a check that a person is there, and how often it was pressed.
+    captcha: bool,
+    pressed: u32,
 }
 
 struct Server {
@@ -127,11 +136,16 @@ fn serve(s: TcpStream, state: &Mutex<State>) {
             respond(s, "204 No Content", "text/plain", "", "")
         }
         ("GET", "/login") => respond(s, "200 OK", html, "", LOGIN),
+        ("GET", "/captcha") => respond(s, "200 OK", html, "", CAPTCHA),
+        ("POST", "/pressed") => {
+            state.lock().unwrap().pressed += 1;
+            respond(s, "204 No Content", "text/plain", "", "")
+        }
         ("GET", "/state") => {
             let st = state.lock().unwrap();
             // Its sign-in page goes back once the user signed in: not with the sign-in there was.
             let claude = st.claude.as_ref().filter(|_| !st.too_old);
-            let v = serde_json::json!({"cic": st.cic, "claude": claude, "busy": st.busy, "site_out": st.site_out, "loads": st.loads});
+            let v = serde_json::json!({"cic": st.cic, "claude": claude, "busy": st.busy, "site_out": st.site_out, "loads": st.loads, "captcha": st.captcha});
             respond(s, "200 OK", "application/json", "", &v.to_string())
         }
         ("POST", "/cic/logout") => {
@@ -367,15 +381,22 @@ struct Outcome {
 const PLAN: Plan = Plan {
     follow: 1.0,
     patience: 1.0,
+    person: false,
 };
 
 /// One move: Claude in Chrome on `cic`, claude.ai on `claude`, moving to `target`.
 fn run(lang: &str, cic: Option<&str>, claude: Option<&str>, target: &str) -> Outcome {
-    let server = Server::start(State {
+    let state = State {
         cic: cic.map(str::to_string),
         claude: claude.map(str::to_string),
         ..State::default()
-    });
+    };
+    play(lang, state, target)
+}
+
+fn play(lang: &str, state: State, target: &str) -> Outcome {
+    let from = seen(state.cic.as_deref(), target);
+    let server = Server::start(state);
     let pages = Pages {
         options: format!("{}/options.html", server.origin()),
         claude: server.origin(),
@@ -388,7 +409,7 @@ fn run(lang: &str, cic: Option<&str>, claude: Option<&str>, target: &str) -> Out
     let result = Hand::new(pages, &chrome.browser).and_then(|mut h| {
         h.show()?;
         // Whom it is signed in with is read first, and nothing is touched for that.
-        assert_eq!(h.look(target, reload(&server))?, seen(cic, target));
+        assert_eq!(h.look(target, reload(&server))?, from);
         {
             // Nor is the account's menu left open: the keyboard would be in it.
             let st = server.state.lock().unwrap();
@@ -397,7 +418,8 @@ fn run(lang: &str, cic: Option<&str>, claude: Option<&str>, target: &str) -> Out
         // The page that follows the consent stays in front of the options here.
         let again = || chrome.open(&url);
         let note = |stage: &str| stages.push(stage.to_string());
-        h.resign(target, &PLAN, &|| true, again, reload(&server), note)
+        let word = || Word::Nothing;
+        h.resign(target, &PLAN, &|| true, &word, again, reload(&server), note)
     });
     let secs = started.elapsed().as_secs_f64();
     drop(chrome);
@@ -525,6 +547,27 @@ fn moves_in_other_languages() {
     }
 }
 
+/// claude.ai answers the press of its consent with a captcha, in a frame of another site: it is not pressed again, and it
+/// goes on from the person's answer.
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn leaves_a_captcha_to_the_person() {
+    if !allowed() {
+        return;
+    }
+    let state = State {
+        cic: Some("alice@example.com".into()),
+        claude: Some("bob@example.com".into()),
+        captcha: true,
+        ..State::default()
+    };
+    let o = play("en", state, "bob@example.com");
+    assert_eq!(o.result.unwrap(), How::SignedIn);
+    assert_eq!(o.stages, [SIGNING_OUT, SIGNED_OUT, CHECKING]);
+    assert_eq!(o.state.pressed, 1);
+    assert_eq!(o.state.cic.as_deref(), Some("bob@example.com"));
+}
+
 #[test]
 #[ignore = "needs Chrome and a desktop session"]
 fn signs_in_when_signed_out() {
@@ -583,7 +626,8 @@ fn goes(
         h.show()?;
         assert_eq!(h.look(bob, reload(&server))?, seen(from, bob));
         std::thread::spawn(move || then(state));
-        h.resign(bob, &plan, may, || false, reload(&server), |_| {})
+        let word = || Word::Nothing;
+        h.resign(bob, &plan, may, &word, || false, reload(&server), |_| {})
     });
     drop(chrome);
     let state = std::mem::take(&mut *server.state.lock().unwrap());

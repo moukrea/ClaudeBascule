@@ -46,6 +46,8 @@ pub enum Wait {
     Permission,
     /// A claude.ai session of the account.
     SignIn,
+    /// The person's answer to claude.ai's check that somebody is there.
+    Check,
     /// Claude in Chrome is not in this browser.
     NotInstalled,
     /// The user is on claude.ai, or typing.
@@ -73,6 +75,7 @@ impl Wait {
             Wait::Chrome => "chrome",
             Wait::Permission => "permission",
             Wait::SignIn => "sign_in",
+            Wait::Check => "check",
             Wait::NotInstalled => "not_installed",
             Wait::InUse => "in_use",
             Wait::Theirs => "theirs",
@@ -110,6 +113,9 @@ pub enum Cause {
     /// The saved session works, but Anthropic wants a more recent sign-in before it lets Claude Code
     /// in (`renew.rs`). Only the user signs in again.
     Reauth,
+    /// claude.ai asked, on its consent page, for a check that a person is there (a captcha): theirs to answer, and
+    /// never tried again without them.
+    Check,
     /// macOS: Claude Bascule is not allowed to use the accessibility. Only the user grants it.
     Permission,
     /// Anything else: Claude in Chrome's page did not do what was expected (a press lost, its
@@ -120,7 +126,7 @@ pub enum Cause {
 impl Cause {
     /// Whether only the user can solve it (then they are asked once, and the move waits).
     pub fn needs_user(self) -> bool {
-        self.is_sign_in() || self == Cause::Permission
+        self.is_sign_in() || matches!(self, Cause::Check | Cause::Permission)
     }
 
     /// Whether a sign-in to claude.ai solves it.
@@ -131,8 +137,9 @@ impl Cause {
     /// The order in which causes decide what happens when several ways failed.
     fn weight(self) -> u8 {
         match self {
-            Cause::Reauth => 5,
-            Cause::SignIn => 4,
+            Cause::Reauth => 6,
+            Cause::SignIn => 5,
+            Cause::Check => 4,
             Cause::Permission => 3,
             Cause::Chrome => 2,
             Cause::Slow => 1,
@@ -148,6 +155,8 @@ pub fn cause(error: &str) -> Cause {
     let any = |words: &[&str]| words.iter().any(|w| e.contains(w));
     if any(&["asks to sign in to claude.ai again"]) {
         Cause::Reauth
+    } else if any(&["asks for a check that a person is there"]) {
+        Cause::Check
     } else if any(&["not allowed to use the accessibility"]) {
         Cause::Permission
     } else if any(&[
@@ -215,6 +224,9 @@ pub struct Pending {
     /// When to try again (ms since the epoch); None: when what it waits for happens (the user
     /// signed in to claude.ai, the permission granted).
     pub next_ms: Option<i64>,
+    /// They have just asked for it.
+    #[serde(skip)]
+    pub asked: bool,
     /// When it was last tried.
     #[serde(skip)]
     tried_ms: Option<i64>,
@@ -230,6 +242,14 @@ impl Pending {
             since_ms: now_ms,
             next_ms: Some(now_ms),
             ..Pending::default()
+        }
+    }
+
+    /// They have just asked for it.
+    pub fn asked_for(to: &str, now_ms: i64) -> Pending {
+        Pending {
+            asked: true,
+            ..Pending::new(to, now_ms)
         }
     }
 
@@ -297,6 +317,10 @@ impl Pending {
     /// granted): try at once.
     pub fn solved(&mut self, now_ms: i64) {
         (self.wait, self.next_ms) = (None, Some(now_ms));
+        // What they asked for goes on from there.
+        if self.asked {
+            self.failures = 0;
+        }
     }
 }
 
@@ -341,6 +365,9 @@ pub struct Kept {
     /// How often it was signed out to go to this account, and is not there. At `TRIES`, it is not signed out again
     /// for it before they ask, sign in to claude.ai with it, or Claude Code goes to another one.
     pub lost: Option<(String, u32)>,
+    /// The account claude.ai wanted to see a person for (`Cause::Check`), and nobody was there: going there is theirs
+    /// to begin, and its consent theirs to press, until Claude Code goes to another one.
+    pub check: Option<String>,
 }
 
 /// A trouble that passes does not last for three tries.
@@ -425,6 +452,7 @@ impl Kept {
             Who::Target => {
                 self.account = Some(name.to_string());
                 self.lost.take_if(|(to, _)| to == name);
+                self.check.take_if(|to| to == name);
             }
             Who::Out => self.account = None,
             // Not where it was thought to be.
@@ -562,6 +590,8 @@ pub struct Situation<'a> {
     pub access: &'a str,
     /// Whether Claude in Chrome is in this browser; None: not known.
     pub installed: Option<bool>,
+    /// claude.ai wants to see a person before it goes there (`Kept::check`).
+    pub check: bool,
     /// A claude.ai session is saved for the account it goes to.
     pub has_session: bool,
     /// claude.ai would have to stay on that account, and is on one of the user's outside the list.
@@ -626,6 +656,12 @@ pub fn decide(s: &Situation) -> Decision {
     if !s.has_session && s.seen {
         return Decision::Hold(Wait::SignIn);
     }
+    // claude.ai wants to see them there: only their asking begins it, once. Not what they asked a service before this
+    // one, nor what failed since.
+    let begins = |p: &&Pending| p.to == target && p.asked && p.failures == 0;
+    if s.check && s.pending.filter(begins).is_none() {
+        return Decision::Hold(Wait::Check);
+    }
     if let Some(p) = s.pending.filter(|p| p.to == target) {
         match p.next_ms {
             // Waits for the user, unless what they had to do is visibly done.
@@ -633,6 +669,8 @@ pub fn decide(s: &Situation) -> Decision {
             None if p.cause == Some(Cause::Permission) => {
                 return Decision::Hold(Wait::Permission);
             }
+            // Of another browser's, whose Connector was in charge.
+            None if p.cause == Some(Cause::Check) => {}
             None => return Decision::Hold(Wait::SignIn),
             // Nothing is tried at that time.
             Some(_) if s.tried => {}
@@ -773,6 +811,62 @@ mod tests {
 
     fn start() -> Decision {
         Decision::Start
+    }
+
+    /// claude.ai wanted to see a person, and nobody was there.
+    #[test]
+    fn a_check_that_a_person_is_there_is_never_tried_without_them() {
+        let mut p = Pending::new("b", NOW);
+        p.failed(Cause::Check, "x", NOW);
+        assert_eq!(p.next_ms, None);
+        // A session calls its tools, a switch comes back to the account, the service started again: it waits.
+        p.called(NOW + 1_000_000);
+        p.nudge(NOW + 1_000_000);
+        for pending in [Some(&p), None] {
+            let s = Situation {
+                check: true,
+                ..at(pending)
+            };
+            assert_eq!(decide(&s), Decision::Hold(Wait::Check));
+        }
+        // They ask for it: at once, and once.
+        fn asked(pending: Option<&Pending>) -> Situation<'_> {
+            Situation {
+                check: true,
+                asked: Some("b"),
+                ..at(pending)
+            }
+        }
+        let mut new = Pending::asked_for("b", NOW);
+        assert_eq!(decide(&asked(Some(&new))), start());
+        // It ended otherwise: that was the one time. Nor does the next service begin it for them.
+        new.failed(Cause::Slow, "x", NOW);
+        new.nudge(NOW);
+        let since = Pending::new("b", NOW);
+        for pending in [Some(&p), Some(&new), Some(&since), None] {
+            assert_eq!(decide(&asked(pending)), Decision::Hold(Wait::Check));
+        }
+        // What another browser was asked does not hold this one, which never met it.
+        assert_eq!(decide(&at(Some(&p))), start());
+        // They did what else was asked of them: what they asked for goes on.
+        let mut told = Pending::asked_for("b", NOW);
+        told.failed(Cause::SignIn, "x", NOW);
+        assert_eq!(decide(&asked(Some(&told))), Decision::Hold(Wait::Check));
+        told.solved(NOW);
+        assert_eq!(decide(&asked(Some(&told))), start());
+        // On the account: it is over. Another browser: claude.ai may ask there too.
+        let mut k = Kept {
+            client: Some("x".into()),
+            check: Some("b".into()),
+            ..Kept::default()
+        };
+        k.looked(crate::a11y::Who::Target, "a");
+        assert_eq!(k.check.as_deref(), Some("b"));
+        let mut other = k.clone();
+        other.in_browser(Some("y"));
+        assert_eq!(other.check.as_deref(), Some("b"));
+        k.looked(crate::a11y::Who::Target, "b");
+        assert_eq!(k.check, None);
     }
 
     /// They go on in another browser, whose Claude in Chrome was never signed out.
@@ -1261,6 +1355,7 @@ mod tests {
                 Cause::Other,
             ),
             (flow, "claude.ai's consent was not accepted", Cause::Other),
+            (flow, crate::a11y::CHECK, Cause::Check),
             (
                 system,
                 "the desktop's accessibility did not answer in time",

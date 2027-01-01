@@ -16,13 +16,14 @@
 //!    consent page in a tab.
 //! 4. The Connector presses that page, only when it names the account; these steps do it when it does not.
 //!    claude.ai's sign-in page in its place ends the move: only the person signs in there, and nobody is waited
-//!    for.
+//!    for. A check that a person is there (a captcha) is theirs to answer: nothing is pressed there any more, and
+//!    they are given time (`CHECKING`).
 //! 5. It is over once the options page names the account.
 //!
 //! A renewal of Claude Code's sign-in (`renew.rs`) takes one step (`authorize`), on Claude Code's consent page.
 
 use crate::pages::{
-    APPROVE, CC_CLIENT, CIC_CLIENT, CONTINUE, LOGOUT, SIGNIN, SITE_OPEN, SITE_SIGNIN,
+    APPROVE, CC_CLIENT, CHECK_MAKER, CIC_CLIENT, CONTINUE, LOGOUT, SIGNIN, SITE_OPEN, SITE_SIGNIN,
 };
 
 /// The controls a move presses.
@@ -197,6 +198,16 @@ pub enum How {
     SignedIn,
 }
 
+/// What is known of the consent a move waits for, beside what its page shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Word {
+    Nothing,
+    /// claude.ai waits for the person themselves there. The Connector follows them, and says when that is over.
+    Theirs,
+    /// It is over, and why.
+    Over(String),
+}
+
 /// The time a move leaves to others, in seconds.
 #[derive(Clone, Copy, Debug)]
 pub struct Plan {
@@ -204,6 +215,8 @@ pub struct Plan {
     pub follow: f64,
     /// To the Connector, to press the consent page once it names the account.
     pub patience: f64,
+    /// claude.ai asked last time for a check that a person is there: they press its consent themselves.
+    pub person: bool,
 }
 
 /// What Claude in Chrome's options page offers.
@@ -227,6 +240,12 @@ fn named<N: Clone>(p: &Page<N>, kinds: &[Kind], labels: &[&str]) -> Option<N> {
         .map(|c| c.node.clone())
 }
 
+/// Whether the page asks for a check that a person is there.
+fn checks<N>(p: &Page<N>) -> bool {
+    let its = |c: &Control<N>| c.name.to_lowercase().contains(CHECK_MAKER);
+    p.controls.iter().any(its)
+}
+
 pub(crate) struct Flow<'a, D: Desktop> {
     pub d: &'a mut D,
     pub pages: &'a Pages,
@@ -235,6 +254,8 @@ pub(crate) struct Flow<'a, D: Desktop> {
     /// Has it loaded again where it is.
     pub reload: &'a mut dyn FnMut(),
     pub on_stage: &'a mut dyn FnMut(&str),
+    /// Asked at each look at the consent.
+    pub word: &'a dyn Fn() -> Word,
 }
 
 /// Its page is open, and in no window that shows.
@@ -248,6 +269,13 @@ pub(crate) const UNNAMED: &str = "Claude in Chrome's options do not say whom it 
 pub const SIGNING_OUT: &str = "signing_out";
 /// Said once Claude in Chrome is signed out, by these steps or by itself.
 pub const SIGNED_OUT: &str = "signed_out";
+/// Said once claude.ai waits for the person themselves, on its consent page.
+pub const CHECKING: &str = "check";
+/// They did not answer it.
+pub(crate) const CHECK: &str = "claude.ai asks for a check that a person is there";
+/// How long they are given (seconds), and how long at most the Connector follows them.
+const CHECK_S: f64 = 300.0;
+const FOLLOWED_S: f64 = 2000.0;
 
 impl<D: Desktop> Flow<'_, D> {
     fn wait<T>(&mut self, secs: f64, mut f: impl FnMut(&mut Self) -> Option<T>) -> Option<T> {
@@ -519,14 +547,17 @@ impl<D: Desktop> Flow<'_, D> {
             .filter(|u| self.pages.is_consent(u) || self.pages.is_login(u))
             .collect();
         self.d.press(&sign_in);
-        self.approve(email, &old, plan.patience)?;
+        self.approve(email, &old, plan)?;
         Ok(if asked { How::Followed } else { How::SignedIn })
     }
 
     /// Its sign-in opens claude.ai's consent page in a tab, for the Connector to press; pressed here once
-    /// it has named the account for `patience`. Over when the options page names the account.
-    fn approve(&mut self, email: &str, old: &[String], patience: f64) -> Result<(), String> {
+    /// it has named the account for `patience`. Over when the options page names the account. When claude.ai wants to
+    /// see a person there, nothing is pressed any more: a press would start its check over.
+    fn approve(&mut self, email: &str, old: &[String], plan: &Plan) -> Result<(), String> {
+        let patience = plan.patience;
         let start = self.d.now();
+        let (mut check, mut follows) = (None::<f64>, false);
         let (mut mine, mut wrong, mut pressed) = (None::<f64>, None::<f64>, None::<f64>);
         let (mut seen, mut presses, mut again) = (start, 0, false);
         let (mut opened, mut reopened) = (false, false);
@@ -535,6 +566,18 @@ impl<D: Desktop> Flow<'_, D> {
         let (lost, over) = if others { (25.0, 70.0) } else { (15.0, 40.0) };
         loop {
             let now = self.d.now();
+            let followed = match (self.word)() {
+                Word::Nothing => false,
+                Word::Theirs => {
+                    check.get_or_insert(now);
+                    true
+                }
+                Word::Over(e) => return Err(e),
+            };
+            // The Connector is done with it: through, its account shows in a moment.
+            if std::mem::replace(&mut follows, followed) && !followed {
+                (check, seen) = (Some(now), now);
+            }
             let docs = self.d.documents();
             let page = |pred: &dyn Fn(&str) -> bool| {
                 let new = |u: &String| !old.contains(u) && pred(u);
@@ -545,11 +588,17 @@ impl<D: Desktop> Flow<'_, D> {
             if let Some((doc, _)) = page(&|u| self.pages.is_consent(u)) {
                 (opened, seen) = (true, now);
                 let p = self.d.page(&doc);
+                if check.is_none() && (plan.person || checks(&p)) {
+                    check = Some(now);
+                    (self.on_stage)(CHECKING);
+                }
                 // The page names the account a moment after its button shows.
                 match named(&p, &[Kind::Button], APPROVE).map(|b| (b, names(&p.text, email))) {
                     Some((b, Named::Mine)) => {
+                        wrong = None;
                         // It settles before it takes a press, and the first one may only focus the button.
-                        let ready = now - *mine.get_or_insert(now) >= patience.max(1.0);
+                        let ready =
+                            check.is_none() && now - *mine.get_or_insert(now) >= patience.max(1.0);
                         if ready && pressed.is_none_or(|t| now - t >= 5.0) {
                             if presses == 6 {
                                 return Err("claude.ai's consent was not accepted".into());
@@ -566,7 +615,8 @@ impl<D: Desktop> Flow<'_, D> {
                                 "claude.ai is not signed in with {email} in this browser"
                             ));
                         }
-                        if since > 25.0 {
+                        // Theirs, it may be loaded again, or its window out of view.
+                        if since > 25.0 && check.is_none() {
                             return Err(NOBODY.into());
                         }
                     }
@@ -609,8 +659,16 @@ impl<D: Desktop> Flow<'_, D> {
                     _ => {}
                 }
             }
-            if now - seen > over || now - start > 120.0 || self.d.broken().is_some() {
-                return Err(if opened {
+            // They may look elsewhere for a while: the Connector knows whether their page is still there.
+            let (over, end) = match check {
+                None => (over, start + 120.0),
+                Some(since) if followed => (f64::INFINITY, since + FOLLOWED_S),
+                Some(since) => (over, since + CHECK_S),
+            };
+            if now - seen > over || now > end || self.d.broken().is_some() {
+                return Err(if check.is_some() {
+                    CHECK
+                } else if opened {
                     "the sign-in did not finish"
                 } else {
                     "claude.ai's sign-in page did not open"
@@ -715,6 +773,9 @@ impl<D: Desktop> Flow<'_, D> {
                 .map(|(d, _)| d.clone());
             if let Some(consent) = consent {
                 let p = self.d.page(&consent);
+                if checks(&p) {
+                    return Err(CHECK.into());
+                }
                 if named(&p, &[Kind::Button], APPROVE).is_some() {
                     let who = names(&p.text, &email);
                     if who == Named::Mine {
@@ -744,6 +805,10 @@ impl<D: Desktop> Flow<'_, D> {
             let mut ours = None;
             for doc in self.docs(Pages::is_code_consent) {
                 let p = self.d.page(&doc);
+                // It is theirs to answer: they are asked to sign in, and it shows in front of them then.
+                if checks(&p) {
+                    return Err(CHECK.into());
+                }
                 if let Some(b) = named(&p, &[Kind::Button], APPROVE) {
                     ours = Some((b, names(&p.text, &email)));
                     break;
@@ -813,6 +878,11 @@ mod tests {
         all: bool,
         /// The Connector presses the consent this long after the page named the account.
         connector: Option<f64>,
+        /// claude.ai answers a press of a consent with a check that a person is there (since when it shows). They
+        /// answer it, or press the consent themselves without one, once it has been in front of them for this long.
+        captcha: bool,
+        checked: Option<f64>,
+        person: Option<f64>,
         /// The first press of Log in is lost.
         lost: bool,
         /// The helper ends at this time.
@@ -850,6 +920,15 @@ mod tests {
             self.approved.extend(self.claude.clone());
             self.cic = self.claude.clone();
             (self.consent, self.asks) = (None, None);
+        }
+
+        /// A press of the consent, by whoever is not a person.
+        fn pressed(&mut self) {
+            if self.captcha {
+                self.checked = Some(self.t);
+            } else {
+                self.approve();
+            }
         }
     }
 
@@ -931,11 +1010,24 @@ mod tests {
                         show(controls, &text)
                     }
                 },
-                "consent" => show(
-                    button("authorize", "Authorize"),
-                    &who(self.consent.unwrap_or(0.0)),
-                ),
-                "code" => show(button("code-authorize", "Authorize"), &who(self.consent_at)),
+                "consent" | "code" => {
+                    let code = doc == "code";
+                    let mut controls = button(
+                        if code { "code-authorize" } else { "authorize" },
+                        "Authorize",
+                    );
+                    if self.checked.is_some() {
+                        controls.push(c("skip", Kind::Button, "Skip Challenge"));
+                        let more = "About hCaptcha & Accessibility Options";
+                        controls.push(c("more", Kind::MenuButton, more));
+                    }
+                    let from = if code {
+                        self.consent_at
+                    } else {
+                        self.consent.unwrap_or(0.0)
+                    };
+                    show(controls, &who(from))
+                }
                 d if d.starts_with("old") => {
                     show(button(d, "Authorize"), "Logged in as carol@x.io")
                 }
@@ -951,9 +1043,10 @@ mod tests {
                 "login" if std::mem::take(&mut self.lost) => {}
                 "login" | "continue" => self.consent = Some(self.t + 1.0),
                 "authorize" => {
-                    self.approve();
+                    self.pressed();
                     self.behind = self.stays;
                 }
+                "code-authorize" if self.captcha => self.checked = Some(self.t),
                 "code-authorize" => {
                     self.code_approved.extend(self.claude.clone());
                     self.code_tab = false;
@@ -989,7 +1082,15 @@ mod tests {
             }
             if let (Some(shown), Some(after)) = (self.consent, self.connector) {
                 let right = self.claude.as_deref() == Some("bob@x.io") && !self.too_old;
-                if self.t >= shown + after && right && !self.silent {
+                let first = self.checked.is_none();
+                if self.t >= shown + after && right && !self.silent && first {
+                    self.pressed();
+                }
+            }
+            let since = self.checked.or(self.consent.filter(|_| !self.captcha));
+            if let (Some(at), Some(after)) = (since, self.person) {
+                if self.t >= at + after {
+                    self.checked = None;
                     self.approve();
                 }
             }
@@ -1003,10 +1104,19 @@ mod tests {
     const PLAN: Plan = Plan {
         follow: 6.0,
         patience: 8.0,
+        person: false,
     };
 
     /// The steps of a flow on `f`, and the stages it said.
     fn steps<T>(f: &mut Fake, run: impl FnOnce(&mut Flow<Fake>) -> T) -> (T, Vec<String>) {
+        told(f, &|| Word::Nothing, run)
+    }
+
+    fn told<T>(
+        f: &mut Fake,
+        word: &dyn Fn() -> Word,
+        run: impl FnOnce(&mut Flow<Fake>) -> T,
+    ) -> (T, Vec<String>) {
         let pages = Pages {
             options: Pages::default().options + "?claude-bascule=1",
             ..Pages::default()
@@ -1023,6 +1133,7 @@ mod tests {
             },
             reload: &mut || reload.set(true),
             on_stage: &mut |s: &str| stages.push(s.to_string()),
+            word,
         });
         (r, stages)
     }
@@ -1215,6 +1326,133 @@ mod tests {
         assert!(f.presses.is_empty());
     }
 
+    /// A captcha, once its consent was pressed by the Connector or here.
+    #[test]
+    fn a_check_that_a_person_is_there_is_left_to_them() {
+        let ours = |f: &Fake| f.presses.iter().filter(|p| *p == "authorize").count();
+        let said = [SIGNING_OUT, SIGNED_OUT, CHECKING];
+        for (connector, presses) in [(Some(1.0), 0), (None, 1)] {
+            let met = || Fake {
+                captcha: true,
+                connector,
+                ..alice()
+            };
+            // They answer it minutes later: it goes on from there.
+            let mut f = Fake {
+                person: Some(200.0),
+                ..met()
+            };
+            let (r, stages) = moved(&mut f);
+            assert_eq!(
+                (r, &stages[..]),
+                (Ok(How::SignedIn), &said.map(String::from)[..])
+            );
+            assert_eq!(f.cic.as_deref(), Some("bob@x.io"));
+            assert_eq!(ours(&f), presses, "a press would start it over");
+            // Nobody is there.
+            let mut f = met();
+            let (r, stages) = moved(&mut f);
+            let e = r.unwrap_err();
+            assert_eq!((e.as_str(), stages.len()), (CHECK, 3));
+            assert!(cause(&e) == Cause::Check && cause(&e).needs_user());
+            assert_eq!(ours(&f), presses);
+            assert!((300.0..340.0).contains(&f.t), "{}", f.t);
+        }
+    }
+
+    /// The Connector sees the check where nothing is read here, and follows the page wherever it is: what it says counts.
+    #[test]
+    fn what_is_known_of_the_consent_elsewhere_counts() {
+        let bob = |f: &mut Fake, word: &dyn Fn() -> Word| {
+            told(f, word, |w| w.resign("bob@x.io", &PLAN, &|| true)).0
+        };
+        let mut f = Fake {
+            connector: None,
+            person: Some(900.0),
+            ..alice()
+        };
+        assert_eq!(bob(&mut f, &|| Word::Theirs), Ok(How::SignedIn));
+        assert!(f.t > 900.0 && !f.presses.contains(&"authorize".into()));
+        // It is through, long after: its account shows a moment later.
+        let asked = std::cell::Cell::new(0);
+        let word = || {
+            asked.set(asked.get() + 1);
+            if asked.get() < 800 {
+                Word::Theirs
+            } else {
+                Word::Nothing
+            }
+        };
+        let mut f = Fake {
+            connector: None,
+            person: Some(430.0),
+            ..alice()
+        };
+        assert_eq!(bob(&mut f, &word), Ok(How::SignedIn));
+        assert!(asked.get() > 800 && !f.presses.contains(&"authorize".into()));
+        let mut f = Fake {
+            captcha: true,
+            ..alice()
+        };
+        let over = || Word::Over("it is closed".into());
+        assert_eq!(bob(&mut f, &over), Err("it is closed".into()));
+        assert!(f.t < 15.0, "{}", f.t);
+    }
+
+    /// claude.ai asked the last time: they have the page opened again, and press it themselves.
+    #[test]
+    fn after_such_a_check_the_consent_is_theirs_to_press() {
+        let plan = Plan {
+            person: true,
+            ..PLAN
+        };
+        let run = |f: &mut Fake| steps(f, |w| w.resign("bob@x.io", &plan, &|| true));
+        let mut f = Fake {
+            connector: None,
+            person: Some(40.0),
+            ..alice()
+        };
+        let (r, stages) = run(&mut f);
+        assert_eq!(r, Ok(How::SignedIn));
+        assert_eq!(stages, [SIGNING_OUT, SIGNED_OUT, CHECKING]);
+        assert!(!f.presses.contains(&"authorize".into()));
+        // They had it loaded again, say: it names nobody for a while.
+        let mut f = Fake {
+            silent: true,
+            connector: None,
+            person: Some(60.0),
+            ..alice()
+        };
+        assert_eq!(run(&mut f).0, Ok(How::SignedIn));
+        // The page names another account: said at once all the same.
+        let mut f = Fake {
+            claude: Some("carol@x.io".into()),
+            connector: None,
+            ..alice()
+        };
+        let e = run(&mut f).0.unwrap_err();
+        assert!(
+            e.contains("not signed in with bob@x.io") && f.t < 40.0,
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_renewal_ends_at_such_a_check() {
+        // Already there, or after the press.
+        for (checked, presses) in [(Some(0.0), 0), (None, 1)] {
+            let mut f = Fake {
+                code_tab: true,
+                captcha: true,
+                checked,
+                ..alice()
+            };
+            let e = authorize(&mut f, "bob@x.io").unwrap_err();
+            assert_eq!((e.as_str(), f.presses.len()), (CHECK, presses));
+            assert!(f.t < 10.0);
+        }
+    }
+
     #[test]
     fn a_page_left_open_before_is_not_the_one_of_this_move() {
         for all in [true, false] {
@@ -1325,6 +1563,7 @@ mod tests {
             open: &mut || true,
             reload: &mut || {},
             on_stage: &mut |_: &str| {},
+            word: &|| Word::Nothing,
         }
         .authorize(email)
     }
@@ -1502,6 +1741,7 @@ mod tests {
                 open: &mut || true,
                 reload: &mut || {},
                 on_stage: &mut |_: &str| {},
+                word: &|| Word::Nothing,
             }
             .authorize("bob@x.io");
             (r, d.pressed)

@@ -91,6 +91,9 @@ pub(crate) const APPROVE: &[&str] = &[
     "अनुमति दें",
 ];
 
+/// What the buttons of claude.ai's check that a person is there (a captcha) name in every language: its maker.
+pub(crate) const CHECK_MAKER: &str = "hcaptcha";
+
 /// The folders of profiles of the Chromium-based browsers, their other channels and packagings included.
 pub(crate) fn profile_dirs() -> Vec<PathBuf> {
     let home = crate::paths::home_dir();

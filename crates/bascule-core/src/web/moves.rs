@@ -9,7 +9,9 @@
 //! 2. The Connector puts claude.ai on the account, without loading the user's pages again, and claude.ai says
 //!    that it takes that session. Else claude.ai goes back, and Claude in Chrome was not touched.
 //! 3. Claude in Chrome follows by itself, or is signed out and in (`a11y_flow.rs`), when the user asked or a session
-//!    needs it (`cic::Kept::used`), and no other switch came; the Connector presses claude.ai's consent.
+//!    needs it (`cic::Kept::used`), and no other switch came; the Connector presses claude.ai's consent. When
+//!    claude.ai asks there for a check that a person is there (a captcha), the page is theirs: nothing is pressed
+//!    any more, they are told, and the next try leaves them the consent too (`Cause::Check`).
 //! 4. Its page names the account. Else, signed out for nothing, it is signed in again where it was, and is not
 //!    signed out again for that account by itself (`cic::Kept::tried`).
 //! 5. The pages opened close and claude.ai goes back to what it was (`Back`, as after a renewal), unless it
@@ -20,8 +22,8 @@
 
 use super::{ask, push, take_answer, WebHub};
 use crate::a11y::{
-    cic_options, Browser, Hand, How, Pages, Plan as Pace, Who, LEFT, SIGNED_OUT, SIGNING_OUT,
-    UNSEEN,
+    cic_options, Browser, Hand, How, Pages, Plan as Pace, Who, Word, CHECK, CHECKING, LEFT,
+    SIGNED_OUT, SIGNING_OUT, UNSEEN,
 };
 use crate::cic::{cause, Cause, Wait};
 use crate::config::Account;
@@ -45,6 +47,7 @@ const LOOK_S: u64 = if cfg!(test) { 3 } else { 45 };
 const PACE: Pace = Pace {
     follow: 6.0,
     patience: 8.0,
+    person: false,
 };
 /// A window opens for a move once nobody has touched the keyboard or the mouse for this long; less when a session
 /// waits for it.
@@ -56,8 +59,8 @@ const PRESSING_MS: i64 = 1_500;
 pub struct CicFlow {
     pub id: i64,
     pub to: String,
-    /// "working" (Claude Bascule does it), "waiting" (the user signs Claude in Chrome out and in), "done",
-    /// "failed".
+    /// "working" (Claude Bascule does it), "waiting" (the user signs Claude in Chrome out and in), "check"
+    /// (claude.ai's consent page waits for the user), "done", "failed".
     pub stage: String,
     pub started_ms: i64,
     pub ended_ms: Option<i64>,
@@ -66,10 +69,16 @@ pub struct CicFlow {
     pub mode: String,
     /// The user asked for this move (the window shows it); else it runs without showing anything.
     pub by_user: bool,
+    /// claude.ai asked, on its consent page, for a check that a person is there (`WebHub::checks`).
+    #[serde(skip)]
+    pub checked: bool,
+    /// Claude in Chrome goes back to the account it was on (`Job::sign_in_again`).
+    #[serde(skip)]
+    pub way_back: bool,
 }
 
 pub fn moving(f: &CicFlow) -> bool {
-    matches!(f.stage.as_str(), "waiting" | "working")
+    matches!(f.stage.as_str(), "waiting" | "working" | "check")
 }
 
 /// What a move is started with.
@@ -130,11 +139,14 @@ pub(crate) trait Options {
     /// Wait until it is in view. Nothing is pressed.
     fn show(&mut self) -> Result<()>;
     fn look(&mut self, email: &str) -> Result<Who>;
-    /// `may`: whether it may be signed out, asked right before.
+    /// `person`: they press the consent themselves. `may`: whether it may be signed out, asked right before. `word`:
+    /// what is known of the consent beside its page.
     fn resign(
         &mut self,
         email: &str,
+        person: bool,
         may: &dyn Fn() -> bool,
+        word: &dyn Fn() -> Word,
         stage: &mut dyn FnMut(&str),
     ) -> Result<How>;
     /// The place it is in (`Place::name`), for the next time.
@@ -199,6 +211,7 @@ pub(crate) fn start(
             ..CicFlow::default()
         });
         hub.strayed.clear();
+        hub.was_let_in = None;
         // Where claude.ai goes back, written before anything changes.
         hub.goes_back();
     }
@@ -409,12 +422,16 @@ impl Job {
                 self.may_sign_out()?;
                 waits(Wait::Unused)
             }
+            Err(e) if e.is::<Stop>() => Err(e),
             Err(e) => {
-                if cause(&format!("{e:#}")).is_sign_in() {
+                let why = cause(&format!("{e:#}"));
+                if why.is_sign_in() {
                     self.note(|k| k.refused(&to.name));
                 }
                 let kept = self.web.lock().unwrap().cic.clone();
-                if let Some(was) = kept.was.filter(|w| kept.out && *w != to.name) {
+                // Once claude.ai wanted to see them, another consent would ask the same.
+                let back = kept.check.as_ref() != Some(&to.name);
+                if let Some(was) = kept.was.filter(|w| back && kept.out && *w != to.name) {
                     self.sign_in_again(page, &was);
                 }
                 Err(e)
@@ -453,9 +470,14 @@ impl Job {
     }
 
     fn resign(&self, page: &mut dyn Options, to: &Account, may: &dyn Fn() -> bool) -> Result<How> {
-        let consent = self.consent(to, 150);
+        let (consent, person) = (self.consent(to, 150), self.person(to));
+        let answer = std::cell::RefCell::new(None);
+        let word = || self.word(consent, &answer);
         let mut pressed = false;
-        let r = page.resign(&to.email, may, &mut |stage| {
+        let r = page.resign(&to.email, person, may, &word, &mut |stage| {
+            if stage == CHECKING {
+                self.web.lock().unwrap().checks(&self.paths);
+            }
             if stage == SIGNING_OUT {
                 pressed = true;
                 self.note(|k| k.signs_out());
@@ -472,8 +494,15 @@ impl Job {
             }
         });
         let Err(e) = r else { return r };
+        if e.to_string() == Stop::Over.to_string() {
+            return Err(Stop::Over.into());
+        }
+        if e.to_string() == CHECK {
+            return Err(e);
+        }
         // The Connector saw the page itself: it knows better why.
-        match take_answer(&self.web, consent).ok().flatten() {
+        let late = || take_answer(&self.web, consent).ok().flatten();
+        match answer.take().or_else(late) {
             Some(a) if a["ok"] != true => Err(refused(&a, to)),
             _ => Err(e),
         }
@@ -482,8 +511,54 @@ impl Job {
     /// The Connector presses the next consent page Claude in Chrome opens, when it names the account.
     fn consent(&self, to: &Account, secs: u64) -> i64 {
         let what = json!({"type": "move_consent", "to": to.name, "email": to.email,
-            "labels": APPROVE, "within": secs * 1000});
+            "labels": APPROVE, "within": secs * 1000,
+            "person": self.person(to), "front": self.plan.by_user});
         push(&self.web, what)
+    }
+
+    /// claude.ai asked last time for a check that a person is there: they press its consent themselves.
+    fn person(&self, to: &Account) -> bool {
+        self.web.lock().unwrap().cic.check.as_ref() == Some(&to.name)
+    }
+
+    /// What is known of the consent the Connector was asked about, beside what its page shows; `answer` is the
+    /// Connector's, once it has one. It says nothing before claude.ai asks for a check that a person is there. That
+    /// can last: another switch ends it. So does, at once, one on the way back to the former account: nobody asked for
+    /// that.
+    fn word(&self, consent: i64, answer: &std::cell::RefCell<Option<Value>>) -> Word {
+        let over = || Word::Over(Stop::Over.to_string());
+        let flow = |hub: &WebHub| {
+            let its = hub.cic_flow.as_ref().filter(|f| f.id == self.id);
+            // Kept for as long as it is wanted: not once nothing follows Claude Code there any more.
+            let wanted = hub.cic.check.as_ref() == Some(&self.plan.to.name);
+            its.map(|f| (f.checked, f.way_back, wanted))
+        };
+        let Some((checked, way_back, wanted)) = flow(&self.web.lock().unwrap()) else {
+            return over();
+        };
+        if !checked {
+            return Word::Nothing;
+        }
+        if self.still().is_err() || !(wanted || way_back) {
+            return over();
+        }
+        if way_back {
+            return Word::Over(CHECK.into());
+        }
+        if answer.borrow().is_none() {
+            match take_answer(&self.web, consent) {
+                Ok(a) => *answer.borrow_mut() = a,
+                // The browser closed, and the page with it.
+                Err(e) => return Word::Over(format!("{e:#}")),
+            }
+        }
+        match &*answer.borrow() {
+            None => Word::Theirs,
+            // They closed the page, or left it alone for too long.
+            Some(a) if a["check"] == true => Word::Over(CHECK.into()),
+            // It is through, or the Connector had given up before it saw the check.
+            Some(_) => Word::Nothing,
+        }
     }
 
     /// Signed out for nothing: Claude in Chrome goes back to the account it was on. The Connector has closed what its
@@ -497,9 +572,16 @@ impl Job {
         let Some(was) = list.ok().and_then(|l| l.by_name(name).cloned()) else {
             return;
         };
+        let turns = |way_back| {
+            if let Some(f) = self.web.lock().unwrap().cic_flow.as_mut() {
+                (f.way_back, f.checked) = (way_back, false);
+            }
+        };
+        turns(true);
         let back = (self.puts(&was, false))
             .and_then(|_| page.show())
             .and_then(|_| self.resign(page, &was, &|| false));
+        turns(false);
         if back.is_ok() {
             self.note(|k| k.looked(Who::Target, &was.name));
         }
@@ -512,7 +594,12 @@ impl Job {
         self.opened()?;
         let id = self.consent(to, 600);
         let end = std::time::Instant::now() + Duration::from_secs(610);
-        while std::time::Instant::now() < end {
+        let checked = || {
+            let hub = self.web.lock().unwrap();
+            hub.cic_flow.as_ref().is_some_and(|f| f.checked)
+        };
+        // The Connector says when a check that a person is there is over.
+        while std::time::Instant::now() < end || checked() {
             self.still()?;
             if let Some(a) = take_answer(&self.web, id)? {
                 if a["ok"] != true {
@@ -535,6 +622,9 @@ impl Job {
 /// What the Connector says of a consent page it did not press.
 fn refused(a: &Value, to: &Account) -> anyhow::Error {
     let email = &to.email;
+    if a["check"] == true {
+        return anyhow::anyhow!("{CHECK}");
+    }
     if a["again"] == true && a["reauth"] == true {
         return anyhow::anyhow!("{}", crate::renew::REAUTH);
     }
@@ -625,12 +715,16 @@ impl Options for ByAccess {
     fn resign(
         &mut self,
         email: &str,
+        person: bool,
         may: &dyn Fn() -> bool,
+        word: &dyn Fn() -> Word,
         stage: &mut dyn FnMut(&str),
     ) -> Result<How> {
+        let pace = Pace { person, ..PACE };
         let (place, page) = (self.place.clone(), self.pages.options.clone());
         let (again, reload) = (|| place.show(&page).is_ok(), self.reload());
-        self.hand()?.resign(email, &PACE, may, again, reload, stage)
+        self.hand()?
+            .resign(email, &pace, may, word, again, reload, stage)
     }
     fn place(&self) -> Option<String> {
         Some(self.place.name())

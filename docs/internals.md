@@ -1257,6 +1257,7 @@ changes: the next service goes on from there.
 | `sign_in_told` | The accounts the user was asked to sign in to claude.ai, and has not. |
 | `was` | The account it was signed out from, until it is signed in again: a move that fails goes back there. |
 | `lost` | The account it was signed out for and is not on, and how often: after three times, or once claude.ai refused it, it is not signed out for it again by itself (below). |
+| `check` | The account claude.ai wanted to see a person for, and nobody was there: going there is theirs to begin (below). |
 | `told` | They were told what a move costs, with the first one they had not asked for. |
 
 - **claude.ai** follows each switch once, however long the browser was closed, and is put back on Claude Code's
@@ -1277,6 +1278,7 @@ changes: the next service goes on from there.
 | `permission` | The Accessibility permission (macOS), asked once per version. | when it is given |
 | `not_installed` | Claude in Chrome, which is not in this browser. | every 30 s |
 | `sign_in` | A session of claude.ai's for the account: the user is asked once, with a button that opens the sign-in (Windows' and macOS's notifications take no click: they name the button that is in Settings → Browser). | when they have signed in |
+| `check` | The user's answer to claude.ai's check that a person is there (a captcha): asked, with a button that opens its page again. | when they ask, sign Claude in Chrome in themselves, or Claude Code goes to another account |
 | `in_use` | The user: one of claude.ai's pages is in front of the window they use, or was less than two minutes ago; or they are typing, when a window has to open. Looked at right before, however late the move is. | every 20 s |
 | `locked` | The screen: it is locked, and no window shows. | every 20 s |
 | `hidden` | Claude in Chrome's page in view: its window does not show. | every 10 min |
@@ -1288,8 +1290,8 @@ changes: the next service goes on from there.
 A new switch, the browser that comes back and Chrome reachable again are tried at once. What the user asked for
 (« Switch Claude in Chrome », « Use on claude.ai ») does not wait for them to stop using claude.ai. A failed move
 gets its cause from its error (`cic::cause`); one entry per try goes to the activity list, and a move made by itself
-never opens the window nor notifies, but to say, once, what signing Claude in Chrome out removed, and that it is no
-longer tried (`tried`).
+never opens the window nor notifies, but to say, once, what signing Claude in Chrome out removed, that it is no
+longer tried (`tried`), and that claude.ai waits for them (`check`).
 
 **When Claude Code needs it.** Moving Claude in Chrome may cost what the person saved in it (below), so it is moved for
 a session that needs it: one called its tools (`mcp__claude-in-chrome__*`) in the last 24 hours, or calls one now. The
@@ -1344,6 +1346,31 @@ everything is known to be there:
    account's whole address. After eight seconds the service's steps press it, on the same conditions. claude.ai's
    sign-in page in its place ends the move, with what it says: signed out, or `reauth` (Anthropic wants a more
    recent sign-in).
+
+   claude.ai can answer the press with a check that a person is there: hCaptcha's challenge, in a frame of its own
+   over the page (first seen on 25 December 2026, on each of four tries). It is theirs to answer, and nothing here
+   answers it or tries to pass for a person:
+
+   - It is known by the address of its frame, once that one is in view (the Connector, which says so at once:
+     `web.cic_check`), or by its buttons, which name their maker in every language (the accessibility,
+     `pages::CHECK_MAKER`). The first of the two to see it speaks for both (`WebHub::checks`, `a11y::Word`).
+   - From then on nothing is pressed on that page: a press would start the challenge over. It is put in front of them,
+     and a notification, the window and Settings → Browser say so (`stage` "check", `cic.check` in the journal), each
+     with a button that brings it back to the front (`move_show`).
+   - The move goes on from their answer. It ends when they close the page, when they gave no sign for five minutes (a
+     click there, or on one of those buttons), and after half an hour at most. Another switch ends it at once (one that
+     Claude in Chrome does not follow too), and the move that is owed then starts from there.
+   - It is written down as soon as it shows (`Kept::check`). Whatever ended that move, a crash or an update included,
+     nothing is tried again by itself for that account (`check` above), nor is Claude in Chrome signed in again where
+     it was, which would ask the same. A question with a button, and the same places, open the page again: its consent
+     is theirs to press then, once for each time they ask.
+   - When they sign Claude in Chrome in without them, the Connector sees claude.ai's page that follows
+     (`web.cic_done`), and its page is looked at.
+   - On the way back to the former account, after another failure, nobody asked for it: that way back is given up.
+   - A renewal by itself that meets one closes its page and is not tried again by itself with that claude.ai sign-in
+     (`SignIn::check_ms`): they are asked to sign in when its time comes, as for any other, and in that window they
+     answer it themselves.
+
 6. Its page names the account. Else, when it was signed out for nothing, claude.ai is put back on the account Claude
    in Chrome was on and it is signed in again there (at the next try that fails, when that one could not). It is tried
    again a minute, then five minutes later: what it had saved is gone already, and most troubles pass. The consent or
