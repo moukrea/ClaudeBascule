@@ -7,8 +7,9 @@ type Opts = {
   limits?: { kind: string; percentUsed: number; resetsAt?: string }[]
   /** The lines `bascule mod link` prints. */
   link?: string[]
-  /** The lines the second `bascule mod link` prints (the link starts again after 10 s). */
+  /** The lines the second and the third `bascule mod link` print (the link starts again after 10 s). */
   later?: string[]
+  last?: string[]
   /** `bascule mod link` goes on after its lines, as it does while the service is there. */
   stays?: boolean
   /** What `bascule mod report` prints for a limit. */
@@ -74,6 +75,7 @@ function stubs(on: any, o: Opts = {}, engine: any = null) {
   const spawns: any[] = []
   const prompts: any[] = []
   const toasts: string[] = []
+  const logs: string[] = []
   let state = o.state ?? { status: 'idle' }
   let turn = 0
   const call = (name: string, f: (...a: any[]) => any) =>
@@ -111,7 +113,7 @@ function stubs(on: any, o: Opts = {}, engine: any = null) {
   on('process.spawn', async function* ($: any, e: any) {
     if (o.broken && o.broken() === 'process.spawn') throw new Error('not in this build')
     spawns.push(e)
-    const lines = spawns.length === 1 ? o.link : spawns.length === 2 ? o.later : []
+    const lines = [o.link, o.later, o.last][spawns.length - 1]
     for (const line of lines ?? []) yield { stream: 'stdout', text: line + '\n' }
     if (o.stays) await deferred().promise
     return { value: { code: 0, signal: null } }
@@ -143,8 +145,13 @@ function stubs(on: any, o: Opts = {}, engine: any = null) {
     toasts.push(e.text)
     return { value: undefined }
   })
+  call('ui.log', ($: any, e: any) => {
+    logs.push(e.text)
+    return { value: undefined }
+  })
   return {
     clock,
+    logs,
     reports,
     runs,
     spawns,
@@ -1762,4 +1769,138 @@ test('a request that waits for long is told of once', async ($, on) => {
 
 test("nothing is said of an agent's that waits", async ($, on) => {
   expect(await waitsFor($, on, { agentId: 'a1' })).toEqual([[], [], []])
+})
+
+// ---- another account ------------------------------------------------------------------------
+
+/** What the service says as Claude Code goes to another account, at this moment. */
+const went = (from: string, to: string, at_ms: number, more: object = {}) =>
+  line('account', { from, to, at_ms, lang: 'en', text: `Now on ${to}: read again ({n} tokens).`, more: 'Its thinking stays there.', ...more })
+
+/** What a session on an account of the list is told of its usage. */
+const SOME = [{ kind: 'seven_day', percentUsed: 12, resetsAt: '2026-12-21T09:30:00.000Z' }]
+
+/** Requests that are answered, having had `written[i]` tokens written to the cache of the account (the last one stays). */
+function answers(on: any, written: number[], kept = 21000) {
+  let n = 0
+  on('turn.step', async function* ($: any, e: any) {
+    const cache_creation_input_tokens = written[Math.min(n++, written.length - 1)]
+    for (const c of STREAM) yield c
+    const usage = { model: e.model, input_tokens: 2, output_tokens: 9, cache_read_input_tokens: kept, cache_creation_input_tokens }
+    return { turnId: e.turnId, index: e.index, answer: 'All done.', toolUses: [], stopReason: 'end_turn', usage }
+  })
+}
+
+const rereads = (s: any) => s.reports.filter((r: any) => r.kind === 'reread').map((r: any) => r.tokens)
+/** Earlier than any switch below, which the session hears of ten seconds after its start. */
+const BEFORE = { model: 'claude-opus-5-6[1m]', messageCount: 9 }
+const AFTER = { model: 'claude-opus-5-6[1m]', messageCount: 11 }
+
+test("Claude's first answer on another account says that it read the conversation again, once", async ($, on) => {
+  const s = stubs(on, { limits: SOME, later: [went('Pro', 'Max', 5000)] })
+  answers(on, [90000, 90000, 313836, 90000])
+  await start($, s.clock)
+  await asksClaude($, BEFORE)
+  await s.clock.advance(10000)
+  // An agent's own conversation is not this one.
+  await asksClaude($, { ...AFTER, agentId: 'a1' })
+  expect(s.logs).toEqual([])
+  for (let i = 0; i < 2; i++) await asksClaude($, AFTER)
+  await s.clock.settle()
+  expect(s.logs).toEqual(['Now on Max: read again (314,000 tokens). Its thinking stays there.'])
+  expect(rereads(s)).toEqual([313838])
+})
+
+test('of a model whose thinking any account can read, nothing is said to stay behind', async ($, on) => {
+  const s = stubs(on, { limits: SOME, later: [went('Pro', 'Max', 5000)] })
+  answers(on, [50000])
+  await start($, s.clock)
+  await asksClaude($)
+  await s.clock.advance(10000)
+  // The one that answers now did not write it.
+  await asksClaude($, AFTER)
+  expect(s.logs).toEqual(['Now on Max: read again (50,000 tokens).'])
+})
+
+for (const [what, later, o] of [
+  ['back on the account of its last answer', [went('Pro', 'Max', 5000), went('Max', 'Pro', 6000)], {}],
+  ['little of it is new there', [went('Pro', 'Max', 5000)], { written: 30000 }],
+  ['the conversation has just begun, or another process held it before', [went('Pro', 'Max', 5000)], { first: false }],
+  ['it is compacted, or taken back, meanwhile', [went('Pro', 'Max', 5000)], { then: { ...AFTER, messageCount: 4 } }],
+  ['another conversation is opened in its place', [went('Pro', 'Max', 5000)], { moves: true }],
+  ['a request made before the switch is answered', [went('Pro', 'Max', 50000)], {}],
+  ['a long step is added to what the account has of it', [went('Pro', 'Max', 5000)], { kept: 300000 }],
+  ['the session has a key of its own', [went('Pro', 'Max', 5000)], { limits: [] }],
+  ['nobody was signed in before', [line('account', { from: null, to: 'Pro', at_ms: 5000, text: 'Now on Pro.' })], {}],
+] as const) {
+  test(`nothing is said to be read again: ${what}`, async ($, on) => {
+    const { written = 90000, kept, limits = SOME, first = true, then = AFTER, moves = false } = o as any
+    let id = 'conv-1'
+    const s = stubs(on, { limits, later: [...later], id: () => id })
+    answers(on, [written], kept)
+    await start($, s.clock)
+    if (first) await asksClaude($, BEFORE)
+    await s.clock.advance(10000)
+    if (moves) id = 'conv-2'
+    await asksClaude($, then)
+    await s.clock.settle()
+    expect(s.logs).toEqual([])
+    expect(rereads(s)).toEqual([])
+  })
+}
+
+test('the next switch is told of too, from where the session has come to', async ($, on) => {
+  const s = stubs(on, { limits: SOME, later: [went('Pro', 'Max', 5000)], last: [went('Max', 'Pro', 15000)] })
+  answers(on, [90000])
+  await start($, s.clock)
+  for (let i = 0; i < 3; i++) {
+    await asksClaude($)
+    await s.clock.advance(10000)
+  }
+  expect(s.logs).toEqual(['Now on Max: read again (90,000 tokens).', 'Now on Pro: read again (90,000 tokens).'])
+})
+
+test('a switch the session hears of after the answer is told of all the same', async ($, on) => {
+  const s = stubs(on, { limits: SOME, later: [went('Pro', 'Max', 1500)] })
+  answers(on, [3000, 90000, 700])
+  await start($, s.clock)
+  for (const ms of [0, 1000, 1000]) {
+    await s.clock.advance(ms)
+    await asksClaude($)
+  }
+  expect(s.logs).toEqual([])
+  await s.clock.advance(8000)
+  expect(s.logs).toEqual(['Now on Max: read again (90,000 tokens).'])
+  expect(rereads(s)).toEqual([90002])
+})
+
+test('where Claude Code keeps its sign-in for a while, an answer that read little says nothing yet', async ($, on) => {
+  const s = stubs(on, { limits: SOME, later: [went('Pro', 'Max', 10500, { keeps_ms: 31000 })] })
+  answers(on, [90000, 400, 90000])
+  await start($, s.clock)
+  await asksClaude($)
+  await s.clock.advance(10000)
+  // Still on Pro, then there.
+  await asksClaude($)
+  expect(s.logs).toEqual([])
+  await asksClaude($)
+  expect(s.logs).toEqual(['Now on Max: read again (90,000 tokens).'])
+})
+
+test('a refused request that goes again on another account counts from then', async ($, on) => {
+  const s = stubs(on, { limits: WEEK, later: [went('Pro', 'Max', 5000)], says: '{"again":true}' })
+  let n = 0
+  on('turn.step', async function* ($: any, e: any) {
+    n += 1
+    const refused = n === 2
+    if (!refused) for (const c of STREAM) yield c
+    const usage = refused ? null : { model: e.model, input_tokens: 0, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 90000 }
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: refused ? null : 'end_turn', usage }
+  })
+  await start($, s.clock)
+  await asksClaude($)
+  await s.clock.advance(10000)
+  await asksClaude($)
+  expect(n).toBe(3)
+  expect(s.logs).toEqual(['Now on Max: read again (90,000 tokens).'])
 })

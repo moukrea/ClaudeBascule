@@ -1574,6 +1574,8 @@ fn an_account_whose_token_is_being_renewed_is_waited_for() {
 #[test]
 fn an_account_signed_in_from_claude_code_joins_the_list() {
     let (mut d, _t) = three("unlisted", roomy(), roomy(), roomy());
+    let its = json!({"kind": "hello", "protocol": 2, "session": "s1", "interactive": true, "status": "idle"});
+    d.mods.lock().unwrap().report(&its, now_ms());
     let pro = d.paths.account_slot("pro");
     pro.set_account(Some(&who("pro"))).unwrap();
     d.accounts_tick();
@@ -1585,6 +1587,10 @@ fn an_account_signed_in_from_claude_code_joins_the_list() {
     read_all(&mut d);
     assert_eq!(active(&d), "other");
     assert_eq!(events_of(&d, "accounts.adopted").len(), 1);
+    // As after any switch, the sessions know where they are.
+    let next = || d.mods.lock().unwrap().next("s1", now_ms());
+    let c = std::iter::from_fn(next).find(|c| c["type"] == "account");
+    assert_eq!(c.unwrap()["to"], "other@example.com");
     let said = told(&d);
     assert!(said[0].contains("other@example.com added"), "{said:?}");
     let kept = AccountList::load(&d.paths.accounts_file()).unwrap();
@@ -2064,4 +2070,70 @@ fn an_account_of_an_organization_the_company_refuses_is_left_out() {
     d.auth_tick();
     assert_eq!(published(&d, "pro")["barred"], true);
     assert_eq!(d.review(), Moved::To("third".into()));
+}
+
+/// Each session learns where Claude Code went, for the mod to say what Claude had to read again there; what it was
+/// goes to the journal.
+#[test]
+fn the_sessions_learn_of_a_switch_and_say_what_was_read_again() {
+    let some = || windows(&[("five_hour", 10.0, 3 * HOUR), ("seven_day", 10.0, 3 * DAY)]);
+    let (mut d, _t) = three("sessions", some(), some(), some());
+    d.settings.language = "en".into();
+    d.settings.display_names.insert("pro".into(), "Work".into());
+    hello(&d, "old", true);
+    // « own » has a token of its own in its shell: the windows it is told of are no account's of the list.
+    for (id, ends) in [("s1", 3 * HOUR), ("s2", 3 * HOUR), ("own", HOUR)] {
+        let limits =
+            json!([{"kind": "five_hour", "percent": 9.0, "resets_at_ms": now_ms() + ends}]);
+        let its = json!({"kind": "hello", "protocol": 2, "session": id, "interactive": true, "status": "idle",
+            "limits": limits, "limits_at_ms": now_ms() - 1000});
+        d.mods.lock().unwrap().report(&its, now_ms());
+    }
+    d.mod_tick();
+    let switch = |d: &mut Daemon, to: &str| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        d.handle(Cmd::Switch {
+            to: to.into(),
+            follow: None,
+            reply: tx,
+        });
+        rx.recv().unwrap().unwrap();
+    };
+    switch(&mut d, "pro");
+    let told = |d: &Daemon, id: &str| {
+        let mut hub = d.mods.lock().unwrap();
+        let next = || hub.next(id, now_ms());
+        std::iter::from_fn(next).find(|c| c["type"] == "account")
+    };
+    for id in ["s1", "s2"] {
+        let c = told(&d, id).unwrap();
+        assert_eq!(
+            (&c["from"], &c["to"]),
+            (&json!("perso@example.com"), &json!("Work"))
+        );
+        assert!(c["at_ms"].as_i64().unwrap() <= now_ms());
+        assert_eq!(
+            c["text"],
+            "Now on Work: Claude has just read this conversation again there ({n} tokens)."
+        );
+        assert!(c["more"].as_str().unwrap().contains("earlier thinking"));
+    }
+    for id in ["old", "own"] {
+        assert_eq!(told(&d, id), None, "{id}");
+    }
+    let said = json!({"kind": "reread", "protocol": 2, "session": "s1", "tokens": 313_836});
+    d.mods.lock().unwrap().report(&said, now_ms());
+    d.rereads_tick();
+    let all = events_of(&d, "session.reread");
+    assert_eq!(all.len(), 1);
+    assert_eq!(
+        (&all[0]["data"]["tokens"], &all[0]["data"]["session"]),
+        (&json!(313_836), &json!("s1"))
+    );
+    d.rereads_tick();
+    assert_eq!(events_of(&d, "session.reread").len(), 1);
+    // Claude Code works with a key, by its settings: a switch changes nothing for any of them.
+    *d.auth.other.lock().unwrap() = Some("an API key".into());
+    switch(&mut d, "perso");
+    assert_eq!(told(&d, "s1"), None);
 }

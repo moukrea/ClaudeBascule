@@ -150,6 +150,8 @@ class Api:
         self.trouble, self.slow, self.agents, self.keeps = None, 0, 0, 0
         self.agents_model = None
         self.tokens = 10  # what each answer says that the conversation takes
+        # How many tokens of a conversation are written to the cache of an account that has not read it yet.
+        self.whole, self.read = 0, set()
         self.thinks = 0  # the seconds each answer thinks first, with no word of it
         self.busy = None  # a word of the prompts that every model but `sonnet` is too busy for
         self.kept = {}
@@ -310,9 +312,14 @@ class Api:
         starts, self.agents = (self.agents, 0) if call["kind"] == "prompt" else (0, self.agents)
         say(f"answered on {account.name}" + (f", with {starts} agents" if starts else ""))
         text = call["answer"] = f"Answer {len(self.calls)}, on account {account.name}."
+        reader = account.name, str((body.get("metadata") or {}).get("user_id"))
+        new = call["kind"] == "prompt" and reader not in self.read
+        if new:
+            self.read.add(reader)
         message = {"id": f"msg_{time.time_ns()}", "type": "message", "role": "assistant", "model": body.get("model"),
                    "content": [], "stop_reason": None, "stop_sequence": None,
-                   "usage": {"input_tokens": self.tokens, "output_tokens": 1}}
+                   "usage": {"input_tokens": self.tokens, "output_tokens": 1, "cache_read_input_tokens": 0,
+                             "cache_creation_input_tokens": self.whole if new else 0}}
         if not body.get("stream"):
             done = {**message, "content": [{"type": "text", "text": text}], "stop_reason": "end_turn"}
             return self.send(h, call, 200, done, account.headers())

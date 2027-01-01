@@ -1831,6 +1831,19 @@ fn stands(more: Value) -> Value {
     r
 }
 
+/// The next message its link is given to send; the service also tells each session where Claude Code went.
+fn message(link: &std::sync::mpsc::Receiver<Value>, secs: u64) -> Option<Value> {
+    let end = Instant::now() + at_most(secs);
+    loop {
+        let c = link
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+            .ok()?;
+        if c["type"] != "account" {
+            return Some(c);
+        }
+    }
+}
+
 /// Its report of a five-hour limit that stopped the session.
 fn limit(at: i64, resets_at: i64) -> Value {
     let stop = json!({"at_ms": at, "claim": "five_hour", "resets_at_ms": resets_at, "menu": false});
@@ -1859,7 +1872,7 @@ fn a_stopped_session_goes_on_by_itself() {
     let a = w.report(stopped.clone());
     assert!(a["menu"].is_string(), "{a}");
     w.wait("the switch", 10, |s| s["active"] == "pro");
-    let c = link.recv_timeout(at_most(10)).expect("the resume message");
+    let c = message(&link, 10).expect("the resume message");
     assert_eq!(
         (c["type"].clone(), c["text"].clone()),
         (
@@ -1896,8 +1909,7 @@ fn the_first_account_back_is_taken() {
     w.usage("perso", &[("five_hour", 100.0, back - t)]);
     w.report(limit(t, back));
     w.wait("the switch", 10, |s| s["active"] == "pro");
-    link.recv_timeout(at_most(10))
-        .expect("the first resume message");
+    message(&link, 10).expect("the first resume message");
     // It goes on, and meets the other account's limit.
     let turn = now();
     w.report(stands(json!({"status": "busy", "turn_at_ms": turn})));
@@ -1906,7 +1918,7 @@ fn the_first_account_back_is_taken() {
     let s = w.wait("no account left", 10, |s| s["waiting_return"].is_array());
     assert_eq!(s["waiting_return"][0], "perso", "{s}");
     assert!(
-        link.try_recv().is_err(),
+        message(&link, 0).is_none(),
         "nothing is sent while no account is there"
     );
     w.wait("back on the first account", 40, |s| s["active"] == "perso");
@@ -1918,7 +1930,7 @@ fn the_first_account_back_is_taken() {
         ["return after reset", "wall: five_hour"].contains(&why),
         "{last}"
     );
-    link.recv_timeout(at_most(10)).expect("the resume message");
+    message(&link, 10).expect("the resume message");
     assert_eq!(w.custody(&["perso", "pro"]), "perso");
 }
 

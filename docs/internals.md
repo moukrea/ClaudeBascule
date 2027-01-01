@@ -36,6 +36,40 @@ observation (Claude Code 2.1.x, November 2026); they can change with any Claude 
   live copy: copying it makes two holders, and the first refresh invalidates the other. Claude Code
   saves the answer only if the token it sent is still in place, and drops it otherwise.
 
+### What a switch costs a conversation
+
+Two things of a conversation stay with the account it was held on:
+
+- What Anthropic keeps of it to read it fast (the prompt cache, one hour): caches are apart between organizations.
+  Each session's first request on another account has the whole conversation read, and written to that account's
+  cache. Measured on 25 December 2026, on ten long sessions: 120,000 to 330,000 tokens each, a million for a switch.
+  Over two days and a half with eight switches, that was a tenth of all they wrote there, and half of what their own
+  compactions had them write.
+- Claude's thinking, for the later models: a block of Claude Fable 5.2, Mythos 5.2, Opus 5.6, Sonnet 5.6, Sonnet 5.5
+  or Haiku 5.5 is read on the account that produced it alone. Elsewhere the API leaves it out, without an error nor a
+  charge; back on that account, it is read again
+  ([Preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#account-bound-thinking)).
+  Nothing can take it along: the blocks are sealed. A compaction has the same effect on the account itself.
+
+Claude Code notes it in the transcript: an attachment `credential_org` names the organization (at a start, after a
+compaction, and when it is another one), a notice (« Claude can't use thinking from another organization ») comes before
+the request when the model's thinking stays behind, then `thinking_drop` with how many blocks were left out.
+
+The mod says what it was about once Claude has answered there (`movedTo`, `readAgain`, `sayRead`). The service tells each
+session of a switch (the command `account`), but for one with a token of its own. What the session says, and the journal
+(`session.reread`), is the first answer of the main loop on the other account that had 40,000 tokens or more read anew
+(the first request of a new session has some 25,000: Claude Code's instructions and tools), and more than were kept.
+Nothing is said when that is not sure, or there is nothing to say:
+
+- this process saw no answer of that conversation on the account before: it has just begun, or was opened since;
+- Claude Code is back on that account before it made any request, or nobody was signed in before the switch;
+- the session has a key in its shell: it is told of no usage window;
+- the conversation is shorter than at its last answer there: compacted, or taken back, it is another one;
+- on macOS, for as long as Claude Code may keep the sign-in it had (`Slot::keeps_ms`), an answer that read little.
+
+So a switch is made when it has to be, and Claude Code never goes back to an account for its own sake
+(`engine.rs`).
+
 ### Whose tokens they are
 
 Since December 2026 a sign-in writes who it is for next to the tokens: `claudeAiOauth.accountUuid` and

@@ -181,7 +181,9 @@ fn turn(d: &mut Daemon) {
 
 /// The next command of a session's link.
 fn next(d: &Daemon, id: &str) -> Option<Value> {
-    d.mods.lock().unwrap().next(id, now_ms())
+    let mut hub = d.mods.lock().unwrap();
+    // That Claude Code went elsewhere, each session is told at each switch.
+    std::iter::from_fn(|| hub.next(id, now_ms())).find(|c| c["type"] != "account")
 }
 
 /// The next resume request its mod gets.
