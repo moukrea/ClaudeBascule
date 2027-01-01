@@ -37,6 +37,8 @@ jobs:
         run: |
           for f in app/ui/{app,dom,i18n,avatars}.js extension/chrome/{background,popup,renew}.js tools/strings-check.js; do node --check "$f"; done
           node tools/strings-check.js
+      - name: The Connector on claude.ai's consent pages
+        run: node tools/connector-test.js
       - name: The extension shares the app's files, its version is the release's
         run: |
           tools/sync-extension.sh --check

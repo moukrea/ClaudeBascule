@@ -826,7 +826,7 @@ fn with_org(url: &str, org: &str) -> String {
 
 /// How long the Connector may take to answer about a consent page: by itself, and with the user, who
 /// signs in there (it gives up by itself after a quarter of an hour without a step).
-const ALONE: Duration = Duration::from_secs(100);
+const ALONE: Duration = Duration::from_secs(110);
 const TOGETHER: Duration = Duration::from_secs(35 * 60);
 
 impl Job<'_> {
@@ -1008,7 +1008,7 @@ impl Job<'_> {
         bail!(
             "{} ({})",
             r["error"].as_str().unwrap_or("?"),
-            r["page"].as_str().unwrap_or("")
+            crate::config::page_said(r["page"].as_str().unwrap_or(""))
         )
     }
 

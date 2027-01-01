@@ -1377,11 +1377,32 @@ everything is known to be there:
    first). What it lost is said as soon as it is out.
 5. The Connector presses claude.ai's consent page (`move_consent`): only the page opened since then, at
    `https://claude.ai/oauth/authorize` with Claude in Chrome's own `client_id`, and only when it names the
-   account's whole address. After eight seconds the service's steps press it, on the same conditions. claude.ai's
-   sign-in page in its place ends the move, with what it says: signed out, or `reauth` (Anthropic wants a more
-   recent sign-in).
+   account's whole address. When the Connector has pressed nothing for eight seconds, the service's steps press it, on
+   the same conditions. claude.ai's sign-in page in its place ends the move, with what it says: signed out, or `reauth`
+   (Anthropic wants a more recent sign-in).
 
-   claude.ai can answer the press with a check that a person is there: hCaptcha's challenge, in a frame of its own
+   **A press has the time claude.ai takes to answer it.** claude.ai first looks whether a person is there, by itself most
+   times (hCaptcha, without a challenge): a second or two, or much more on a computer with a lot to do. hCaptcha drops a
+   look that is under way when it is asked for another one (seen with its own test key), so a press started it over. Up to
+   0.24.0 the page was pressed every five or six seconds, nine times: on a busy computer the first tries of every move
+   failed (`claude.ai's consent was not accepted`, 19 December 2026 to 1 January 2027), the last of them with no challenge
+   in view. So:
+
+   - Once the page says something new since the first press (« Authorizing… »), the next press comes forty seconds after
+     it, and is the last one. When nothing shows, that press may be lost: twelve seconds, three presses at most, the last
+     of which has its forty seconds as well. The Connector (`TAKEN_MS`, `LOST_MS`) and the accessibility (`Presses`) count
+     the same way, for Claude Code's consent too. The Connector leaves a page after a hundred seconds (`MOST_MS`), and
+     makes no press that would have less than its forty.
+   - The Connector says when it presses (`web.cic_pressed`): the service's steps press nothing for forty-five seconds
+     from then on, and only once after that.
+   - The page is pressed behind Claude in Chrome's own, where Chrome slows a page down: fifteen seconds after the first
+     press, it comes in front. Claude in Chrome's own page is put back in view once it is through or gone (`closePast`):
+     in its place Chrome shows the one beside it, and the accessibility only sees the page in view.
+   - `cic.switched` and `cic.failed` say in the journal what came of it (`consent`): how many times the Connector pressed,
+     how long after the first one it was over, and for a failure the page's buttons and what it said since, without any
+     address.
+
+   claude.ai can also answer the press with a check that a person is there: hCaptcha's challenge, in a frame of its own
    over the page (first seen on 25 December 2026, on each of four tries). It is theirs to answer, and nothing here
    answers it or tries to pass for a person:
 
@@ -1527,11 +1548,11 @@ is followed: each folder is opened without following a link, and everything in i
 open folder (`flatpak.rs`). A second service in the user's home, with a state folder of its own (`BASCULE_STATE`),
 sets none of this up: the browsers belong to the first one.
 The host uses the socket next to itself when there is one; that socket answers the browser's
-methods only (`web.hello`, `web.next`, `web.capture`, `web.result`, `web.page`, `web.cic_done`, and the
-popup's `popup.*`: `control::browser_may`). No Flatpak permission is changed: what Claude Bascule writes in Flatpak's
-file about the application is a variable of its environment, which opens nothing (« How the browser is reached on
-Linux », below). The browser Claude Bascule works with is the setting `browser` (`chrome`, `chrome-flatpak`...; Chrome
-first when empty).
+methods only (`web.hello`, `web.next`, `web.capture`, `web.result`, `web.page`, `web.cic_check`, `web.cic_pressed`,
+`web.cic_done`, and the popup's `popup.*`: `control::browser_may`). No Flatpak permission is changed: what Claude
+Bascule writes in Flatpak's file about the application is a variable of its environment, which opens nothing (« How the
+browser is reached on Linux », below). The browser Claude Bascule works with is the setting `browser` (`chrome`,
+`chrome-flatpak`...; Chrome first when empty).
 
 #### How the pages are read and pressed
 
@@ -1591,10 +1612,14 @@ runner's shell in Privacy & Security → Accessibility, so the test program, sta
 allowed too. `BASCULE_A11Y_DEBUG=1` traces what each platform sees and presses, and what the
 fixture page receives.
 
+`tools/connector-test.js` plays the Connector's side of a consent page (`approve` in `background.js`) in a browser made of
+a few variables, on a clock of its own: slow answers, none, lost presses, a page that changes or goes.
+
 `tools/moves-e2e.py` (`tools/cic-e2e-linux.sh --moves`) plays whole moves with the real service, Connector and Chrome,
 a stand-in for claude.ai and one for Claude in Chrome with its real id (`tools/claude-in-chrome`): both ways it has to
 change accounts, slowly or not, used by a session or not, a call that waits for it, a switch corrected seconds later,
-a session that is missing or refused, a consent that does not go through, claude.ai that does not answer or is in use,
+a session that is missing or refused, a consent that does not go through, or only after a long time, claude.ai that does
+not answer or is in use,
 a browser that does not answer for half a minute, an account outside the list, other profiles with either extension or
 both, the user pressing its buttons themselves, the service killed in the middle, the browser closed, or opened for a
 sign-in; and claude.ai following beside a renewal, or with a page of theirs frozen. `tools/reach-e2e.py` (`--reach`)

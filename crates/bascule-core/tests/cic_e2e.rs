@@ -55,6 +55,8 @@ struct State {
     /// claude.ai answers a press of its consent with a check that a person is there, and how often it was pressed.
     captcha: bool,
     pressed: u32,
+    /// It looks for so long whether a person is there, by itself, before it answers (ms): each press starts that over.
+    looks: u32,
 }
 
 struct Server {
@@ -145,7 +147,7 @@ fn serve(s: TcpStream, state: &Mutex<State>) {
             let st = state.lock().unwrap();
             // Its sign-in page goes back once the user signed in: not with the sign-in there was.
             let claude = st.claude.as_ref().filter(|_| !st.too_old);
-            let v = serde_json::json!({"cic": st.cic, "claude": claude, "busy": st.busy, "site_out": st.site_out, "loads": st.loads, "captcha": st.captcha});
+            let v = serde_json::json!({"cic": st.cic, "claude": claude, "busy": st.busy, "site_out": st.site_out, "loads": st.loads, "captcha": st.captcha, "looks": st.looks});
             respond(s, "200 OK", "application/json", "", &v.to_string())
         }
         ("POST", "/cic/logout") => {
@@ -465,11 +467,16 @@ fn renew(lang: &str, claude: Option<&str>, target: &str) -> Outcome {
 
 /// `renew`, `too_old`: claude.ai asks to sign in again before it lets Claude Code in.
 fn renew_when(too_old: bool, lang: &str, claude: Option<&str>, target: &str) -> Outcome {
-    let server = Server::start(State {
+    let state = State {
         claude: claude.map(str::to_string),
         too_old,
         ..State::default()
-    });
+    };
+    renew_on(state, lang, target)
+}
+
+fn renew_on(state: State, lang: &str, target: &str) -> Outcome {
+    let server = Server::start(state);
     let pages = Pages {
         options: format!("{}/options.html", server.origin()),
         claude: server.origin(),
@@ -566,6 +573,27 @@ fn leaves_a_captcha_to_the_person() {
     assert_eq!(o.stages, [SIGNING_OUT, SIGNED_OUT, CHECKING]);
     assert_eq!(o.state.pressed, 1);
     assert_eq!(o.state.cic.as_deref(), Some("bob@example.com"));
+}
+
+/// claude.ai takes its time to answer the press of a consent, which a second press starts over.
+#[test]
+#[ignore = "needs Chrome and a desktop session"]
+fn gives_a_press_the_time_it_takes() {
+    if !allowed() {
+        return;
+    }
+    let slow = || State {
+        cic: Some("alice@example.com".into()),
+        claude: Some("bob@example.com".into()),
+        looks: 15_000,
+        ..State::default()
+    };
+    let o = play("fr", slow(), "bob@example.com");
+    assert_eq!(o.result.unwrap(), How::SignedIn);
+    assert_eq!((o.state.pressed, o.state.approved.len()), (1, 1));
+    let o = renew_on(slow(), "fr", "bob@example.com");
+    o.result.unwrap();
+    assert_eq!((o.state.pressed, o.state.code_approved.len()), (1, 1));
 }
 
 #[test]

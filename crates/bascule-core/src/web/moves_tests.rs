@@ -48,6 +48,8 @@ struct Room {
     /// The consent the Connector was asked to press. The person signs in themselves.
     consent: Option<i64>,
     by_hand: bool,
+    /// How often it presses each consent before claude.ai answers.
+    presses: u32,
     did: Vec<String>,
 }
 
@@ -289,6 +291,10 @@ impl Options for Page {
             room.check.as_ref().filter(its).map(|(_, they)| *they)
         };
         assert_eq!(word(), Word::Nothing);
+        for _ in 0..self.room.lock().unwrap().presses {
+            self.web.lock().unwrap().pressed(now_ms());
+            assert!(matches!(word(), Word::Pressed(ago) if (0.0..5.0).contains(&ago)));
+        }
         if let Some(they) = check {
             stage(CHECKING);
             if matches!(they, They::ClosePage | They::SignIn) {
@@ -316,6 +322,9 @@ impl Options for Page {
             .filter(|(n, _)| room.claude.as_ref() == Some(n));
         let answer = fails.map_or(json!({"ok": true}), |(_, a)| a);
         self.web.lock().unwrap().answered(id, answer.clone());
+        // claude.ai's sign-in page is there, behind the page in view maybe: nothing is waited for.
+        let ends = matches!(word(), Word::Over(_));
+        assert_eq!(ends, answer["again"] == true);
         if answer["ok"] != true {
             room.behind = true;
             if std::mem::take(&mut room.late) {
@@ -741,6 +750,39 @@ fn where_it_follows_claude_ai_claude_ai_stays() {
         t.web.lock().unwrap().renew_back.clone().unwrap().account,
         None
     );
+}
+
+/// The Connector says when it presses claude.ai's consent, and the journal has what came of that.
+#[test]
+fn what_came_of_the_presses_of_the_consent_is_kept() {
+    let kept = |t: &Test| {
+        t.moves(t.plan("b"));
+        let hub = t.web.lock().unwrap();
+        let (_, last) = hub.notes.back().unwrap();
+        last["consent"].clone()
+    };
+    let t = test("pressed");
+    t.set(|r| r.presses = 2);
+    let c = kept(&t);
+    assert!((0..20_000).contains(&c["ms"].as_i64().unwrap()), "{c}");
+    assert_eq!((&c["presses"], c.get("page")), (&json!(2), None));
+    // It was not accepted: what its page showed. The one of the way back is another one.
+    let t = test("refused");
+    let no = json!({"ok": false, "error": "x", "said": "x".repeat(900),
+        "page": "claude.ai/oauth/authorize [bob@example.com, Authorize]"});
+    t.set(|r| (r.presses, r.consent_fails) = (1, Some(("b".into(), no))));
+    let c = kept(&t);
+    assert_eq!(
+        (&c["presses"], c["said"].as_str().unwrap().len()),
+        (&json!(1), 300)
+    );
+    // Nobody's address.
+    assert_eq!(
+        c["page"],
+        "claude.ai/oauth/authorize [b•••@e•••.com, Authorize]"
+    );
+    // Nobody pressed it here: there is nothing to say.
+    assert_eq!(kept(&test("unpressed")), Value::Null);
 }
 
 #[test]

@@ -502,7 +502,7 @@ const PAST = {
 // Runs in claude.ai's page: whether it names `email` (a whole address), its button among
 // `labels`, which is pressed only when `press` and the page names the account at that moment, and whether
 // it asks for a check that a person is there (hCaptcha's challenge, in a frame of its own, there from the start and out
-// of view until then): nothing is pressed then.
+// of view until then): nothing is pressed then. `text` is what it said before the press.
 function consentLook(email, labels, press) {
   // Our own bar names the account too: not in the page's text, and gone from here on.
   document.getElementById("claude-bascule-bar")?.remove();
@@ -522,7 +522,7 @@ function consentLook(email, labels, press) {
   // They have just clicked or typed here, that frame included.
   const active = !!(navigator.userActivation && navigator.userActivation.isActive);
   if (pressed) button.click();
-  return { mine, others: named.some((n) => n !== email.toLowerCase()), button: !!button, pressed, check, active, buttons: buttons.map(word).slice(0, 8) };
+  return { mine, others: named.some((n) => n !== email.toLowerCase()), button: !!button, pressed, check, active, text, buttons: buttons.map(word).slice(0, 8) };
 }
 
 // Runs in claude.ai's sign-in page, in the sitting's window only: a bar over it says which account is
@@ -583,19 +583,35 @@ async function renewConsent(cmd) {
   return r;
 }
 
-// Follow the consent page of `client` in the tab `id` to its end. By itself a minute at most, and claude.ai's
-// sign-in page ends it: `again` (with `reauth` in its address: the session works, Anthropic wants a more
-// recent sign-in). In a sitting the user signs in there; it ends when they close the window, or a quarter
-// of an hour after their last step. A check that a person is there (a captcha) is theirs: nothing is pressed any
+// How long a press of the consent is given before another. claude.ai first looks whether a person is there, most times by
+// itself: that takes seconds, or tens of them on a busy computer, and each press starts it over. Less when the page shows
+// nothing new since: that press may be lost. By itself, a page is left `MOST_MS` at most.
+const TAKEN_MS = 40000, LOST_MS = 12000, MOST_MS = 100000;
+// The page then comes in front, for that long: one that is behind is given less of the computer.
+const FRONT_MS = 15000;
+
+// What a page says that it did not say before.
+function news(before, after) {
+  const lines = (s) => s.split("\n").map((l) => l.trim()).filter(Boolean);
+  const had = new Set(lines(before));
+  return lines(after).filter((l) => !had.has(l)).join(" / ");
+}
+
+// Follow the consent page of `client` in the tab `id` to its end. By itself a minute at most, longer while claude.ai
+// answers a press, and claude.ai's sign-in page ends it: `again` (with `reauth` in its address: the session works,
+// Anthropic wants a more recent sign-in). In a sitting the user signs in there; it ends when they close the window, or a
+// quarter of an hour after their last step. A check that a person is there (a captcha) is theirs: nothing is pressed any
 // more, which would start it over, and the page is left to them, in view, until they are done with it, close it, or
 // show no sign for `CHECK_MS`. With nobody asked to be there (a renewal by itself), it ends the page: `check`.
 async function approve(id, cmd, client) {
   const start = Date.now();
   const me = (following = { over: false, tab: id });
   const { sitting } = cmd.sitting ? await chrome.storage.session.get("sitting") : {};
-  let seen = null, page = "", at = "", moved = start, sent = start, back = 0, pressed = 0, since = 0, wrong = 0, nobody = 0, barred = 0, checked = cmd.person ? start : 0, told = false;
+  let seen = null, page = "", at = "", moved = start, sent = start, back = 0, pressed = 0, first = 0, since = 0, before = "", front = false, wrong = 0, nobody = 0, barred = 0, checked = cmd.person ? start : 0, told = false;
   const shown = () => (seen ? `${page} [${seen.buttons.join(", ")}]` : page || "nothing");
-  const goes = (now) => (cmd.sitting ? now - moved < 900000 : checked ? now - checked < CHECK_MS && now - start < CHECK_MOST_MS : now - start < 60000);
+  const refused = () => ({ ok: false, page: shown(), said: seen ? news(before, seen.text) : "", error: "claude.ai's consent was not accepted" });
+  const answering = (now) => pressed > 0 && now - since < TAKEN_MS;
+  const goes = (now) => (cmd.sitting ? now - moved < 900000 : checked ? now - checked < CHECK_MS && now - start < CHECK_MOST_MS : now - start < 60000 || (answering(now - 2000) && now - start < MOST_MS));
   while (goes(Date.now())) {
     await sleep(cmd.sitting ? 300 : 500);
     if (cmd.sitting && skipped) return { ok: false, skipped: true };
@@ -647,6 +663,9 @@ async function approve(id, cmd, client) {
       if (checked) {
         me.checked = true;
         checked = Math.max(checked, me.shown || 0, seen && seen.active ? Date.now() : 0);
+      } else if (first && !front && client === CIC_CLIENT && Date.now() - first > FRONT_MS) {
+        front = true;
+        await chrome.tabs.update(id, { active: true });
       }
       if (!seen || !seen.button) continue;
       if (!seen.mine) {
@@ -654,7 +673,7 @@ async function approve(id, cmd, client) {
         if (seen.others) {
           wrong = wrong || Date.now();
           if (Date.now() - wrong > (cmd.sitting ? 3000 : 10000)) return { ok: false, other: true, page: shown(), error: "claude.ai's page names another account" };
-        } else if (!cmd.sitting && !checked) { // theirs, it may be loaded again
+        } else if (!cmd.sitting && !checked && !answering(Date.now())) { // theirs, it may be loaded again
           nobody = nobody || Date.now();
           if (Date.now() - nobody > 20000) return { ok: false, page: shown(), error: "claude.ai's page did not name its account" };
         }
@@ -662,12 +681,22 @@ async function approve(id, cmd, client) {
       }
       wrong = nobody = 0;
       if (checked) continue;
-      // In a sitting the user may press it themselves.
-      if (pressed >= 3 && Date.now() - since > 8000 && !cmd.sitting) return { ok: false, page: shown(), error: "claude.ai's consent was not accepted" };
-      if (pressed < 3 && (!pressed || Date.now() - since > 6000)) {
-        await sleep(700); // the page settles before it takes a press
-        const p = await look(true);
-        if (p && p.pressed) { pressed++; since = Date.now(); }
+      if (pressed) {
+        const taken = seen.text !== before;
+        // Nor is it pressed again when that press would not have its time.
+        const over = pressed >= (taken ? 2 : 3) || (!cmd.sitting && Date.now() - start > MOST_MS - TAKEN_MS);
+        if (Date.now() - since < (taken || over ? TAKEN_MS : LOST_MS)) continue;
+        // In a sitting the user may press it themselves.
+        if (over && cmd.sitting) continue;
+        if (over) return refused();
+      }
+      await sleep(700); // the page settles before it takes a press
+      const p = await look(true);
+      if (p && p.pressed) {
+        pressed++;
+        since = Date.now();
+        if (!first) [first, before] = [since, p.text];
+        if (client === CIC_CLIENT) rpc("web.cic_pressed", { client: await CLIENT }).catch(() => {});
       }
     } catch (e) {
       // The page is on its way elsewhere.
@@ -675,7 +704,7 @@ async function approve(id, cmd, client) {
   }
   if (cmd.sitting) return { ok: false, late: true };
   if (checked) return { ok: false, check: true, page: shown(), error: "claude.ai asks for a check that a person is there" };
-  return { ok: false, page: shown(), error: pressed ? "claude.ai's consent was not accepted" : "the sign-in page did not open" };
+  return pressed ? refused() : { ok: false, page: shown(), error: "the sign-in page did not open" };
 }
 
 // They are done: claude.ai goes back to `to` (its saved session, which is the latest), else to what it
@@ -793,18 +822,20 @@ async function moveConsent(cmd) {
   return r;
 }
 
-// Close that page once it is past the consent.
+// Close that page once it is past the consent. Then, or once it is gone, Claude in Chrome's own is put in view again: in
+// its place, Chrome shows the page beside it.
 async function closePast(id) {
   for (const end = Date.now() + 60000; Date.now() < end; await sleep(500)) {
     const tab = await chrome.tabs.get(id).catch(() => null);
-    if (!tab) return;
     let u = null;
-    try { u = new URL(tab.url || ""); } catch { /* on its way */ }
-    if (u && PAST[CIC_CLIENT](u)) {
-      await sleep(500);
-      chrome.tabs.remove(id).catch(() => {});
-      return;
-    }
+    try { u = new URL((tab && tab.url) || ""); } catch { /* on its way */ }
+    const past = !!u && PAST[CIC_CLIENT](u);
+    if (tab && !past) continue;
+    for (const t of await optionsPages()) await chrome.tabs.update(t.id, { active: true }).catch(() => {});
+    if (!past) return;
+    await sleep(500);
+    chrome.tabs.remove(id).catch(() => {});
+    return;
   }
 }
 

@@ -23,6 +23,7 @@ cargo clippy --workspace -- -D warnings -D clippy::unchecked_time_subtraction
 (cd mod/bascule && claude plugin validate . && claude plugin test)   # the Claude Code mod
 (cd mod/pages && claude plugin validate . && claude plugin test)     # the pages published again
 node tools/strings-check.js # the texts, in six languages
+node tools/connector-test.js # how the browser extension follows claude.ai's consent pages
 tools/ui-behaviour.py       # what the window and the popup do (needs Playwright), tools/ui-check.py: their layout
 xvfb-run -a tools/window-e2e.py target/debug/bascule-app   # Linux: the window itself
 tools/claude-lab/lab.py     # Linux: the real Claude Code with this checkout (after cargo build -p bascule)

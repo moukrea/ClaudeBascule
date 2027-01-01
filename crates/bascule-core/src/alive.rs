@@ -640,19 +640,27 @@ mod tests {
     fn one_place_for_one_service() {
         let t = folder("one");
         let take = || Place::take(&t.0, Some(Duration::ZERO)).unwrap();
+        // A program another test starts at that very moment has our files open for an instant.
+        let free = || {
+            let soon = |_| {
+                std::thread::sleep(Duration::from_millis(10));
+                !is_there(&t.0)
+            };
+            (0..500).any(soon)
+        };
         assert!(!is_there(&t.0));
         let first = take().expect("nobody has it");
         assert!(is_there(&t.0));
         assert!(take().is_none(), "two services");
         // It is given back however the process ends: here, with the file it holds.
         drop(first);
-        assert!(!is_there(&t.0));
+        assert!(free());
         // Another program looks at this very moment: that one is not the service.
         let other = open_lock(&place_file(&t.0)).unwrap();
         other.try_lock_shared().unwrap();
         assert!(!is_there(&t.0));
         drop(other);
-        assert!(take().is_some());
+        assert!((0..500).any(|_| free() && take().is_some()));
     }
 
     /// The one before ends: the new one has the place as soon as it is gone, and the system's own
