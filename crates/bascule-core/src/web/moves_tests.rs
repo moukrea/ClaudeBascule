@@ -280,7 +280,7 @@ impl Options for Page {
         }
         stage(SIGNED_OUT);
         // The Connector presses the consent; the page then names the account claude.ai is on.
-        let id = (0..400).find_map(|_| {
+        let id = (0..4_000).find_map(|_| {
             std::thread::sleep(Duration::from_millis(5));
             self.room.lock().unwrap().consent.take()
         });

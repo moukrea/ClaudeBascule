@@ -210,18 +210,22 @@ fn a_read_that_panics_is_a_failed_one() {
 #[test]
 fn slow_reads_do_not_hold_the_loop() {
     let (mut d, _t) = daemon("slow", false);
-    let n = reads(&mut d, 1_500, room);
+    let n = reads(&mut d, 0, room);
+    let (gate, made) = (Gate::default(), d.reader.how.clone());
+    let g = gate.clone();
+    d.reader.how = Arc::new(move |job: &Job| {
+        g.pass();
+        made(job)
+    });
     let start = Instant::now();
     // Asked again and again: one read at a time for an account.
     for _ in 0..10 {
         d.read_due(true);
     }
-    assert!(
-        start.elapsed() < Duration::from_millis(1_200),
-        "{:?}",
-        start.elapsed()
-    );
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(20), "{took:?}");
     assert_eq!(percent(&d, "pro", "five_hour"), 10.0);
+    gate.open();
     let_reads_end(&mut d);
     assert_eq!(n.load(Ordering::SeqCst), 2);
     assert_eq!(percent(&d, "pro", "five_hour"), 5.0);

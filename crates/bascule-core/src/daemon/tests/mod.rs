@@ -227,6 +227,12 @@ impl Gate {
     }
 }
 
+/// A wait of so many milliseconds, in seconds, as it was set, in whole fives: on a slow computer, some seconds of it may
+/// have gone by.
+fn as_set(left_ms: i64) -> i64 {
+    (left_ms + 4_999).div_euclid(5_000) * 5
+}
+
 /// The service's reads are over, and taken.
 fn read_all(d: &mut Daemon) {
     for _ in 0..5_000 {

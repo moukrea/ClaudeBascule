@@ -13,7 +13,7 @@ range=${last:+$last..}HEAD
 mapfile -t subjects < <(git log --no-merges --format='%s' "$range")
 [ ${#subjects[@]} -gt 0 ] || exit 0
 # What a release is made of, without its tests and its documentation.
-shipped=(crates app mod extension dist Cargo.toml Cargo.lock ':(exclude,glob)**/tests/**' ':(exclude,glob)**/tests.rs' ':(exclude,glob)**/*.md')
+shipped=(crates app mod extension dist Cargo.toml Cargo.lock ':(exclude,glob)**/tests/**' ':(exclude,glob)**/tests.rs' ':(exclude,glob)**/*_tests.rs' ':(exclude,glob)**/*.md')
 if [ -n "$last" ] && [ "${2:-}" != --force ] && git diff --quiet "$last" HEAD -- "${shipped[@]}"; then
   echo "nothing people run has changed since $last" >&2
   exit 0

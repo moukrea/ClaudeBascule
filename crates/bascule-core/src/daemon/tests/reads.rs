@@ -36,11 +36,10 @@ fn sign_in(d: &mut Daemon, name: &str, token: Option<Value>) {
 #[test]
 fn a_dead_network_never_holds_the_loop() {
     let (mut d, _t) = daemon("reads-slow", false);
-    let gate = Arc::new(Mutex::new(()));
-    let closed = gate.lock().unwrap();
+    let gate = Gate::default();
     let g = gate.clone();
     answers(&mut d, move |_| {
-        drop(g.lock());
+        g.pass();
         Err("usage: request failed: timed out".into())
     });
     for n in ["perso", "pro"] {
@@ -50,13 +49,10 @@ fn a_dead_network_never_holds_the_loop() {
     for _ in 0..3 {
         d.accounts_tick();
     }
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        start.elapsed()
-    );
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(20), "{took:?}");
     assert!(!d.reader.is_quiet());
-    drop(closed);
+    gate.open();
     read_all(&mut d);
     // The last good numbers stay, and it is tried again soon, then later.
     assert!(d.usage_of("pro").is_some());
