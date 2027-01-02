@@ -26,14 +26,14 @@ is "the first release" "$(version)" 0.1.0
 git tag v0.1.0
 is "nothing since" "$(version)" ""
 for f in README.md docs/internals.md .github/workflows/ci.yml tools/x.sh crates/core/tests/service.rs \
-  crates/core/src/daemon/tests/updates.rs crates/core/src/update/tests.rs mod/bascule/tests/x.test.ts mod/README.md; do
+  crates/core/src/daemon/tests/updates.rs crates/core/src/update/tests.rs crates/core/src/web/moves_tests.rs mod/bascule/tests/x.test.ts mod/README.md; do
   change "docs: $f" "$f"
 done
 is "documentation, tests and tools only" "$(version)" ""
 is "the same, asked for" "$(version --force)" 0.1.1
 change "fix: the service" crates/core/src/daemon/updates.rs
 is "then a fix" "$(version)" 0.1.1
-is "its notes name what came before too" "$(grep -c '^- ' notes)" 10
+is "its notes name what came before too" "$(grep -c '^- ' notes)" 11
 change "feat(app): a button" app/ui/app.js
 is "a feature" "$(version)" 0.2.0
 change "fix!: another format" dist/install.sh

@@ -31,7 +31,7 @@ fn unauthorized() -> Value {
 
 /// The wait before the next try, in seconds.
 fn next_in(d: &mut Daemon) -> i64 {
-    (wait(d, "s1") + 500) / 1000
+    as_set(wait(d, "s1"))
 }
 
 /// What the quotas' reads bring from now on, and one of the account in use.

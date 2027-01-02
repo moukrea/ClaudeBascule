@@ -268,7 +268,7 @@ fn a_refusal_told_before_sent_is_a_try_too() {
     for n in 0..6 {
         stopped(&d, "s1", now_ms() + n, Some("five_hour"), None, json!({}));
         turn(&mut d);
-        waits.push((listed(&mut d, "s1").ready_at_ms - now_ms() + 500) / 1000);
+        waits.push(as_set(listed(&mut d, "s1").ready_at_ms - now_ms()));
         listed(&mut d, "s1").ready_at_ms = 0;
         d.process_resume();
         asked(&d, "s1");

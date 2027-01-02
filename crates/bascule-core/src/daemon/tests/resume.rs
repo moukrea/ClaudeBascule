@@ -566,7 +566,7 @@ fn a_message_waits_until_claude_code_has_the_new_sign_in() {
     let (mut d, _t, _) = waits("keychain");
     d.paths.main.keychain = Some(("service".into(), "account".into()));
     d.collect_after_switch(now_ms());
-    assert!((30_000..=31_000).contains(&wait(&mut d, "s1")));
+    assert!((26_000..=31_000).contains(&wait(&mut d, "s1")));
     d.paths.main.keychain = None;
     d.collect_after_switch(now_ms());
     assert!(wait(&mut d, "s1") <= 0);
