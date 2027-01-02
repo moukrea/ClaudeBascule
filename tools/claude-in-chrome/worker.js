@@ -1,6 +1,7 @@
 // The stand-in's account, as Claude in Chrome 1.0.121 has it (read in its bundle, December 2026):
-// - « Log in » opens claude.ai's consent page in a tab; the page hands its answer over with a message
-//   (`oauth_redirect`), and the tab then shows claude.ai/chrome/installed.
+// - « Log in » opens claude.ai's consent page in a tab, or loads the one it opened before again, in front, while that
+//   one is still there; the page hands its answer over with a message (`oauth_redirect`), and the tab then shows
+//   claude.ai/chrome/installed.
 // - « Log out » also removes the shortcuts saved in the browser (`shortcuts` here).
 // - With `follow` (a flag of Anthropic's servers), it goes by itself to the account claude.ai is on, as its
 //   script on claude.ai's pages reports it: silently for an account it was on before, after « Continue » for
@@ -46,13 +47,19 @@ async function site() {
   await new Promise((r) => setTimeout(r, s.slow || 700));
   return write(become(await read(), who));
 }
+let consent;
 async function signIn() {
   const s = await read();
   const state = crypto.randomUUID();
   await write({ ...s, state });
   const q = new URLSearchParams({ client_id: CLIENT, response_type: "code", scope: "user:profile user:inference user:chat",
     redirect_uri: `chrome-extension://${chrome.runtime.id}/oauth_callback.html`, state, code_challenge: "x", code_challenge_method: "S256" });
-  await chrome.tabs.create({ url: "https://claude.ai/oauth/authorize?" + q });
+  const page = "https://claude.ai/oauth/authorize", url = page + "?" + q;
+  const open = consent && (await chrome.tabs.get(consent).catch(() => null));
+  if (open && (open.pendingUrl || open.url || "").startsWith(page)) {
+    await chrome.tabs.update(open.id, { url, active: true });
+    await chrome.windows.update(open.windowId, { focused: true });
+  } else consent = (await chrome.tabs.create({ url })).id;
 }
 chrome.runtime.onMessage.addListener((m) => {
   if (m.type === "site") one(site);

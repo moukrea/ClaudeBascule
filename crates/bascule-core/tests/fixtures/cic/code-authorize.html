@@ -28,15 +28,15 @@
   <p id="lead"></p>
   <ul id="scopes"></ul>
   <div class="who" id="who"></div>
-  <div class="acts"><button id="deny"></button><button class="go" id="go"></button></div>
+  <div class="acts"><span id="says" role="status"></span><button id="deny"></button><button class="go" id="go"></button></div>
 </div>
 <script>
 const params = new URLSearchParams(location.search);
 const LANG = params.get("lang") || "en";
 const T = {
-  en: { title: "Claude Code would like to connect", lead: "Connect Claude Code to your Claude account.", scopes: ["Access your profile", "Use Claude on your behalf"], as: "Logged in as", deny: "Decline", go: "Authorize" },
-  fr: { title: "Claude Code souhaite se connecter", lead: "Connecter Claude Code à votre compte Claude.", scopes: ["Accéder à votre profil", "Utiliser Claude en votre nom"], as: "Connecté en tant que", deny: "Refuser", go: "Autoriser" },
-  ja: { title: "Claude Code が接続を求めています", lead: "Claude Code を Claude アカウントに接続します。", scopes: ["プロフィールへのアクセス", "あなたに代わって Claude を使用"], as: "ログイン中:", deny: "拒否", go: "許可" },
+  en: { title: "Claude Code would like to connect", lead: "Connect Claude Code to your Claude account.", scopes: ["Access your profile", "Use Claude on your behalf"], as: "Logged in as", deny: "Decline", go: "Authorize", goes: "Authorizing…" },
+  fr: { title: "Claude Code souhaite se connecter", lead: "Connecter Claude Code à votre compte Claude.", scopes: ["Accéder à votre profil", "Utiliser Claude en votre nom"], as: "Connecté en tant que", deny: "Refuser", go: "Autoriser", goes: "Autorisation en cours…" },
+  ja: { title: "Claude Code が接続を求めています", lead: "Claude Code を Claude アカウントに接続します。", scopes: ["プロフィールへのアクセス", "あなたに代わって Claude を使用"], as: "ログイン中:", deny: "拒否", go: "許可", goes: "許可しています…" },
 }[LANG];
 document.getElementById("title").textContent = T.title;
 document.getElementById("lead").textContent = T.lead;
@@ -48,11 +48,21 @@ setTimeout(async () => {
   document.getElementById("who").textContent = T.as + " " + st.claude;
 }, 800);
 document.getElementById("deny").addEventListener("click", () => { location.href = "/oauth/denied"; });
-document.getElementById("go").addEventListener("click", async () => {
+const approve = async () => {
   await fetch("/oauth/approve?app=code", { method: "POST" });
   // claude.ai sends the browser on to Claude Code's own address, which finishes the sign-in.
   const back = params.get("redirect_uri") || "/oauth/denied";
   location.href = back + "?code=fixture&state=" + encodeURIComponent(params.get("state") || "");
+};
+let looks;
+document.getElementById("go").addEventListener("click", async () => {
+  const st = await (await fetch("/state", { cache: "no-store" })).json();
+  if (!st.looks) return approve();
+  // claude.ai looks by itself whether a person is there, and says that it is at it.
+  fetch("/pressed", { method: "POST" });
+  document.getElementById("says").textContent = T.goes;
+  clearTimeout(looks);
+  looks = setTimeout(approve, st.looks);
 });
 </script>
 </body>

@@ -450,6 +450,31 @@ fn a_page_of_a_move_in_another_profile_is_known_to_be_there() {
     assert_eq!(sees("y", 7), (json!(false), 1));
 }
 
+/// The Connector in charge says that it has pressed claude.ai's consent, for the move that runs.
+#[test]
+fn a_press_of_the_consent_is_said_by_the_connector_in_charge() {
+    let l = lab("press");
+    l.hello("x");
+    l.hello("y");
+    let web = &l.ctx.web;
+    let pressed = |client: &str| {
+        l.call("web.cic_pressed", json!({"client": client}))
+            .unwrap();
+        let hub = web.lock().unwrap();
+        let its = hub.cic_flow.as_ref().and_then(|f| f.pressed);
+        its.map(|p| p.times)
+    };
+    assert_eq!(pressed("x"), None, "no move runs");
+    web.lock().unwrap().cic_flow = Some(crate::web::CicFlow {
+        stage: "working".into(),
+        ..Default::default()
+    });
+    let said = ["y", "x", "x"].map(pressed);
+    assert_eq!(said, [None, Some(1), Some(2)]);
+    web.lock().unwrap().cic_flow.as_mut().unwrap().stage = "done".into();
+    assert_eq!(pressed("x"), Some(2), "it is over");
+}
+
 /// Its sandbox may hold anything: what it says of itself is not believed.
 #[cfg(target_os = "linux")]
 #[test]

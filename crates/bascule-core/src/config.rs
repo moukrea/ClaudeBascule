@@ -288,6 +288,11 @@ pub fn mask_emails(text: &str) -> String {
     out + rest
 }
 
+/// What a page of somebody else's said, for the journal: no address in it, nor more than a few lines.
+pub fn page_said(text: &str) -> String {
+    mask_emails(text).chars().take(300).collect()
+}
+
 /// `mask_emails` on every text of a value.
 pub fn mask_value(v: &mut serde_json::Value) {
     match v {

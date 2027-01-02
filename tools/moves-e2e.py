@@ -44,6 +44,19 @@ yes.onclick = (e) => {
 };
 const answer = () => { box.style.visibility = "hidden"; goes({ isTrusted: true }); };
 </script>"""
+# The same, which looks for so many milliseconds whether a person is there, by itself, before it answers: each press starts
+# that over.
+LOOKS = """<p id="says" role="status"></p>
+<script>{
+  const yes = document.getElementById("yes"), goes = yes.onclick;
+  let looks;
+  yes.onclick = () => {
+    fetch("/pressed");
+    document.getElementById("says").textContent = "Authorizing…";
+    clearTimeout(looks);
+    looks = setTimeout(() => goes({ isTrusted: true }), %d);
+  };
+}</script>"""
 CHALLENGE = """<!doctype html><title>hCaptcha</title><p>Please click each image containing a boat</p><button>Skip Challenge</button>
 <button aria-haspopup="true" aria-label="About hCaptcha & Accessibility Options">…</button><button aria-label="hCaptcha logo, opens new window with more information">h</button>"""
 
@@ -58,8 +71,10 @@ class Web(base.Web):
         self.cics, self.others, self.profiles, self.cic_again, self.cic_changed = [], [], False, set(), set()
         # The account claude.ai answers with an error page for, and how long it takes to say whose session it has.
         self.flaky, self.slow = None, 0
-        # Those whose consent wants to see a person there, and how often it was pressed.
-        self.captcha, self.pressed = set(), 0
+        # Those whose consent wants to see a person there, how long it looks for one by itself, and how often it was pressed.
+        self.captcha, self.looks, self.pressed = set(), 0, 0
+        # How long that page takes to load, and how often it was asked for.
+        self.loads, self.consents = 0, 0
         super().__init__(lab)
 
     @property
@@ -87,7 +102,9 @@ class Web(base.Web):
         elif path == "/oauth/authorize" and q.get("client_id") == CIC_CLIENT and who in self.cic_changed:
             page.send(200, f"<title>Authorize | Claude</title><p>Logged in as {who}@example.com</p><button>Go on</button>")
         elif path == "/oauth/authorize" and q.get("client_id") == CIC_CLIENT and who and who not in self.cic_again:
-            page.send(200, CONSENT % {"email": who + "@example.com", "who": who, "cic": CIC, "real": "true" if self.real_press else "false"} + (CAPTCHA if who in self.captcha else ""))
+            self.consents += 1
+            time.sleep(self.loads)
+            page.send(200, CONSENT % {"email": who + "@example.com", "who": who, "cic": CIC, "real": "true" if self.real_press else "false"} + (CAPTCHA if who in self.captcha else LOOKS % self.looks if self.looks else ""))
         elif path in ("/one", "/two", "/three", "/chat"):
             page.send(200, CHAT % path)
         else:
@@ -615,17 +632,22 @@ def scenario_stops_following(l):
     l.untouched()
 
 
+def no_claude_ai(l):
+    """Their pages of claude.ai are closed; another one is open."""
+    l.cdp("Target.createTarget", url="https://platform.claude.com/docs")
+    for t in l.cdp("Target.getTargets")["targetInfos"]:
+        if t["type"] == "page" and t["url"].startswith("https://claude.ai/"):
+            l.cdp("Target.closeTarget", targetId=t["targetId"])
+    l.wait("no page of claude.ai is open", lambda: l.pages() == ["https://platform.claude.com/docs"], 10, l.pages)
+
+
 def scenario_follows_slowly(l):
     """It follows claude.ai and takes twelve seconds, no page of claude.ai's being open: what is saved in it stays."""
     l.computer("a", "b", on="a", cic={"follow": True, "known": ["a", "b"], "slow": 12000})
     l.kept(account="a", used_ms=now())
     l.idle(30)
     l.go()
-    l.cdp("Target.createTarget", url="https://platform.claude.com/docs")
-    for t in l.cdp("Target.getTargets")["targetInfos"]:
-        if t["type"] == "page" and t["url"].startswith("https://claude.ai/"):
-            l.cdp("Target.closeTarget", targetId=t["targetId"])
-    l.wait("no page of claude.ai is open", lambda: l.pages() == ["https://platform.claude.com/docs"], 10, l.pages)
+    no_claude_ai(l)
     l.switch("b")
     l.cic_on("b")
     time.sleep(6)
@@ -812,6 +834,66 @@ def scenario_captcha(l):
     check(stage() == "check" and not [s for s in l.web.seen[seen:] if s[0] == "claude.ai/seen"], "nobody presses it for them")
     l.run_in(CONSENT_PAGE, "document.getElementById('yes').click()")
     l.cic_on("a", 60)
+    l.tidy()
+
+
+def scenario_consent_slow(l):
+    """claude.ai takes twenty seconds to answer the press of its consent, on a computer with much to do: it is pressed once, and its page comes in front meanwhile."""
+    l.computer("a", "b", on="a", cic={})
+    l.web.looks = 20000
+    l.kept(account="a", used_ms=now())
+    l.idle(30)
+    l.go()
+    l.switch("b")
+    l.wait("it is pressed", lambda: l.web.pressed, 90, l.where)
+    seen = lambda: l.run_in(CONSENT_PAGE, "document.visibilityState")
+    check(seen() == "hidden", "behind the page in view")
+    l.wait("it comes in front", lambda: seen() == "visible", 18, seen)
+    l.cic_on("b", 60)
+    journal(l)
+    check(l.web.pressed == 1 and not l.events("cic.failed"), f"it was pressed once {l.web.pressed}")
+    came = l.events("cic.switched")[-1]["data"]["consent"]
+    check(came["presses"] == 1 and came["ms"] > 19000, f"the journal has it {came}")
+    l.back("S-a")
+    l.tidy()
+
+
+def scenario_consent_slow_alone(l):
+    """The same with no page of claude.ai open, and a consent page that takes eleven seconds to load: Claude in Chrome's own page is in view again once it is through, and its Log in was pressed once."""
+    l.computer("a", "b", on="a", cic={})
+    l.web.looks, l.web.loads = 20000, 11
+    l.kept(account="a", used_ms=now())
+    l.idle(30)
+    l.go()
+    no_claude_ai(l)
+    l.switch("b")
+    l.cic_on("b", 120)
+    journal(l)
+    check((l.web.consents, l.web.pressed) == (1, 1) and not l.events("cic.failed"), f"it was opened once, and pressed once {l.web.consents} {l.web.pressed}")
+    time.sleep(3)
+    check(l.pages() == ["https://platform.claude.com/docs"], "no page of ours is left")
+
+
+def scenario_consent_never(l):
+    """claude.ai never answers the press of its consent: it is given up, and what its page said is kept. It goes there at the next try."""
+    l.computer("a", "b", on="a", cic={})
+    l.web.looks = 3600000
+    l.kept(account="a", used_ms=now())
+    l.idle(30)
+    l.go()
+    l.switch("b")
+    l.wait("it is pressed", lambda: l.web.pressed, 90, l.where)
+    t0 = time.time()
+    l.web.looks = 0  # the way back, and the next try
+    l.wait("it failed", lambda: l.events("cic.failed"), 200, l.where)
+    print("   %.0f s after the first press" % (time.time() - t0))
+    journal(l)
+    came = l.events("cic.failed")[0]["data"]
+    check(came["error"] == "claude.ai's consent was not accepted" and came["cause"] == "other", f"it is said {came}")
+    check(came["consent"]["presses"] == 2 and came["consent"]["said"] == "Authorizing…", "the journal has what its page said")
+    check(l.web.pressed == 3, f"the Connector pressed it twice, and the accessibility once {l.web.pressed}")
+    l.cic_on("b", 180)
+    l.back("S-a")
     l.tidy()
 
 

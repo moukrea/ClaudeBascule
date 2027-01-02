@@ -49,6 +49,7 @@ pub const BROWSER_METHODS: &[&str] = &[
     "web.result",
     "web.page",
     "web.cic_check",
+    "web.cic_pressed",
     "web.cic_done",
 ];
 
@@ -1484,6 +1485,14 @@ fn dispatch(ctx: &Arc<Ctx>, method: &str, p: &Value) -> Result<Value> {
             let mut hub = ctx.web.lock().unwrap();
             if hub.heard(client_of(p), now_ms()) {
                 hub.checks(&ctx.paths);
+            }
+            Ok(json!({"ok": true}))
+        }
+        // The Connector has just pressed that page: nothing else presses it while claude.ai answers.
+        "web.cic_pressed" => {
+            let mut hub = ctx.web.lock().unwrap();
+            if hub.heard(client_of(p), now_ms()) {
+                hub.pressed(now_ms());
             }
             Ok(json!({"ok": true}))
         }

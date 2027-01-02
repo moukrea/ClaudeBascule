@@ -43,7 +43,8 @@ pub const MOVE: &str = "move";
 
 /// What a look at claude.ai may take: two of its addresses, each given up after fifteen seconds.
 const LOOK_S: u64 = if cfg!(test) { 3 } else { 45 };
-/// How long Claude in Chrome may take to follow claude.ai by itself, and the Connector to press the consent.
+/// How long Claude in Chrome may take to follow claude.ai by itself, and the Connector to press the consent: it says so
+/// then, and that press has its own time.
 const PACE: Pace = Pace {
     follow: 6.0,
     patience: 8.0,
@@ -75,6 +76,30 @@ pub struct CicFlow {
     /// Claude in Chrome goes back to the account it was on (`Job::sign_in_again`).
     #[serde(skip)]
     pub way_back: bool,
+    /// The Connector's presses of that page, and what came of them, for the journal.
+    #[serde(skip)]
+    pub pressed: Option<Pressed>,
+    #[serde(skip)]
+    pub consent: Option<Value>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Pressed {
+    pub times: u32,
+    pub first_ms: i64,
+    pub last_ms: i64,
+}
+
+impl CicFlow {
+    /// The Connector has just pressed claude.ai's consent.
+    pub(crate) fn presses(&mut self, now_ms: i64) {
+        let p = self.pressed.get_or_insert(Pressed {
+            times: 0,
+            first_ms: now_ms,
+            last_ms: now_ms,
+        });
+        (p.times, p.last_ms) = (p.times + 1, now_ms);
+    }
 }
 
 pub fn moving(f: &CicFlow) -> bool {
@@ -472,7 +497,7 @@ impl Job {
     fn resign(&self, page: &mut dyn Options, to: &Account, may: &dyn Fn() -> bool) -> Result<How> {
         let (consent, person) = (self.consent(to, 150), self.person(to));
         let answer = std::cell::RefCell::new(None);
-        let word = || self.word(consent, &answer);
+        let word = || self.word(to, consent, &answer);
         let mut pressed = false;
         let r = page.resign(&to.email, person, may, &word, &mut |stage| {
             if stage == CHECKING {
@@ -493,6 +518,9 @@ impl Job {
                 }
             }
         });
+        let late = || take_answer(&self.web, consent).ok().flatten();
+        let answer = answer.take().or_else(late);
+        self.tells(answer.as_ref());
         let Err(e) = r else { return r };
         if e.to_string() == Stop::Over.to_string() {
             return Err(Stop::Over.into());
@@ -501,11 +529,31 @@ impl Job {
             return Err(e);
         }
         // The Connector saw the page itself: it knows better why.
-        let late = || take_answer(&self.web, consent).ok().flatten();
-        match answer.take().or_else(late) {
+        match answer {
             Some(a) if a["ok"] != true => Err(refused(&a, to)),
             _ => Err(e),
         }
+    }
+
+    /// For the journal: how long claude.ai took to answer the press of its consent, or what its page showed at the end.
+    fn tells(&self, answer: Option<&Value>) {
+        let mut hub = self.web.lock().unwrap();
+        let its = hub.cic_flow.as_mut();
+        let Some(f) = its.filter(|f| f.id == self.id && !f.way_back) else {
+            return;
+        };
+        let mut told = json!({});
+        if let Some(p) = f.pressed {
+            told["presses"] = json!(p.times);
+            told["ms"] = json!(crate::observe::now_ms() - p.first_ms);
+        }
+        for k in ["page", "said"] {
+            let its = answer.filter(|a| a["ok"] != true);
+            if let Some(s) = its.and_then(|a| a[k].as_str()).filter(|s| !s.is_empty()) {
+                told[k] = json!(crate::config::page_said(s));
+            }
+        }
+        f.consent = Some(told).filter(|t| *t != json!({}));
     }
 
     /// The Connector presses the next consent page Claude in Chrome opens, when it names the account.
@@ -522,22 +570,31 @@ impl Job {
     }
 
     /// What is known of the consent the Connector was asked about, beside what its page shows; `answer` is the
-    /// Connector's, once it has one. It says nothing before claude.ai asks for a check that a person is there. That
-    /// can last: another switch ends it. So does, at once, one on the way back to the former account: nobody asked for
-    /// that.
-    fn word(&self, consent: i64, answer: &std::cell::RefCell<Option<Value>>) -> Word {
+    /// Connector's, once it has one: when it pressed, and that claude.ai asks to sign in instead. Then, once claude.ai
+    /// asks for a check that a person is there, where that is. It can last: another switch ends it. So does, at once,
+    /// one on the way back to the former account: nobody asked for that.
+    fn word(&self, to: &Account, consent: i64, answer: &std::cell::RefCell<Option<Value>>) -> Word {
         let over = || Word::Over(Stop::Over.to_string());
         let flow = |hub: &WebHub| {
             let its = hub.cic_flow.as_ref().filter(|f| f.id == self.id);
             // Kept for as long as it is wanted: not once nothing follows Claude Code there any more.
             let wanted = hub.cic.check.as_ref() == Some(&self.plan.to.name);
-            its.map(|f| (f.checked, f.way_back, wanted))
+            its.map(|f| (f.checked, f.way_back, wanted, f.pressed))
         };
-        let Some((checked, way_back, wanted)) = flow(&self.web.lock().unwrap()) else {
+        let Some((checked, way_back, wanted, pressed)) = flow(&self.web.lock().unwrap()) else {
             return over();
         };
         if !checked {
-            return Word::Nothing;
+            let mut answer = answer.borrow_mut();
+            if answer.is_none() {
+                *answer = take_answer(&self.web, consent).ok().flatten();
+            }
+            // claude.ai's sign-in page took its place, behind the page in view maybe.
+            if let Some(a) = answer.as_ref().filter(|a| a["again"] == true) {
+                return Word::Over(refused(a, to).to_string());
+            }
+            let ago = |p: Pressed| (crate::observe::now_ms() - p.last_ms) as f64 / 1000.0;
+            return pressed.map_or(Word::Nothing, |p| Word::Pressed(ago(p)));
         }
         if self.still().is_err() || !(wanted || way_back) {
             return over();
@@ -574,7 +631,7 @@ impl Job {
         };
         let turns = |way_back| {
             if let Some(f) = self.web.lock().unwrap().cic_flow.as_mut() {
-                (f.way_back, f.checked) = (way_back, false);
+                (f.way_back, f.checked, f.pressed) = (way_back, false, None);
             }
         };
         turns(true);

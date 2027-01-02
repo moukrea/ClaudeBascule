@@ -199,9 +199,11 @@ pub enum How {
 }
 
 /// What is known of the consent a move waits for, beside what its page shows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Word {
     Nothing,
+    /// The Connector pressed it, so many seconds ago.
+    Pressed(f64),
     /// claude.ai waits for the person themselves there. The Connector follows them, and says when that is over.
     Theirs,
     /// It is over, and why.
@@ -276,6 +278,71 @@ pub(crate) const CHECK: &str = "claude.ai asks for a check that a person is ther
 /// How long they are given (seconds), and how long at most the Connector follows them.
 const CHECK_S: f64 = 300.0;
 const FOLLOWED_S: f64 = 2000.0;
+/// How long a press of the consent is given before another (seconds). claude.ai first looks whether a person is there, most
+/// times by itself: that takes seconds, or tens of them on a busy computer, and each press starts it over.
+const TAKEN_S: f64 = 40.0;
+/// The same when the page shows nothing new since: that press may be lost.
+const LOST_S: f64 = 12.0;
+/// The same for the Connector's: the next one is its own too, if it makes one.
+const THEIRS_S: f64 = TAKEN_S + 5.0;
+const REFUSED: &str = "claude.ai's consent was not accepted";
+
+/// The presses of one consent page.
+#[derive(Default)]
+struct Presses {
+    made: u32,
+    last: Option<f64>,
+    /// What the page said before the first of them.
+    before: Option<String>,
+    /// The Connector has pressed it too: one more, here, is the last.
+    theirs: bool,
+}
+
+impl Presses {
+    /// Whether the page, which says `text`, may be pressed now. An error once the last press had its time.
+    fn may(&self, now: f64, text: &str) -> Result<bool, String> {
+        let Some(last) = self.last else {
+            return Ok(true);
+        };
+        let taken = self.before.as_deref() != Some(text);
+        let most = match (self.theirs, taken) {
+            (true, _) => 1,
+            (_, true) => 2,
+            _ => 3,
+        };
+        let over = self.made >= most;
+        let time = match (self.theirs, taken) {
+            _ if over => TAKEN_S,
+            (true, _) => THEIRS_S,
+            (_, true) => TAKEN_S,
+            _ => LOST_S,
+        };
+        if now - last < time {
+            Ok(false)
+        } else if over {
+            Err(REFUSED.into())
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// Whether the last one still has its time.
+    fn answering(&self, now: f64) -> bool {
+        self.last.is_some_and(|t| now - t < THEIRS_S)
+    }
+
+    fn ours(&mut self, now: f64, text: String) {
+        self.made += 1;
+        self.last = Some(now);
+        self.before.get_or_insert(text);
+    }
+
+    /// The Connector's last one was at `at`.
+    fn theirs(&mut self, at: f64) {
+        self.theirs = true;
+        self.last = Some(self.last.map_or(at, |t| t.max(at)));
+    }
+}
 
 impl<D: Desktop> Flow<'_, D> {
     fn wait<T>(&mut self, secs: f64, mut f: impl FnMut(&mut Self) -> Option<T>) -> Option<T> {
@@ -559,7 +626,7 @@ impl<D: Desktop> Flow<'_, D> {
         let start = self.d.now();
         let (mut check, mut follows) = (None::<f64>, false);
         let (mut mine, mut wrong, mut pressed) = (None::<f64>, None::<f64>, None::<f64>);
-        let (mut seen, mut presses, mut again) = (start, 0, false);
+        let (mut seen, mut presses, mut again) = (start, Presses::default(), false);
         let (mut opened, mut reopened) = (false, false);
         // The Connector presses it behind the page in view: it may never be seen here.
         let others = patience > 1.0;
@@ -568,6 +635,15 @@ impl<D: Desktop> Flow<'_, D> {
             let now = self.d.now();
             let followed = match (self.word)() {
                 Word::Nothing => false,
+                Word::Pressed(ago) => {
+                    presses.theirs(now - ago);
+                    // It is there, behind the page in view maybe, where it has its time too.
+                    opened = true;
+                    if presses.answering(now) {
+                        seen = now;
+                    }
+                    false
+                }
                 Word::Theirs => {
                     check.get_or_insert(now);
                     true
@@ -599,11 +675,8 @@ impl<D: Desktop> Flow<'_, D> {
                         // It settles before it takes a press, and the first one may only focus the button.
                         let ready =
                             check.is_none() && now - *mine.get_or_insert(now) >= patience.max(1.0);
-                        if ready && pressed.is_none_or(|t| now - t >= 5.0) {
-                            if presses == 6 {
-                                return Err("claude.ai's consent was not accepted".into());
-                            }
-                            presses += 1;
+                        if ready && presses.may(now, &p.text)? {
+                            presses.ours(now, p.text);
                             pressed = Some(now);
                             self.d.press(&b);
                         }
@@ -616,7 +689,7 @@ impl<D: Desktop> Flow<'_, D> {
                             ));
                         }
                         // Theirs, it may be loaded again, or its window out of view.
-                        if since > 25.0 && check.is_none() {
+                        if since > 25.0 && check.is_none() && !presses.answering(now) {
                             return Err(NOBODY.into());
                         }
                     }
@@ -660,8 +733,9 @@ impl<D: Desktop> Flow<'_, D> {
                 }
             }
             // They may look elsewhere for a while: the Connector knows whether their page is still there.
+            let most = if presses.last.is_some() { 160.0 } else { 120.0 };
             let (over, end) = match check {
-                None => (over, start + 120.0),
+                None => (over, start + most),
                 Some(since) if followed => (f64::INFINITY, since + FOLLOWED_S),
                 Some(since) => (over, since + CHECK_S),
             };
@@ -800,8 +874,8 @@ impl<D: Desktop> Flow<'_, D> {
             self.d.sleep(0.5);
         }
         self.d.sleep(1.0);
-        for _ in 0..6 {
-            // Looked at again right before each press: it names the account, whole.
+        let mut presses = Presses::default();
+        loop {
             let mut ours = None;
             for doc in self.docs(Pages::is_code_consent) {
                 let p = self.d.page(&doc);
@@ -810,27 +884,28 @@ impl<D: Desktop> Flow<'_, D> {
                     return Err(CHECK.into());
                 }
                 if let Some(b) = named(&p, &[Kind::Button], APPROVE) {
-                    ours = Some((b, names(&p.text, &email)));
+                    ours = Some((b, p.text));
                     break;
                 }
             }
-            let Some((b, who)) = ours else { return Ok(()) };
-            if who != Named::Mine {
-                return Err(format!(
-                    "claude.ai is not signed in with {email} in this browser"
-                ));
+            let Some((b, text)) = ours else { return Ok(()) };
+            let now = self.d.now();
+            if presses.may(now, &text)? {
+                // Right before each press, it names the account, whole.
+                match names(&text, &email) {
+                    Named::Mine => {}
+                    Named::Nobody => return Err(NOBODY.into()),
+                    Named::Other => {
+                        return Err(format!(
+                            "claude.ai is not signed in with {email} in this browser"
+                        ))
+                    }
+                }
+                presses.ours(now, text);
+                self.d.press(&b);
             }
-            self.d.press(&b);
-            let gone = |f: &mut Self| {
-                f.find(Pages::is_code_consent, &[Kind::Button], APPROVE)
-                    .is_none()
-                    .then_some(())
-            };
-            if self.wait(5.0, gone).is_some() {
-                return Ok(());
-            }
+            self.d.sleep(0.5);
         }
-        Err("claude.ai's consent was not accepted".into())
     }
 }
 
@@ -883,6 +958,14 @@ mod tests {
         captcha: bool,
         checked: Option<f64>,
         person: Option<f64>,
+        /// Before it lets anybody in, claude.ai looks for this long whether a person is there, by itself: each press
+        /// starts that over. Its page says so meanwhile, or not. Until when it looks.
+        looks: Option<f64>,
+        mute: bool,
+        looking: Option<f64>,
+        /// Meanwhile, its page names nobody. Until this time, it is behind Claude in Chrome's own.
+        hides: bool,
+        in_front: f64,
         /// The first press of Log in is lost.
         lost: bool,
         /// The helper ends at this time.
@@ -891,6 +974,9 @@ mod tests {
         code_tab: bool,
         consent_at: f64,
         opened: std::rc::Rc<std::cell::Cell<u32>>,
+        /// When the Connector presses the consent, and the time, for what it says.
+        theirs: &'static [f64],
+        clock: std::rc::Rc<std::cell::Cell<f64>>,
         /// The options page is loaded again, and shows once more at that time. For how long the account's menu was
         /// open.
         reload: std::rc::Rc<std::cell::Cell<bool>>,
@@ -926,6 +1012,17 @@ mod tests {
         fn pressed(&mut self) {
             if self.captcha {
                 self.checked = Some(self.t);
+            } else if let Some(s) = self.looks {
+                self.looking = Some(self.t + s);
+            } else {
+                self.let_in();
+            }
+        }
+
+        fn let_in(&mut self) {
+            if self.code_tab {
+                self.code_approved.extend(self.claude.clone());
+                self.code_tab = false;
             } else {
                 self.approve();
             }
@@ -943,13 +1040,14 @@ mod tests {
                 .map(|(i, u)| page(&format!("old{i}"), u.clone()))
                 .collect();
             let options = self.options && !(self.behind && self.opened.get() == 0);
-            if options && (self.all || self.consent.is_none()) {
+            let consent = self.consent.is_some() && self.t >= self.in_front;
+            if options && (self.all || !consent) {
                 out.push(page(
                     "options",
                     Pages::default().options + "?claude-bascule=1",
                 ));
             }
-            if self.consent.is_some() {
+            if consent {
                 out.push(match (&self.claude, self.too_old) {
                     (Some(_), false) => page("consent", format!("{CONSENT}&state=new")),
                     (_, old) => page("login", format!("https://claude.ai/login?{}returnTo=%2Foauth%2Fauthorize%3Fclient_id%3D{CIC_CLIENT}", if old { "reauth=1&" } else { "" })),
@@ -975,10 +1073,8 @@ mod tests {
             };
             let button = |n: &str, name: &str| vec![c(n, Kind::Button, name)];
             let who = |from: f64| {
-                let named = self
-                    .claude
-                    .clone()
-                    .filter(|_| self.t >= from && !self.silent);
+                let silent = self.silent || self.hides && self.looking.is_some();
+                let named = self.claude.clone().filter(|_| self.t >= from && !silent);
                 format!("Logged in as {}", named.unwrap_or_default())
             };
             match doc.as_str() {
@@ -1026,7 +1122,9 @@ mod tests {
                     } else {
                         self.consent.unwrap_or(0.0)
                     };
-                    show(controls, &who(from))
+                    let looks = self.looking.is_some() && !self.mute;
+                    let says = if looks { "\nAuthorizing…" } else { "" };
+                    show(controls, &(who(from) + says))
                 }
                 d if d.starts_with("old") => {
                     show(button(d, "Authorize"), "Logged in as carol@x.io")
@@ -1046,11 +1144,7 @@ mod tests {
                     self.pressed();
                     self.behind = self.stays;
                 }
-                "code-authorize" if self.captcha => self.checked = Some(self.t),
-                "code-authorize" => {
-                    self.code_approved.extend(self.claude.clone());
-                    self.code_tab = false;
-                }
+                "code-authorize" => self.pressed(),
                 _ => {}
             }
             true
@@ -1060,6 +1154,11 @@ mod tests {
         }
         fn sleep(&mut self, secs: f64) {
             self.t += secs;
+            self.clock.set(self.t);
+            if self.theirs.first().is_some_and(|t| self.t >= *t) {
+                self.theirs = &self.theirs[1..];
+                self.pressed();
+            }
             if self.menu_open {
                 self.exposed += secs;
             }
@@ -1068,6 +1167,10 @@ mod tests {
             }
             if self.arrives.is_some_and(|at| self.t >= at) {
                 (self.arrives, self.cic) = (None, self.claude.clone());
+            }
+            if self.looking.is_some_and(|at| self.t >= at) {
+                self.looking = None;
+                self.let_in();
             }
             if let (Some(known), true) = (&self.follows, self.cic != self.claude && self.t > 1.0) {
                 let who = self.claude.clone().unwrap_or_default();
@@ -1358,6 +1461,133 @@ mod tests {
             assert_eq!(ours(&f), presses);
             assert!((300.0..340.0).contains(&f.t), "{}", f.t);
         }
+    }
+
+    /// claude.ai looks whether a person is there, and each press starts that over: one press has the time it takes.
+    #[test]
+    fn a_press_has_the_time_claude_ai_takes() {
+        let ours = |f: &Fake| {
+            (f.presses.iter())
+                .filter(|p| p.ends_with("authorize"))
+                .count()
+        };
+        // (how long it looks, whether its page is silent about it, the presses it then takes)
+        for (looks, mute, presses) in [
+            (9.0, false, 1),
+            (9.0, true, 1),
+            (35.0, false, 1),
+            (35.0, true, 3),
+        ] {
+            let slow = || Fake {
+                connector: None,
+                looks: Some(looks),
+                mute,
+                ..alice()
+            };
+            let mut f = slow();
+            assert_eq!(moved(&mut f).0, Ok(How::SignedIn), "{looks} {mute}");
+            assert_eq!((ours(&f), f.approved.len()), (presses, 1));
+            let mut f = Fake {
+                code_tab: true,
+                ..slow()
+            };
+            assert_eq!(authorize(&mut f, "bob@x.io"), Ok(()), "{looks} {mute}");
+            assert_eq!((ours(&f), f.code_approved.len()), (presses, 1));
+        }
+        // It never answers: that is said once the last press had its time.
+        for (mute, presses, over) in [(false, 2, 90.0..105.0), (true, 3, 75.0..90.0)] {
+            let never = || Fake {
+                connector: None,
+                looks: Some(f64::INFINITY),
+                mute,
+                ..alice()
+            };
+            let mut f = never();
+            assert_eq!(moved(&mut f).0, Err(REFUSED.into()));
+            assert_eq!(ours(&f), presses);
+            assert!(over.contains(&f.t), "{}", f.t);
+            let mut f = Fake {
+                code_tab: true,
+                ..never()
+            };
+            assert_eq!(authorize(&mut f, "bob@x.io"), Err(REFUSED.into()));
+            assert_eq!(ours(&f), presses);
+        }
+    }
+
+    /// Its page names nobody while it answers: that is nobody else's account, and nothing to give up for.
+    #[test]
+    fn a_page_that_names_nobody_while_it_answers_is_waited_for() {
+        let slow = |looks: f64| Fake {
+            connector: None,
+            looks: Some(looks),
+            hides: true,
+            ..alice()
+        };
+        assert_eq!(moved(&mut slow(35.0)).0, Ok(How::SignedIn));
+        let code = |looks: f64| {
+            let mut f = Fake {
+                code_tab: true,
+                ..slow(looks)
+            };
+            let r = authorize(&mut f, "bob@x.io");
+            (r, f.presses.len())
+        };
+        assert_eq!(code(35.0), (Ok(()), 1));
+        // Nothing says that they are signed out: they are not asked to sign in.
+        for e in [moved(&mut slow(f64::INFINITY)).0.unwrap_err(), {
+            let (r, presses) = code(f64::INFINITY);
+            assert_eq!(presses, 1);
+            r.unwrap_err()
+        }] {
+            assert_eq!(e, NOBODY);
+            assert!(!cause(&e).needs_user());
+        }
+    }
+
+    /// The Connector's press has its time as well, and so has the next one it makes: then it is pressed here.
+    #[test]
+    fn nothing_is_pressed_here_while_claude_ai_answers_the_connector() {
+        // It presses at these times; claude.ai answers after so long, or never.
+        let run = |at: &'static [f64], looks: f64, in_front: f64| {
+            let clock = std::rc::Rc::new(std::cell::Cell::new(0.0));
+            let now = clock.clone();
+            let mut f = Fake {
+                connector: None,
+                looks: Some(looks),
+                theirs: at,
+                clock,
+                in_front,
+                ..alice()
+            };
+            let word = move || {
+                let last = at.iter().rev().find(|t| now.get() >= **t);
+                last.map_or(Word::Nothing, |t| Word::Pressed(now.get() - t))
+            };
+            let r = told(&mut f, &word, |w| w.resign("bob@x.io", &PLAN, &|| true)).0;
+            let made = |what: &str| f.presses.iter().filter(|p| *p == what).count();
+            assert_eq!(made("login"), 1, "the page it opened is there");
+            (r, made("authorize"), f.t)
+        };
+        // In view from the start, in front fifteen seconds after the press, or never. Pressed late (it took long to
+        // load), it is still behind when Log in would be pressed again.
+        let (soon, twice, late) = (&[12.0][..], &[12.0, 54.0][..], &[20.0][..]);
+        for (at, looks, in_front) in [
+            (soon, 43.0, 0.0),
+            (twice, 43.0, 0.0),
+            (twice, 43.0, 27.0),
+            (soon, 43.0, f64::INFINITY),
+            (late, 39.0, 35.0),
+            (late, 39.0, f64::INFINITY),
+        ] {
+            let (r, ours, t) = run(at, looks, in_front);
+            assert_eq!((r, ours), (Ok(How::SignedIn), 0), "{at:?} {in_front}");
+            assert!(t < at[at.len() - 1] + 46.0, "{t}");
+        }
+        // It gave up: one press here, which has its own time.
+        let (r, ours, t) = run(&[12.0, 54.0], f64::INFINITY, 27.0);
+        assert_eq!((r, ours), (Err(REFUSED.into()), 1));
+        assert!((138.0..145.0).contains(&t), "{t}");
     }
 
     /// The Connector sees the check where nothing is read here, and follows the page wherever it is: what it says counts.

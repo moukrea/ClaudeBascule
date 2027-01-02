@@ -906,6 +906,13 @@ impl WebHub {
         }
     }
 
+    /// The Connector has just pressed claude.ai's consent, in the move in progress.
+    pub(crate) fn pressed(&mut self, now_ms: i64) {
+        if let Some(f) = self.cic_flow.as_mut().filter(|f| moves::moving(f)) {
+            f.presses(now_ms);
+        }
+    }
+
     /// Claude in Chrome was signed in, in the browser of the Connector `client`: with claude.ai's account. By the
     /// person themselves, where claude.ai had asked for them (`Kept::check`): its page is looked at again, which says
     /// so. While a move runs, once that one is over, if it does not see it.
@@ -972,10 +979,13 @@ impl WebHub {
             }
         };
         let ok = error.is_none();
-        self.notes.push_back((
-            if ok { "cic.switched" } else { "cic.failed" }.into(),
-            json!({"account": flow.to, "error": error, "cause": cause, "by_user": flow.by_user}),
-        ));
+        let mut note =
+            json!({"account": flow.to, "error": error, "cause": cause, "by_user": flow.by_user});
+        if let Some(c) = flow.consent.take() {
+            note["consent"] = c;
+        }
+        self.notes
+            .push_back((if ok { "cic.switched" } else { "cic.failed" }.into(), note));
         flow.stage = if ok { "done" } else { "failed" }.into();
         (flow.error, flow.ended_ms) = (error, Some(now));
         // Kept a moment so the window can show the outcome.
